@@ -3,7 +3,7 @@
 This guide is for **AI agents** and **developers building agent integrations** that operate remote Windows desktops through a running **VersyxDesk** instance (`versyxdesk.exe` or headless `versyxdesk-server.exe`).
 
 By default, VersyxDesk serves its local control plane at **`http://127.0.0.1:4680`**:
-- **Streamable HTTP MCP server:** `http://127.0.0.1:4680/mcp` (JSON-RPC 2.0 over `POST`, discovery JSON / SSE resource notifications over `GET` with `Accept: text/event-stream`, session teardown over `DELETE`; server name `versyxdesk`, **20 tools**, **MCP Prompts** backed by Playbooks, and **MCP Resources** with live SSE subscriptions)
+- **Streamable HTTP MCP server:** `http://127.0.0.1:4680/mcp` (JSON-RPC 2.0 over `POST`, discovery JSON / SSE resource notifications over `GET` with `Accept: text/event-stream`, session teardown over `DELETE`; server name `versyxdesk`, **22 tools**, **MCP Prompts** backed by Playbooks, and **MCP Resources** with live SSE subscriptions)
 - **REST API:** `http://127.0.0.1:4680/api/*`
 - **WebSockets:** `ws://127.0.0.1:4680/ws/events` (telemetry, DVR, agent & MCP gate events) and `/ws/stream`
 
@@ -60,7 +60,7 @@ Follow this loop for fast, reliable, low-token remote desktop operation:
 
 1. **Cold-start multi-host orchestration:** With zero open sessions, call `desktop_list_hosts` to discover sanitized saved Windows hosts (and existing session bindings), `desktop_connect_host` (`hostId` or unique `hostName`) to connect or reuse a live session, and `desktop_list_sessions` to coordinate explicit `sessionId` targets across multiple PCs.
 2. **Orient first:** Call `desktop_info` (or read `versyxdesk://sessions/{sessionId}/info`) to check session dimensions, control mode (`human`/`copilot`/`autonomous`/`watch`), MCP approval mode, UI Automation availability (`uiAutomationSupported` / `uiAutomationAllowed`), and saved named regions.
-3. **Inspect semantic UI controls first (`desktop_inspect_ui`):** Call `desktop_inspect_ui` to retrieve the live Windows UI Automation tree (buttons, inputs, labels, menus, focus/checked/expanded states, and exact click centers `cx, cy`) — with automatic local offline Windows OCR fallback (`Windows.Media.Ocr`) for RDP, VNC, legacy hosts, and DirectX/WebGL/canvas apps. Password field values are always redacted.
+3. **Inspect & act semantically first (`desktop_inspect_ui`, `desktop_click_element`, `desktop_type_element`):** Call `desktop_inspect_ui` to retrieve the live Windows UI Automation tree (buttons, inputs, labels, menus, focus/checked/expanded states, `nodeId`, and exact click centers `cx, cy`) — with automatic local offline Windows OCR fallback (`Windows.Media.Ocr`) for RDP, VNC, legacy hosts, and DirectX/WebGL/canvas apps. Then target controls directly via `desktop_click_element` or `desktop_type_element` (resolving live right before input so layout shifts don't misclick). Password field values and typed password inputs are unconditionally redacted.
 4. **Capture with grid when needed:** Call `desktop_screenshot` with `withGrid: true` (default) to visually verify layout or inspect non-UIA graphics at native desktop pixel coordinates (`gridStep: 100`). Never guess click coordinates blindly.
 5. **Zoom in 1:1 on dense UI:** Pass `region: { x, y, width, height }` (or a saved `regionName`) without `maxWidth` to inspect crisp native-resolution text, tables, or small buttons. Save recurring UI areas with `desktop_regions` (`action: "save"`).
 6. **Prefer `desktop_paste` over typing for multi-line text:** `desktop_paste` writes directly via clipboard + `Ctrl+V` (with optional `restoreClipboard: true`) and preserves Unicode cleanly. When using `desktop_type`, note that `newlineMode` defaults to `"shift_enter"` so chat apps don't submit prematurely.
@@ -70,7 +70,7 @@ Follow this loop for fast, reliable, low-token remote desktop operation:
 
 ---
 
-## 3. Complete MCP Tool Reference (20 Tools)
+## 3. Complete MCP Tool Reference (22 Tools)
 
 Defined in `crates/versyxdesk-core/src/mcp/mod.rs` (with Streamable HTTP SSE & Resource Subscriptions in `crates/versyxdesk-core/src/mcp/sse.rs`). All coordinates are in **native remote desktop pixels** (`(0, 0)` = top-left).
 
@@ -89,6 +89,8 @@ Defined in `crates/versyxdesk-core/src/mcp/mod.rs` (with Streamable HTTP SSE & R
 | `desktop_info` | *(none)* | `sessionId`. Returns active session metadata (including post-auth `hostVersion`, audio stream status, `clipboardImageSupported`/`clipboardImage`, live `telemetry`, `uiAutomationSupported`/`uiAutomationAllowed`, `videoCodecSupported`/`videoCodec`, `displayResizeSupported`/`displayResizeAllowed`/`headlessDisplay`, `privacyCurtainSupported`/`privacyCurtainAllowed`/`privacyCurtainActive`, `approvalPending`, and `reconnect` status), dimensions, control mode, MCP approval mode, saved regions, and recent recorded actions. |
 | `desktop_screenshot` | *(none)* | `sessionId`, `withGrid` (default `true`), `gridStep` (`50..400`, default `100`), `maxWidth`, `region` (`{x,y,width,height}`), `regionName`. Returns PNG image content + metadata. |
 | `desktop_inspect_ui` | *(none)* | **Read-only** (bypasses Co-Pilot approval gates). `sessionId`, `scope` (`"foreground"` default \| `"desktop"` \| `"point"`), `maxDepth` (`1..12`, default `6`), `maxNodes` (`1..600`, default `250`), `includeOffscreen` (default `false`), `pointX`, `pointY`, `region`, `regionName`, `ocrFallback` (`"auto"` default \| `"always"` \| `"off"`), `ocrIncludeWords` (default `false`), `filterText`, `roles` (`string[]`). Returns semantic UI nodes with exact click centers `(cx, cy)` + optional local offline Windows OCR lines; password values are unconditionally redacted. |
+| `desktop_click_element` | At least one of `nodeId`, `role`, `name`, `automationId`, or (`fallbackX`+`fallbackY`) | Semantic UI click resolved live against Windows UI Automation (with optional local Windows OCR and explicit coordinate fallback) right before clicking. Optional: `sessionId`, `matchMode` (`"contains"` default \| `"exact"` \| `"starts_with"`), `index`, `scope` (`"foreground"` \| `"desktop"`), `region`, `regionName`, `ocrFallback` (`"auto"` \| `"always"` \| `"off"`), `button` (`"left"` \| `"right"` \| `"middle"`), `doubleClick` (bool), `fallbackX`, `fallbackY`. Enforces Protected Zones and renders Ghost Action Preview bounding boxes. |
+| `desktop_type_element` | `text` + semantic selector (same as `desktop_click_element`) | Semantic UI focus-and-type resolved live right before clicking and typing into an input control. Optional: `sessionId`, `clearFirst` (bool — `Ctrl+A` + `Backspace` before typing), `submit` (bool), `newlineMode` (`"shift_enter"` \| `"enter"`), `method` (`"keys"` \| `"paste"`), `restoreClipboard` (bool), plus all selector fields above. Unconditionally redacts password/PIN fields across HUD, preview, MCP feed, and DVR. |
 | `desktop_wait_for_change` | *(none)* | `sessionId`, `mode` (`"change"` \| `"change_then_settle"`), `region`, `regionName`, `timeoutMs`, `settleMs`, `pollIntervalMs`, `pixelDeltaThreshold`, `minChangedPixels`, `minChangePercent`, `ignoreCaret` (default `true`), `withGrid`, `screenshotScope` (`"region"` \| `"full"`), `maxWidth`. |
 | `desktop_action_sequence` | `steps` (1–8 items) | `sessionId`, `pauseBeforeSubmit` (default `true`), `settleMs`, `checkpointWithGrid`, `checkpointRegion`, `checkpointRegionName`, `checkpointMaxWidth`. Stops immediately on error or guardrail block and returns a final checkpoint PNG. |
 | `desktop_regions` | `action` (`list` \| `save` \| `delete`) | `sessionId`, `name`, `description`, `x`, `y`, `width`, `height`. Persisted per host in `config.json`. |
@@ -111,7 +113,7 @@ Defined in `crates/versyxdesk-core/src/mcp/mod.rs` (with Streamable HTTP SSE & R
 
 Every global, host-scoped, and built-in **Playbook** saved in VersyxDesk is automatically exposed via MCP `2024-11-05` Prompts (advertised under `capabilities.prompts` in `initialize` and counted under `"prompts"` in `GET /mcp`):
 - **`prompts/list`**: Returns `{ "prompts": [{ "name", "description", "arguments": [{ "name", "description", "required" }] }] }`. Host-scoped playbooks carry `[Host: <name> (<id>)]` in their description; `secret: true` parameters are marked `(secret)` and never store persisted default values.
-- **`prompts/get`**: Accepts `{ "name": "<playbook-id>", "arguments": { "<param>": "<value>" } }`. Performs strict single-pass `{{param}}` interpolation (never re-scanning substituted values) and returns `{ "description", "messages": [{ "role": "user", "content": { "type": "text", "text" } }] }`. For `ActionSequence` playbooks, the returned message includes the ready-to-execute `desktop_action_sequence` JSON payload. Unknown prompts, invalid argument types, or missing required arguments return JSON-RPC `-32602`.
+- **`prompts/get`**: Accepts `{ "name": "<playbook-id>", "arguments": { "<param>": "<value>" } }`. Performs strict single-pass `{{param}}` interpolation (never re-scanning substituted values) and returns `{ "description", "messages": [{ "role": "user", "content": { "type": "text", "text" } }] }`. For `ActionSequence` playbooks, the returned message includes the ready-to-execute `desktop_action_sequence` JSON payload (automatically split into ordered `<= 8`-step batches when a recorded playbook contains 9–24 steps). Unknown prompts, invalid argument types, or missing required arguments return JSON-RPC `-32602`.
 
 ### MCP Resources & Streamable HTTP SSE Subscriptions
 
@@ -163,16 +165,18 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/health` | Engine health, version, active session count, vault lock status (`vaultLocked`), and active agent run summary (remains reachable while vault is locked; discloses zero secrets/hosts) |
+| `GET` | `/api/health` | Engine health, version, active session count, vault lock status (`vaultLocked`), concurrent active agent run summaries (`activeAgentRuns`), pending approval count (`pendingApprovals`), and primary active agent run summary (remains reachable while vault is locked; discloses zero secrets/hosts) |
 | `GET` | `/api/vault/status` | Sanitized `VaultPublicStatus` (lock mode, DPAPI availability, auto-lock timeout, unseal warnings; zero key material; `423 Locked` when locked) |
 | `POST` | `/api/backup/export` | Export a passphrase-encrypted `.vxdbackup` JSON archive (`Argon2id` + `XChaCha20-Poly1305` with strict AAD header binding; human-only, excluded from MCP) |
 | `POST` | `/api/backup/preview` | Dry-run decrypt and inspect a `.vxdbackup` archive (counts, overlapping host IDs, host names) without mutating `ConfigStore` (24 MiB HTTP cap / 16 MiB archive cap; human-only, excluded from MCP) |
 | `POST` | `/api/backup/import` | Apply a `.vxdbackup` archive in `merge` or `replace` mode (always preserving `sandbox-win11`, re-sealing every secret into the active Vault; human-only, excluded from MCP) |
-| `GET` / `POST` | `/api/agent/run` | Get active run + history, or start an agent run (`{ sessionId, goal, provider, autonomyMode, maxSteps, gridOverlay }`) |
-| `POST` | `/api/agent/stop` | Immediately cancel the active agent run |
+| `GET` / `POST` | `/api/agent/run` | Get per-session `activeRun` (`?sessionId=...`), all concurrent `activeRuns`, and `history` (60-run ring), or start an independent per-session agent run (`{ sessionId, goal, provider, autonomyMode, maxSteps, gridOverlay }`) |
+| `POST` | `/api/agent/stop` | Cancel a specific session/run (`{ sessionId?, runId?, all? }`, or active run when omitted) without interrupting other concurrent sessions |
 | `POST` | `/api/agent/approve` | Approve or deny a pending Co-Pilot agent step |
-| `GET` / `POST` / `DELETE` | `/mcp` | MCP discovery JSON (`GET`), Streamable HTTP SSE resource notifications (`GET` with `Accept: text/event-stream` + `Mcp-Session-Id`), JSON-RPC 2.0 (`POST` — 20 tools, Prompts & Resources), and SSE session teardown (`DELETE`) |
-| `GET` (WS) | `/ws/events` | Real-time JSON event stream (`session_update`, `telemetry_update`, `host_update_status`, `clipboard_update` / `clipboard_image_update` with `fromRemote`, AI cursor reticle, DVR frames, MCP gate requests, agent step updates) |
+| `GET` | `/api/approvals` | List the unified cross-session pending approvals queue (`agent_step` Co-Pilot + `mcp_call` MCP gate items across all open sessions) |
+| `POST` | `/api/approvals/resolve` | Approve or deny any unified pending approval item (`{ kind: "agent_step" \| "mcp_call", sessionId?, itemId, approved }`, max `4 KiB` body) |
+| `GET` / `POST` / `DELETE` | `/mcp` | MCP discovery JSON (`GET`), Streamable HTTP SSE resource notifications (`GET` with `Accept: text/event-stream` + `Mcp-Session-Id`), JSON-RPC 2.0 (`POST` — 22 tools, Prompts & Resources), and SSE session teardown (`DELETE`) |
+| `GET` (WS) | `/ws/events` | Real-time JSON event stream (`session_update`, `telemetry_update`, `host_update_status`, `clipboard_update` / `clipboard_image_update` with `fromRemote`, AI cursor reticle, DVR frames, MCP gate requests, agent step updates, `region_watcher_update`, `region_watcher_triggered`) |
 | `GET` (WS) | `/ws/stream` | Binary/protocol session stream endpoint |
 
 ### Hosts, Regions & Guardrails
@@ -222,14 +226,21 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `GET` | `/api/sessions/{id}/transfers` | List active and recent chunked bidirectional file transfers (`FileTransferProgressInfo[]`; live updates also broadcast over `/ws/events?sessionId={id}` as `file_transfer_progress` events) |
 | `POST` | `/api/sessions/{id}/transfers/{transferId}/cancel` | Cancel an active chunked upload or download and immediately clean up temporary `.vxd-part-*.tmp` files |
 | `GET` | `/api/sessions/{id}/files/{filename}` | Download a locally staged file |
+| `GET` | `/api/watchers` | List all active Visual Region Watchers and recent triggered Smart Alerts across open sessions. Strictly **human-only** (intentionally excluded from MCP). |
+| `GET` / `POST` | `/api/sessions/{id}/watchers` | List or create a Visual Region Watcher (`{ name, region? \| regionName?, trigger: visual_settle \| visual_change \| ocr_match, pollIntervalMs?, cooldownMs?, repeating?, notifyToast?, triggerPlaybookId?, playbookParams? }`, max `8 KiB` body, cap `8`/session & `24` total; OCR matching uses linear-time `contains` / `exact` / `wildcard` `*`/`?`/`\|`; rejects Playbooks with `secret: true` params). Strictly **human-only** (excluded from MCP). |
+| `DELETE` | `/api/sessions/{id}/watchers/{watcherId}` | Delete and stop a Region Watcher (strictly human-only). |
+| `POST` | `/api/sessions/{id}/watchers/{watcherId}/toggle` | Pause, resume, toggle, or re-arm a Region Watcher (`{ action?: "toggle" \| "pause" \| "resume" \| "rearm" }`, max `4 KiB` body; strictly human-only). |
 
 ### Playbooks & Reusable Workflows
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` / `POST` | `/api/playbooks` | List built-in + saved playbooks (`?hostId=...` filters to global + matching host) / create a user playbook (max `64 KiB` body, `128` saved playbooks, `16 KiB` prompt or `32 KiB` / `8`-step action sequence; `secret: true` defaults are stripped; returns `409` on duplicate explicit `id`) |
+| `GET` / `POST` | `/api/playbooks` | List built-in + saved playbooks (`?hostId=...` filters to global + matching host) / create a user playbook (max `96 KiB` body, `128` saved playbooks, `16 KiB` prompt or `64 KiB` / `24`-step action sequence; `secret: true` defaults are stripped; returns `409` on duplicate explicit `id`) |
 | `GET` / `PUT` / `DELETE` | `/api/playbooks/{id}` | Inspect, update, or delete a user playbook (`400` on read-only `builtin-*` IDs, `404` if missing) |
 | `POST` | `/api/playbooks/{id}/run` | Execute a playbook with optional JSON body `{ sessionId?, params?, autonomyMode?, maxSteps?, allowCrossHost? }` (empty body accepted for zero-param playbooks). `Prompt` playbooks launch `AGENT_RUNNER` with secret parameters masked as `••••` in `AgentRunState.goal` and `/api/health`; `ActionSequence` playbooks serialize per session, enforce host guardrails, and redact secret `TypeText`/`ClipboardSet` telemetry in HUD, `RecordedAction`, step results, and DVR frames. Returns `409` on cross-host mismatch unless `allowCrossHost: true`. |
+| `POST` | `/api/playbooks/{id}/fleet-run` | Concurrently dispatch a saved or built-in Playbook (`Prompt` or `ActionSequence`) across up to `16` saved hosts (`{ hostIds, params?, autonomyMode?, maxSteps?, connectTimeoutMs?, allowCrossHost? }`), reusing live sessions or auto-connecting without stealing active focus, and never storing plaintext `secret: true` parameter values. Strictly **human-only** (intentionally excluded from MCP). |
+| `GET` | `/api/playbooks/fleet` & `/api/playbooks/fleet/{dispatchId}` | List recent or inspect a single multi-host Fleet Playbook dispatch and per-host target progress (`FleetDispatchRun`, strictly human-only). |
+| `POST` | `/api/playbooks/fleet/{dispatchId}/cancel` | Cancel an active Fleet Playbook dispatch and stop its in-flight per-host agent runs (strictly human-only). |
 
 ### AI Providers
 
@@ -237,11 +248,14 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | :--- | :--- | :--- |
 | `GET` | `/api/providers` | Get sanitized provider & agent defaults config |
 | `PUT` | `/api/providers/agent-defaults` | Update active provider, default autonomy mode, max steps, grid toggle, and `uiAutomationForAgent` toggle |
-| `PUT` / `POST` | `/api/providers/{provider}` & `.../test` | Configure or test `anthropic`, `openai-sub`, `local-harness`, or `ollama` |
+| `PUT` / `POST` | `/api/providers/{provider}` & `.../test` | Configure or test `anthropic`, `openai-sub`, `gemini`, `openai-compat`, `local-harness`, or `ollama` |
 | `GET` | `/api/providers/anthropic/models` | List live Anthropic models |
 | `GET` | `/api/providers/openai-sub/models` | List available OpenAI / ChatGPT subscription models |
+| `GET` | `/api/providers/gemini/models` | List live Google Gemini `generateContent` models (header `x-goog-api-key`, never query param) |
+| `GET` | `/api/providers/openai-compat/models` | List models from an OpenAI-Compatible endpoint (OpenRouter, LM Studio, vLLM, Azure OpenAI, LiteLLM, Custom) + preset metadata |
 | `GET` / `POST` | `/api/providers/openai-sub/oauth/*` | PKCE OAuth (`start`, `status`, `cancel`, `disconnect`), `import-codex`, Device Code (`device/start`, `device/poll`) |
-| `GET` | `/api/providers/local-harness/scan` | Scan `PATH` for installed CLI harnesses (`claude`, `codex`, `opencode`, `gemini`, `copilot`, `aider`, `goose`) |
+| `GET` | `/api/providers/local-harness/scan` | Scan `PATH` for installed CLI harnesses (`claude`, `codex`, `agy` [MCP-only], `opencode`, `gemini`, `copilot`, `aider`, `goose`) |
+| `GET` | `/api/providers/local-harness/antigravity/models` | List live models available in the signed-in Antigravity CLI (`agy models`, MCP-only ToS-compliant harness) |
 | `GET` / `POST` | `/api/providers/ollama/models` & `.../pull` | Probe local Ollama models (vision/tools/thinking capabilities) or pull a model |
 
 ---

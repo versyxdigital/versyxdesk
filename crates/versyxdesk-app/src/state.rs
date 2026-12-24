@@ -10,16 +10,21 @@ use crate::keyboard_grab::{
     GrabEvent, KeyboardGrabManager, MAX_GRAB_WINDOWS, extract_win32_hwnd,
 };
 use crate::monitor_window::MonitorWindowView;
+use crate::notifications::DesktopNotifier;
 use crate::theme::{
     ProvidersSubTab, ScaleMode, SidebarTab, data_url_to_render_image, image_bytes_to_render_image,
-    keystroke_to_x11_keysym, rgba_bytes_to_render_image, rgba_frame_to_thumbnail_render_image,
-    rgba_to_render_image,
+    keystroke_to_typed_char, keystroke_to_x11_keysym, rgba_bytes_to_render_image,
+    rgba_frame_to_thumbnail_render_image, rgba_to_render_image,
 };
 use versyxdesk_core::agent::providers::anthropic::{self, DiscoveredModel};
+use versyxdesk_core::agent::providers::gemini;
 use versyxdesk_core::agent::providers::harness::{self, DiscoveredHarness};
 use versyxdesk_core::agent::providers::ollama::{self, OllamaDiscoveryResult};
+use versyxdesk_core::agent::providers::openai_compat;
 use versyxdesk_core::agent::providers::openai_sub::{self, DeviceCodeResponse, OAuthFlowStatus};
-use versyxdesk_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
+use versyxdesk_core::agent::runner::{
+    AGENT_RUNNER, StartAgentRunInput, list_all_pending_approvals,
+};
 use versyxdesk_core::desktop::direct_rdp::keysym_to_rdp_scancode;
 use versyxdesk_core::desktop::discovery::{
     DiscoveredHost, discover_nearby_hosts, parse_pairing_uri,
@@ -44,14 +49,23 @@ use versyxdesk_core::desktop::session_manager::{
 use versyxdesk_core::desktop::ssh_tunnel::{
     parse_and_normalize_ssh_host_key_pin, probe_ssh_host_key,
 };
+use versyxdesk_core::desktop::ui_tree::pick_best_point_hit_node;
+use versyxdesk_core::desktop::watchers::{
+    CreateRegionWatcherInput, DEFAULT_POLL_INTERVAL_MS, DEFAULT_QUIET_MS, REGION_WATCHER_MANAGER,
+    WatcherToggleAction,
+};
 use versyxdesk_core::diagnostics::{
     DiagnosticsBundle, DiagnosticsOptions, McpClientKind, build_diagnostics_bundle,
     detect_runtime_environment_with_ffmpeg, export_diagnostics_bundle_atomic,
     probe_local_mcp_engine,
 };
+use versyxdesk_core::fleet::{FLEET_DISPATCHER, FleetRunInput, MAX_FLEET_TARGETS};
 use versyxdesk_core::playbooks::{
-    RenderedPlaybook, UpsertPlaybookInput, extract_sequence_placeholders,
+    MAX_PLAYBOOK_STEPS, RenderedPlaybook, UpsertPlaybookInput, extract_sequence_placeholders,
     extract_template_placeholders, render_playbook_for_execution,
+};
+use versyxdesk_core::recorder::{
+    PlaybookRecorder, RecordedControlSnap, RecordedStepKind, keysym_to_recordable_key_name,
 };
 use versyxdesk_core::store::backup::{
     BackupExportOptions, BackupImportMode, BackupPreviewSummary, decrypt_and_preview_backup,
@@ -64,12 +78,14 @@ use versyxdesk_core::store::vault::{
 use versyxdesk_core::types::{
     ActionSequenceStepInput, ActionSource, AgentRunState, AgentRunStatus, AutonomyMode,
     ControlMode, DesktopAction, DvrExportFormat, DvrExportOptions, FileTransferProgressInfo,
-    FileTransferState, HarnessMode, HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig,
-    KeyboardGrabEscapeChord, McpActivityRecord, MonitorInfo, NewlineMode,
-    OpenAISubMode, Playbook, PlaybookKind, PlaybookParam, ProtectedZone, ProviderId, RdpSecurity,
-    RecordedAction, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion, SessionInfo,
-    SessionStreamEvent, SshAuthMethod, SshTunnelConfig, TimelineFrame, TransferredFileInfo,
-    TypeMethod, VaultLockMode, VaultPublicStatus, WindowsHelloAvailability,
+    FileTransferState, FleetDispatchRun, FleetDispatchStatus, HarnessMode, HarnessPreset,
+    HostGuardrails, HostProtocol, HostPublicConfig, KeyboardGrabEscapeChord, McpActivityRecord,
+    MonitorInfo, MouseButton as CoreMouseButton, NewlineMode, OcrFallbackMode, OcrMatchMode,
+    OpenAISubMode, PendingApprovalItem, PendingApprovalKind, Playbook, PlaybookKind, PlaybookParam,
+    ProtectedZone, ProviderId, RdpSecurity, RecordedAction, RegionWatcherAlert, RegionWatcherInfo,
+    RegionWatcherTrigger, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion, SessionInfo, SessionStreamEvent, SshAuthMethod, SshTunnelConfig,
+    TimelineFrame, TransferredFileInfo, TypeMethod, UiInspectOptions, UiInspectScope,
+    VaultLockMode, VaultPublicStatus, WindowsHelloAvailability,
 };
 use versyxdesk_core::updater::{
     self, DownloadProgress, DownloadStage, InstallEligibility, SemVer, StagedUpdate,
@@ -550,6 +566,14 @@ pub fn compute_match_window_target(
 pub enum OverlayHighlightTarget {
     Region(String),
     ProtectedZone(usize),
+    RegionWatcher(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionWatcherTriggerMode {
+    VisualSettle,
+    VisualChange,
+    OcrMatch,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -565,6 +589,8 @@ pub enum ViewportDrawTarget {
         /// silently overwrite a different zone.
         editing_original: Option<ProtectedZone>,
     },
+    /// Interactive drag-to-select rectangle for a new Visual Region Watcher.
+    RegionWatcher,
 }
 
 impl ViewportDrawTarget {
@@ -584,6 +610,10 @@ impl ViewportDrawTarget {
 
     pub fn is_protected_zone(&self) -> bool {
         matches!(self, Self::ProtectedZone { .. })
+    }
+
+    pub fn is_region_watcher(&self) -> bool {
+        matches!(self, Self::RegionWatcher)
     }
 
     pub fn is_editing(&self) -> bool {
@@ -843,6 +873,8 @@ pub struct ControlInputs {
     pub zone_w: Entity<InputState>,
     pub zone_h: Entity<InputState>,
     pub blocked_hotkey: Entity<InputState>,
+    pub watcher_name: Entity<InputState>,
+    pub watcher_ocr_pattern: Entity<InputState>,
 }
 
 pub struct ProviderInputs {
@@ -857,6 +889,18 @@ pub struct ProviderInputs {
     pub openai_oauth_token: Entity<InputState>,
     pub openai_base_url: Entity<InputState>,
     pub openai_codex_base_url: Entity<InputState>,
+
+    pub gemini_key: Entity<InputState>,
+    pub gemini_base_url: Entity<InputState>,
+    pub gemini_model: Entity<InputState>,
+    pub gemini_max_tokens: Entity<InputState>,
+    pub gemini_thinking: Entity<InputState>,
+
+    pub openai_compat_key: Entity<InputState>,
+    pub openai_compat_base_url: Entity<InputState>,
+    pub openai_compat_model: Entity<InputState>,
+    pub openai_compat_api_version: Entity<InputState>,
+    pub openai_compat_max_tokens: Entity<InputState>,
 
     pub harness_binary: Entity<InputState>,
     pub harness_model: Entity<InputState>,
@@ -902,6 +946,43 @@ pub struct PlaybookRunnerState {
     pub playbook_id: String,
     pub fields: Vec<(PlaybookParam, Entity<InputState>)>,
     pub _subscriptions: Vec<gpui::Subscription>,
+}
+
+pub struct FleetDispatchUiState {
+    pub playbook_id: String,
+    pub selected_host_ids: HashSet<String>,
+    pub fields: Vec<(PlaybookParam, Entity<InputState>)>,
+    pub _subscriptions: Vec<gpui::Subscription>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecorderUiMode {
+    Recording,
+    Review,
+}
+
+pub struct PlaybookRecordingReviewInputs {
+    pub name: Entity<InputState>,
+    pub description: Entity<InputState>,
+    /// Per-step parameter inputs keyed by `RecordedStep.id`: `(param_name_input, default_value_input)`.
+    pub step_param_inputs: HashMap<u64, (Entity<InputState>, Entity<InputState>)>,
+    /// Live change subscriptions for parameter name inputs so Review labels & collision checks stay current.
+    pub _subscriptions: Vec<gpui::Subscription>,
+}
+
+pub struct PlaybookRecordingState {
+    pub recording_id: u64,
+    pub mode: RecorderUiMode,
+    pub session_id: String,
+    pub host_id: String,
+    pub recorder: PlaybookRecorder,
+    pub host_scoped: bool,
+    pub pause_before_submit: bool,
+    pub pending_uia_snaps: usize,
+    pub last_click_on_secondary_monitor: bool,
+    pub error: Option<String>,
+    pub inputs: PlaybookRecordingReviewInputs,
 }
 
 /// Tracks an open secondary pop-out GPUI monitor window so focus, grab slot lifecycle,
@@ -1019,8 +1100,37 @@ pub struct VersyxDeskWorkbench {
     pub active_session: Option<Arc<DesktopSession>>,
     pub active_host_regions: Vec<SavedRegion>,
     pub active_host_guardrails: HostGuardrails,
+    /// Active AI run scoped to `active_session_id` (if any).
     pub active_run: Option<AgentRunState>,
+    /// All active AI runs across every open session simultaneously.
+    pub active_runs: Vec<AgentRunState>,
     pub run_history: Vec<AgentRunState>,
+    /// Unified pending approvals across ALL open sessions (built-in Co-Pilot + external MCP).
+    pub all_pending_approvals: Vec<PendingApprovalItem>,
+    /// `false` = filter Agent feed to active session; `true` = show runs across all sessions.
+    pub agent_runs_scope_all: bool,
+    /// Active and recent multi-host Fleet Playbook dispatches.
+    pub fleet_runs: Vec<FleetDispatchRun>,
+    pub fleet_drawer: Option<FleetDispatchUiState>,
+    /// Visual Region Watchers & Smart Alerts across all open sessions.
+    pub all_watchers: Vec<RegionWatcherInfo>,
+    pub watcher_alerts: Vec<RegionWatcherAlert>,
+    seen_toast_alert_ids: HashSet<String>,
+    pub desktop_notifier: DesktopNotifier,
+    _notify_click_task: Task<()>,
+    pub watcher_form_open: bool,
+    pub watcher_draft_region: Option<ScreenRegion>,
+    pub watcher_draft_region_name: Option<String>,
+    pub watcher_draft_mode: RegionWatcherTriggerMode,
+    pub watcher_draft_ocr_mode: OcrMatchMode,
+    pub watcher_draft_case_sensitive: bool,
+    pub watcher_draft_invert: bool,
+    pub watcher_draft_quiet_ms: u64,
+    pub watcher_draft_poll_ms: u64,
+    pub watcher_draft_repeating: bool,
+    pub watcher_draft_notify_toast: bool,
+    pub watcher_draft_playbook_id: Option<String>,
+    pub watcher_form_error: Option<String>,
     pub mcp_activities: Vec<McpActivityRecord>,
     pub timeline_frames: Vec<TimelineFrame>,
     pub transferred_files: Vec<TransferredFileInfo>,
@@ -1083,6 +1193,7 @@ pub struct VersyxDeskWorkbench {
     pub f11_key_held: bool,
     last_f11_event: Option<Instant>,
     pub grabbed_pressed_keys: HashSet<u32>,
+    grabbed_win_combo_used: bool,
     pub pressed_mouse_mask: u8,
     pub held_modifier_syms: HashSet<u32>,
     /// Tracks exact X11 keysym sent on KeyDown per physical key so Shift-release ordering never leaves stuck keys.
@@ -1295,6 +1406,8 @@ pub struct VersyxDeskWorkbench {
     /// mid-edit doesn't reset flags or defaults.
     pub playbook_editor_param_stash: HashMap<String, PlaybookEditorParamDraft>,
     pub playbook_runner: Option<PlaybookRunnerState>,
+    pub playbook_recording: Option<PlaybookRecordingState>,
+    pub next_recording_id: u64,
     pub playbook_sequence_running: bool,
     pub pending_delete_playbook: Option<(String, Instant)>,
     /// Run IDs whose entire card is collapsed down to the header bar.
@@ -1346,6 +1459,9 @@ pub struct VersyxDeskWorkbench {
     pub provider_banner: Option<(BannerKind, String)>,
     pub ollama_pulling: bool,
     pub openai_mode_draft: OpenAISubMode,
+    pub openai_compat_preset_draft: String,
+    pub openai_compat_auth_draft: versyxdesk_core::types::OpenAICompatAuthStyle,
+    pub openai_compat_supports_tools_draft: bool,
     pub harness_preset_draft: HarnessPreset,
     pub harness_mode_draft: HarnessMode,
     pub harness_timeout_ms_draft: u64,
@@ -1354,10 +1470,20 @@ pub struct VersyxDeskWorkbench {
     pub anthropic_models: Vec<DiscoveredModel>,
     pub openai_models: Vec<DiscoveredModel>,
     pub openai_models_source: String,
+    pub gemini_models: Vec<DiscoveredModel>,
+    pub gemini_models_source: String,
+    pub openai_compat_models: Vec<DiscoveredModel>,
+    pub openai_compat_models_source: String,
+    pub antigravity_models: Vec<DiscoveredModel>,
+    pub antigravity_models_loading: bool,
     pub anthropic_model_dropdown_open: bool,
     pub anthropic_custom_model_mode: bool,
     pub openai_model_dropdown_open: bool,
     pub openai_custom_model_mode: bool,
+    pub gemini_model_dropdown_open: bool,
+    pub gemini_custom_model_mode: bool,
+    pub openai_compat_model_dropdown_open: bool,
+    pub openai_compat_custom_model_mode: bool,
     pub provider_testing: bool,
     pub ollama_discovery: Option<OllamaDiscoveryResult>,
     pub oauth_status: OAuthFlowStatus,
@@ -1367,6 +1493,10 @@ pub struct VersyxDeskWorkbench {
     privacy_curtain_in_flight: Option<(String, Instant)>,
     last_seen_config_rev: u64,
     last_seen_sessions_rev: u64,
+    last_seen_agent_rev: u64,
+    last_seen_approvals_rev: u64,
+    last_seen_fleet_rev: u64,
+    last_seen_watchers_rev: u64,
     active_host_cache_id: Option<String>,
     last_rendered_countdown_secs: Option<u64>,
 
@@ -1460,6 +1590,14 @@ impl VersyxDeskWorkbench {
             zone_w: single_input("w", "120", false, window, cx),
             zone_h: single_input("h", "60", false, window, cx),
             blocked_hotkey: single_input("Block hotkey (e.g. win+x)", "", false, window, cx),
+            watcher_name: single_input("Watcher name (e.g. build_output)", "", false, window, cx),
+            watcher_ocr_pattern: single_input(
+                "Text or wildcard (e.g. Finished*|*error*)",
+                "",
+                false,
+                window,
+                cx,
+            ),
         };
 
         let p = &cfg.providers;
@@ -1506,6 +1644,58 @@ impl VersyxDeskWorkbench {
             openai_codex_base_url: single_input(
                 "https://chatgpt.com/backend-api",
                 &p.openai_sub.codex_base_url,
+                false,
+                window,
+                cx,
+            ),
+            gemini_key: single_input("AIza… (blank to keep)", "", true, window, cx),
+            gemini_base_url: single_input(
+                "https://generativelanguage.googleapis.com",
+                &p.gemini.base_url,
+                false,
+                window,
+                cx,
+            ),
+            gemini_model: single_input("gemini-2.5-flash", &p.gemini.model, false, window, cx),
+            gemini_max_tokens: single_input(
+                "4096",
+                &p.gemini.max_tokens.to_string(),
+                false,
+                window,
+                cx,
+            ),
+            gemini_thinking: single_input(
+                "0 (off)",
+                &p.gemini.thinking_budget.unwrap_or(0).to_string(),
+                false,
+                window,
+                cx,
+            ),
+            openai_compat_key: single_input("API key (blank to keep)", "", true, window, cx),
+            openai_compat_base_url: single_input(
+                "https://openrouter.ai/api/v1",
+                &p.openai_compat.base_url,
+                false,
+                window,
+                cx,
+            ),
+            openai_compat_model: single_input(
+                "Model ID (e.g. google/gemini-2.5-flash)",
+                &p.openai_compat.model,
+                false,
+                window,
+                cx,
+            ),
+            openai_compat_api_version: single_input(
+                "Optional (e.g. 2024-10-21 for Azure)",
+                p.openai_compat.api_version.as_deref().unwrap_or(""),
+                false,
+                window,
+                cx,
+            ),
+            openai_compat_max_tokens: single_input(
+                "2048",
+                &p.openai_compat.max_tokens.to_string(),
                 false,
                 window,
                 cx,
@@ -1631,6 +1821,8 @@ impl VersyxDeskWorkbench {
         let initial_subtab = match cfg.agent.active_provider {
             ProviderId::Anthropic => ProvidersSubTab::Anthropic,
             ProviderId::OpenAISub => ProvidersSubTab::OpenAISub,
+            ProviderId::Gemini => ProvidersSubTab::Gemini,
+            ProviderId::OpenAICompat => ProvidersSubTab::OpenAICompat,
             ProviderId::LocalHarness => ProvidersSubTab::LocalHarness,
             ProviderId::Ollama => ProvidersSubTab::Ollama,
         };
@@ -1657,6 +1849,27 @@ impl VersyxDeskWorkbench {
         let (remote_cursor_sync_tx, _) = tokio::sync::watch::channel(initial_remote_cursor_sync);
         let clipboard_watcher = ClientClipboardWatcher::new(initial_clipboard_auto_sync);
         let window_hwnd = extract_win32_hwnd(window);
+        let win_handle_for_notify = window.window_handle();
+        let (desktop_notifier, mut notify_click_rx) = DesktopNotifier::new(window_hwnd);
+        let notify_click_task = cx.spawn(async move |weak, cx| {
+            while let Some(session_id) = notify_click_rx.recv().await {
+                let alive = cx
+                    .update_window(win_handle_for_notify, |_, window, cx| {
+                        weak.update(cx, |this, cx| {
+                            // Fail closed when Security Vault is locked (never attach session behind lock screen)
+                            if !this.vault_status.locked {
+                                this.jump_to_session(&session_id, false, window, cx);
+                            }
+                            true
+                        })
+                        .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        });
         let (keyboard_grab, mut grab_rx) = KeyboardGrabManager::new(initial_escape_chord);
         let grab_event_task = cx.spawn(async move |weak, cx| {
             while let Some(ev) = grab_rx.recv().await {
@@ -1683,8 +1896,31 @@ impl VersyxDeskWorkbench {
             active_session: None,
             active_host_regions: Vec::new(),
             active_host_guardrails: HostGuardrails::default(),
-            active_run: AGENT_RUNNER.get_active_run(),
+            active_run: None,
+            active_runs: AGENT_RUNNER.list_active_runs(),
             run_history: AGENT_RUNNER.get_run_history(),
+            all_pending_approvals: list_all_pending_approvals(),
+            agent_runs_scope_all: false,
+            fleet_runs: FLEET_DISPATCHER.list_dispatches(),
+            fleet_drawer: None,
+            all_watchers: REGION_WATCHER_MANAGER.list_all_watchers(),
+            watcher_alerts: REGION_WATCHER_MANAGER.list_recent_alerts(),
+            seen_toast_alert_ids: HashSet::new(),
+            desktop_notifier,
+            _notify_click_task: notify_click_task,
+            watcher_form_open: false,
+            watcher_draft_region: None,
+            watcher_draft_region_name: None,
+            watcher_draft_mode: RegionWatcherTriggerMode::VisualSettle,
+            watcher_draft_ocr_mode: OcrMatchMode::Contains,
+            watcher_draft_case_sensitive: false,
+            watcher_draft_invert: false,
+            watcher_draft_quiet_ms: DEFAULT_QUIET_MS,
+            watcher_draft_poll_ms: DEFAULT_POLL_INTERVAL_MS,
+            watcher_draft_repeating: false,
+            watcher_draft_notify_toast: true,
+            watcher_draft_playbook_id: None,
+            watcher_form_error: None,
             mcp_activities: Vec::new(),
             timeline_frames: Vec::new(),
             transferred_files: Vec::new(),
@@ -1740,6 +1976,7 @@ impl VersyxDeskWorkbench {
             f11_key_held: false,
             last_f11_event: None,
             grabbed_pressed_keys: HashSet::new(),
+            grabbed_win_combo_used: false,
             pressed_mouse_mask: 0,
             held_modifier_syms: HashSet::new(),
             pressed_keys: HashMap::new(),
@@ -1913,6 +2150,8 @@ impl VersyxDeskWorkbench {
             playbook_editor_params: Vec::new(),
             playbook_editor_param_stash: HashMap::new(),
             playbook_runner: None,
+            playbook_recording: None,
+            next_recording_id: 1,
             playbook_sequence_running: false,
             pending_delete_playbook: None,
             collapsed_runs: HashSet::new(),
@@ -1952,18 +2191,35 @@ impl VersyxDeskWorkbench {
             provider_banner: None,
             ollama_pulling: false,
             openai_mode_draft: p.openai_sub.mode,
+            openai_compat_preset_draft: p.openai_compat.preset.clone(),
+            openai_compat_auth_draft: p.openai_compat.auth_style,
+            openai_compat_supports_tools_draft: p.openai_compat.supports_tools,
             harness_preset_draft: p.local_harness.harness,
-            harness_mode_draft: p.local_harness.mode,
+            harness_mode_draft: if p.local_harness.harness.is_mcp_only() {
+                HarnessMode::Mcp
+            } else {
+                p.local_harness.mode
+            },
             harness_timeout_ms_draft: p.local_harness.timeout_ms,
             discovered_harnesses: Vec::new(),
             harnesses_scanned: false,
             anthropic_models: Vec::new(),
             openai_models: Vec::new(),
             openai_models_source: String::new(),
+            gemini_models: gemini::fallback_gemini_models(),
+            gemini_models_source: "fallback".into(),
+            openai_compat_models: Vec::new(),
+            openai_compat_models_source: String::new(),
+            antigravity_models: Vec::new(),
+            antigravity_models_loading: false,
             anthropic_model_dropdown_open: false,
             anthropic_custom_model_mode: false,
             openai_model_dropdown_open: false,
             openai_custom_model_mode: false,
+            gemini_model_dropdown_open: false,
+            gemini_custom_model_mode: false,
+            openai_compat_model_dropdown_open: false,
+            openai_compat_custom_model_mode: false,
             provider_testing: false,
             ollama_discovery: None,
             oauth_status: openai_sub::get_openai_oauth_flow_status(),
@@ -1972,6 +2228,10 @@ impl VersyxDeskWorkbench {
             privacy_curtain_in_flight: None,
             last_seen_config_rev: CONFIG_STORE.config_revision(),
             last_seen_sessions_rev: SESSION_MANAGER.sessions_revision(),
+            last_seen_agent_rev: AGENT_RUNNER.revision(),
+            last_seen_approvals_rev: SESSION_MANAGER.approvals_revision(),
+            last_seen_fleet_rev: FLEET_DISPATCHER.revision(),
+            last_seen_watchers_rev: REGION_WATCHER_MANAGER.revision(),
             active_host_cache_id: None,
             last_rendered_countdown_secs: None,
             event_rx: None,
@@ -3702,6 +3962,13 @@ impl VersyxDeskWorkbench {
                     };
                     if was_tracked {
                         s.send_human_key(false, ks);
+                        if is_win_ks
+                            && !self.grabbed_win_combo_used
+                            && !self.held_modifier_syms.contains(&keysym::WIN)
+                            && !self.held_modifier_syms.contains(&keysym::SUPER_RIGHT)
+                        {
+                            self.record_human_grabbed_bare_win(cx);
+                        }
                     }
                     return;
                 }
@@ -3735,13 +4002,33 @@ impl VersyxDeskWorkbench {
                 {
                     s.send_human_key(true, keysym::WIN);
                     self.held_modifier_syms.insert(keysym::WIN);
+                    self.grabbed_win_combo_used = false;
                 }
 
                 s.send_human_key(true, ks);
                 if is_win_ks {
+                    if !self.held_modifier_syms.contains(&keysym::WIN)
+                        && !self.held_modifier_syms.contains(&keysym::SUPER_RIGHT)
+                    {
+                        self.grabbed_win_combo_used = false;
+                    }
                     self.held_modifier_syms.insert(ks);
                 } else {
+                    let win_held = required_mods.win
+                        || self.held_modifier_syms.contains(&keysym::WIN)
+                        || self.held_modifier_syms.contains(&keysym::SUPER_RIGHT);
+                    if win_held {
+                        self.grabbed_win_combo_used = true;
+                    }
                     self.grabbed_pressed_keys.insert(ks);
+                    self.record_human_grabbed_key(
+                        ks,
+                        required_mods.ctrl || self.held_modifier_syms.contains(&keysym::CTRL),
+                        required_mods.alt || self.held_modifier_syms.contains(&keysym::ALT),
+                        required_mods.shift || self.held_modifier_syms.contains(&keysym::SHIFT),
+                        win_held,
+                        cx,
+                    );
                 }
             }
         }
@@ -3768,6 +4055,12 @@ impl VersyxDeskWorkbench {
         }
 
         let has_active_work = self.active_session.is_some()
+            || !self.active_runs.is_empty()
+            || !self.all_pending_approvals.is_empty()
+            || self
+                .fleet_runs
+                .iter()
+                .any(|f| f.status == FleetDispatchStatus::Running)
             || self.agent_cursor.is_some()
             || self.hud_toast.is_some()
             || self.copied_badge.is_some()
@@ -4003,8 +4296,10 @@ impl VersyxDeskWorkbench {
                 }
                 SessionStreamEvent::AgentRunUpdate { run } => {
                     let is_awaiting = run.status == AgentRunStatus::AwaitingApproval;
-                    self.active_run = Some(run);
-                    need_run_refresh = false;
+                    if self.active_session_id.as_deref() == Some(run.session_id.as_str()) {
+                        self.active_run = Some(run);
+                    }
+                    need_run_refresh = true;
                     need_history_refresh = true;
                     if is_awaiting && self.refresh_active_host_cache() {
                         changed = true;
@@ -4241,6 +4536,10 @@ impl VersyxDeskWorkbench {
                         });
                     }
                 }
+                SessionStreamEvent::RegionWatcherUpdate { .. }
+                | SessionStreamEvent::RegionWatcherTriggered { .. } => {
+                    // Handled uniformly across ALL open sessions via `REGION_WATCHER_MANAGER.revision()` below
+                }
             }
         }
         // Fallback reconciliation AFTER draining `collected` (handles broadcast `Lagged(_)` without
@@ -4284,11 +4583,59 @@ impl VersyxDeskWorkbench {
                 }
             }
         }
-        if need_run_refresh {
-            self.active_run = AGENT_RUNNER.get_active_run();
+        // O(1) lock-free revision checks avoid cloning active runs (which include base64 step
+        // screenshots) or fleet history on unchanged 20 Hz ticks.
+        let cur_agent_rev = AGENT_RUNNER.revision();
+        let cur_approvals_rev = SESSION_MANAGER.approvals_revision();
+        let cur_fleet_rev = FLEET_DISPATCHER.revision();
+        let agent_rev_changed = cur_agent_rev != self.last_seen_agent_rev;
+        let approvals_rev_changed = cur_approvals_rev != self.last_seen_approvals_rev;
+        let fleet_rev_changed = cur_fleet_rev != self.last_seen_fleet_rev;
+
+        if need_run_refresh || agent_rev_changed || sessions_polled_changed {
+            self.last_seen_agent_rev = cur_agent_rev;
+            let next_active_runs = AGENT_RUNNER.list_active_runs();
+            if next_active_runs != self.active_runs {
+                self.active_runs = next_active_runs;
+                need_history_refresh = true;
+                changed = true;
+            }
+            let next_active_run = self.active_session_id.as_deref().and_then(|sid| {
+                self.active_runs
+                    .iter()
+                    .find(|r| r.session_id == sid)
+                    .cloned()
+            });
+            if next_active_run != self.active_run {
+                self.active_run = next_active_run;
+                changed = true;
+            }
+        }
+        if agent_rev_changed || approvals_rev_changed || need_mcp_refresh || sessions_polled_changed {
+            self.last_seen_approvals_rev = cur_approvals_rev;
+            let next_approvals = list_all_pending_approvals();
+            if next_approvals != self.all_pending_approvals {
+                self.all_pending_approvals = next_approvals;
+                changed = true;
+            }
+        }
+        if fleet_rev_changed {
+            self.last_seen_fleet_rev = cur_fleet_rev;
+            let next_fleet = FLEET_DISPATCHER.list_dispatches();
+            if next_fleet != self.fleet_runs {
+                self.fleet_runs = next_fleet;
+                changed = true;
+            }
+        }
+        if self.sync_watchers_and_dispatch_toasts() {
+            changed = true;
         }
         if need_history_refresh {
-            self.run_history = AGENT_RUNNER.get_run_history();
+            let next_history = AGENT_RUNNER.get_run_history();
+            if next_history != self.run_history {
+                self.run_history = next_history;
+                changed = true;
+            }
         }
         if let Some(ref s) = self.active_session {
             if need_mcp_refresh {
@@ -4811,8 +5158,20 @@ impl VersyxDeskWorkbench {
         self.sessions = SESSION_MANAGER.list_sessions();
         self.sanitized_config = CONFIG_STORE.get_sanitized_config();
         self.agent_ui_automation = self.sanitized_config.agent.ui_automation_for_agent;
-        self.active_run = AGENT_RUNNER.get_active_run();
+        self.last_seen_agent_rev = AGENT_RUNNER.revision();
+        self.active_runs = AGENT_RUNNER.list_active_runs();
+        self.active_run = self.active_session_id.as_deref().and_then(|sid| {
+            self.active_runs
+                .iter()
+                .find(|r| r.session_id == sid)
+                .cloned()
+        });
         self.run_history = AGENT_RUNNER.get_run_history();
+        self.last_seen_approvals_rev = SESSION_MANAGER.approvals_revision();
+        self.all_pending_approvals = list_all_pending_approvals();
+        self.last_seen_fleet_rev = FLEET_DISPATCHER.revision();
+        self.fleet_runs = FLEET_DISPATCHER.list_dispatches();
+        self.sync_watchers_and_dispatch_toasts();
         self.refresh_active_host_cache();
         self.refresh_playbooks_cache();
         if let Some(ref s) = self.active_session {
@@ -4944,9 +5303,13 @@ impl VersyxDeskWorkbench {
         self.dvr_export_panel_open = false;
         self.dvr_export_region_name = None;
         self.playbook_runner = None;
+        self.watcher_form_open = false;
+        self.watcher_draft_region = None;
+        self.watcher_draft_region_name = None;
+        self.watcher_draft_playbook_id = None;
+        self.watcher_form_error = None;
         self.close_topbar_popovers();
-        self.anthropic_model_dropdown_open = false;
-        self.openai_model_dropdown_open = false;
+        self.close_provider_dropdowns();
         self.pending_delete_host = None;
         self.pending_power_action = None;
         self.privacy_curtain_in_flight = None;
@@ -5353,6 +5716,14 @@ impl VersyxDeskWorkbench {
         self.dvr_export_panel_open = false;
         self.dvr_export_region_name = None;
         self.playbook_runner = None;
+        self.watcher_form_open = false;
+        self.watcher_draft_region = None;
+        self.watcher_draft_region_name = None;
+        self.watcher_draft_playbook_id = None;
+        self.watcher_form_error = None;
+        if let Some(ref mut rec) = self.playbook_recording {
+            rec.recorder.cancel_pending_mouse_press();
+        }
         self.desktop_frame_view
             .update(cx, |fv, cx| fv.clear(window, cx));
         self.remote_cursor_view
@@ -5364,8 +5735,7 @@ impl VersyxDeskWorkbench {
         }
         self.dvr_preview_id = None;
         self.close_topbar_popovers();
-        self.anthropic_model_dropdown_open = false;
-        self.openai_model_dropdown_open = false;
+        self.close_provider_dropdowns();
         self.pending_delete_host = None;
         self.pending_power_action = None;
         self.privacy_curtain_in_flight = None;
@@ -5373,16 +5743,8 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn end_session(&mut self, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // Stop any active agent run targeting this session before disposing it
-        if let Some(run) = AGENT_RUNNER.get_active_run()
-            && run.session_id == session_id
-            && matches!(
-                run.status,
-                AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
-            )
-        {
-            AGENT_RUNNER.stop_run();
-        }
+        // Stop ONLY the active agent run targeting this session before disposing it
+        AGENT_RUNNER.stop_run_for_session(session_id);
         let is_active = self.active_session_id.as_deref() == Some(session_id);
         self.close_popout_windows_for_session(session_id, cx);
         self.pending_remote_updates.remove(session_id);
@@ -5417,6 +5779,13 @@ impl VersyxDeskWorkbench {
             .is_some_and(|(sid, _)| sid == session_id)
         {
             self.privacy_curtain_in_flight = None;
+        }
+        if self
+            .playbook_recording
+            .as_ref()
+            .is_some_and(|rec| rec.session_id == session_id && rec.mode == RecorderUiMode::Recording)
+        {
+            self.stop_playbook_recording_for_review(window, cx);
         }
         SESSION_MANAGER.delete_session(session_id);
         if is_active {
@@ -5525,6 +5894,7 @@ impl VersyxDeskWorkbench {
         for step in hotkey_to_key_events(keys) {
             s.send_human_key(step.pressed == 1, step.keysym);
         }
+        self.record_human_hotkey(keys, cx);
         self.show_toast(format!("Sent {}", keys.join("+")), "key", cx);
     }
 
@@ -5583,6 +5953,7 @@ impl VersyxDeskWorkbench {
             s.send_human_key(true, keysym::TAB);
             s.send_human_key(false, keysym::TAB);
         }
+        self.record_human_tab(shift, cx);
         cx.stop_propagation();
     }
 
@@ -5598,15 +5969,24 @@ impl VersyxDeskWorkbench {
             return true;
         }
         if let Some(ref run) = self.active_run
-            && matches!(
-                run.status,
-                AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
-            )
+            && run.status.is_live()
         {
-            AGENT_RUNNER.stop_run();
+            let sid = run.session_id.clone();
+            AGENT_RUNNER.stop_run_for_session(&sid);
             self.suppressed_keyups.insert("escape".to_string());
             self.show_toast("Agent stopped — human takeover", "warning", cx);
             self.refresh_all_snapshots(cx);
+            return true;
+        }
+        if self.fleet_drawer.is_some()
+            && (self.active_session.is_none() || !self.viewport_focus.is_focused(window))
+        {
+            self.fleet_drawer = None;
+            self.suppressed_keyups.insert("escape".to_string());
+            if self.active_session.is_some() {
+                self.focus_viewport(window, cx);
+            }
+            cx.notify();
             return true;
         }
         if self.show_sidebar
@@ -5629,6 +6009,32 @@ impl VersyxDeskWorkbench {
                 }
                 return true;
             }
+            if self
+                .playbook_recording
+                .as_ref()
+                .is_some_and(|r| r.mode == RecorderUiMode::Review)
+            {
+                // Blur Review input without silently discarding a recorded workflow; require explicit Discard click.
+                self.suppressed_keyups.insert("escape".to_string());
+                if self.active_session.is_some() {
+                    self.focus_viewport(window, cx);
+                }
+                return true;
+            }
+        }
+        if self.show_sidebar
+            && self.sidebar_tab == SidebarTab::Controls
+            && self.watcher_form_open
+            && !self.viewport_focus.is_focused(window)
+        {
+            self.watcher_form_open = false;
+            self.watcher_form_error = None;
+            self.suppressed_keyups.insert("escape".to_string());
+            if self.active_session.is_some() {
+                self.focus_viewport(window, cx);
+            }
+            cx.notify();
+            return true;
         }
         false
     }
@@ -5671,9 +6077,12 @@ impl VersyxDeskWorkbench {
         } else if self.viewport_draw.is_some() {
             self.viewport_draw = None;
             dismissed = true;
-        } else if self.anthropic_model_dropdown_open || self.openai_model_dropdown_open {
-            self.anthropic_model_dropdown_open = false;
-            self.openai_model_dropdown_open = false;
+        } else if self.anthropic_model_dropdown_open
+            || self.openai_model_dropdown_open
+            || self.gemini_model_dropdown_open
+            || self.openai_compat_model_dropdown_open
+        {
+            self.close_provider_dropdowns();
             dismissed = true;
         }
         if dismissed {
@@ -5962,6 +6371,12 @@ impl VersyxDeskWorkbench {
                 s.send_human_key(false, prev_sym);
             }
             s.send_human_key(true, sym);
+            if self.held_modifier_syms.contains(&keysym::WIN)
+                || self.held_modifier_syms.contains(&keysym::SUPER_RIGHT)
+            {
+                self.grabbed_win_combo_used = true;
+            }
+            self.record_human_key_down(event, cx);
         }
         // Prevent Windows DefWindowProcW from intercepting Alt+F4 / Alt+Space locally!
         cx.stop_propagation();
@@ -6071,6 +6486,10 @@ impl VersyxDeskWorkbench {
             self.pressed_mouse_mask = 0;
         }
         self.held_modifier_syms.clear();
+        self.grabbed_win_combo_used = false;
+        if let Some(ref mut rec) = self.playbook_recording {
+            rec.recorder.cancel_pending_mouse_press();
+        }
         if reset_prev_mods {
             self.prev_mods = Modifiers::default();
         }
@@ -7950,6 +8369,7 @@ impl VersyxDeskWorkbench {
         }) {
             Ok(run) => {
                 self.active_run = Some(run);
+                self.active_runs = AGENT_RUNNER.list_active_runs();
                 if let Some(window) = clear_input {
                     self.agent_goal_input
                         .update(cx, |s, cx| s.set_value(String::new(), window, cx));
@@ -7957,6 +8377,371 @@ impl VersyxDeskWorkbench {
                 cx.notify();
             }
             Err(e) => self.show_toast(e, "warning", cx),
+        }
+    }
+
+    pub fn stop_agent_run_for_session(
+        &mut self,
+        session_id: &str,
+        show_takeover_toast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let stopped = AGENT_RUNNER.stop_run_for_session(session_id);
+        if stopped.is_some() && show_takeover_toast {
+            self.show_toast("Agent stopped — human takeover", "warning", cx);
+        }
+        self.refresh_all_snapshots(cx);
+    }
+
+    pub fn stop_agent_run_by_id(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        if AGENT_RUNNER.stop_run_by_id(run_id).is_some() {
+            self.show_toast("Agent run stopped", "warning", cx);
+        }
+        self.refresh_all_snapshots(cx);
+    }
+
+    /// Switches the active viewport to `session_id` (if still open) and optionally opens the Agent sidebar.
+    pub fn jump_to_session(
+        &mut self,
+        session_id: &str,
+        open_agent_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_session_id.as_deref() != Some(session_id) {
+            if let Some(sess) = SESSION_MANAGER.get_session(session_id) {
+                self.attach_session(sess, window, cx);
+            } else {
+                self.show_toast("That session is no longer open", "warning", cx);
+                return;
+            }
+        }
+        if open_agent_tab {
+            self.show_sidebar = true;
+            self.sidebar_tab = SidebarTab::Agent;
+            self.agent_feed_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        cx.notify();
+    }
+
+    /// Resolves a unified cross-session Co-Pilot (`AgentStep`) or external MCP (`McpCall`) approval.
+    pub fn resolve_unified_approval(
+        &mut self,
+        item: &PendingApprovalItem,
+        approved: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = match item.kind {
+            PendingApprovalKind::AgentStep => AGENT_RUNNER.resolve_approval(&item.item_id, approved),
+            PendingApprovalKind::McpCall => SESSION_MANAGER
+                .get_session(&item.session_id)
+                .is_some_and(|s| s.resolve_mcp_approval(&item.item_id, approved)),
+        };
+        if resolved {
+            let verb = if approved { "Approved" } else { "Denied" };
+            self.show_toast(
+                format!("{verb} on {}: {}", item.host_name, item.action_summary),
+                if approved { "info" } else { "warning" },
+                cx,
+            );
+        }
+        self.refresh_all_snapshots(cx);
+    }
+
+    /// Resolves a concise host label for a `session_id` (from live sessions or short ID fallback).
+    pub fn session_host_label(&self, session_id: &str) -> String {
+        if let Some(info) = self.sessions.iter().find(|s| s.id == session_id) {
+            return info.host_name.clone();
+        }
+        if session_id.len() > 8 {
+            format!("session {}", &session_id[..8])
+        } else {
+            session_id.to_string()
+        }
+    }
+
+    // ==================== Multi-Host Fleet Playbook Dispatch ====================
+
+    pub fn fleet_eligible_hosts(&self) -> Vec<HostPublicConfig> {
+        let show_sandbox = self.is_sandbox_enabled();
+        self.hosts
+            .iter()
+            .filter(|h| show_sandbox || h.protocol != HostProtocol::Sandbox)
+            .cloned()
+            .collect()
+    }
+
+    fn build_fleet_param_fields(
+        pb: &Playbook,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Vec<(PlaybookParam, Entity<InputState>)>, Vec<gpui::Subscription>) {
+        let mut subscriptions = Vec::new();
+        let fields = pb
+            .params
+            .iter()
+            .map(|p| {
+                let initial = if p.secret {
+                    String::new()
+                } else {
+                    p.default_value.clone().unwrap_or_default()
+                };
+                let ph = p
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| format!("Enter {}", p.label.as_deref().unwrap_or(&p.name)));
+                let input = single_input(&ph, &initial, p.secret, window, cx);
+                subscriptions.push(cx.subscribe_in(
+                    &input,
+                    window,
+                    |this, _, evt: &InputEvent, _, cx| {
+                        if matches!(evt, InputEvent::PressEnter { .. }) {
+                            this.submit_fleet_dispatch(cx);
+                        }
+                    },
+                ));
+                (p.clone(), input)
+            })
+            .collect::<Vec<_>>();
+        (fields, subscriptions)
+    }
+
+    pub fn open_fleet_dispatch(
+        &mut self,
+        playbook_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .playbook_recording
+            .as_ref()
+            .is_some_and(|r| r.mode == RecorderUiMode::Review)
+        {
+            self.show_toast(
+                "Save or discard your recorded workflow before opening Fleet Dispatch",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        self.refresh_playbooks_cache();
+        let target_pb = playbook_id
+            .as_deref()
+            .and_then(|id| self.playbooks.iter().find(|p| p.id == id))
+            .or_else(|| self.playbooks.first())
+            .cloned();
+        let Some(pb) = target_pb else {
+            self.show_toast("Create a Playbook first before starting a Fleet dispatch", "warning", cx);
+            return;
+        };
+
+        let eligible = self.fleet_eligible_hosts();
+        if eligible.is_empty() {
+            self.show_toast("Add at least one Windows PC before starting a Fleet dispatch", "warning", cx);
+            return;
+        }
+
+        // Pre-select the playbook's scoped host if host-scoped; otherwise pre-select connected
+        // saved hosts (or up to 4 eligible hosts when none are connected yet).
+        let mut selected = HashSet::new();
+        if let Some(ref scoped_hid) = pb.host_id
+            && eligible.iter().any(|h| &h.id == scoped_hid)
+        {
+            selected.insert(scoped_hid.clone());
+        } else {
+            let connected_ids: HashSet<&str> = self
+                .sessions
+                .iter()
+                .filter(|s| s.connected)
+                .map(|s| s.host_id.as_str())
+                .collect();
+            for h in &eligible {
+                if connected_ids.contains(h.id.as_str()) && selected.len() < MAX_FLEET_TARGETS {
+                    selected.insert(h.id.clone());
+                }
+            }
+            if selected.is_empty() {
+                for h in eligible.iter().take(4.min(MAX_FLEET_TARGETS)) {
+                    selected.insert(h.id.clone());
+                }
+            }
+        }
+
+        let (fields, subscriptions) = Self::build_fleet_param_fields(&pb, window, cx);
+        if let Some((_, first)) = fields.first() {
+            first.update(cx, |s, cx| s.focus(window, cx));
+        }
+
+        self.close_playbook_editor(cx);
+        self.playbook_runner = None;
+        self.playbooks_collapsed = Some(false);
+        self.fleet_drawer = Some(FleetDispatchUiState {
+            playbook_id: pb.id,
+            selected_host_ids: selected,
+            fields,
+            _subscriptions: subscriptions,
+            error: None,
+        });
+        if self.active_session.is_some() {
+            self.show_sidebar = true;
+            self.sidebar_tab = SidebarTab::Agent;
+            self.agent_feed_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        cx.notify();
+    }
+
+    pub fn select_fleet_playbook(
+        &mut self,
+        playbook_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pb) = self.playbooks.iter().find(|p| p.id == playbook_id).cloned() else {
+            return;
+        };
+        let (fields, subscriptions) = Self::build_fleet_param_fields(&pb, window, cx);
+        if let Some((_, first)) = fields.first() {
+            first.update(cx, |s, cx| s.focus(window, cx));
+        }
+        if let Some(ref mut drawer) = self.fleet_drawer {
+            drawer.playbook_id = pb.id;
+            drawer.fields = fields;
+            drawer._subscriptions = subscriptions;
+            drawer.error = None;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_fleet_host(&mut self, host_id: String, cx: &mut Context<Self>) {
+        if let Some(ref mut drawer) = self.fleet_drawer {
+            if !drawer.selected_host_ids.remove(&host_id) {
+                if drawer.selected_host_ids.len() >= MAX_FLEET_TARGETS {
+                    drawer.error = Some(format!(
+                        "Fleet dispatch supports at most {MAX_FLEET_TARGETS} targets at once."
+                    ));
+                } else {
+                    drawer.selected_host_ids.insert(host_id);
+                    drawer.error = None;
+                }
+            } else {
+                drawer.error = None;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn select_all_fleet_hosts(&mut self, cx: &mut Context<Self>) {
+        let eligible = self.fleet_eligible_hosts();
+        if let Some(ref mut drawer) = self.fleet_drawer {
+            drawer.selected_host_ids = eligible
+                .into_iter()
+                .take(MAX_FLEET_TARGETS)
+                .map(|h| h.id)
+                .collect();
+            drawer.error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn clear_fleet_hosts(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref mut drawer) = self.fleet_drawer {
+            drawer.selected_host_ids.clear();
+            drawer.error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn close_fleet_dispatch(&mut self, cx: &mut Context<Self>) {
+        if self.fleet_drawer.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn submit_fleet_dispatch(&mut self, cx: &mut Context<Self>) {
+        let _tokio_guard = self.tokio_rt.enter();
+        let Some(drawer) = self.fleet_drawer.as_ref() else {
+            return;
+        };
+        let pb_id = drawer.playbook_id.clone();
+        let eligible_order: Vec<String> = self
+            .fleet_eligible_hosts()
+            .into_iter()
+            .filter(|h| drawer.selected_host_ids.contains(&h.id))
+            .map(|h| h.id)
+            .collect();
+        if eligible_order.is_empty() {
+            if let Some(ref mut d) = self.fleet_drawer {
+                d.error = Some("Select at least one Windows PC target.".into());
+            }
+            cx.notify();
+            return;
+        }
+        let mut supplied = HashMap::with_capacity(drawer.fields.len());
+        for (param, ent) in &drawer.fields {
+            supplied.insert(param.name.clone(), ent.read(cx).value().to_string());
+        }
+
+        // Preserve any explicit autonomyMode/maxSteps pinned on a Prompt playbook (never silently
+        // escalate an `Ask` or `Confirm` playbook to `Autonomous`!), only falling back to composer
+        // defaults when the playbook leaves them as `None`.
+        let (pb_autonomy, pb_max_steps) = self
+            .playbooks
+            .iter()
+            .find(|p| p.id == pb_id)
+            .map(|pb| match &pb.kind {
+                PlaybookKind::Prompt {
+                    autonomy_mode,
+                    max_steps,
+                    ..
+                } => (*autonomy_mode, *max_steps),
+                PlaybookKind::ActionSequence { .. } => (None, None),
+            })
+            .unwrap_or((None, None));
+
+        // Human operator explicitly selected target hosts in the Fleet UI -> allow_cross_host = true
+        match FLEET_DISPATCHER.start_dispatch(FleetRunInput {
+            playbook_id: pb_id,
+            host_ids: eligible_order,
+            params: supplied,
+            autonomy_mode: pb_autonomy.or(Some(self.agent_autonomy_mode)),
+            max_steps: pb_max_steps.or(Some(self.agent_max_steps)),
+            connect_timeout_ms: None,
+            allow_cross_host: true,
+        }) {
+            Ok(dispatch) => {
+                let target_count = dispatch.targets.len();
+                let pb_name = dispatch.playbook_name.clone();
+                self.fleet_drawer = None;
+                self.fleet_runs = FLEET_DISPATCHER.list_dispatches();
+                self.show_toast(
+                    format!(
+                        "Fleet dispatch \"{pb_name}\" started across {target_count} host{}",
+                        if target_count == 1 { "" } else { "s" }
+                    ),
+                    "info",
+                    cx,
+                );
+                self.refresh_all_snapshots(cx);
+            }
+            Err(err) => {
+                if let Some(ref mut d) = self.fleet_drawer {
+                    d.error = Some(err.to_string());
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn cancel_fleet_dispatch(&mut self, dispatch_id: String, cx: &mut Context<Self>) {
+        if FLEET_DISPATCHER.cancel_dispatch(&dispatch_id).is_some() {
+            self.show_toast("Fleet dispatch cancelled", "warning", cx);
+        }
+        self.refresh_all_snapshots(cx);
+    }
+
+    pub fn dismiss_fleet_dispatch(&mut self, dispatch_id: String, cx: &mut Context<Self>) {
+        if FLEET_DISPATCHER.dismiss_dispatch(&dispatch_id) {
+            self.refresh_all_snapshots(cx);
         }
     }
 
@@ -7972,6 +8757,11 @@ impl VersyxDeskWorkbench {
             && !self.playbooks.iter().any(|p| p.id == runner.playbook_id)
         {
             self.playbook_runner = None;
+        }
+        if let Some(ref fleet) = self.fleet_drawer
+            && !self.playbooks.iter().any(|p| p.id == fleet.playbook_id)
+        {
+            self.fleet_drawer = None;
         }
         true
     }
@@ -8052,8 +8842,21 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .playbook_recording
+            .as_ref()
+            .is_some_and(|r| r.mode == RecorderUiMode::Review)
+        {
+            self.show_toast(
+                "Save or discard your recorded workflow before opening the Playbook editor",
+                "warning",
+                cx,
+            );
+            return;
+        }
         self.playbooks_collapsed = Some(false);
         self.playbook_runner = None;
+        self.fleet_drawer = None;
         self.playbook_editor_open = true;
         self.playbook_editor_id = None;
         self.playbook_editor_host_id = None;
@@ -8092,8 +8895,21 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .playbook_recording
+            .as_ref()
+            .is_some_and(|r| r.mode == RecorderUiMode::Review)
+        {
+            self.show_toast(
+                "Save or discard your recorded workflow before editing a Playbook",
+                "warning",
+                cx,
+            );
+            return;
+        }
         self.playbooks_collapsed = Some(false);
         self.playbook_runner = None;
+        self.fleet_drawer = None;
         self.playbook_editor_open = true;
         self.playbook_editor_id = if duplicate || pb.builtin {
             None
@@ -8339,6 +9155,18 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .playbook_recording
+            .as_ref()
+            .is_some_and(|r| r.mode == RecorderUiMode::Review)
+        {
+            self.show_toast(
+                "Save or discard your recorded workflow before running another Playbook",
+                "warning",
+                cx,
+            );
+            return;
+        }
         if self.active_session.is_none() {
             if let PlaybookKind::Prompt { ref prompt, .. } = pb.kind {
                 self.agent_goal_input
@@ -8411,6 +9239,7 @@ impl VersyxDeskWorkbench {
                 first.update(cx, |s, cx| s.focus(window, cx));
             }
             self.close_playbook_editor(cx);
+            self.fleet_drawer = None;
             self.agent_feed_scroll.set_offset(point(px(0.), px(0.)));
             self.playbook_runner = Some(PlaybookRunnerState {
                 playbook_id: pb.id.clone(),
@@ -8489,12 +9318,7 @@ impl VersyxDeskWorkbench {
                 max_steps,
                 display_summary,
             } => {
-                let is_running = self.active_run.as_ref().is_some_and(|r| {
-                    matches!(
-                        r.status,
-                        AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
-                    )
-                });
+                let is_running = self.active_run.as_ref().is_some_and(|r| r.status.is_live());
                 if is_running {
                     self.show_toast(
                         "Stop the active agent run before launching another playbook.",
@@ -8537,15 +9361,11 @@ impl VersyxDeskWorkbench {
                     let result = rt
                         .spawn(async move {
                             session
-                                .execute_action_sequence_with_redaction(
+                                .execute_playbook_action_sequence(
                                     steps,
                                     ActionSource::Api,
                                     pause_before_submit,
                                     settle_ms,
-                                    false,
-                                    None,
-                                    None,
-                                    None,
                                     false,
                                     redact_text_telemetry,
                                 )
@@ -8625,13 +9445,7 @@ impl VersyxDeskWorkbench {
         let is_running = self
             .active_run
             .as_ref()
-            .map(|r| {
-                matches!(
-                    r.status,
-                    AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
-                )
-            })
-            .unwrap_or(false);
+            .is_some_and(|r| r.status.is_live());
         if is_running {
             return;
         }
@@ -8671,15 +9485,17 @@ impl VersyxDeskWorkbench {
         }
         let submit = self.control_submit_enter;
         let restore = self.control_restore_clipboard;
+        let method = if as_paste {
+            TypeMethod::Paste
+        } else {
+            TypeMethod::Keys
+        };
+        let text_for_rec = text.clone();
         let action = DesktopAction::TypeText {
             text,
             submit: Some(submit),
             newline_mode: Some(NewlineMode::ShiftEnter),
-            method: Some(if as_paste {
-                TypeMethod::Paste
-            } else {
-                TypeMethod::Keys
-            }),
+            method: Some(method),
             restore_clipboard: Some(restore),
         };
         let rt = self.tokio_rt.clone();
@@ -8694,6 +9510,13 @@ impl VersyxDeskWorkbench {
                 let _ = weak.update(cx, |this, cx| {
                     match res {
                         Ok(lbl) => {
+                            this.record_human_text_injection(
+                                &text_for_rec,
+                                submit,
+                                method,
+                                restore,
+                                cx,
+                            );
                             this.control_inputs
                                 .type_text
                                 .update(cx, |s, cx| s.set_value(String::new(), window, cx));
@@ -8706,6 +9529,739 @@ impl VersyxDeskWorkbench {
             });
         })
         .detach();
+    }
+
+    // ==================== Record-to-Playbook ("Show, Don't Prompt") ====================
+
+    pub fn is_recording_active_session(&self) -> bool {
+        let Some(ref active_sid) = self.active_session_id else {
+            return false;
+        };
+        self.playbook_recording.as_ref().is_some_and(|r| {
+            r.mode == RecorderUiMode::Recording && r.session_id == *active_sid
+        })
+    }
+
+    fn make_recorded_step_param_inputs(
+        step_id: u64,
+        param_name: &str,
+        default_value: &str,
+        secret: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ((Entity<InputState>, Entity<InputState>), gpui::Subscription) {
+        let safe_def = if secret { "" } else { default_value };
+        let name_in = single_input("param_name", param_name, false, window, cx);
+        let def_in = single_input("Default value (optional)", safe_def, false, window, cx);
+        let sub = cx.subscribe_in(
+            &name_in,
+            window,
+            move |this, ent, evt: &InputEvent, _window, cx| {
+                if matches!(evt, InputEvent::Change)
+                    && let Some(ref mut rec) = this.playbook_recording
+                    && let Some(step) = rec.recorder.steps.iter_mut().find(|s| s.id == step_id)
+                    && let Some(ref mut p) = step.param
+                {
+                    p.param_name = ent.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        );
+        ((name_in, def_in), sub)
+    }
+
+    fn notify_if_recording_limit_reached(&mut self, was_at_limit: bool, cx: &mut Context<Self>) {
+        if !was_at_limit
+            && self
+                .playbook_recording
+                .as_ref()
+                .is_some_and(|r| r.recorder.limit_reached)
+        {
+            self.show_toast(
+                format!(
+                    "Recording limit reached ({MAX_PLAYBOOK_STEPS} steps) — click Stop & Review"
+                ),
+                "warning",
+                cx,
+            );
+        }
+    }
+
+    pub fn start_playbook_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ref sess) = self.active_session else {
+            self.show_toast("Connect to a Windows target before recording", "warning", cx);
+            return;
+        };
+        let info = sess.get_info();
+        if !info.connected {
+            self.show_toast("Session is not connected", "warning", cx);
+            return;
+        }
+        if !info.input_allowed {
+            self.show_toast(
+                "View-only access token: input must be enabled to record a playbook",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        if !Self::is_human_input_mode(info.control_mode) {
+            self.show_toast(
+                "Switch to Human or Co-Pilot mode before recording",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        if let Some(ref existing) = self.playbook_recording {
+            if existing.mode == RecorderUiMode::Review {
+                self.show_toast(
+                    "Save or discard your recorded workflow before starting a new recording",
+                    "warning",
+                    cx,
+                );
+                return;
+            }
+            if existing.session_id != info.id && !existing.recorder.steps.is_empty() {
+                self.show_toast(
+                    "Stop or discard the active recording on the other session first",
+                    "warning",
+                    cx,
+                );
+                return;
+            }
+        }
+        let session_id = info.id.clone();
+        let host_id = info.host_id.clone();
+        let default_name = format!("{} Workflow", info.host_name);
+        let name_input = single_input("Playbook name (e.g. Deploy & Verify)", &default_name, false, window, cx);
+        let desc_input = single_input("Optional description", "", false, window, cx);
+
+        let recording_id = self.next_recording_id;
+        self.next_recording_id = self.next_recording_id.wrapping_add(1).max(1);
+
+        self.viewport_draw = None;
+        self.close_playbook_editor(cx);
+        self.playbook_runner = None;
+        self.fleet_drawer = None;
+        self.playbook_recording = Some(PlaybookRecordingState {
+            recording_id,
+            mode: RecorderUiMode::Recording,
+            session_id: session_id.clone(),
+            host_id: host_id.clone(),
+            recorder: PlaybookRecorder::new(session_id, host_id),
+            host_scoped: self.active_saved_host_id().is_some(),
+            pause_before_submit: true,
+            pending_uia_snaps: 0,
+            last_click_on_secondary_monitor: false,
+            error: None,
+            inputs: PlaybookRecordingReviewInputs {
+                name: name_input,
+                description: desc_input,
+                step_param_inputs: HashMap::new(),
+                _subscriptions: Vec::new(),
+            },
+        });
+        self.focus_viewport(window, cx);
+        self.show_toast(
+            "Recording started — interact normally, then click Stop & Review",
+            "info",
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn stop_playbook_recording_for_review(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let steps_snapshot: Vec<(u64, String, String, bool)> = {
+            let Some(ref mut rec) = self.playbook_recording else {
+                return;
+            };
+            if rec.recorder.steps.is_empty() {
+                self.playbook_recording = None;
+                self.show_toast("Recording cancelled (no steps captured)", "info", cx);
+                cx.notify();
+                return;
+            }
+            rec.recorder.cancel_pending_mouse_press();
+            rec.mode = RecorderUiMode::Review;
+            rec.error = None;
+            rec.recorder
+                .steps
+                .iter()
+                .filter_map(|s| {
+                    let p = s.param.as_ref().filter(|p| p.enabled)?;
+                    (!rec.inputs.step_param_inputs.contains_key(&s.id)).then(|| {
+                        (s.id, p.param_name.clone(), p.default_value.clone(), p.secret)
+                    })
+                })
+                .collect()
+        };
+        let mut created = Vec::with_capacity(steps_snapshot.len());
+        for (step_id, pname, pdef, secret) in steps_snapshot {
+            created.push((
+                step_id,
+                Self::make_recorded_step_param_inputs(step_id, &pname, &pdef, secret, window, cx),
+            ));
+        }
+        if let Some(ref mut rec) = self.playbook_recording {
+            for (step_id, (pair, sub)) in created {
+                rec.inputs.step_param_inputs.insert(step_id, pair);
+                rec.inputs._subscriptions.push(sub);
+            }
+        }
+        self.show_sidebar = true;
+        self.sidebar_tab = SidebarTab::Agent;
+        self.playbooks_collapsed = Some(false);
+        self.agent_feed_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    pub fn cancel_playbook_recording(&mut self, cx: &mut Context<Self>) {
+        if self.playbook_recording.take().is_some() {
+            self.show_toast("Recording discarded", "info", cx);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_recorded_step_semantic(&mut self, step_id: u64, cx: &mut Context<Self>) {
+        if let Some(ref mut rec) = self.playbook_recording {
+            rec.recorder.toggle_step_semantic(step_id);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_recorded_step_param(
+        &mut self,
+        step_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let need_inputs = if let Some(ref mut rec) = self.playbook_recording {
+            rec.recorder
+                .toggle_step_param(step_id)
+                .filter(|cfg| cfg.enabled && !rec.inputs.step_param_inputs.contains_key(&step_id))
+                .map(|cfg| (cfg.param_name.clone(), cfg.default_value.clone(), cfg.secret))
+        } else {
+            return;
+        };
+        if let Some((pname, pdef, secret)) = need_inputs {
+            let (pair, sub) =
+                Self::make_recorded_step_param_inputs(step_id, &pname, &pdef, secret, window, cx);
+            if let Some(ref mut rec) = self.playbook_recording {
+                rec.inputs.step_param_inputs.insert(step_id, pair);
+                rec.inputs._subscriptions.push(sub);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_recorded_step_param_secret(
+        &mut self,
+        step_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref mut rec) = self.playbook_recording
+            && let Some(step) = rec.recorder.steps.iter_mut().find(|s| s.id == step_id)
+        {
+            let force_secret = matches!(
+                step.kind,
+                RecordedStepKind::TypeText {
+                    redacted_literal: true,
+                    ..
+                }
+            );
+            if let Some(ref mut p) = step.param {
+                p.secret = if force_secret { true } else { !p.secret };
+                if p.secret {
+                    p.default_value.clear();
+                    if let Some((_, def_in)) = rec.inputs.step_param_inputs.get(&step_id) {
+                        def_in.update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                    }
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_recorded_step_param_required(&mut self, step_id: u64, cx: &mut Context<Self>) {
+        if let Some(ref mut rec) = self.playbook_recording
+            && let Some(step) = rec.recorder.steps.iter_mut().find(|s| s.id == step_id)
+            && let Some(ref mut p) = step.param
+        {
+            let force_secret = matches!(
+                step.kind,
+                RecordedStepKind::TypeText {
+                    redacted_literal: true,
+                    ..
+                }
+            );
+            p.required = if force_secret { true } else { !p.required };
+            cx.notify();
+        }
+    }
+
+    pub fn move_recorded_step_up(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(ref mut rec) = self.playbook_recording {
+            rec.recorder.move_step_up(idx);
+            cx.notify();
+        }
+    }
+
+    pub fn move_recorded_step_down(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(ref mut rec) = self.playbook_recording {
+            rec.recorder.move_step_down(idx);
+            cx.notify();
+        }
+    }
+
+    pub fn delete_recorded_step(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(ref mut rec) = self.playbook_recording {
+            if let Some(step) = rec.recorder.steps.get(idx) {
+                let sid = step.id;
+                rec.inputs.step_param_inputs.remove(&sid);
+            }
+            rec.recorder.delete_step(idx);
+            cx.notify();
+        }
+    }
+
+    pub fn save_recorded_playbook(&mut self, cx: &mut Context<Self>) {
+        let Some(ref mut rec) = self.playbook_recording else {
+            return;
+        };
+        if rec.pending_uia_snaps > 0 {
+            self.show_toast(
+                "Waiting for UI snap verification to complete — try saving again in a moment",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        let name = rec.inputs.name.read(cx).value().to_string();
+        let desc_raw = rec.inputs.description.read(cx).value().to_string();
+        let desc = (!desc_raw.trim().is_empty()).then_some(desc_raw);
+        let pause = rec.pause_before_submit;
+        let host_id = if rec.host_scoped {
+            let hid = rec.host_id.clone();
+            self.hosts
+                .iter()
+                .any(|h| h.id == hid)
+                .then_some(hid)
+        } else {
+            None
+        };
+
+        let param_updates: Vec<(u64, String, String, bool, bool)> = rec
+            .recorder
+            .steps
+            .iter()
+            .filter_map(|step| {
+                let p = step.param.as_ref()?;
+                if !p.enabled {
+                    return None;
+                }
+                let (pname, pdef) = match rec.inputs.step_param_inputs.get(&step.id) {
+                    Some((name_ent, def_ent)) => (
+                        name_ent.read(cx).value().to_string(),
+                        if p.secret {
+                            String::new()
+                        } else {
+                            def_ent.read(cx).value().to_string()
+                        },
+                    ),
+                    None => (p.param_name.clone(), p.default_value.clone()),
+                };
+                Some((step.id, pname, pdef, p.required, p.secret))
+            })
+            .collect();
+        for (step_id, pname, pdef, req, sec) in param_updates {
+            rec.recorder.update_step_param(step_id, pname, pdef, req, sec);
+        }
+
+        let input = match rec
+            .recorder
+            .compile_to_upsert_input(name, desc, host_id, pause)
+        {
+            Ok(inp) => inp,
+            Err(err) => {
+                rec.error = Some(err.clone());
+                self.show_toast(err, "warning", cx);
+                cx.notify();
+                return;
+            }
+        };
+
+        match CONFIG_STORE.create_playbook(input) {
+            Ok(saved) => {
+                self.playbooks = CONFIG_STORE.list_playbooks(None);
+                self.playbook_recording = None;
+                self.show_toast(
+                    format!("Saved recorded playbook \"{}\"", saved.name),
+                    "info",
+                    cx,
+                );
+                cx.notify();
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if let Some(ref mut rec) = self.playbook_recording {
+                    rec.error = Some(msg.clone());
+                }
+                self.show_toast(msg, "warning", cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn record_human_mouse_down(
+        &mut self,
+        rx: i32,
+        ry: i32,
+        button: CoreMouseButton,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_recording_active_session() {
+            return;
+        }
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        let info = sess.get_info();
+        if !info.connected || !info.input_allowed || !Self::is_human_input_mode(info.control_mode) {
+            return;
+        }
+        let Some(ref mut rec) = self.playbook_recording else {
+            return;
+        };
+        rec.last_click_on_secondary_monitor = false;
+        let prev_limit = rec.recorder.limit_reached;
+        let maybe_step_id = rec.recorder.record_mouse_down(rx, ry, button);
+        let can_snap_uia = info.ui_automation_supported && info.ui_automation_allowed;
+
+        if let Some(step_id) = maybe_step_id
+            && can_snap_uia
+        {
+            rec.pending_uia_snaps = rec.pending_uia_snaps.saturating_add(1);
+            let target_rec_id = rec.recording_id;
+            let target_sid = rec.session_id.clone();
+            let rt = self.tokio_rt.clone();
+            let weak = cx.entity().downgrade();
+            let win_handle = window.window_handle();
+            cx.spawn(async move |_, cx| {
+                let snap_opt = rt
+                    .spawn(async move {
+                        let opts = UiInspectOptions {
+                            scope: UiInspectScope::Point,
+                            max_depth: Some(2),
+                            max_nodes: Some(12),
+                            include_offscreen: false,
+                            point_x: Some(rx),
+                            point_y: Some(ry),
+                            region: None,
+                            region_name: None,
+                            ocr_fallback: OcrFallbackMode::Off,
+                            ocr_include_words: false,
+                            filter_text: None,
+                            roles: None,
+                        };
+                        match tokio::time::timeout(
+                            Duration::from_millis(600),
+                            sess.inspect_ui(opts),
+                        )
+                        .await
+                        {
+                            Ok(Ok(res)) => pick_best_point_hit_node(&res.nodes, rx, ry).map(|n| {
+                                RecordedControlSnap::from_node(
+                                    &n,
+                                    res.window_title,
+                                    res.process_name,
+                                )
+                            }),
+                            _ => None,
+                        }
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+
+                let _ = cx.update_window(win_handle, |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        let (redacted_defs_to_wipe, missing_inputs) = {
+                            let Some(ref mut rec) = this.playbook_recording else {
+                                return;
+                            };
+                            if rec.recording_id != target_rec_id || rec.session_id != target_sid {
+                                return;
+                            }
+                            rec.pending_uia_snaps = rec.pending_uia_snaps.saturating_sub(1);
+                            let Some(snap) = snap_opt else {
+                                cx.notify();
+                                return;
+                            };
+                            if !rec.recorder.attach_uia_snap(step_id, snap) {
+                                cx.notify();
+                                return;
+                            }
+                            // Unconditionally wipe any existing default_value InputState on
+                            // retroactively redacted password steps so plaintext cannot persist in RAM.
+                            let wipe: Vec<Entity<InputState>> = rec
+                                .recorder
+                                .steps
+                                .iter()
+                                .filter(|s| {
+                                    matches!(
+                                        s.kind,
+                                        RecordedStepKind::TypeText {
+                                            redacted_literal: true,
+                                            ..
+                                        }
+                                    )
+                                })
+                                .filter_map(|s| {
+                                    rec.inputs
+                                        .step_param_inputs
+                                        .get(&s.id)
+                                        .map(|(_, def_in)| def_in.clone())
+                                })
+                                .collect();
+                            let missing: Vec<(u64, String, String, bool)> = if rec.mode
+                                == RecorderUiMode::Review
+                            {
+                                rec.recorder
+                                    .steps
+                                    .iter()
+                                    .filter_map(|s| {
+                                        let p = s.param.as_ref()?;
+                                        (p.enabled
+                                            && !rec.inputs.step_param_inputs.contains_key(&s.id))
+                                        .then(|| {
+                                            (
+                                                s.id,
+                                                p.param_name.clone(),
+                                                p.default_value.clone(),
+                                                p.secret,
+                                            )
+                                        })
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            (wipe, missing)
+                        };
+                        for def_in in redacted_defs_to_wipe {
+                            def_in.update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                        }
+                        let mut created = Vec::with_capacity(missing_inputs.len());
+                        for (sid_step, pname, pdef, secret) in missing_inputs {
+                            created.push((
+                                sid_step,
+                                Self::make_recorded_step_param_inputs(
+                                    sid_step, &pname, &pdef, secret, window, cx,
+                                ),
+                            ));
+                        }
+                        if let Some(ref mut rec) = this.playbook_recording
+                            && rec.recording_id == target_rec_id
+                        {
+                            for (sid_step, (pair, sub)) in created {
+                                rec.inputs.step_param_inputs.insert(sid_step, pair);
+                                rec.inputs._subscriptions.push(sub);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        }
+        self.notify_if_recording_limit_reached(prev_limit, cx);
+        cx.notify();
+    }
+
+    /// Marks that the user clicked on a secondary display in Side-by-Side mode so subsequent
+    /// typing on that non-primary display is never recorded in plaintext without UIA snapping.
+    pub fn record_secondary_monitor_click(&mut self) {
+        if !self.is_recording_active_session() {
+            return;
+        }
+        if let Some(ref mut rec) = self.playbook_recording {
+            rec.last_click_on_secondary_monitor = true;
+            rec.recorder.reset_focus_tracking();
+        }
+    }
+
+    pub fn cancel_pending_recorded_mouse_press(&mut self) {
+        if let Some(ref mut rec) = self.playbook_recording {
+            rec.recorder.cancel_pending_mouse_press();
+        }
+    }
+
+    pub fn record_human_mouse_up(
+        &mut self,
+        rx: i32,
+        ry: i32,
+        button: CoreMouseButton,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_recording_active_session() {
+            return;
+        }
+        if let Some(ref mut rec) = self.playbook_recording {
+            rec.recorder.record_mouse_up(rx, ry, button);
+            cx.notify();
+        }
+    }
+
+    pub fn record_human_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if !self.is_recording_active_session() {
+            return;
+        }
+        let Some(ref sess) = self.active_session else {
+            return;
+        };
+        let info = sess.get_info();
+        if !info.connected || !info.input_allowed || !Self::is_human_input_mode(info.control_mode) {
+            return;
+        }
+        let mods = event.keystroke.modifiers;
+        let text_char = keystroke_to_typed_char(&event.keystroke, self.prev_capslock);
+        let prev_limit = {
+            let Some(ref mut rec) = self.playbook_recording else {
+                return;
+            };
+            if rec.last_click_on_secondary_monitor {
+                return;
+            }
+            let prev = rec.recorder.limit_reached;
+            rec.recorder.record_key_press(
+                &event.keystroke.key,
+                text_char,
+                mods.control,
+                mods.alt,
+                mods.shift,
+                mods.platform,
+            );
+            prev
+        };
+        self.notify_if_recording_limit_reached(prev_limit, cx);
+        cx.notify();
+    }
+
+    pub fn record_human_tab(&mut self, shift: bool, cx: &mut Context<Self>) {
+        if !self.is_recording_active_session() {
+            return;
+        }
+        let prev_limit = {
+            let Some(ref mut rec) = self.playbook_recording else {
+                return;
+            };
+            if rec.last_click_on_secondary_monitor {
+                return;
+            }
+            let prev = rec.recorder.limit_reached;
+            rec.recorder
+                .record_key_press("Tab", None, false, false, shift, false);
+            prev
+        };
+        self.notify_if_recording_limit_reached(prev_limit, cx);
+        cx.notify();
+    }
+
+    pub fn record_human_grabbed_bare_win(&mut self, cx: &mut Context<Self>) {
+        if !self.is_recording_active_session() {
+            return;
+        }
+        let prev_limit = {
+            let Some(ref mut rec) = self.playbook_recording else {
+                return;
+            };
+            if rec.last_click_on_secondary_monitor {
+                return;
+            }
+            let prev = rec.recorder.limit_reached;
+            rec.recorder.record_hotkey(&["Win"]);
+            prev
+        };
+        self.notify_if_recording_limit_reached(prev_limit, cx);
+        cx.notify();
+    }
+
+    pub fn record_human_grabbed_key(
+        &mut self,
+        ks: u32,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_recording_active_session() {
+            return;
+        }
+        let Some(key_name) = keysym_to_recordable_key_name(ks) else {
+            return;
+        };
+        let prev_limit = {
+            let Some(ref mut rec) = self.playbook_recording else {
+                return;
+            };
+            if rec.last_click_on_secondary_monitor {
+                return;
+            }
+            let prev = rec.recorder.limit_reached;
+            rec.recorder
+                .record_key_press(&key_name, None, ctrl, alt, shift, win);
+            prev
+        };
+        self.notify_if_recording_limit_reached(prev_limit, cx);
+        cx.notify();
+    }
+
+    pub fn record_human_hotkey(&mut self, keys: &[&str], cx: &mut Context<Self>) {
+        if !self.is_recording_active_session() {
+            return;
+        }
+        let prev_limit = {
+            let Some(ref mut rec) = self.playbook_recording else {
+                return;
+            };
+            let prev = rec.recorder.limit_reached;
+            rec.recorder.record_hotkey(keys);
+            prev
+        };
+        self.notify_if_recording_limit_reached(prev_limit, cx);
+        cx.notify();
+    }
+
+    pub fn record_human_text_injection(
+        &mut self,
+        text: &str,
+        submit: bool,
+        method: TypeMethod,
+        restore_clipboard: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_recording_active_session() {
+            return;
+        }
+        let prev_limit = {
+            let Some(ref mut rec) = self.playbook_recording else {
+                return;
+            };
+            let prev = rec.recorder.limit_reached;
+            rec.recorder
+                .record_text_injection(text, submit, method, restore_clipboard);
+            prev
+        };
+        self.notify_if_recording_limit_reached(prev_limit, cx);
+        cx.notify();
     }
 
     pub fn replay_recorded_actions(&mut self, cx: &mut Context<Self>) {
@@ -9808,12 +11364,13 @@ impl VersyxDeskWorkbench {
             normalize_ollama_base_url(Some(&edited_url))
         };
         cx.spawn(async move |_, cx| {
-            let Ok((harnesses, anth, oai, ollama_res)) = rt
+            let Ok((harnesses, anth, oai, gem, ollama_res)) = rt
                 .spawn(async move {
                     tokio::join!(
                         harness::scan_local_harnesses(),
                         anthropic::fetch_anthropic_models(),
                         openai_sub::fetch_openai_sub_models(),
+                        gemini::fetch_gemini_models(),
                         ollama::fetch_ollama_models(Some(&ol_url)),
                     )
                 })
@@ -9827,12 +11384,114 @@ impl VersyxDeskWorkbench {
                 this.anthropic_models = anth.0;
                 this.openai_models = oai.0;
                 this.openai_models_source = oai.1.to_string();
+                this.gemini_models = gem.0;
+                this.gemini_models_source = gem.1.to_string();
                 this.ollama_discovery = Some(ollama_res);
                 this.sanitized_config = CONFIG_STORE.get_sanitized_config();
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub fn close_provider_dropdowns(&mut self) {
+        self.anthropic_model_dropdown_open = false;
+        self.openai_model_dropdown_open = false;
+        self.gemini_model_dropdown_open = false;
+        self.openai_compat_model_dropdown_open = false;
+    }
+
+    /// Re-synchronizes all Providers tab `InputState` fields and draft toggles from the active
+    /// `CONFIG_STORE` snapshot (used after Vault unlock or `.vxdbackup` restore so stale pre-unlock
+    /// or pre-restore UI drafts can never silently overwrite restored provider settings).
+    pub fn sync_provider_inputs_from_config(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = CONFIG_STORE.get_sanitized_config();
+        let p = &cfg.providers;
+        let set = |ent: &Entity<InputState>, val: String, win: &mut Window, cx: &mut Context<Self>| {
+            ent.update(cx, |st, cx| st.set_value(val, win, cx));
+        };
+
+        set(&self.provider_inputs.anthropic_key, String::new(), window, cx);
+        set(&self.provider_inputs.anthropic_base_url, p.anthropic.base_url.clone(), window, cx);
+        set(&self.provider_inputs.anthropic_model, p.anthropic.model.clone(), window, cx);
+        set(&self.provider_inputs.anthropic_max_tokens, p.anthropic.max_tokens.to_string(), window, cx);
+        set(&self.provider_inputs.anthropic_thinking, p.anthropic.thinking_budget.unwrap_or(0).to_string(), window, cx);
+
+        self.openai_mode_draft = p.openai_sub.mode;
+        set(&self.provider_inputs.openai_model, p.openai_sub.model.clone(), window, cx);
+        set(&self.provider_inputs.openai_api_key, String::new(), window, cx);
+        set(&self.provider_inputs.openai_oauth_token, String::new(), window, cx);
+        set(&self.provider_inputs.openai_base_url, p.openai_sub.base_url.clone(), window, cx);
+        set(&self.provider_inputs.openai_codex_base_url, p.openai_sub.codex_base_url.clone(), window, cx);
+
+        set(&self.provider_inputs.gemini_key, String::new(), window, cx);
+        set(&self.provider_inputs.gemini_base_url, p.gemini.base_url.clone(), window, cx);
+        set(&self.provider_inputs.gemini_model, p.gemini.model.clone(), window, cx);
+        set(&self.provider_inputs.gemini_max_tokens, p.gemini.max_tokens.to_string(), window, cx);
+        set(&self.provider_inputs.gemini_thinking, p.gemini.thinking_budget.unwrap_or(0).to_string(), window, cx);
+
+        self.openai_compat_preset_draft = p.openai_compat.preset.clone();
+        self.openai_compat_auth_draft = p.openai_compat.auth_style;
+        self.openai_compat_supports_tools_draft = p.openai_compat.supports_tools;
+        set(&self.provider_inputs.openai_compat_key, String::new(), window, cx);
+        set(&self.provider_inputs.openai_compat_base_url, p.openai_compat.base_url.clone(), window, cx);
+        set(&self.provider_inputs.openai_compat_model, p.openai_compat.model.clone(), window, cx);
+        set(&self.provider_inputs.openai_compat_api_version, p.openai_compat.api_version.clone().unwrap_or_default(), window, cx);
+        set(&self.provider_inputs.openai_compat_max_tokens, p.openai_compat.max_tokens.to_string(), window, cx);
+
+        self.harness_preset_draft = p.local_harness.harness;
+        self.harness_mode_draft = if p.local_harness.harness.is_mcp_only() {
+            HarnessMode::Mcp
+        } else {
+            p.local_harness.mode
+        };
+        self.harness_timeout_ms_draft = p.local_harness.timeout_ms;
+        set(&self.provider_inputs.harness_binary, p.local_harness.binary_path.clone(), window, cx);
+        set(&self.provider_inputs.harness_model, p.local_harness.model.clone(), window, cx);
+        set(&self.provider_inputs.harness_extra_args, p.local_harness.extra_args.clone(), window, cx);
+        set(&self.provider_inputs.harness_custom_cmd, p.local_harness.custom_command_template.clone(), window, cx);
+        set(&self.provider_inputs.harness_custom_mins, (p.local_harness.timeout_ms / 60_000).to_string(), window, cx);
+
+        set(&self.provider_inputs.ollama_base_url, p.ollama.base_url.clone(), window, cx);
+        set(&self.provider_inputs.ollama_model, p.ollama.model.clone(), window, cx);
+        set(&self.provider_inputs.ollama_num_ctx, p.ollama.num_ctx.to_string(), window, cx);
+        set(&self.provider_inputs.ollama_keep_alive, p.ollama.keep_alive.clone(), window, cx);
+
+        self.close_provider_dropdowns();
+        self.sanitized_config = cfg;
+    }
+
+    pub fn clear_saved_provider_api_key(
+        &mut self,
+        provider: ProviderId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = CONFIG_STORE.update_provider_config(provider, json!({ "clearApiKey": true })) {
+            self.provider_banner = Some((BannerKind::Error, err));
+            cx.notify();
+            return;
+        }
+        match provider {
+            ProviderId::Gemini => {
+                self.provider_inputs
+                    .gemini_key
+                    .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+            }
+            ProviderId::OpenAICompat => {
+                self.provider_inputs
+                    .openai_compat_key
+                    .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+            }
+            _ => {}
+        }
+        self.sanitized_config = CONFIG_STORE.get_sanitized_config();
+        self.provider_banner = Some((BannerKind::Info, "Saved API key cleared.".into()));
+        cx.notify();
     }
 
     /// Switches the Providers inspection tab without silently mutating the active saved engine
@@ -9844,12 +11503,162 @@ impl VersyxDeskWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.providers_subtab = subtab;
-        self.anthropic_model_dropdown_open = false;
-        self.openai_model_dropdown_open = false;
+        self.close_provider_dropdowns();
         self.provider_banner = None;
-        if provider == ProviderId::OpenAISub {
-            self.refresh_openai_models_for_mode(self.openai_mode_draft, cx);
+        match provider {
+            ProviderId::OpenAISub => {
+                self.refresh_openai_models_for_mode(self.openai_mode_draft, cx);
+            }
+            ProviderId::Gemini => {
+                self.refresh_gemini_models(cx);
+            }
+            ProviderId::OpenAICompat => {
+                self.refresh_openai_compat_models(false, cx);
+            }
+            ProviderId::LocalHarness
+                if self.harness_preset_draft == HarnessPreset::Antigravity
+                    && self.antigravity_models.is_empty() =>
+            {
+                self.refresh_antigravity_models(cx);
+            }
+            _ => {}
         }
+        cx.notify();
+    }
+
+    pub fn refresh_gemini_models(&mut self, cx: &mut Context<Self>) {
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let (models, src) = rt
+                .spawn(gemini::fetch_gemini_models())
+                .await
+                .unwrap_or_else(|_| (gemini::fallback_gemini_models(), "fallback"));
+            let _ = weak.update(cx, |this, cx| {
+                this.gemini_models = models;
+                this.gemini_models_source = src.to_string();
+                this.sanitized_config = CONFIG_STORE.get_sanitized_config();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_openai_compat_models(&mut self, show_feedback: bool, cx: &mut Context<Self>) {
+        if show_feedback {
+            self.provider_banner = Some((BannerKind::Info, "Fetching models from endpoint…".into()));
+            cx.notify();
+        }
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let Ok(res) = rt.spawn(openai_compat::fetch_openai_compat_models()).await else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                let count = res.models.len();
+                this.openai_compat_models = res.models;
+                this.openai_compat_models_source = res.source.to_string();
+                if count > 0 {
+                    this.openai_compat_custom_model_mode = false;
+                }
+                if show_feedback {
+                    if let Some(err) = res.error {
+                        this.provider_banner = Some((BannerKind::Error, err));
+                    } else if count > 0 {
+                        this.provider_banner = Some((
+                            BannerKind::Success,
+                            format!("Discovered {count} model{} from endpoint.", if count == 1 { "" } else { "s" }),
+                        ));
+                    } else {
+                        this.provider_banner = Some((
+                            BannerKind::Info,
+                            "Endpoint reachable, but /models returned 0 entries — enter a custom model ID below.".into(),
+                        ));
+                    }
+                }
+                this.sanitized_config = CONFIG_STORE.get_sanitized_config();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_antigravity_models(&mut self, cx: &mut Context<Self>) {
+        if self.antigravity_models_loading {
+            return;
+        }
+        self.antigravity_models_loading = true;
+        cx.notify();
+        let bin = self
+            .provider_inputs
+            .harness_binary
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move {
+                    harness::list_antigravity_models((!bin.is_empty()).then_some(bin.as_str()))
+                        .await
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            let _ = weak.update(cx, |this, cx| {
+                this.antigravity_models_loading = false;
+                match res {
+                    Ok(models) => {
+                        this.antigravity_models = models;
+                    }
+                    Err(err) => {
+                        this.provider_banner = Some((BannerKind::Error, err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn apply_openai_compat_preset(
+        &mut self,
+        preset_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = openai_compat::find_openai_compat_preset(preset_id) else {
+            return;
+        };
+        self.openai_compat_preset_draft = p.id.to_string();
+        self.openai_compat_auth_draft = p.default_auth_style;
+        self.openai_compat_supports_tools_draft = p.default_supports_tools;
+        self.openai_compat_model_dropdown_open = false;
+        self.openai_compat_models.clear();
+        self.openai_compat_models_source.clear();
+        if !p.default_base_url.is_empty() {
+            self.provider_inputs
+                .openai_compat_base_url
+                .update(cx, |st, cx| {
+                    st.set_value(p.default_base_url.to_string(), window, cx)
+                });
+        }
+        self.provider_inputs
+            .openai_compat_model
+            .update(cx, |st, cx| {
+                st.set_value(p.default_model.to_string(), window, cx)
+            });
+        self.provider_inputs
+            .openai_compat_api_version
+            .update(cx, |st, cx| {
+                st.set_value(
+                    p.default_api_version.unwrap_or("").to_string(),
+                    window,
+                    cx,
+                )
+            });
         cx.notify();
     }
 
@@ -9885,7 +11694,11 @@ impl VersyxDeskWorkbench {
             return;
         }
         // Persist draft provider fields first so Test verifies the edited URL/key/model!
-        self.persist_provider_draft(provider, window, cx);
+        if let Err(err) = self.persist_provider_draft(provider, window, cx) {
+            self.provider_banner = Some((BannerKind::Error, err));
+            cx.notify();
+            return;
+        }
         self.provider_testing = true;
         self.provider_banner = Some((BannerKind::Info, "Testing provider connection…".into()));
         cx.notify();
@@ -10053,6 +11866,32 @@ impl VersyxDeskWorkbench {
                     )
                 }
             }
+            ViewportDrawTarget::RegionWatcher => {
+                // Preserve any custom name the user already typed when redrawing from the open creator
+                let current_typed = self
+                    .control_inputs
+                    .watcher_name
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let initial = if self.watcher_form_open && !current_typed.is_empty() {
+                    current_typed
+                } else {
+                    let existing: Vec<String> = self
+                        .all_watchers
+                        .iter()
+                        .map(|w| w.name.clone())
+                        .collect();
+                    suggest_unique_overlay_name("watch", &existing)
+                };
+                (
+                    ViewportDrawTarget::RegionWatcher,
+                    initial,
+                    self.watcher_draft_region,
+                    "Watcher name (e.g. build_output)",
+                )
+            }
         };
 
         self.draw_name_input.update(cx, |st, cx| {
@@ -10135,6 +11974,11 @@ impl VersyxDeskWorkbench {
                     window,
                     cx,
                 );
+            }
+            ViewportDrawTarget::RegionWatcher => {
+                if let Some(n) = name {
+                    set(&self.control_inputs.watcher_name, n.to_string(), window, cx);
+                }
             }
         }
     }
@@ -10389,7 +12233,234 @@ impl VersyxDeskWorkbench {
                     Err(e) => self.show_toast(e, "warning", cx),
                 }
             }
+            ViewportDrawTarget::RegionWatcher => {
+                let clean = if name.is_empty() {
+                    let existing: Vec<String> =
+                        self.all_watchers.iter().map(|w| w.name.clone()).collect();
+                    suggest_unique_overlay_name("watch", &existing)
+                } else {
+                    name
+                };
+                self.watcher_draft_region = Some(rect);
+                self.watcher_draft_region_name = None;
+                self.watcher_form_error = None;
+                self.control_inputs
+                    .watcher_name
+                    .update(cx, |st, cx| st.set_value(clean.clone(), window, cx));
+                self.watcher_form_open = true;
+                self.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::Controls;
+                self.viewport_draw = None;
+                self.hovered_overlay = None;
+                self.show_toast(
+                    format!(
+                        "Watch region captured ({}×{} @ {},{}) — configure trigger & click Arm Watcher",
+                        rect.width, rect.height, rect.x, rect.y
+                    ),
+                    "info",
+                    cx,
+                );
+                cx.notify();
+            }
         }
+    }
+
+    // ==================== Visual Region Watchers & Smart Alerts ====================
+
+    /// Synchronizes cached Region Watchers & alerts using an O(1) lock-free revision check and
+    /// dispatches native Windows Action Center toasts in chronological (oldest-to-newest) order.
+    fn sync_watchers_and_dispatch_toasts(&mut self) -> bool {
+        let cur_watchers_rev = REGION_WATCHER_MANAGER.revision();
+        if cur_watchers_rev == self.last_seen_watchers_rev {
+            return false;
+        }
+        self.last_seen_watchers_rev = cur_watchers_rev;
+        let mut changed = false;
+
+        let next_watchers = REGION_WATCHER_MANAGER.list_all_watchers();
+        if next_watchers != self.all_watchers {
+            self.all_watchers = next_watchers;
+            changed = true;
+        }
+        let next_alerts = REGION_WATCHER_MANAGER.list_recent_alerts();
+        if next_alerts != self.watcher_alerts {
+            if !self.vault_status.locked {
+                // `next_alerts` is ordered newest-first; iterate `.rev()` so toasts fire oldest -> newest
+                // and `DesktopNotifier::last_session_id` points to the newest alert in the batch!
+                for alert in next_alerts.iter().rev() {
+                    if alert.notify_toast && self.seen_toast_alert_ids.insert(alert.alert_id.clone())
+                    {
+                        let title = format!("VersyxDesk · {}", alert.host_name);
+                        let body = match alert.ocr_snippet.as_deref().filter(|s| !s.is_empty()) {
+                            Some(snip) => {
+                                format!("{}: {} ({snip})", alert.watcher_name, alert.summary)
+                            }
+                            None => format!("{}: {}", alert.watcher_name, alert.summary),
+                        };
+                        self.desktop_notifier
+                            .notify(title, body, alert.session_id.clone());
+                    }
+                }
+            }
+            if self.seen_toast_alert_ids.len() > 128 {
+                let keep: HashSet<String> =
+                    next_alerts.iter().map(|a| a.alert_id.clone()).collect();
+                self.seen_toast_alert_ids = keep;
+            }
+            self.watcher_alerts = next_alerts;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn open_watcher_creator_from_saved_region(
+        &mut self,
+        reg: &SavedRegion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rect = ScreenRegion {
+            x: reg.x,
+            y: reg.y,
+            width: reg.width.max(1),
+            height: reg.height.max(1),
+        };
+        let suggested = format!("Watch {}", reg.name);
+        self.watcher_draft_region = Some(rect);
+        self.watcher_draft_region_name = Some(reg.name.clone());
+        self.watcher_form_error = None;
+        self.watcher_form_open = true;
+        self.control_inputs
+            .watcher_name
+            .update(cx, |st, cx| st.set_value(suggested, window, cx));
+        self.show_sidebar = true;
+        self.sidebar_tab = SidebarTab::Controls;
+        cx.notify();
+    }
+
+    pub fn submit_create_region_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _tokio_guard = self.tokio_rt.enter();
+        let Some(sid) = self.active_session_id.clone() else {
+            self.watcher_form_error = Some("Connect to a Windows target first.".into());
+            cx.notify();
+            return;
+        };
+        let Some(rect) = self.watcher_draft_region else {
+            self.watcher_form_error =
+                Some("Click \"Draw on Canvas\" or \"Watch\" on a Saved Region first.".into());
+            cx.notify();
+            return;
+        };
+        let raw_name = self.control_inputs.watcher_name.read(cx).value().trim().to_string();
+        let name = if raw_name.is_empty() {
+            let existing: Vec<String> = self.all_watchers.iter().map(|w| w.name.clone()).collect();
+            suggest_unique_overlay_name("watch", &existing)
+        } else {
+            raw_name
+        };
+
+        let trigger = match self.watcher_draft_mode {
+            RegionWatcherTriggerMode::VisualSettle => RegionWatcherTrigger::VisualSettle {
+                quiet_ms: self.watcher_draft_quiet_ms,
+                change_threshold: None,
+                require_change_first: true,
+            },
+            RegionWatcherTriggerMode::VisualChange => RegionWatcherTrigger::VisualChange {
+                change_threshold: None,
+            },
+            RegionWatcherTriggerMode::OcrMatch => {
+                let pat = self
+                    .control_inputs
+                    .watcher_ocr_pattern
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                RegionWatcherTrigger::OcrMatch {
+                    pattern: pat,
+                    match_mode: self.watcher_draft_ocr_mode,
+                    case_sensitive: self.watcher_draft_case_sensitive,
+                    invert: self.watcher_draft_invert,
+                }
+            }
+        };
+
+        match REGION_WATCHER_MANAGER.create_watcher(
+            &sid,
+            CreateRegionWatcherInput {
+                name,
+                region: Some(rect),
+                region_name: self.watcher_draft_region_name.clone(),
+                trigger,
+                poll_interval_ms: Some(self.watcher_draft_poll_ms),
+                cooldown_ms: None,
+                repeating: self.watcher_draft_repeating,
+                notify_toast: self.watcher_draft_notify_toast,
+                trigger_playbook_id: self.watcher_draft_playbook_id.clone(),
+                playbook_params: HashMap::new(),
+            },
+        ) {
+            Ok(w) => {
+                self.watcher_form_open = false;
+                self.watcher_form_error = None;
+                self.watcher_draft_region = None;
+                self.watcher_draft_region_name = None;
+                self.watcher_draft_playbook_id = None;
+                self.control_inputs
+                    .watcher_name
+                    .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                self.control_inputs
+                    .watcher_ocr_pattern
+                    .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                self.show_toast(format!("Armed Region Watcher \"{}\"", w.name), "info", cx);
+                self.refresh_all_snapshots(cx);
+            }
+            Err(err) => {
+                self.watcher_form_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn toggle_region_watcher(
+        &mut self,
+        session_id: &str,
+        watcher_id: &str,
+        action: WatcherToggleAction,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(updated) = REGION_WATCHER_MANAGER.toggle_watcher(session_id, watcher_id, action)
+        {
+            self.show_toast(
+                format!("Watcher \"{}\" → {:?}", updated.name, updated.status),
+                "info",
+                cx,
+            );
+            self.refresh_all_snapshots(cx);
+        }
+    }
+
+    pub fn delete_region_watcher(
+        &mut self,
+        session_id: &str,
+        watcher_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if REGION_WATCHER_MANAGER.delete_watcher(session_id, watcher_id) {
+            self.hovered_overlay = None;
+            self.refresh_all_snapshots(cx);
+        }
+    }
+
+    pub fn dismiss_watcher_alert(&mut self, alert_id: &str, cx: &mut Context<Self>) {
+        if REGION_WATCHER_MANAGER.dismiss_alert(alert_id) {
+            self.refresh_all_snapshots(cx);
+        }
+    }
+
+    pub fn clear_all_watcher_alerts(&mut self, cx: &mut Context<Self>) {
+        REGION_WATCHER_MANAGER.clear_alerts();
+        self.refresh_all_snapshots(cx);
     }
 
     pub fn delete_saved_region(&mut self, region_name: &str, cx: &mut Context<Self>) {
@@ -10686,7 +12757,7 @@ impl VersyxDeskWorkbench {
         provider: ProviderId,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), String> {
         let get = |ent: &Entity<InputState>, cx: &App| ent.read(cx).value().to_string();
         match provider {
             ProviderId::Anthropic => {
@@ -10703,7 +12774,7 @@ impl VersyxDeskWorkbench {
                         .anthropic_key
                         .update(cx, |st, cx| st.set_value(String::new(), window, cx));
                 }
-                let _ = CONFIG_STORE.update_provider_config(ProviderId::Anthropic, patch);
+                CONFIG_STORE.update_provider_config(ProviderId::Anthropic, patch)?;
             }
             ProviderId::OpenAISub => {
                 let key = get(&self.provider_inputs.openai_api_key, cx).trim().to_string();
@@ -10728,7 +12799,56 @@ impl VersyxDeskWorkbench {
                         .openai_oauth_token
                         .update(cx, |st, cx| st.set_value(String::new(), window, cx));
                 }
-                let _ = CONFIG_STORE.update_provider_config(ProviderId::OpenAISub, patch);
+                CONFIG_STORE.update_provider_config(ProviderId::OpenAISub, patch)?;
+            }
+            ProviderId::Gemini => {
+                let key = get(&self.provider_inputs.gemini_key, cx).trim().to_string();
+                let raw_url = get(&self.provider_inputs.gemini_base_url, cx);
+                let normalized_url = gemini::normalize_gemini_base_url(&raw_url)?;
+                let mut patch = json!({
+                    "baseUrl": normalized_url,
+                    "model": get(&self.provider_inputs.gemini_model, cx).trim(),
+                    "maxTokens": get(&self.provider_inputs.gemini_max_tokens, cx).trim().parse::<u32>().unwrap_or(4096),
+                    "thinkingBudget": get(&self.provider_inputs.gemini_thinking, cx).trim().parse::<u32>().unwrap_or(0),
+                });
+                if !key.is_empty() {
+                    patch["apiKey"] = json!(key);
+                }
+                CONFIG_STORE.update_provider_config(ProviderId::Gemini, patch)?;
+                self.provider_inputs
+                    .gemini_base_url
+                    .update(cx, |st, cx| st.set_value(normalized_url, window, cx));
+                if !key.is_empty() {
+                    self.provider_inputs
+                        .gemini_key
+                        .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                }
+            }
+            ProviderId::OpenAICompat => {
+                let key = get(&self.provider_inputs.openai_compat_key, cx)
+                    .trim()
+                    .to_string();
+                let ver = get(&self.provider_inputs.openai_compat_api_version, cx)
+                    .trim()
+                    .to_string();
+                let mut patch = json!({
+                    "preset": self.openai_compat_preset_draft,
+                    "authStyle": self.openai_compat_auth_draft,
+                    "baseUrl": get(&self.provider_inputs.openai_compat_base_url, cx).trim(),
+                    "model": get(&self.provider_inputs.openai_compat_model, cx).trim(),
+                    "apiVersion": if ver.is_empty() { serde_json::Value::Null } else { json!(ver) },
+                    "maxTokens": get(&self.provider_inputs.openai_compat_max_tokens, cx).trim().parse::<u32>().unwrap_or(2048),
+                    "supportsTools": self.openai_compat_supports_tools_draft,
+                });
+                if !key.is_empty() {
+                    patch["apiKey"] = json!(key);
+                }
+                CONFIG_STORE.update_provider_config(ProviderId::OpenAICompat, patch)?;
+                if !key.is_empty() {
+                    self.provider_inputs
+                        .openai_compat_key
+                        .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                }
             }
             ProviderId::LocalHarness => {
                 let raw_mins = get(&self.provider_inputs.harness_custom_mins, cx);
@@ -10739,6 +12859,9 @@ impl VersyxDeskWorkbench {
                         mins.saturating_mul(60_000).min(2_147_000_000)
                     };
                 }
+                if self.harness_preset_draft.is_mcp_only() {
+                    self.harness_mode_draft = HarnessMode::Mcp;
+                }
                 let patch = json!({
                     "harness": self.harness_preset_draft,
                     "mode": self.harness_mode_draft,
@@ -10748,7 +12871,7 @@ impl VersyxDeskWorkbench {
                     "customCommandTemplate": get(&self.provider_inputs.harness_custom_cmd, cx).trim(),
                     "timeoutMs": self.harness_timeout_ms_draft,
                 });
-                let _ = CONFIG_STORE.update_provider_config(ProviderId::LocalHarness, patch);
+                CONFIG_STORE.update_provider_config(ProviderId::LocalHarness, patch)?;
             }
             ProviderId::Ollama => {
                 let raw_url = get(&self.provider_inputs.ollama_base_url, cx);
@@ -10762,9 +12885,10 @@ impl VersyxDeskWorkbench {
                     "numCtx": get(&self.provider_inputs.ollama_num_ctx, cx).trim().parse::<u32>().unwrap_or(16384),
                     "keepAlive": get(&self.provider_inputs.ollama_keep_alive, cx).trim(),
                 });
-                let _ = CONFIG_STORE.update_provider_config(ProviderId::Ollama, patch);
+                CONFIG_STORE.update_provider_config(ProviderId::Ollama, patch)?;
             }
         }
+        Ok(())
     }
 
     pub fn save_provider_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -10777,6 +12901,14 @@ impl VersyxDeskWorkbench {
                 ProviderId::OpenAISub,
                 "OpenAI Sub settings saved and set active.",
             ),
+            ProvidersSubTab::Gemini => (
+                ProviderId::Gemini,
+                "Google Gemini settings saved and set active.",
+            ),
+            ProvidersSubTab::OpenAICompat => (
+                ProviderId::OpenAICompat,
+                "OpenAI-Compatible settings saved and set active.",
+            ),
             ProvidersSubTab::LocalHarness => (
                 ProviderId::LocalHarness,
                 "Local Harness settings saved and set active.",
@@ -10786,12 +12918,19 @@ impl VersyxDeskWorkbench {
                 "Local Ollama settings saved and set active.",
             ),
         };
-        self.persist_provider_draft(provider, window, cx);
+        if let Err(err) = self.persist_provider_draft(provider, window, cx) {
+            self.provider_banner = Some((BannerKind::Error, err));
+            cx.notify();
+            return;
+        }
         let _ = CONFIG_STORE.update_agent_defaults(json!({ "activeProvider": provider }));
 
         self.provider_banner = Some((BannerKind::Success, msg.to_string()));
         self.refresh_all_snapshots(cx);
         self.trigger_discovery(cx);
+        if provider == ProviderId::OpenAICompat {
+            self.refresh_openai_compat_models(false, cx);
+        }
     }
 
     /// Safely opens a validated external `http://` / `https://` URL in the default browser via
@@ -10825,30 +12964,51 @@ impl VersyxDeskWorkbench {
         }
     }
 
-    /// Returns a human-readable warning when remote sessions or an AI agent run are currently active.
+    /// Returns a human-readable warning when remote sessions, concurrent AI runs, or Fleet dispatches are active.
     pub fn active_work_warning_summary(&self) -> Option<String> {
-        let session_count = self.sessions.len().max(usize::from(self.active_session.is_some()));
-        let agent_running = self
-            .active_run
-            .as_ref()
-            .is_some_and(|r| {
-                matches!(
-                    r.status,
-                    AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
-                )
-            });
+        let session_count = self
+            .sessions
+            .len()
+            .max(usize::from(self.active_session.is_some()));
+        let active_agent_count = self
+            .active_runs
+            .iter()
+            .filter(|r| r.status.is_live())
+            .count();
+        let active_fleet_count = self
+            .fleet_runs
+            .iter()
+            .filter(|f| f.status == FleetDispatchStatus::Running)
+            .count();
 
-        match (session_count > 0, agent_running) {
-            (true, true) => Some(format!(
-                "{session_count} active remote session{} and an active AI agent run are in progress.",
+        let mut parts = Vec::new();
+        if session_count > 0 {
+            parts.push(format!(
+                "{session_count} active remote session{}",
                 if session_count == 1 { "" } else { "s" }
-            )),
-            (true, false) => Some(format!(
-                "{session_count} active remote session{} currently open.",
-                if session_count == 1 { " is" } else { "s are" }
-            )),
-            (false, true) => Some("An AI agent run is currently in progress.".to_string()),
-            (false, false) => None,
+            ));
+        }
+        if active_agent_count > 0 {
+            parts.push(format!(
+                "{active_agent_count} active AI agent run{}",
+                if active_agent_count == 1 { "" } else { "s" }
+            ));
+        }
+        if active_fleet_count > 0 {
+            parts.push(format!(
+                "{active_fleet_count} Fleet Playbook dispatch{}",
+                if active_fleet_count == 1 { "" } else { "es" }
+            ));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            let joined = match parts.len() {
+                1 => parts.remove(0),
+                2 => format!("{} and {}", parts[0], parts[1]),
+                _ => format!("{}, {}, and {}", parts[0], parts[1], parts[2]),
+            };
+            Some(format!("{joined} in progress."))
         }
     }
 
@@ -11375,21 +13535,42 @@ impl VersyxDeskWorkbench {
         self.update_modal_open = false;
         self.dvr_zoom_open = false;
         self.viewport_draw = None;
+        self.playbook_recording = None;
+        self.fleet_drawer = None;
+        self.watcher_form_open = false;
+        self.watcher_draft_region = None;
+        self.watcher_draft_region_name = None;
+        self.watcher_draft_playbook_id = None;
+        self.watcher_form_error = None;
+        self.desktop_notifier.clear_last_session();
 
-        if self.vault_status.disconnect_sessions_on_lock {
-            SESSION_MANAGER.dispose_all();
-            self.active_session = None;
-            self.active_session_id = None;
-            self.sessions.clear();
-        }
-
+        // Lock the vault FIRST so `is_vault_locked()` flips fail-closed and cancels in-flight
+        // Fleet dispatches & concurrent agent runs BEFORE disposing open sessions (eliminating
+        // any race where an in-flight fleet worker connects a new session after `dispose_all`).
         match CONFIG_STORE.lock_vault() {
             Ok(status) => {
+                if status.disconnect_sessions_on_lock {
+                    SESSION_MANAGER.dispose_all();
+                    self.active_session = None;
+                    self.active_session_id = None;
+                    self.sessions.clear();
+                }
                 self.vault_status = status;
                 self.vault_unlock_error = None;
                 self.hosts.clear();
                 self.playbooks.clear();
                 self.active_host_regions.clear();
+                self.active_run = None;
+                self.active_runs.clear();
+                self.all_pending_approvals.clear();
+                self.fleet_runs = FLEET_DISPATCHER.list_dispatches();
+                self.all_watchers.clear();
+                self.watcher_alerts.clear();
+                self.seen_toast_alert_ids.clear();
+                self.last_seen_agent_rev = AGENT_RUNNER.revision();
+                self.last_seen_approvals_rev = SESSION_MANAGER.approvals_revision();
+                self.last_seen_fleet_rev = FLEET_DISPATCHER.revision();
+                self.last_seen_watchers_rev = REGION_WATCHER_MANAGER.revision();
                 cx.notify();
             }
             Err(err) => {
@@ -11398,13 +13579,18 @@ impl VersyxDeskWorkbench {
         }
     }
 
-    fn finish_vault_unlock(&mut self, status: VaultPublicStatus, cx: &mut Context<Self>) {
+    fn finish_vault_unlock(
+        &mut self,
+        status: VaultPublicStatus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.vault_status = status;
         self.vault_unlock_busy = false;
         self.vault_unlock_error = None;
         self.last_user_activity = Instant::now();
         self.hosts = CONFIG_STORE.list_public_hosts();
-        self.sanitized_config = CONFIG_STORE.get_sanitized_config();
+        self.sync_provider_inputs_from_config(window, cx);
         self.playbooks = CONFIG_STORE.list_playbooks(None);
         self.refresh_all_snapshots(cx);
         self.trigger_discovery(cx);
@@ -11412,7 +13598,7 @@ impl VersyxDeskWorkbench {
         cx.notify();
     }
 
-    pub fn trigger_vault_unlock_hello(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn trigger_vault_unlock_hello(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.vault_unlock_busy {
             return;
         }
@@ -11423,6 +13609,7 @@ impl VersyxDeskWorkbench {
         let hwnd = (self.window_hwnd != 0).then_some(self.window_hwnd);
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
+        let win_handle = window.window_handle();
         cx.notify();
 
         cx.spawn(async move |_, cx| {
@@ -11434,18 +13621,20 @@ impl VersyxDeskWorkbench {
                 .await
                 .unwrap_or_else(|e| Err(format!("Unlock task failed: {e}")));
 
-            let _ = weak.update(cx, |this, cx| {
-                if this.vault_action_gen != my_gen {
-                    return;
-                }
-                match outcome {
-                    Ok(status) => this.finish_vault_unlock(status, cx),
-                    Err(err) => {
-                        this.vault_unlock_busy = false;
-                        this.vault_unlock_error = Some(err);
-                        cx.notify();
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.vault_action_gen != my_gen {
+                        return;
                     }
-                }
+                    match outcome {
+                        Ok(status) => this.finish_vault_unlock(status, window, cx),
+                        Err(err) => {
+                            this.vault_unlock_busy = false;
+                            this.vault_unlock_error = Some(err);
+                            cx.notify();
+                        }
+                    }
+                });
             });
         })
         .detach();
@@ -11478,6 +13667,7 @@ impl VersyxDeskWorkbench {
         let my_gen = self.vault_action_gen;
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
+        let win_handle = window.window_handle();
         cx.notify();
 
         cx.spawn(async move |_, cx| {
@@ -11486,18 +13676,20 @@ impl VersyxDeskWorkbench {
                 .await
                 .unwrap_or_else(|e| Err(format!("Unlock task failed: {e}")));
 
-            let _ = weak.update(cx, |this, cx| {
-                if this.vault_action_gen != my_gen {
-                    return;
-                }
-                match outcome {
-                    Ok(status) => this.finish_vault_unlock(status, cx),
-                    Err(err) => {
-                        this.vault_unlock_busy = false;
-                        this.vault_unlock_error = Some(err);
-                        cx.notify();
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.vault_action_gen != my_gen {
+                        return;
                     }
-                }
+                    match outcome {
+                        Ok(status) => this.finish_vault_unlock(status, window, cx),
+                        Err(err) => {
+                            this.vault_unlock_busy = false;
+                            this.vault_unlock_error = Some(err);
+                            cx.notify();
+                        }
+                    }
+                });
             });
         })
         .detach();
@@ -11892,6 +14084,10 @@ impl VersyxDeskWorkbench {
                             this.backup_import_preview = None;
                             this.backup_import_path = None;
                             this.vault_status = CONFIG_STORE.get_vault_status();
+                            if applied.ai_providers_imported {
+                                this.sync_provider_inputs_from_config(window, cx);
+                                this.trigger_discovery(cx);
+                            }
                             if applied.preferences_imported {
                                 let ui_prefs = CONFIG_STORE.get_ui_preferences();
                                 this.show_overlays = ui_prefs.show_overlays;
@@ -12062,18 +14258,14 @@ impl VersyxDeskWorkbench {
                 return;
             }
 
-            // Pre-flight passed — cleanly stop any active AI run and close open sessions before swap/relaunch.
+            // Pre-flight passed — cleanly stop all active AI runs, fleet dispatches, and open sessions before swap/relaunch.
             let teardown_ok = cx
                 .update_window(win_handle, |_, window, cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        if let Some(run) = AGENT_RUNNER.get_active_run()
-                            && matches!(
-                                run.status,
-                                AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
-                            )
-                        {
-                            AGENT_RUNNER.stop_run();
-                        }
+                        REGION_WATCHER_MANAGER.clear_all();
+                        FLEET_DISPATCHER.cancel_all();
+                        AGENT_RUNNER.stop_all_runs();
+                        this.desktop_notifier.shutdown();
                         let all_session_ids: Vec<String> = SESSION_MANAGER
                             .list_sessions()
                             .into_iter()
@@ -12087,7 +14279,15 @@ impl VersyxDeskWorkbench {
                             SESSION_MANAGER.delete_session(&sid);
                         }
                         this.sessions = SESSION_MANAGER.list_sessions();
-                        this.active_run = AGENT_RUNNER.get_active_run();
+                        this.active_run = None;
+                        this.active_runs.clear();
+                        this.all_pending_approvals.clear();
+                        this.fleet_runs = FLEET_DISPATCHER.list_dispatches();
+                        this.playbook_recording = None;
+                        this.all_watchers.clear();
+                        this.watcher_alerts.clear();
+                        this.seen_toast_alert_ids.clear();
+                        this.last_seen_watchers_rev = REGION_WATCHER_MANAGER.revision();
                         cx.notify();
                     });
                 })

@@ -708,7 +708,7 @@ pub fn sample_mean_luma_rgba(rgba: &[u8], width: u32, height: u32) -> Option<f32
             count += 1;
         }
     }
-    (count > 0).then(|| sum / count as f32)
+    (count > 0).then_some(sum / count as f32)
 }
 
 /// Decoded RGBA output produced by [`MfVideoDecoder::decode_access_unit`].

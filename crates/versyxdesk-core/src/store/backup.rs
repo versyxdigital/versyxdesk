@@ -242,6 +242,15 @@ fn sanitize_providers_for_backup(mut p: ProvidersConfig) -> ProvidersConfig {
     if is_any_sealed(&p.openai_sub.api_key) {
         p.openai_sub.api_key.clear();
     }
+    if is_any_sealed(&p.gemini.api_key) {
+        p.gemini.api_key.clear();
+    }
+    if is_any_sealed(&p.openai_compat.api_key) {
+        p.openai_compat.api_key.clear();
+    }
+    if p.local_harness.harness.is_mcp_only() {
+        p.local_harness.mode = crate::types::HarnessMode::Mcp;
+    }
     if let Some(ref mut oauth) = p.openai_sub.oauth_tokens {
         if is_any_sealed(&oauth.access_token) {
             oauth.access_token.clear();

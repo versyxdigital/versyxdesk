@@ -136,8 +136,7 @@ fn sidebar_tab_btn(
         })
         .on_click(cx.listener(move |this, _, _, cx| {
             this.sidebar_tab = tab;
-            this.anthropic_model_dropdown_open = false;
-            this.openai_model_dropdown_open = false;
+            this.close_provider_dropdowns();
             if tab != SidebarTab::Controls {
                 this.hovered_overlay = None;
             }

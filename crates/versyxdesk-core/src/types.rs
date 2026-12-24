@@ -10,8 +10,8 @@ pub use crate::desktop::native_proto::{
     VideoCodecConfigPayload, VideoCodecMode, VideoCodecStatusPayload,
 };
 pub use crate::desktop::ui_tree::{
-    OcrFallbackMode, OcrLine, OcrWord, UiElementNode, UiInspectOptions, UiInspectResult,
-    UiInspectScope, UiRect,
+    OcrFallbackMode, OcrLine, OcrWord, ResolvedUiTarget, UiElementNode, UiElementSelector,
+    UiInspectOptions, UiInspectResult, UiInspectScope, UiRect, UiTextMatchMode,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -307,6 +307,10 @@ pub enum ProviderId {
     Anthropic,
     #[serde(rename = "openai-sub")]
     OpenAISub,
+    #[serde(rename = "gemini")]
+    Gemini,
+    #[serde(rename = "openai-compat")]
+    OpenAICompat,
     #[serde(rename = "local-harness")]
     LocalHarness,
     #[serde(rename = "ollama")]
@@ -369,6 +373,7 @@ pub enum HarnessPreset {
     Claude,
     Opencode,
     Codex,
+    Antigravity,
     Gemini,
     Copilot,
     Aider,
@@ -382,12 +387,19 @@ impl HarnessPreset {
             HarnessPreset::Claude => "claude",
             HarnessPreset::Opencode => "opencode",
             HarnessPreset::Codex => "codex",
+            HarnessPreset::Antigravity => "agy",
             HarnessPreset::Gemini => "gemini",
             HarnessPreset::Copilot => "copilot",
             HarnessPreset::Aider => "aider",
             HarnessPreset::Goose => "goose",
             HarnessPreset::Custom => "custom",
         }
+    }
+
+    /// True when the harness runs strictly in native MCP mode (never Vision-Loop API proxying),
+    /// ensuring the external CLI remains the agent harness in compliance with vendor terms.
+    pub fn is_mcp_only(self) -> bool {
+        matches!(self, HarnessPreset::Antigravity)
     }
 }
 
@@ -440,12 +452,116 @@ pub struct AgentDefaultsConfig {
     pub ui_automation_for_agent: bool,
 }
 
+fn default_gemini_base_url() -> String {
+    "https://generativelanguage.googleapis.com".into()
+}
+
+fn default_gemini_model() -> String {
+    "gemini-2.5-flash".into()
+}
+
+fn default_gemini_max_tokens() -> u32 {
+    4096
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiProviderConfig {
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_gemini_base_url")]
+    pub base_url: String,
+    #[serde(default = "default_gemini_model")]
+    pub model: String,
+    #[serde(default = "default_gemini_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<u32>,
+}
+
+impl Default for GeminiProviderConfig {
+    fn default() -> Self {
+        Self {
+            api_key: String::new(),
+            base_url: default_gemini_base_url(),
+            model: default_gemini_model(),
+            max_tokens: default_gemini_max_tokens(),
+            thinking_budget: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAICompatAuthStyle {
+    #[default]
+    Bearer,
+    ApiKeyHeader,
+    None,
+}
+
+fn default_openai_compat_preset() -> String {
+    "openrouter".into()
+}
+
+fn default_openai_compat_base_url() -> String {
+    "https://openrouter.ai/api/v1".into()
+}
+
+fn default_openai_compat_model() -> String {
+    "google/gemini-2.5-flash".into()
+}
+
+fn default_openai_compat_max_tokens() -> u32 {
+    2048
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenAICompatProviderConfig {
+    #[serde(default = "default_openai_compat_preset")]
+    pub preset: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub auth_style: OpenAICompatAuthStyle,
+    #[serde(default = "default_openai_compat_base_url")]
+    pub base_url: String,
+    #[serde(default = "default_openai_compat_model")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    #[serde(default = "default_openai_compat_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default = "default_true")]
+    pub supports_tools: bool,
+}
+
+impl Default for OpenAICompatProviderConfig {
+    fn default() -> Self {
+        Self {
+            preset: default_openai_compat_preset(),
+            api_key: String::new(),
+            auth_style: OpenAICompatAuthStyle::Bearer,
+            base_url: default_openai_compat_base_url(),
+            model: default_openai_compat_model(),
+            api_version: None,
+            max_tokens: default_openai_compat_max_tokens(),
+            supports_tools: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProvidersConfig {
     pub anthropic: AnthropicProviderConfig,
     #[serde(rename = "openai-sub")]
     pub openai_sub: OpenAISubProviderConfig,
+    #[serde(default)]
+    pub gemini: GeminiProviderConfig,
+    #[serde(default, rename = "openai-compat")]
+    pub openai_compat: OpenAICompatProviderConfig,
     #[serde(rename = "local-harness")]
     pub local_harness: LocalHarnessProviderConfig,
     pub ollama: OllamaProviderConfig,
@@ -699,10 +815,40 @@ pub struct SanitizedOpenAISubConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SanitizedGeminiConfig {
+    pub has_api_key: bool,
+    pub api_key_preview: String,
+    pub base_url: String,
+    pub model: String,
+    pub max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SanitizedOpenAICompatConfig {
+    pub preset: String,
+    pub has_api_key: bool,
+    pub api_key_preview: String,
+    pub auth_style: OpenAICompatAuthStyle,
+    pub base_url: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    pub max_tokens: u32,
+    pub supports_tools: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SanitizedProvidersConfig {
     pub anthropic: SanitizedAnthropicConfig,
     #[serde(rename = "openai-sub")]
     pub openai_sub: SanitizedOpenAISubConfig,
+    pub gemini: SanitizedGeminiConfig,
+    #[serde(rename = "openai-compat")]
+    pub openai_compat: SanitizedOpenAICompatConfig,
     #[serde(rename = "local-harness")]
     pub local_harness: LocalHarnessProviderConfig,
     pub ollama: OllamaProviderConfig,
@@ -1144,6 +1290,50 @@ pub enum DesktopAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ocr_fallback: Option<OcrFallbackMode>,
     },
+    #[serde(rename = "click_element", rename_all = "camelCase")]
+    ClickElement {
+        #[serde(flatten)]
+        target: UiElementSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<MouseButton>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        double_click: Option<bool>,
+        /// Populated after live semantic resolution for Ghost Preview, guardrails & DVR highlights.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_x: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_y: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_rect: Option<UiRect>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_label: Option<String>,
+    },
+    #[serde(rename = "type_element", rename_all = "camelCase")]
+    TypeElement {
+        #[serde(flatten)]
+        target: UiElementSelector,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clear_first: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submit: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        newline_mode: Option<NewlineMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        method: Option<TypeMethod>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore_clipboard: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_x: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_y: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_rect: Option<UiRect>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_is_password: Option<bool>,
+    },
     #[serde(rename = "finish", rename_all = "camelCase")]
     Finish {
         summary: String,
@@ -1210,6 +1400,60 @@ impl DesktopAction {
                 y: clamp_y(*y),
                 delta_y: *delta_y,
             },
+            DesktopAction::ClickElement {
+                target,
+                button,
+                double_click,
+                resolved_x,
+                resolved_y,
+                resolved_rect,
+                resolved_label,
+            } => {
+                let mut t = target.clone();
+                t.fallback_x = t.fallback_x.map(clamp_x);
+                t.fallback_y = t.fallback_y.map(clamp_y);
+                DesktopAction::ClickElement {
+                    target: t,
+                    button: *button,
+                    double_click: *double_click,
+                    resolved_x: resolved_x.map(clamp_x),
+                    resolved_y: resolved_y.map(clamp_y),
+                    resolved_rect: *resolved_rect,
+                    resolved_label: resolved_label.clone(),
+                }
+            }
+            DesktopAction::TypeElement {
+                target,
+                text,
+                clear_first,
+                submit,
+                newline_mode,
+                method,
+                restore_clipboard,
+                resolved_x,
+                resolved_y,
+                resolved_rect,
+                resolved_label,
+                resolved_is_password,
+            } => {
+                let mut t = target.clone();
+                t.fallback_x = t.fallback_x.map(clamp_x);
+                t.fallback_y = t.fallback_y.map(clamp_y);
+                DesktopAction::TypeElement {
+                    target: t,
+                    text: text.clone(),
+                    clear_first: *clear_first,
+                    submit: *submit,
+                    newline_mode: *newline_mode,
+                    method: *method,
+                    restore_clipboard: *restore_clipboard,
+                    resolved_x: resolved_x.map(clamp_x),
+                    resolved_y: resolved_y.map(clamp_y),
+                    resolved_rect: *resolved_rect,
+                    resolved_label: resolved_label.clone(),
+                    resolved_is_password: *resolved_is_password,
+                }
+            }
             other => other.clone(),
         }
     }
@@ -1222,7 +1466,8 @@ impl DesktopAction {
             will_submit: crate::agent::tools::classify_submit_action(self).is_some(),
             has_newline: matches!(
                 self,
-                DesktopAction::TypeText { text, .. } if text.contains('\n') || text.contains('\r')
+                DesktopAction::TypeText { text, .. } | DesktopAction::TypeElement { text, .. }
+                    if text.contains('\n') || text.contains('\r')
             ),
             hotkey_has_unrecognized_key: matches!(
                 self,
@@ -1292,6 +1537,64 @@ impl DesktopAction {
                     .collect();
                 DesktopAction::Hotkey { keys: bounded }
             }
+            DesktopAction::ClickElement {
+                target,
+                button,
+                double_click,
+                resolved_x,
+                resolved_y,
+                resolved_rect,
+                resolved_label,
+            } => DesktopAction::ClickElement {
+                target: target.clone().sanitized(),
+                button: *button,
+                double_click: *double_click,
+                resolved_x: *resolved_x,
+                resolved_y: *resolved_y,
+                resolved_rect: resolved_rect.map(UiRect::sanitized),
+                resolved_label: resolved_label
+                    .as_deref()
+                    .map(|s| split_preview_text(s, 120).0),
+            },
+            DesktopAction::TypeElement {
+                target,
+                text,
+                clear_first,
+                submit,
+                newline_mode,
+                method,
+                restore_clipboard,
+                resolved_x,
+                resolved_y,
+                resolved_rect,
+                resolved_label,
+                resolved_is_password,
+            } => {
+                let is_pwd = resolved_is_password.unwrap_or(false)
+                    || crate::desktop::ui_tree::is_selector_password_sensitive(target, None);
+                let (head, omitted) = if is_pwd {
+                    ("••••".to_string(), None)
+                } else {
+                    split_preview_text(text, MAX_ACTION_PREVIEW_TEXT_CHARS)
+                };
+                meta.truncated_text_chars = omitted;
+                DesktopAction::TypeElement {
+                    target: target.clone().sanitized(),
+                    text: head,
+                    clear_first: *clear_first,
+                    submit: *submit,
+                    newline_mode: *newline_mode,
+                    method: *method,
+                    restore_clipboard: *restore_clipboard,
+                    resolved_x: *resolved_x,
+                    resolved_y: *resolved_y,
+                    resolved_rect: resolved_rect.map(UiRect::sanitized),
+                    resolved_label: resolved_label
+                        .as_deref()
+                        .map(|s| split_preview_text(s, 120).0),
+                    resolved_is_password: is_pwd.then_some(true).or(*resolved_is_password),
+                }
+            }
             other => other.clone(),
         };
 
@@ -1329,7 +1632,7 @@ pub enum AgentStepStatus {
     Error,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentStepRecord {
     pub id: String,
@@ -1363,7 +1666,14 @@ pub enum AgentRunStatus {
     Error,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl AgentRunStatus {
+    /// Returns `true` when the run is currently in flight (`Running`, `AwaitingApproval`, or `Paused`).
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Running | Self::AwaitingApproval | Self::Paused)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRunState {
     pub run_id: String,
@@ -1623,6 +1933,14 @@ pub enum SessionStreamEvent {
     VideoCodecStatus {
         status: VideoCodecStatusPayload,
     },
+    #[serde(rename = "region_watcher_update")]
+    RegionWatcherUpdate {
+        watcher: Box<RegionWatcherInfo>,
+    },
+    #[serde(rename = "region_watcher_triggered")]
+    RegionWatcherTriggered {
+        alert: Box<RegionWatcherAlert>,
+    },
 }
 
 /// Raw RGBA8888 frame buffer shared cheaply across framebuffer, Sandbox, and GPUI viewport.
@@ -1633,4 +1951,196 @@ pub struct RgbaFrame {
     /// Tightly packed RGBA bytes (width * height * 4)
     pub data: Arc<Vec<u8>>,
     pub seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingApprovalKind {
+    AgentStep,
+    McpCall,
+}
+
+/// Unified cross-session pending approval item covering both built-in Co-Pilot (`AgentStep`)
+/// and external MCP Co-Pilot (`McpCall`) approval gates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingApprovalItem {
+    pub kind: PendingApprovalKind,
+    pub session_id: String,
+    pub host_id: String,
+    pub host_name: String,
+    /// `step_id` for `AgentStep`, `activity_id` for `McpCall`.
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub label: String,
+    pub action_summary: String,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FleetTargetState {
+    Queued,
+    Connecting,
+    Running,
+    AwaitingApproval,
+    PausedBeforeSubmit,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetTargetStatus {
+    pub host_id: String,
+    pub host_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub state: FleetTargetState,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_steps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_steps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FleetDispatchStatus {
+    Running,
+    Completed,
+    PartialFailure,
+    Failed,
+    Cancelled,
+}
+
+/// Live & historical record of a multi-host batch Playbook dispatch (strictly human-only;
+/// never stores plaintext `secret: true` parameter values).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetDispatchRun {
+    pub dispatch_id: String,
+    pub playbook_id: String,
+    pub playbook_name: String,
+    /// `"prompt"` or `"action_sequence"`.
+    pub kind: String,
+    pub status: FleetDispatchStatus,
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    pub display_summary: String,
+    pub targets: Vec<FleetTargetStatus>,
+}
+
+fn default_watcher_quiet_ms() -> u64 {
+    3_000
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrMatchMode {
+    #[default]
+    Contains,
+    Exact,
+    Wildcard,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RegionWatcherTrigger {
+    #[serde(rename_all = "camelCase")]
+    VisualSettle {
+        #[serde(default = "default_watcher_quiet_ms")]
+        quiet_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change_threshold: Option<f64>,
+        #[serde(default = "default_true")]
+        require_change_first: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    VisualChange {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change_threshold: Option<f64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    OcrMatch {
+        pattern: String,
+        #[serde(default)]
+        match_mode: OcrMatchMode,
+        #[serde(default)]
+        case_sensitive: bool,
+        #[serde(default)]
+        invert: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionWatcherStatus {
+    Armed,
+    Paused,
+    Triggered,
+    /// Reserved for fatal/unrecoverable watcher errors (transient OCR errors keep `Armed` + `last_error`).
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionWatcherInfo {
+    pub id: String,
+    pub session_id: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub name: String,
+    pub region: ScreenRegion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_name: Option<String>,
+    pub trigger: RegionWatcherTrigger,
+    pub poll_interval_ms: u64,
+    pub cooldown_ms: u64,
+    pub repeating: bool,
+    pub notify_toast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_playbook_id: Option<String>,
+    pub status: RegionWatcherStatus,
+    pub trigger_count: u32,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_triggered_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_diff_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ocr_snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionWatcherAlert {
+    pub alert_id: String,
+    pub watcher_id: String,
+    pub watcher_name: String,
+    pub session_id: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playbook_triggered: Option<String>,
+    pub notify_toast: bool,
+    pub timestamp: String,
 }

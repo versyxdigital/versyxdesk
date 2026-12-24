@@ -469,7 +469,13 @@ fn render_about_tab(
                 ))
                 .child(kv_row(
                     "MCP Capabilities",
-                    "20 tools · Prompts · SSE Resources".into(),
+                    format!(
+                        "{} tools · Prompts · SSE Resources",
+                        versyxdesk_core::mcp::mcp_tool_definitions()
+                            .as_array()
+                            .map(Vec::len)
+                            .unwrap_or(22)
+                    ),
                 )),
         ))
         // Quick Links & Updates

@@ -135,6 +135,7 @@ pub struct SandboxDesktopSession {
 
     notepad_file_name: String,
     notepad_text: String,
+    notepad_select_all: bool,
     ps_history: Vec<String>,
     ps_input: String,
     run_input: String,
@@ -200,6 +201,7 @@ impl SandboxDesktopSession {
                 "  - Browse File Explorer or press Win+R\n",
             )
             .to_string(),
+            notepad_select_all: false,
             ps_history: vec![
                 "Windows PowerShell".to_string(),
                 "Copyright (C) Microsoft Corporation. All rights reserved.".to_string(),
@@ -558,13 +560,17 @@ impl SandboxDesktopSession {
                 self.focus_window(&id);
             }
             HitAction::SaveNotepad => self.save_notepad_file(),
-            HitAction::ClearNotepad => self.notepad_text.clear(),
+            HitAction::ClearNotepad => {
+                self.notepad_text.clear();
+                self.notepad_select_all = false;
+            }
             HitAction::PressCalc(label) => self.press_calc_button(&label),
             HitAction::SelectFolder(folder) => self.active_explorer_folder = folder,
             HitAction::OpenExplorerFile(name) => {
                 if let Some(file) = self.files.iter().find(|f| f.name == name).cloned() {
                     self.notepad_file_name = file.name.clone();
                     self.notepad_text = file.content;
+                    self.notepad_select_all = false;
                     let wid = self.open_app(AppId::Notepad);
                     if let Some(w) = self.windows.iter_mut().find(|w| w.id == wid) {
                         w.title = format!("{} — Notepad", file.name);
@@ -784,10 +790,16 @@ impl SandboxDesktopSession {
         if has_ctrl {
             if let Some(ch) = keysym_to_char(ks).map(|c| c.to_ascii_lowercase()) {
                 match ch {
+                    'a' => self.notepad_select_all = true,
                     'c' => self.push_clipboard_to_client(self.notepad_text.clone()),
                     'v' => {
                         if !self.clipboard_text.is_empty() {
-                            self.notepad_text.push_str(&self.clipboard_text);
+                            if self.notepad_select_all {
+                                self.notepad_text = self.clipboard_text.clone();
+                                self.notepad_select_all = false;
+                            } else {
+                                self.notepad_text.push_str(&self.clipboard_text);
+                            }
                         }
                     }
                     's' => self.save_notepad_file(),
@@ -798,12 +810,33 @@ impl SandboxDesktopSession {
         }
         match ks {
             keysym::BACKSPACE => {
-                self.notepad_text.pop();
+                if self.notepad_select_all {
+                    self.notepad_text.clear();
+                    self.notepad_select_all = false;
+                } else {
+                    self.notepad_text.pop();
+                }
             }
-            keysym::ENTER => self.notepad_text.push('\n'),
-            keysym::TAB => self.notepad_text.push_str("  "),
+            keysym::ENTER => {
+                if self.notepad_select_all {
+                    self.notepad_text.clear();
+                    self.notepad_select_all = false;
+                }
+                self.notepad_text.push('\n');
+            }
+            keysym::TAB => {
+                if self.notepad_select_all {
+                    self.notepad_text.clear();
+                    self.notepad_select_all = false;
+                }
+                self.notepad_text.push_str("  ");
+            }
             _ => {
                 if let Some(ch) = keysym_to_char(ks) {
+                    if self.notepad_select_all {
+                        self.notepad_text.clear();
+                        self.notepad_select_all = false;
+                    }
                     self.notepad_text.push(ch);
                 }
             }
@@ -931,9 +964,11 @@ impl SandboxDesktopSession {
                     if let Some(found) = self.files.iter().find(|f| f.name.eq_ignore_ascii_case(&arg)).cloned() {
                         self.notepad_file_name = found.name;
                         self.notepad_text = found.content;
+                        self.notepad_select_all = false;
                     } else {
                         self.notepad_file_name = arg;
                         self.notepad_text.clear();
+                        self.notepad_select_all = false;
                     }
                 }
                 self.open_app(AppId::Notepad);

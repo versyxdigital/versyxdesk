@@ -1,5 +1,6 @@
 use crate::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
 use crate::desktop::session_manager::SESSION_MANAGER;
+use crate::fleet::{FLEET_DISPATCHER, FleetDispatchError, FleetRunInput};
 use crate::playbooks::{
     RenderedPlaybook, UpsertPlaybookInput, render_playbook_for_execution,
 };
@@ -15,11 +16,20 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
 
-const MAX_PLAYBOOK_HTTP_BODY_BYTES: usize = 64 * 1024;
+const MAX_PLAYBOOK_HTTP_BODY_BYTES: usize = 96 * 1024;
 
 pub fn router() -> Router<()> {
     Router::new()
         .route("/api/playbooks", get(list_playbooks).post(create_playbook))
+        .route("/api/playbooks/fleet", get(list_fleet_dispatches))
+        .route(
+            "/api/playbooks/fleet/{dispatchId}",
+            get(get_fleet_dispatch),
+        )
+        .route(
+            "/api/playbooks/fleet/{dispatchId}/cancel",
+            post(cancel_fleet_dispatch),
+        )
         .route(
             "/api/playbooks/{id}",
             get(get_playbook)
@@ -27,6 +37,7 @@ pub fn router() -> Router<()> {
                 .delete(delete_playbook),
         )
         .route("/api/playbooks/{id}/run", post(run_playbook))
+        .route("/api/playbooks/{id}/fleet-run", post(fleet_run_playbook))
         .layer(DefaultBodyLimit::max(MAX_PLAYBOOK_HTTP_BODY_BYTES))
 }
 
@@ -241,15 +252,11 @@ async fn run_playbook(
             // hotkeys) remain strictly enforced without double-gating on MCP approvals, and redact
             // text telemetry/HUD/DVR whenever any `secret: true` parameter was substituted.
             match session
-                .execute_action_sequence_with_redaction(
+                .execute_playbook_action_sequence(
                     steps,
                     ActionSource::Api,
                     pause_before_submit,
                     settle_ms,
-                    false,
-                    None,
-                    None,
-                    None,
                     false,
                     redact_text_telemetry,
                 )
@@ -271,5 +278,78 @@ async fn run_playbook(
                 Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
             }
         }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FleetRunPlaybookBody {
+    host_ids: Vec<String>,
+    #[serde(default)]
+    params: HashMap<String, String>,
+    autonomy_mode: Option<AutonomyMode>,
+    max_steps: Option<u32>,
+    connect_timeout_ms: Option<u64>,
+    #[serde(default)]
+    allow_cross_host: bool,
+}
+
+async fn fleet_run_playbook(
+    Path(id): Path<String>,
+    Json(body): Json<FleetRunPlaybookBody>,
+) -> impl IntoResponse {
+    let input = FleetRunInput {
+        playbook_id: id,
+        host_ids: body.host_ids,
+        params: body.params,
+        autonomy_mode: body.autonomy_mode,
+        max_steps: body.max_steps,
+        connect_timeout_ms: body.connect_timeout_ms,
+        allow_cross_host: body.allow_cross_host,
+    };
+    match FLEET_DISPATCHER.start_dispatch(input) {
+        Ok(dispatch) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "ok": true, "dispatch": dispatch })),
+        ),
+        Err(FleetDispatchError::Locked(msg)) => {
+            (StatusCode::LOCKED, Json(json!({ "error": msg })))
+        }
+        Err(FleetDispatchError::NotFound(msg)) => {
+            (StatusCode::NOT_FOUND, Json(json!({ "error": msg })))
+        }
+        Err(FleetDispatchError::Conflict(msg)) => {
+            (StatusCode::CONFLICT, Json(json!({ "error": msg })))
+        }
+        Err(FleetDispatchError::Invalid(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
+        }
+    }
+}
+
+async fn list_fleet_dispatches() -> impl IntoResponse {
+    Json(json!({ "dispatches": FLEET_DISPATCHER.list_dispatches() }))
+}
+
+async fn get_fleet_dispatch(Path(dispatch_id): Path<String>) -> impl IntoResponse {
+    match FLEET_DISPATCHER.get_dispatch(&dispatch_id) {
+        Some(dispatch) => (StatusCode::OK, Json(json!({ "dispatch": dispatch }))),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Fleet dispatch not found: {dispatch_id}") })),
+        ),
+    }
+}
+
+async fn cancel_fleet_dispatch(Path(dispatch_id): Path<String>) -> impl IntoResponse {
+    match FLEET_DISPATCHER.cancel_dispatch(&dispatch_id) {
+        Some(dispatch) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "dispatch": dispatch })),
+        ),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Fleet dispatch not found: {dispatch_id}") })),
+        ),
     }
 }

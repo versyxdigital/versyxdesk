@@ -1,8 +1,10 @@
+use crate::agent::providers::anthropic::DiscoveredModel;
 use crate::agent::tools::{
     ProviderTurnResult, StepTurnContext, build_desktop_system_prompt,
     build_json_fallback_suffix_for, build_turn_user_text, parse_json_action_from_text,
 };
-use crate::store::config::CONFIG_STORE;
+use crate::desktop::native_proto::validate_dir_chain_no_disallowed_reparse;
+use crate::store::config::{CONFIG_STORE, is_path_symlink_or_reparse, restrict_path_to_owner};
 use crate::types::{HarnessPreset, LocalHarnessProviderConfig};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Serialize;
@@ -64,6 +66,7 @@ pub struct DiscoveredHarness {
 const KNOWN_HARNESSES: &[(HarnessPreset, &str, &str, bool)] = &[
     (HarnessPreset::Claude, "Claude Code CLI", "claude", true),
     (HarnessPreset::Codex, "OpenAI Codex CLI", "codex", true),
+    (HarnessPreset::Antigravity, "Antigravity CLI (agy)", "agy", true),
     (HarnessPreset::Opencode, "OpenCode CLI", "opencode", true),
     (HarnessPreset::Gemini, "Gemini CLI", "gemini", true),
     (HarnessPreset::Copilot, "GitHub Copilot CLI", "copilot", false),
@@ -340,6 +343,9 @@ fn resolve_custom_command_tokens(
 }
 
 fn sweep_stale_tmp_files(tmp_dir: &Path) {
+    if validate_dir_chain_no_disallowed_reparse(tmp_dir).is_err() {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(tmp_dir) else {
         return;
     };
@@ -348,13 +354,172 @@ fn sweep_stale_tmp_files(tmp_dir: &Path) {
         .unwrap_or(std::time::UNIX_EPOCH);
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file()
-            && let Ok(meta) = entry.metadata()
-            && meta.modified().is_ok_and(|m| m < cutoff)
-        {
-            let _ = std::fs::remove_file(&path);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_path_symlink_or_reparse(&meta) {
+            continue;
+        }
+        if meta.modified().is_ok_and(|m| m < cutoff) {
+            if meta.is_file() {
+                let _ = std::fs::remove_file(&path);
+            } else if meta.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("agy-ws-"))
+            {
+                let _ = std::fs::remove_dir_all(&path);
+            }
         }
     }
+}
+
+/// Parses `agy models` stdout lines (`<model-id>\t<display-name>`) into `DiscoveredModel` items.
+pub fn parse_antigravity_models_output(raw: &str) -> Vec<DiscoveredModel> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.to_ascii_lowercase().starts_with("fetching ")
+            || trimmed.starts_with("---")
+        {
+            continue;
+        }
+        let (id_part, display_part) = if let Some((l, r)) = trimmed.split_once('\t') {
+            (l.trim(), r.trim())
+        } else if let Some(idx) = trimmed.find("  ") {
+            (trimmed[..idx].trim(), trimmed[idx..].trim())
+        } else {
+            continue;
+        };
+        if id_part.is_empty()
+            || id_part.len() > 128
+            || !id_part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/'))
+        {
+            continue;
+        }
+        let display = if display_part.is_empty() {
+            id_part.to_string()
+        } else {
+            display_part.to_string()
+        };
+        if !out.iter().any(|m: &DiscoveredModel| m.id == id_part) {
+            out.push(DiscoveredModel {
+                id: id_part.to_string(),
+                display_name: display,
+                created_at: None,
+            });
+        }
+    }
+    out
+}
+
+/// Runs `agy models` (with `CREATE_NO_WINDOW`, 6s timeout) to discover live models available on
+/// the user's signed-in Antigravity CLI account.
+pub async fn list_antigravity_models(
+    binary_override: Option<&str>,
+) -> Result<Vec<DiscoveredModel>, String> {
+    let target = binary_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("agy")
+        .to_string();
+    let bin = tokio::task::spawn_blocking(move || resolve_binary_path(&target))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            "Antigravity CLI (`agy`) was not found on PATH. Install it or set Binary Override."
+                .to_string()
+        })?;
+    let mut cmd = build_platform_command(&bin, &["models".to_string()]);
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = tokio::time::timeout(Duration::from_secs(6), cmd.output())
+        .await
+        .map_err(|_| "Timed out running `agy models`.".to_string())?
+        .map_err(|e| format!("Failed executing `agy models`: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "`agy models` failed: {}",
+            stderr.trim().chars().take(240).collect::<String>()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    Ok(parse_antigravity_models_output(&stdout))
+}
+
+/// Builds an isolated, owner-restricted ephemeral workspace directory containing a local
+/// `.agents/plugins/versyxdesk-session/{plugin.json,mcp_config.json}` (plus `.agents/mcp_config.json`)
+/// so `agy -p` mounts the VersyxDesk Streamable HTTP MCP server for this run without modifying
+/// the user's global `~/.gemini/config/mcp_config.json`.
+pub fn prepare_antigravity_ephemeral_workspace(
+    base_tmp_dir: &Path,
+    mcp_url: &str,
+    api_token: Option<&str>,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(base_tmp_dir)
+        .map_err(|e| format!("Failed creating temp directory: {e}"))?;
+    validate_dir_chain_no_disallowed_reparse(base_tmp_dir)?;
+    let ws_dir = base_tmp_dir.join(format!("agy-ws-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&ws_dir)
+        .map_err(|e| format!("Failed creating ephemeral Antigravity workspace: {e}"))?;
+    let mut rollback_guard = TempDirGuard(Some(ws_dir.clone()));
+
+    let has_token = api_token.is_some_and(|t| !t.is_empty());
+    if let Err(err) = restrict_path_to_owner(&ws_dir) {
+        if has_token {
+            return Err(format!(
+                "Refusing to write bearer token to ephemeral Antigravity workspace without owner-only ACL: {err}"
+            ));
+        }
+        tracing::warn!(
+            "Failed restricting ephemeral Antigravity workspace ACL on {}: {err}",
+            ws_dir.display()
+        );
+    }
+
+    let server_entry = if let Some(tok) = api_token.filter(|t| !t.is_empty()) {
+        json!({
+            "url": mcp_url,
+            "headers": {
+                "Authorization": format!("Bearer {tok}")
+            }
+        })
+    } else {
+        json!({ "url": mcp_url })
+    };
+    let mcp_cfg = json!({
+        "mcpServers": {
+            "versyxdesk": server_entry
+        }
+    });
+    let mcp_cfg_bytes = serde_json::to_vec_pretty(&mcp_cfg)
+        .map_err(|e| format!("Failed serializing Antigravity MCP config: {e}"))?;
+
+    let agents_dir = ws_dir.join(".agents");
+    let plugin_dir = agents_dir.join("plugins").join("versyxdesk-session");
+    std::fs::create_dir_all(&plugin_dir)
+        .map_err(|e| format!("Failed creating ephemeral Antigravity plugin dir: {e}"))?;
+
+    let plugin_manifest = json!({ "name": "versyxdesk-session" });
+    let manifest_bytes = serde_json::to_vec_pretty(&plugin_manifest)
+        .map_err(|e| format!("Failed serializing Antigravity plugin manifest: {e}"))?;
+    std::fs::write(plugin_dir.join("plugin.json"), manifest_bytes)
+        .map_err(|e| format!("Failed writing ephemeral plugin.json: {e}"))?;
+    std::fs::write(plugin_dir.join("mcp_config.json"), &mcp_cfg_bytes)
+        .map_err(|e| format!("Failed writing ephemeral plugin mcp_config.json: {e}"))?;
+    std::fs::write(agents_dir.join("mcp_config.json"), &mcp_cfg_bytes)
+        .map_err(|e| format!("Failed writing ephemeral .agents/mcp_config.json: {e}"))?;
+
+    rollback_guard.0 = None;
+    Ok(ws_dir)
 }
 
 fn build_platform_command(binary_path: &Path, args: &[String]) -> Command {
@@ -382,6 +547,15 @@ impl Drop for TempPathGuard {
     fn drop(&mut self) {
         if let Some(ref p) = self.0 {
             let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+struct TempDirGuard(Option<PathBuf>);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = std::fs::remove_dir_all(p);
         }
     }
 }
@@ -453,13 +627,14 @@ async fn run_child_with_streaming(
     on_output: Option<HarnessOutputCallback>,
     mut abort_rx: watch::Receiver<bool>,
 ) -> Result<(i32, String, String), String> {
-    cmd.stdin(if stdin_prompt.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.kill_on_drop(true)
+        .stdin(if stdin_prompt.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
@@ -524,6 +699,7 @@ async fn run_child_with_streaming(
             }
         } => {
             kill_process_tree(&mut child).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             Err("Stopped by user.".to_string())
         }
         _ = async {
@@ -533,6 +709,7 @@ async fn run_child_with_streaming(
             }
         } => {
             kill_process_tree(&mut child).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             Err(format!("Local harness timed out after {}s.", timeout_ms.unwrap_or(0) / 1000))
         }
     };
@@ -567,6 +744,12 @@ pub async fn run_harness_step(
     abort_rx: watch::Receiver<bool>,
 ) -> Result<ProviderTurnResult, String> {
     let cfg = CONFIG_STORE.get_config().providers.local_harness;
+    if cfg.harness.is_mcp_only() {
+        return Err(
+            "Antigravity CLI (agy) runs exclusively in MCP Native mode so Antigravity remains the agent harness (Google Antigravity ToS Section 6). Switch Local Harness mode to MCP Native Tools."
+                .into(),
+        );
+    }
 
     let tmp_dir = CONFIG_STORE.get_data_dir().join("tmp");
     let _ = std::fs::create_dir_all(&tmp_dir);
@@ -703,7 +886,7 @@ pub fn build_harness_mcp_prompt(
     let guidance = match (ask_only, ui_automation_for_agent) {
         (true, true) => "ASK-ONLY MODE: Inspect desktop_inspect_ui (semantic UI tree + OCR) and/or desktop_screenshot and answer the user's question WITHOUT performing mutating clicks/keys/typing.".to_string(),
         (true, false) => "ASK-ONLY MODE (UI Tree Off): Inspect desktop_screenshot (do not call desktop_inspect_ui) and answer the user's question WITHOUT performing mutating clicks/keys/typing.".to_string(),
-        (false, true) => "Prefer desktop_inspect_ui to inspect window controls and exact click centers cheaply (with automatic local OCR fallback), alongside desktop_screenshot, desktop_click / desktop_action_sequence / desktop_paste / desktop_wait_for_change / desktop_hotkey to accomplish the goal, then verify on screen.".to_string(),
+        (false, true) => "Prefer desktop_inspect_ui + semantic actions (desktop_click_element / desktop_type_element) to inspect and target controls by nodeId or { role, name } with automatic local OCR fallback, alongside desktop_screenshot, desktop_click / desktop_action_sequence / desktop_paste / desktop_wait_for_change / desktop_hotkey to accomplish the goal, then verify on screen.".to_string(),
         (false, false) => "UI Tree Off: Use desktop_screenshot (with grid/region if needed; do not call desktop_inspect_ui), desktop_click / desktop_action_sequence / desktop_paste / desktop_wait_for_change / desktop_hotkey to accomplish the goal, then verify on screen.".to_string(),
     };
     [
@@ -750,6 +933,8 @@ pub async fn run_harness_mcp_task(
     let validated_model = validate_model_name(&cfg.model)?;
     let mut args = Vec::new();
     let mut _tmp_mcp_guard = TempPathGuard(None);
+    let mut _tmp_dir_guard = TempDirGuard(None);
+    let mut cmd_cwd: Option<PathBuf> = None;
     let mut cmd_env: Vec<(&str, String)> = vec![
         ("VERSYXDESK_MCP_URL", mcp_url.clone()),
         ("VERSYXDESK_SESSION_ID", session_id.to_string()),
@@ -776,19 +961,25 @@ pub async fn run_harness_mcp_task(
         match cfg.harness {
             HarnessPreset::Claude => {
                 let tmp_dir = CONFIG_STORE.get_data_dir().join("tmp");
-                let _ = std::fs::create_dir_all(&tmp_dir);
-                sweep_stale_tmp_files(&tmp_dir);
-                let mcp_cfg_path = tmp_dir.join(format!("mcp-{}.json", uuid::Uuid::new_v4()));
-                let mcp_cfg_json = json!({
-                    "mcpServers": {
-                        "versyxdesk": {
-                            "type": "http",
-                            "url": mcp_url,
+                let mcp_url_cl = mcp_url.clone();
+                let mcp_cfg_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+                    let _ = std::fs::create_dir_all(&tmp_dir);
+                    sweep_stale_tmp_files(&tmp_dir);
+                    let path = tmp_dir.join(format!("mcp-{}.json", uuid::Uuid::new_v4()));
+                    let mcp_cfg_json = json!({
+                        "mcpServers": {
+                            "versyxdesk": {
+                                "type": "http",
+                                "url": mcp_url_cl,
+                            }
                         }
-                    }
-                });
-                std::fs::write(&mcp_cfg_path, serde_json::to_string_pretty(&mcp_cfg_json).unwrap())
-                    .map_err(|e| format!("Failed writing Claude MCP config: {e}"))?;
+                    });
+                    std::fs::write(&path, serde_json::to_string_pretty(&mcp_cfg_json).unwrap())
+                        .map_err(|e| format!("Failed writing Claude MCP config: {e}"))?;
+                    Ok(path)
+                })
+                .await
+                .map_err(|e| format!("Claude MCP setup task failed: {e}"))??;
 
                 args.extend([
                     "-p".into(),
@@ -822,6 +1013,42 @@ pub async fn run_harness_mcp_task(
                 args.extend(extra);
                 args.push("-".into());
             }
+            HarnessPreset::Antigravity => {
+                let tmp_dir = CONFIG_STORE.get_data_dir().join("tmp");
+                let mcp_url_cl = mcp_url.clone();
+                let api_tok = std::env::var("VERSYXDESK_API_TOKEN")
+                    .ok()
+                    .filter(|t| !t.is_empty());
+                let ws_dir = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+                    let _ = std::fs::create_dir_all(&tmp_dir);
+                    sweep_stale_tmp_files(&tmp_dir);
+                    prepare_antigravity_ephemeral_workspace(
+                        &tmp_dir,
+                        &mcp_url_cl,
+                        api_tok.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|e| format!("Antigravity MCP setup task failed: {e}"))??;
+                args.extend([
+                    "-p".into(),
+                    "--output-format".into(),
+                    "text".into(),
+                    "--disable-slash-commands".into(),
+                    "--sandbox".into(),
+                ]);
+                if ask_only {
+                    args.extend(["--mode".into(), "plan".into()]);
+                } else {
+                    args.push("--dangerously-skip-permissions".into());
+                }
+                if let Some(ref m) = validated_model {
+                    args.extend(["--model".into(), m.clone()]);
+                }
+                args.extend(extra);
+                cmd_cwd = Some(ws_dir.clone());
+                _tmp_dir_guard = TempDirGuard(Some(ws_dir));
+            }
             HarnessPreset::Opencode => {
                 args.push("run".into());
                 if let Some(ref m) = validated_model {
@@ -840,6 +1067,9 @@ pub async fn run_harness_mcp_task(
 
     let timeout = resolve_harness_timeout_ms(Some(cfg.timeout_ms as i64));
     let mut cmd = build_platform_command(&bin_path, &args);
+    if let Some(ref cwd) = cmd_cwd {
+        cmd.current_dir(cwd);
+    }
     for (k, v) in cmd_env.drain(..) {
         cmd.env(k, v);
     }
@@ -859,4 +1089,63 @@ pub async fn run_harness_mcp_task(
     } else {
         stdout.trim().to_string()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_agy_models_output_cleanly() {
+        let sample = "\
+Fetching available models...
+gemini-4-neon-high\tGemini Neon (High)
+gemini-4-carbon-medium\tGemini Carbon (Medium)
+claude-sonnet-5-5-high  Claude Sonnet 5.5 (High)
+invalid line without separator
+";
+        let models = parse_antigravity_models_output(sample);
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].id, "gemini-4-neon-high");
+        assert_eq!(models[0].display_name, "Gemini Neon (High)");
+        assert_eq!(models[2].id, "claude-sonnet-5-5-high");
+    }
+
+    #[test]
+    fn antigravity_ephemeral_workspace_writes_plugin_and_cleans_up_on_drop() {
+        let base = std::env::temp_dir().join(format!(
+            "versyxdesk-agy-ws-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let ws = prepare_antigravity_ephemeral_workspace(
+            &base,
+            "http://127.0.0.1:4680/mcp?sessionId=s1",
+            Some("demo-bearer-token"),
+        )
+        .expect("workspace created");
+
+        let plugin_manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(ws.join(".agents/plugins/versyxdesk-session/plugin.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plugin_manifest["name"], "versyxdesk-session");
+
+        let mcp_cfg: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(ws.join(".agents/plugins/versyxdesk-session/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            mcp_cfg["mcpServers"]["versyxdesk"]["url"],
+            "http://127.0.0.1:4680/mcp?sessionId=s1"
+        );
+        assert_eq!(
+            mcp_cfg["mcpServers"]["versyxdesk"]["headers"]["Authorization"],
+            "Bearer demo-bearer-token"
+        );
+
+        let guard = TempDirGuard(Some(ws.clone()));
+        drop(guard);
+        assert!(!ws.exists(), "TempDirGuard must clean up ephemeral workspace on drop");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -3,7 +3,7 @@ pub mod playbooks;
 pub mod providers;
 pub mod sessions;
 
-use crate::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
+use crate::agent::runner::{AGENT_RUNNER, StartAgentRunInput, list_all_pending_approvals};
 use crate::desktop::session_manager::{DesktopSession, SESSION_MANAGER};
 use crate::mcp::handle_mcp_json_rpc_with_context;
 use crate::mcp::sse::{MCP_SSE_REGISTRY, MAX_MCP_SSE_SESSIONS, SseAttachError};
@@ -12,7 +12,7 @@ use crate::store::backup::{
     export_backup_bytes,
 };
 use crate::store::config::CONFIG_STORE;
-use crate::types::{AutonomyMode, ProviderId, SessionStreamEvent};
+use crate::types::{AutonomyMode, PendingApprovalKind, ProviderId, SessionStreamEvent};
 use axum::extract::DefaultBodyLimit;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -92,8 +92,19 @@ pub fn build_router(web_dist: Option<&Path>) -> Router {
         .merge(providers::router())
         .merge(sessions::router())
         .route("/api/agent/run", get(get_agent_run).post(start_agent_run))
-        .route("/api/agent/stop", post(stop_agent_run))
-        .route("/api/agent/approve", post(approve_agent_step))
+        .route(
+            "/api/agent/stop",
+            post(stop_agent_run).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/agent/approve",
+            post(approve_agent_step).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/api/approvals", get(list_approvals_handler))
+        .route(
+            "/api/approvals/resolve",
+            post(resolve_approval_handler).layer(DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/mcp",
             get(mcp_get_handler)
@@ -319,11 +330,34 @@ async fn health_handler() -> impl IntoResponse {
         AGENT_RUNNER.get_active_run().map(|run| {
             json!({
                 "runId": run.run_id,
+                "sessionId": run.session_id,
                 "status": run.status,
                 "stepCount": run.steps.len(),
                 "goal": run.goal,
             })
         })
+    };
+    let active_agent_runs: Vec<Value> = if vault_locked {
+        Vec::new()
+    } else {
+        AGENT_RUNNER
+            .list_active_runs()
+            .into_iter()
+            .map(|run| {
+                json!({
+                    "runId": run.run_id,
+                    "sessionId": run.session_id,
+                    "status": run.status,
+                    "stepCount": run.steps.len(),
+                    "goal": run.goal,
+                })
+            })
+            .collect()
+    };
+    let pending_approvals_count = if vault_locked {
+        0
+    } else {
+        list_all_pending_approvals().len()
     };
     Json(json!({
         "ok": true,
@@ -333,6 +367,8 @@ async fn health_handler() -> impl IntoResponse {
         "vaultLocked": vault_locked,
         "activeSessions": active_sessions,
         "activeAgentRun": active_agent_run,
+        "activeAgentRuns": active_agent_runs,
+        "pendingApprovals": pending_approvals_count,
     }))
 }
 
@@ -427,10 +463,35 @@ async fn backup_import_handler(Json(req): Json<BackupImportRequest>) -> Response
     }
 }
 
-async fn get_agent_run() -> impl IntoResponse {
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AgentRunQuery {
+    session_id: Option<String>,
+}
+
+async fn get_agent_run(Query(q): Query<AgentRunQuery>) -> impl IntoResponse {
+    let sid = q
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let active_run = match sid {
+        Some(s) => AGENT_RUNNER.get_active_run_for_session(s),
+        None => AGENT_RUNNER.get_active_run(),
+    };
+    let active_runs = AGENT_RUNNER.list_active_runs();
+    let history: Vec<_> = match sid {
+        Some(s) => AGENT_RUNNER
+            .get_run_history()
+            .into_iter()
+            .filter(|r| r.session_id == s)
+            .collect(),
+        None => AGENT_RUNNER.get_run_history(),
+    };
     Json(json!({
-        "activeRun": AGENT_RUNNER.get_active_run(),
-        "history": AGENT_RUNNER.get_run_history(),
+        "activeRun": active_run,
+        "activeRuns": active_runs,
+        "history": history,
     }))
 }
 
@@ -473,9 +534,42 @@ async fn start_agent_run(Json(body): Json<StartRunBody>) -> impl IntoResponse {
     }
 }
 
-async fn stop_agent_run() -> impl IntoResponse {
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct StopRunBody {
+    session_id: Option<String>,
+    run_id: Option<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+async fn stop_agent_run(
+    headers: HeaderMap,
+    raw_body: Result<Json<StopRunBody>, JsonRejection>,
+) -> Response {
+    let body: StopRunBody = match parse_optional_json_body(&headers, raw_body, "Invalid JSON body")
+    {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if body.all {
+        let stopped = AGENT_RUNNER.stop_all_runs();
+        return Json(json!({ "ok": true, "runs": stopped })).into_response();
+    }
+    if let Some(ref rid) = body.run_id
+        && !rid.trim().is_empty()
+    {
+        let stopped = AGENT_RUNNER.stop_run_by_id(rid.trim());
+        return Json(json!({ "ok": true, "run": stopped })).into_response();
+    }
+    if let Some(ref sid) = body.session_id
+        && !sid.trim().is_empty()
+    {
+        let stopped = AGENT_RUNNER.stop_run_for_session(sid.trim());
+        return Json(json!({ "ok": true, "run": stopped })).into_response();
+    }
     let stopped = AGENT_RUNNER.stop_run();
-    Json(json!({ "ok": true, "run": stopped }))
+    Json(json!({ "ok": true, "run": stopped })).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -492,6 +586,64 @@ async fn approve_agent_step(Json(body): Json<ApproveStepBody>) -> impl IntoRespo
         (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Pending agent approval step not found." })),
+        )
+    }
+}
+
+async fn list_approvals_handler() -> impl IntoResponse {
+    let approvals = list_all_pending_approvals();
+    Json(json!({
+        "count": approvals.len(),
+        "approvals": approvals,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolveUnifiedApprovalBody {
+    kind: PendingApprovalKind,
+    session_id: Option<String>,
+    item_id: String,
+    approved: bool,
+}
+
+async fn resolve_approval_handler(Json(body): Json<ResolveUnifiedApprovalBody>) -> impl IntoResponse {
+    let item_id = body.item_id.trim();
+    if item_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "itemId is required." })),
+        );
+    }
+    let session_id = body
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ok = match body.kind {
+        PendingApprovalKind::AgentStep => {
+            AGENT_RUNNER.resolve_approval_for_session(item_id, session_id, body.approved)
+        }
+        PendingApprovalKind::McpCall => {
+            if let Some(sid) = session_id {
+                SESSION_MANAGER
+                    .get_session(sid)
+                    .is_some_and(|s| s.resolve_mcp_approval(item_id, body.approved))
+            } else {
+                SESSION_MANAGER
+                    .list_sessions()
+                    .into_iter()
+                    .filter_map(|info| SESSION_MANAGER.get_session(&info.id))
+                    .any(|s| s.resolve_mcp_approval(item_id, body.approved))
+            }
+        }
+    };
+    if ok {
+        (StatusCode::OK, Json(json!({ "ok": true })))
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Pending approval item not found." })),
         )
     }
 }
@@ -800,14 +952,16 @@ async fn handle_events_ws(
                 return;
             }
     }
-    if let Some(run) = AGENT_RUNNER.get_active_run()
-        && run.session_id == session.id {
-            let evt = SessionStreamEvent::AgentRunUpdate { run };
-            if let Ok(txt) = serde_json::to_string(&evt)
-                && ws_tx.send(Message::Text(txt.into())).await.is_err() {
-                    return;
-                }
+    if let Some(run) = AGENT_RUNNER.get_active_run_for_session(&session.id)
+        && run.status.is_live()
+    {
+        let evt = SessionStreamEvent::AgentRunUpdate { run };
+        if let Ok(txt) = serde_json::to_string(&evt)
+            && ws_tx.send(Message::Text(txt.into())).await.is_err()
+        {
+            return;
         }
+    }
 
     let send_task = tokio::spawn(async move {
         loop {
@@ -898,6 +1052,14 @@ mod vault_gate_tests {
             "/api/sessions",
             "/api/providers",
             "/api/playbooks",
+            "/api/playbooks/fleet",
+            "/api/playbooks/builtin-inspect-desktop/fleet-run",
+            "/api/approvals",
+            "/api/approvals/resolve",
+            "/api/watchers",
+            "/api/sessions/sess-1/watchers",
+            "/api/agent/run",
+            "/api/agent/stop",
             "/mcp",
             "/ws/events",
             "/ws/stream",

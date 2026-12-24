@@ -434,6 +434,11 @@ pub fn render_session_tabbar(
     });
     let show_shortcut_hint = wb.sessions.len() >= 2 && vp_w >= px(1200.);
     let on_session = active_sid.is_some();
+    let pending_approval_count = wb.all_pending_approvals.len();
+    let first_pending_sid = wb
+        .all_pending_approvals
+        .first()
+        .map(|a| a.session_id.clone());
 
     div()
         .id("session-tabbar")
@@ -533,6 +538,18 @@ pub fn render_session_tabbar(
                 .overflow_hidden()
                 .children(wb.sessions.iter().enumerate().map(|(ix, sess)| {
                     let is_active = active_sid == Some(sess.id.as_str());
+                    let is_recording_tab = wb.playbook_recording.as_ref().is_some_and(|r| {
+                        r.mode == crate::state::RecorderUiMode::Recording
+                            && r.session_id == sess.id
+                    });
+                    let has_pending_approval = wb
+                        .all_pending_approvals
+                        .iter()
+                        .any(|a| a.session_id == sess.id);
+                    let has_active_ai_run = wb
+                        .active_runs
+                        .iter()
+                        .any(|r| r.session_id == sess.id && r.status.is_live());
                     let sid_open = sess.id.clone();
                     let sid_close = sess.id.clone();
                     let dot_color = if sess.connected {
@@ -606,6 +623,57 @@ pub fn render_session_tabbar(
                                 })
                                 .child(host_name),
                         )
+                        .when(has_pending_approval, |tab| {
+                            tab.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(3.5))
+                                    .py(px(0.5))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::amber_bg())
+                                    .border_1()
+                                    .border_color(theme::amber_border())
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(8.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::amber_200())
+                                    .child("APPROVE"),
+                            )
+                        })
+                        .when(!has_pending_approval && has_active_ai_run, |tab| {
+                            tab.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(3.5))
+                                    .py(px(0.5))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::signal_live_bg())
+                                    .border_1()
+                                    .border_color(theme::signal_live_border())
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(8.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::signal_live_text())
+                                    .child("AI"),
+                            )
+                        })
+                        .when(is_recording_tab, |tab| {
+                            tab.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(3.5))
+                                    .py(px(0.5))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::rose_bg())
+                                    .border_1()
+                                    .border_color(theme::rose_border())
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(8.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::rose_200())
+                                    .child("REC"),
+                            )
+                        })
                         .when(show_audio, |tab| {
                             tab.child(
                                 Icon::new(VersyxIcon::Volume2)
@@ -684,6 +752,49 @@ pub fn render_session_tabbar(
                 }))
                 .child(Icon::new(IconName::Plus).size(px(12.))),
         )
+        .when(pending_approval_count > 0, |bar| {
+            let jump_sid = first_pending_sid.clone();
+            bar.child(
+                div()
+                    .id("tab-pending-approvals")
+                    .flex_none()
+                    .h(px(22.))
+                    .px(px(7.))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(theme::amber_bg())
+                    .border_1()
+                    .border_color(theme::amber_border())
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .font_family(theme::MONO_FONT)
+                    .text_size(px(10.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::amber_200())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xf59e0b38)).text_color(theme::text_white()))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Review pending Co-Pilot & MCP approvals across all sessions")
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(ref sid) = jump_sid {
+                            this.jump_to_session(sid, true, window, cx);
+                        } else {
+                            this.show_sidebar = true;
+                            this.sidebar_tab = SidebarTab::Agent;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .size(px(5.5))
+                            .rounded_full()
+                            .bg(theme::amber_400()),
+                    )
+                    .child(format!("{pending_approval_count} Pending")),
+            )
+        })
         .when(show_shortcut_hint, |bar| {
             bar.child(
                 div()

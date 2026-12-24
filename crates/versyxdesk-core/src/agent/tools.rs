@@ -1,6 +1,7 @@
 use crate::desktop::keysyms::resolve_keysym;
 use crate::types::{
-    DesktopAction, MouseButton, NewlineMode, OcrFallbackMode, TypeMethod, UiInspectScope,
+    DesktopAction, MouseButton, NewlineMode, OcrFallbackMode, ScreenRegion, TypeMethod,
+    UiElementSelector, UiInspectScope, UiTextMatchMode,
 };
 use serde_json::{Value, json};
 
@@ -68,7 +69,7 @@ pub fn build_desktop_system_prompt(
         "Operating Rules:".to_string(),
         "1. Inspect the current screenshot carefully before deciding your next single action.".to_string(),
         "2. Call EXACTLY ONE desktop tool per turn so the screen updates before your next observation.".to_string(),
-        "3. Prefer reliable Windows workflows: single-clicking taskbar/buttons, double-clicking desktop icons, using hotkeys like [\"win\", \"r\"] for Run, [\"alt\", \"f4\"] to close, [\"ctrl\", \"c\"]/[\"ctrl\", \"v\"] for clipboard.".to_string(),
+        "3. Prefer semantic tools (`click_element`, `type_element`) by `nodeId` or `{ role, name }` when matching controls appear in the UI tree, or reliable Windows workflows: single-clicking taskbar/buttons, double-clicking desktop icons, using hotkeys like [\"win\", \"r\"] for Run, [\"alt\", \"f4\"] to close, [\"ctrl\", \"c\"]/[\"ctrl\", \"v\"] for clipboard.".to_string(),
         "4. When typing into Notepad, PowerShell, Run dialog, or an input box, verify the target window/field is focused first; use \"submit\": true on type_text when you want to press Enter immediately.".to_string(),
         "5. Aim for the visual center of buttons, icons, and text fields.".to_string(),
         "6. As soon as the user's goal is clearly achieved and visible on screen, call \"finish\" with a concise summary of what you did and what is shown on screen.".to_string(),
@@ -120,7 +121,7 @@ pub fn build_json_fallback_suffix() -> String {
 
 pub fn build_json_fallback_suffix_for(include_ui_tool: bool) -> String {
     let tools = if include_ui_tool {
-        r#"{"thought":"why","tool":"click|double_click|right_click|drag|scroll|type_text|press_key|hotkey|wait|clipboard_set|inspect_ui|finish","args":{...}}"#
+        r#"{"thought":"why","tool":"click|double_click|right_click|click_element|type_element|drag|scroll|type_text|press_key|hotkey|wait|clipboard_set|inspect_ui|finish","args":{...}}"#
     } else {
         r#"{"thought":"why","tool":"click|double_click|right_click|drag|scroll|type_text|press_key|hotkey|wait|clipboard_set|finish","args":{...}}"#
     };
@@ -259,6 +260,47 @@ pub fn desktop_tool_specs_for(include_ui_tool: bool) -> Value {
             }
         },
         {
+            "name": "click_element",
+            "description": "Atomically resolve a live Windows UI Automation control (or OCR text fallback) by nodeId or { role, name, automationId } right before clicking it — avoids layout-shift misclicks.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "nodeId": { "type": "string", "description": "Node ID from the attached UI tree or inspect_ui (e.g. 'n12')" },
+                    "role": { "type": "string", "description": "UI control role (button, edit, menuitem, checkbox, hyperlink, tabitem, listitem, combobox, etc.)" },
+                    "name": { "type": "string", "description": "Control label or OCR text to match" },
+                    "automationId": { "type": "string", "description": "Optional Win32/UIA AutomationId" },
+                    "matchMode": { "type": "string", "enum": ["contains", "exact", "starts_with"] },
+                    "index": { "type": "number", "description": "0-based match index when multiple controls match (default 0)" },
+                    "scope": { "type": "string", "enum": ["foreground", "desktop"] },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                    "doubleClick": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "type_element",
+            "description": "Atomically resolve a live UI Automation input control by nodeId or { role, name, automationId }, click to focus it, optionally clear existing text, and type or paste text.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "nodeId": { "type": "string" },
+                    "role": { "type": "string" },
+                    "name": { "type": "string" },
+                    "automationId": { "type": "string" },
+                    "matchMode": { "type": "string", "enum": ["contains", "exact", "starts_with"] },
+                    "index": { "type": "number" },
+                    "scope": { "type": "string", "enum": ["foreground", "desktop"] },
+                    "text": { "type": "string" },
+                    "clearFirst": { "type": "boolean", "description": "Select all (Ctrl+A) and Backspace before typing" },
+                    "submit": { "type": "boolean" },
+                    "newlineMode": { "type": "string", "enum": ["shift_enter", "enter"] },
+                    "method": { "type": "string", "enum": ["keys", "paste"] },
+                    "restoreClipboard": { "type": "boolean" }
+                },
+                "required": ["text"]
+            }
+        },
+        {
             "name": "inspect_ui",
             "description": "Read-only query inspecting the active window or desktop semantic UI tree (button/input names, roles, states, and exact click centers) with optional local Windows OCR fallback.",
             "parameters": {
@@ -287,7 +329,12 @@ pub fn desktop_tool_specs_for(include_ui_tool: bool) -> Value {
     if !include_ui_tool
         && let Some(arr) = specs.as_array_mut()
     {
-        arr.retain(|t| t["name"].as_str() != Some("inspect_ui"));
+        arr.retain(|t| {
+            !matches!(
+                t["name"].as_str(),
+                Some("inspect_ui" | "click_element" | "type_element")
+            )
+        });
     }
     specs
 }
@@ -336,6 +383,12 @@ pub fn to_ollama_tools() -> Vec<Value> {
 }
 
 pub fn to_ollama_tools_for(include_ui_tool: bool) -> Vec<Value> {
+    to_openai_chat_tools_for(include_ui_tool)
+}
+
+/// Converts desktop tool schemas into standard OpenAI Chat Completions `tools` format
+/// (`[{ "type": "function", "function": { name, description, parameters } }]`).
+pub fn to_openai_chat_tools_for(include_ui_tool: bool) -> Vec<Value> {
     desktop_tool_specs_for(include_ui_tool)
         .as_array()
         .unwrap()
@@ -353,12 +406,197 @@ pub fn to_ollama_tools_for(include_ui_tool: bool) -> Vec<Value> {
         .collect()
 }
 
+fn to_gemini_schema(schema: &Value) -> Value {
+    let Some(obj) = schema.as_object() else {
+        return schema.clone();
+    };
+    let mut out = serde_json::Map::new();
+    if let Some(ty) = obj.get("type").and_then(|v| v.as_str()) {
+        let upper = match ty.to_ascii_lowercase().as_str() {
+            "object" => "OBJECT",
+            "string" => "STRING",
+            "number" => "NUMBER",
+            "integer" => "INTEGER",
+            "boolean" => "BOOLEAN",
+            "array" => "ARRAY",
+            _ => ty,
+        };
+        out.insert("type".into(), json!(upper));
+    }
+    if let Some(desc) = obj.get("description") {
+        out.insert("description".into(), desc.clone());
+    }
+    if let Some(en) = obj.get("enum") {
+        out.insert("enum".into(), en.clone());
+    }
+    if let Some(req) = obj.get("required") {
+        out.insert("required".into(), req.clone());
+    }
+    if let Some(props) = obj.get("properties").and_then(|v| v.as_object()) {
+        let mut mapped_props = serde_json::Map::new();
+        for (k, v) in props {
+            mapped_props.insert(k.clone(), to_gemini_schema(v));
+        }
+        out.insert("properties".into(), Value::Object(mapped_props));
+    }
+    if let Some(items) = obj.get("items") {
+        out.insert("items".into(), to_gemini_schema(items));
+    }
+    Value::Object(out)
+}
+
+pub fn to_gemini_tools() -> Vec<Value> {
+    to_gemini_tools_for(true)
+}
+
+/// Converts desktop tool schemas into Google Gemini `functionDeclarations` objects.
+pub fn to_gemini_tools_for(include_ui_tool: bool) -> Vec<Value> {
+    desktop_tool_specs_for(include_ui_tool)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            json!({
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": to_gemini_schema(&t["parameters"]),
+            })
+        })
+        .collect()
+}
+
 fn as_f64(v: Option<&Value>, fallback: f64) -> f64 {
     match v {
         Some(Value::Number(n)) => n.as_f64().filter(|x| x.is_finite()).unwrap_or(fallback),
         Some(Value::String(s)) => s.parse::<f64>().ok().filter(|x| x.is_finite()).unwrap_or(fallback),
         _ => fallback,
     }
+}
+
+fn parse_optional_region(raw: Option<&Value>) -> Result<Option<ScreenRegion>, String> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "\"region\" must be an object { x, y, width, height }.".to_string())?;
+    let get_u32 = |k: &str| -> Result<u32, String> {
+        let num = obj
+            .get(k)
+            .and_then(|v| v.as_f64())
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .ok_or_else(|| format!("region.{k} must be a non-negative finite number."))?;
+        Ok(num.round() as u32)
+    };
+    Ok(Some(ScreenRegion {
+        x: get_u32("x")?,
+        y: get_u32("y")?,
+        width: get_u32("width")?,
+        height: get_u32("height")?,
+    }))
+}
+
+pub fn parse_ui_element_selector(
+    raw_args: &Value,
+    width: u32,
+    height: u32,
+) -> Result<UiElementSelector, String> {
+    let opt_str = |primary: &str, alias: Option<&str>| -> Option<String> {
+        raw_args
+            .get(primary)
+            .or_else(|| alias.and_then(|a| raw_args.get(a)))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    let match_mode = match raw_args
+        .get("matchMode")
+        .or_else(|| raw_args.get("match_mode"))
+    {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s == "contains" => Some(UiTextMatchMode::Contains),
+        Some(Value::String(s)) if s == "exact" => Some(UiTextMatchMode::Exact),
+        Some(Value::String(s)) if s == "starts_with" => Some(UiTextMatchMode::StartsWith),
+        Some(other) => {
+            return Err(format!(
+                "Invalid matchMode \"{other}\". Expected \"contains\", \"exact\", or \"starts_with\"."
+            ));
+        }
+    };
+    let scope = match raw_args.get("scope") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s == "foreground" => Some(UiInspectScope::Foreground),
+        Some(Value::String(s)) if s == "desktop" => Some(UiInspectScope::Desktop),
+        Some(other) => {
+            return Err(format!(
+                "Invalid scope \"{other}\". Expected \"foreground\" or \"desktop\"."
+            ));
+        }
+    };
+    let ocr_fallback = match raw_args
+        .get("ocrFallback")
+        .or_else(|| raw_args.get("ocr_fallback"))
+    {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s == "auto" => Some(OcrFallbackMode::Auto),
+        Some(Value::String(s)) if s == "always" => Some(OcrFallbackMode::Always),
+        Some(Value::String(s)) if s == "off" => Some(OcrFallbackMode::Off),
+        Some(other) => {
+            return Err(format!(
+                "Invalid ocrFallback \"{other}\". Expected \"auto\", \"always\", or \"off\"."
+            ));
+        }
+    };
+    let index = match raw_args.get("index") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_f64().filter(|f| f.is_finite() && *f >= 0.0) {
+            Some(n) => Some((n.round() as usize).min(50)),
+            None => return Err("\"index\" must be a non-negative integer.".into()),
+        },
+    };
+    let region = parse_optional_region(raw_args.get("region"))?;
+    let opt_coord = |primary: &str, alias: &str, bound: u32| -> Result<Option<i32>, String> {
+        match raw_args.get(primary).or_else(|| raw_args.get(alias)) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => match v.as_f64().filter(|f| f.is_finite()) {
+                Some(n) => Ok(Some(n.round().clamp(0.0, bound.saturating_sub(1) as f64) as i32)),
+                None => Err(format!("\"{primary}\" must be a finite number.")),
+            },
+        }
+    };
+    let fallback_x = opt_coord("fallbackX", "fallback_x", width)?;
+    let fallback_y = opt_coord("fallbackY", "fallback_y", height)?;
+    if fallback_x.is_some() != fallback_y.is_some() {
+        return Err("Provide both \"fallbackX\" and \"fallbackY\" together.".into());
+    }
+
+    let sel = UiElementSelector {
+        node_id: opt_str("nodeId", Some("node_id")),
+        role: opt_str("role", None),
+        name: opt_str("name", None),
+        automation_id: opt_str("automationId", Some("automation_id")),
+        match_mode,
+        index,
+        scope,
+        region,
+        region_name: opt_str("regionName", Some("region_name")),
+        ocr_fallback,
+        fallback_x,
+        fallback_y,
+    }
+    .sanitized();
+
+    if !sel.has_semantic_criteria() && !sel.has_coordinate_fallback() {
+        return Err(
+            "Semantic element selector requires at least one of \"nodeId\", \"role\", \"name\", \"automationId\" (or explicit \"fallbackX\"/\"fallbackY\")."
+                .into(),
+        );
+    }
+    Ok(sel)
 }
 
 fn clamp_x(n: f64, width: u32) -> i32 {
@@ -396,6 +634,73 @@ pub fn tool_call_to_desktop_action(
             x: clamp_x(as_f64(raw_args.get("x"), 0.0), width),
             y: clamp_y(as_f64(raw_args.get("y"), 0.0), height),
         }),
+        "click_element" | "desktop_click_element" => {
+            let target = parse_ui_element_selector(raw_args, width, height).ok()?;
+            let button = match raw_args.get("button").and_then(|v| v.as_str()) {
+                Some("right") => Some(MouseButton::Right),
+                Some("middle") => Some(MouseButton::Middle),
+                _ => Some(MouseButton::Left),
+            };
+            let double_click = raw_args
+                .get("doubleClick")
+                .or_else(|| raw_args.get("double_click"))
+                .and_then(|v| v.as_bool())
+                .filter(|&b| b);
+            Some(DesktopAction::ClickElement {
+                target,
+                button,
+                double_click,
+                resolved_x: None,
+                resolved_y: None,
+                resolved_rect: None,
+                resolved_label: None,
+            })
+        }
+        "type_element" | "desktop_type_element" => {
+            let target = parse_ui_element_selector(raw_args, width, height).ok()?;
+            let text = raw_args
+                .get("text")
+                .and_then(|v| v.as_str())?
+                .to_string();
+            let clear_first = raw_args
+                .get("clearFirst")
+                .or_else(|| raw_args.get("clear_first"))
+                .and_then(|v| v.as_bool())
+                .filter(|&b| b);
+            let newline_mode = match raw_args
+                .get("newlineMode")
+                .or_else(|| raw_args.get("newline_mode"))
+                .and_then(|v| v.as_str())
+            {
+                Some("enter") => Some(NewlineMode::Enter),
+                Some("shift_enter") => Some(NewlineMode::ShiftEnter),
+                _ => None,
+            };
+            let method = match raw_args.get("method").and_then(|v| v.as_str()) {
+                Some("paste") => Some(TypeMethod::Paste),
+                Some("keys") => Some(TypeMethod::Keys),
+                _ => None,
+            };
+            let restore = raw_args
+                .get("restoreClipboard")
+                .or_else(|| raw_args.get("restore_clipboard"))
+                .and_then(|v| v.as_bool())
+                .filter(|&b| b);
+            Some(DesktopAction::TypeElement {
+                target,
+                text,
+                clear_first,
+                submit: Some(raw_args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false)),
+                newline_mode,
+                method,
+                restore_clipboard: restore,
+                resolved_x: None,
+                resolved_y: None,
+                resolved_rect: None,
+                resolved_label: None,
+                resolved_is_password: None,
+            })
+        }
         "move_mouse" => Some(DesktopAction::MoveMouse {
             x: clamp_x(as_f64(raw_args.get("x"), 0.0), width),
             y: clamp_y(as_f64(raw_args.get("y"), 0.0), height),
@@ -537,10 +842,12 @@ pub fn parse_strict_sequence_action(
         "click"
             | "double_click"
             | "right_click"
+            | "click_element"
             | "move_mouse"
             | "drag"
             | "scroll"
             | "type_text"
+            | "type_element"
             | "paste"
             | "press_key"
             | "hotkey"
@@ -549,7 +856,7 @@ pub fn parse_strict_sequence_action(
     );
     if !allowed {
         return Err(format!(
-            "Unsupported sequence step action \"{raw_action_name}\". Allowed: click, double_click, right_click, move_mouse, drag, scroll, type, press_key, hotkey, clipboard_set, wait."
+            "Unsupported sequence step action \"{raw_action_name}\". Allowed: click, double_click, right_click, click_element, move_mouse, drag, scroll, type, type_element, paste, press_key, hotkey, clipboard_set, wait."
         ));
     }
 
@@ -601,6 +908,94 @@ pub fn parse_strict_sequence_action(
             x: clamp_x(require_finite("x", None)?, width),
             y: clamp_y(require_finite("y", None)?, height),
         }),
+        "click_element" => {
+            let target = parse_ui_element_selector(raw_args, width, height)?;
+            let button = match raw_args.get("button") {
+                None | Some(Value::Null) => MouseButton::Left,
+                Some(Value::String(s)) if s == "left" => MouseButton::Left,
+                Some(Value::String(s)) if s == "right" => MouseButton::Right,
+                Some(Value::String(s)) if s == "middle" => MouseButton::Middle,
+                Some(other) => {
+                    return Err(format!(
+                        "Invalid mouse button \"{other}\". Expected left, right, or middle."
+                    ));
+                }
+            };
+            let double_click = match raw_args
+                .get("doubleClick")
+                .or_else(|| raw_args.get("double_click"))
+            {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => (*b).then_some(true),
+                Some(_) => return Err("\"doubleClick\" must be a boolean.".into()),
+            };
+            Ok(DesktopAction::ClickElement {
+                target,
+                button: Some(button),
+                double_click,
+                resolved_x: None,
+                resolved_y: None,
+                resolved_rect: None,
+                resolved_label: None,
+            })
+        }
+        "type_element" => {
+            let target = parse_ui_element_selector(raw_args, width, height)?;
+            let text = raw_args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Action \"type_element\" requires a string \"text\" argument.".to_string())?
+                .to_string();
+            let clear_first = match raw_args
+                .get("clearFirst")
+                .or_else(|| raw_args.get("clear_first"))
+            {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => (*b).then_some(true),
+                Some(_) => return Err("\"clearFirst\" must be a boolean.".into()),
+            };
+            let newline_mode = match raw_args
+                .get("newlineMode")
+                .or_else(|| raw_args.get("newline_mode"))
+            {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if s == "shift_enter" => Some(NewlineMode::ShiftEnter),
+                Some(Value::String(s)) if s == "enter" => Some(NewlineMode::Enter),
+                Some(other) => {
+                    return Err(format!(
+                        "Invalid newlineMode \"{other}\". Expected \"shift_enter\" or \"enter\"."
+                    ));
+                }
+            };
+            let method = match raw_args.get("method") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if s == "keys" => Some(TypeMethod::Keys),
+                Some(Value::String(s)) if s == "paste" => Some(TypeMethod::Paste),
+                Some(other) => {
+                    return Err(format!(
+                        "Invalid method \"{other}\". Expected \"keys\" or \"paste\"."
+                    ));
+                }
+            };
+            Ok(DesktopAction::TypeElement {
+                target,
+                text,
+                clear_first,
+                submit: Some(raw_args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false)),
+                newline_mode,
+                method,
+                restore_clipboard: raw_args
+                    .get("restoreClipboard")
+                    .or_else(|| raw_args.get("restore_clipboard"))
+                    .and_then(|v| v.as_bool())
+                    .filter(|&b| b),
+                resolved_x: None,
+                resolved_y: None,
+                resolved_rect: None,
+                resolved_label: None,
+                resolved_is_password: None,
+            })
+        }
         "move_mouse" => Ok(DesktopAction::MoveMouse {
             x: clamp_x(require_finite("x", None)?, width),
             y: clamp_y(require_finite("y", None)?, height),
@@ -741,6 +1136,13 @@ pub enum SubmitKind {
 pub fn classify_submit_action(action: &DesktopAction) -> Option<SubmitKind> {
     match action {
         DesktopAction::TypeText {
+            text,
+            submit,
+            newline_mode,
+            method,
+            ..
+        }
+        | DesktopAction::TypeElement {
             text,
             submit,
             newline_mode,

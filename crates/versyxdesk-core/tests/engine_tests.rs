@@ -21,7 +21,11 @@ use versyxdesk_core::types::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::LazyLock;
 use std::time::Duration;
+
+static GLOBAL_AGENT_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 #[test]
 fn protocol_unicode_and_multichunk() {
@@ -595,7 +599,7 @@ async fn live_http_and_mcp_20_tools_end_to_end() {
         .unwrap();
     let sess_id = created["session"]["id"].as_str().unwrap().to_string();
 
-    // 3. MCP discovery + initialize + tools/list verifying all 20 tools
+    // 3. MCP discovery + initialize + tools/list verifying all 22 tools
     let mcp_info: Value = client
         .get(format!("{base}/mcp"))
         .send()
@@ -604,7 +608,7 @@ async fn live_http_and_mcp_20_tools_end_to_end() {
         .json()
         .await
         .unwrap();
-    assert_eq!(mcp_info["tools"], 20);
+    assert_eq!(mcp_info["tools"], 22);
 
     let init_resp: Value = client
         .post(format!("{base}/mcp?sessionId={sess_id}"))
@@ -627,12 +631,14 @@ async fn live_http_and_mcp_20_tools_end_to_end() {
         .await
         .unwrap();
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 20);
+    assert_eq!(tools.len(), 22);
     for expected in [
         "desktop_list_hosts",
         "desktop_list_sessions",
         "desktop_connect_host",
         "desktop_inspect_ui",
+        "desktop_click_element",
+        "desktop_type_element",
     ] {
         assert!(
             tools.iter().any(|t| t["name"].as_str() == Some(expected)),
@@ -7624,6 +7630,7 @@ async fn milestone3_sandbox_mcp_and_rest_ui_inspection() {
     );
 
     // 6. PUT /api/providers/agent-defaults persists uiAutomationForAgent (restore afterward)
+    let _agent_lock = GLOBAL_AGENT_TEST_LOCK.lock().await;
     let orig_uia_agent = CONFIG_STORE.get_config().agent.ui_automation_for_agent;
     let put_resp: Value = client
         .put(format!("{base}/api/providers/agent-defaults"))
@@ -12015,9 +12022,10 @@ fn test_playbook_config_store_persistence_host_cascade_and_secret_hygiene() {
     // Loading a hand-edited config with bogus builtin-*, duplicate IDs, secret defaults,
     // oversized prompts, over-limit sequences, and orphaned hostIds sanitizes cleanly
     let oversized_prompt = "P".repeat(versyxdesk_core::playbooks::MAX_PLAYBOOK_PROMPT_BYTES + 64);
-    let nine_steps: Vec<serde_json::Value> = (0..9)
-        .map(|_| serde_json::json!({ "action": "wait", "args": { "ms": 10 } }))
-        .collect();
+    let too_many_steps: Vec<serde_json::Value> =
+        (0..=versyxdesk_core::playbooks::MAX_PLAYBOOK_STEPS)
+            .map(|_| serde_json::json!({ "action": "wait", "args": { "ms": 10 } }))
+            .collect();
     let raw_corrupt_pbs = serde_json::json!({
         "hosts": [{ "id": "sandbox-win11", "name": "Sandbox", "protocol": "sandbox", "hostname": "sandbox.local", "port": 3389 }],
         "playbooks": [
@@ -12056,7 +12064,7 @@ fn test_playbook_config_store_persistence_host_cascade_and_secret_hygiene() {
                 "id": "pb-too-many-steps",
                 "name": "Too Many Steps",
                 "params": [],
-                "kind": { "type": "action_sequence", "steps": nine_steps }
+                "kind": { "type": "action_sequence", "steps": too_many_steps }
             }
         ]
     });
@@ -12660,10 +12668,10 @@ async fn test_mcp_prompts_list_get_and_rest_playbooks_crud_and_run() {
         .unwrap();
     assert_eq!(xhost_allowed.status(), reqwest::StatusCode::OK);
 
-    // 5b5. 64 KiB body cap returns 413 Payload Too Large
+    // 5b5. 96 KiB body cap returns 413 Payload Too Large
     let oversized_body = format!(
         r#"{{"name":"Huge","kind":{{"type":"prompt","prompt":"{}"}}}}"#,
-        "A".repeat(70 * 1024)
+        "A".repeat(104 * 1024)
     );
     let body_cap_resp = client
         .post(format!("{base}/api/playbooks"))
@@ -12678,6 +12686,7 @@ async fn test_mcp_prompts_list_get_and_rest_playbooks_crud_and_run() {
     );
 
     // 5c. Prompt playbook with secret param masks AgentRunState.goal on run response AND /api/health
+    let _agent_lock = GLOBAL_AGENT_TEST_LOCK.lock().await;
     let _ = AGENT_RUNNER.stop_run();
     let run_prompt_resp = client
         .post(format!("{base}/api/playbooks/{custom_id}/run"))
@@ -14692,7 +14701,7 @@ async fn test_m7_p3_mcp_sse_subscriptions_and_lifecycle() {
         mcp_sid: None,
     };
 
-    // 1. Plain GET /mcp still returns JSON info with tools=20 and resources.subscribe=true
+    // 1. Plain GET /mcp still returns JSON info with tools=22 and resources.subscribe=true
     let info: Value = client
         .get(format!("{base}/mcp"))
         .send()
@@ -14701,7 +14710,7 @@ async fn test_m7_p3_mcp_sse_subscriptions_and_lifecycle() {
         .json()
         .await
         .unwrap();
-    assert_eq!(info["tools"], 20);
+    assert_eq!(info["tools"], 22);
     assert_eq!(info["resources"]["subscribe"], true);
 
     // 2. GET /mcp SSE rejects missing Mcp-Session-Id (400), unknown ID (404), and cross-site Origin (403)
@@ -14852,15 +14861,30 @@ async fn test_m7_p3_mcp_sse_subscriptions_and_lifecycle() {
 
     sandbox.set_clipboard("SSE-NOTIFICATION-VERIFY");
 
-    let chunk = tokio::time::timeout(Duration::from_secs(3), sse_stream.next())
-        .await
-        .expect("timed out waiting for SSE notification")
-        .expect("SSE stream ended prematurely")
-        .expect("SSE chunk bytes");
-    let chunk_text = String::from_utf8_lossy(&chunk);
+    // Parallel tests may emit `versyxdesk://hosts` or `versyxdesk://sessions` updates onto the
+    // same subscribed SSE stream while we wait; drain until our specific clipboard URI arrives.
+    let mut saw_clip = false;
+    let mut seen_chunks = Vec::new();
+    let clip_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !saw_clip && tokio::time::Instant::now() < clip_deadline {
+        let remaining = clip_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, sse_stream.next()).await {
+            Ok(Some(Ok(bytes))) => {
+                let txt = String::from_utf8_lossy(&bytes).into_owned();
+                if txt.contains("notifications/resources/updated") && txt.contains(&clip_uri) {
+                    saw_clip = true;
+                } else {
+                    seen_chunks.push(txt);
+                }
+            }
+            Ok(Some(Err(err))) => panic!("SSE chunk bytes error: {err}"),
+            Ok(None) => panic!("SSE stream ended prematurely; saw: {seen_chunks:?}"),
+            Err(_) => break,
+        }
+    }
     assert!(
-        chunk_text.contains("notifications/resources/updated") && chunk_text.contains(&clip_uri),
-        "expected resource updated SSE event, got: {chunk_text}"
+        saw_clip,
+        "timed out waiting for clipboard resource updated SSE event ({clip_uri}); saw: {seen_chunks:?}"
     );
 
     // 6. Unsubscribe clipboard stops clipboard notifications; creating/deleting a session fires
@@ -14889,13 +14913,16 @@ async fn test_m7_p3_mcp_sse_subscriptions_and_lifecycle() {
     {}
 
     sandbox.set_clipboard("SSE-AFTER-UNSUB-SILENT");
-    let after_unsub = tokio::time::timeout(Duration::from_millis(250), sse_stream.next()).await;
-    if let Ok(Some(Ok(bytes))) = after_unsub {
-        let txt = String::from_utf8_lossy(&bytes);
-        assert!(
-            !txt.contains(&clip_uri),
-            "clipboard notification leaked after unsubscribe: {txt}"
-        );
+    let unsub_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    while tokio::time::Instant::now() < unsub_deadline {
+        let remaining = unsub_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Ok(Some(Ok(bytes))) = tokio::time::timeout(remaining, sse_stream.next()).await {
+            let txt = String::from_utf8_lossy(&bytes);
+            assert!(
+                !txt.contains(&clip_uri),
+                "clipboard notification leaked after unsubscribe: {txt}"
+            );
+        }
     }
 
     let tmp_sess = SESSION_MANAGER
@@ -15694,14 +15721,14 @@ async fn test_m8_p3_probe_local_mcp_engine_succeeds_against_live_router() {
         .await
         .expect("probe live IPv4 server");
     assert_eq!(probe.version, versyxdesk_core::core_version());
-    assert_eq!(probe.tools, 20);
+    assert_eq!(probe.tools, 22);
     assert!(probe.sse_enabled);
 
     // Wildcard 0.0.0.0 also probes loopback cleanly
     let probe_wild = probe_local_mcp_engine("0.0.0.0", port)
         .await
         .expect("probe wildcard server");
-    assert_eq!(probe_wild.tools, 20);
+    assert_eq!(probe_wild.tools, 22);
     task.abort();
 
     // 2. Live IPv6 loopback [::1] router succeeds (if IPv6 loopback is enabled on host)
@@ -15713,7 +15740,7 @@ async fn test_m8_p3_probe_local_mcp_engine_succeeds_against_live_router() {
         let probe_v6 = probe_local_mcp_engine("::1", v6_port)
             .await
             .expect("probe live IPv6 server");
-        assert_eq!(probe_v6.tools, 20);
+        assert_eq!(probe_v6.tools, 22);
         assert!(probe_v6.sse_enabled);
         v6_task.abort();
     }
@@ -19253,6 +19280,3096 @@ async fn m10_p4_ssh_bastion_end_to_end_native_tls_pin_and_secret_sealing() {
     native_task.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn m11_p1_semantic_click_and_type_element_sandbox_mcp_guardrails_and_ghost_preview() {
+    use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
+    use versyxdesk_core::mcp::handle_mcp_json_rpc;
+    use versyxdesk_core::store::config::{CONFIG_STORE, SANDBOX_HOST_ID};
+    use versyxdesk_core::types::{
+        ActionSequenceStepInput, ActionSource, DesktopAction, McpActivityStatus,
+        McpApprovalMode, ProtectedZone, UiElementSelector, UiInspectOptions, UiInspectScope,
+    };
+
+    let sess = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, Some(1280), Some(720))
+        .expect("create sandbox session");
+    let sid = sess.id.clone();
+
+    // Ensure clean guardrails for the test
+    let prev_guardrails = CONFIG_STORE
+        .get_host(SANDBOX_HOST_ID)
+        .and_then(|h| h.guardrails)
+        .unwrap_or_default();
+    CONFIG_STORE
+        .update_host_guardrails(
+            SANDBOX_HOST_ID,
+            Some(vec!["win+l".into()]),
+            Some(vec![]),
+        )
+        .unwrap();
+
+    // 1. Open Notepad via semantic desktop_click_element targeting the Sandbox Notepad desktop icon or Win+R
+    let _ = sess
+        .execute_action(
+            DesktopAction::Hotkey {
+                keys: vec!["win".into(), "r".into()],
+            },
+            ActionSource::Api,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let _ = sess
+        .execute_action(
+            DesktopAction::TypeText {
+                text: "notepad".into(),
+                submit: Some(true),
+                newline_mode: None,
+                method: None,
+                restore_clipboard: None,
+            },
+            ActionSource::Api,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    // 2. Inspect UI tree and verify nodeId is populated for Notepad controls
+    let ui = sess
+        .inspect_ui(UiInspectOptions {
+            scope: UiInspectScope::Foreground,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let edit_node = ui
+        .nodes
+        .iter()
+        .find(|n| n.role == "edit" && n.automation_id.as_deref() == Some("NotepadEditor"))
+        .expect("NotepadEditor edit node must exist in Sandbox UIA");
+    let clear_btn = ui
+        .nodes
+        .iter()
+        .find(|n| n.role == "button" && n.name == "Clear")
+        .expect("Notepad Clear button must exist in Sandbox UIA");
+
+    // 3. Call MCP `desktop_type_element` by `nodeId` to type into Notepad
+    let type_resp = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_type_element",
+                "arguments": {
+                    "sessionId": sid,
+                    "nodeId": edit_node.id,
+                    "clearFirst": true,
+                    "text": "Semantic UIA Hello"
+                }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        type_resp["result"]["isError"],
+        json!(false),
+        "desktop_type_element failed: {type_resp}"
+    );
+    let type_body: Value =
+        serde_json::from_str(type_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(type_body["ok"], json!(true));
+    assert_eq!(type_body["resolved"]["source"], json!("sandbox"));
+    assert_eq!(
+        type_body["resolved"]["automationId"],
+        json!("NotepadEditor")
+    );
+
+    // Confirm Notepad actually cleared old text and received ONLY the new text (`clearFirst: true`)
+    let ui_after_type = sess
+        .inspect_ui(UiInspectOptions {
+            scope: UiInspectScope::Foreground,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let edit_after = ui_after_type
+        .nodes
+        .iter()
+        .find(|n| n.automation_id.as_deref() == Some("NotepadEditor"))
+        .unwrap();
+    assert_eq!(
+        edit_after.value.as_deref(),
+        Some("Semantic UIA Hello"),
+        "clearFirst: true must Ctrl+A + Backspace wipe existing Notepad text before typing"
+    );
+
+    // 3b. Snapshot non-pollution (B1): 4 consecutive semantic calls using nodeIds from `ui_after_type`
+    //     MUST NOT pollute or evict the caller's cached snapshot from the 3-slot ring.
+    let snap_edit_id = edit_after.id.clone();
+    let snap_clear_id = ui_after_type
+        .nodes
+        .iter()
+        .find(|n| n.role == "button" && n.name == "Clear")
+        .unwrap()
+        .id
+        .clone();
+    for round in 0..4 {
+        let r = handle_mcp_json_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 110 + round,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_type_element",
+                    "arguments": {
+                        "sessionId": sid,
+                        "nodeId": snap_edit_id,
+                        "clearFirst": true,
+                        "text": format!("Round {round}")
+                    }
+                }
+            }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            r["result"]["isError"],
+            json!(false),
+            "round {round} failed because cached snapshot was evicted: {r}"
+        );
+    }
+    let click_cached_clear = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 115,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_click_element",
+                "arguments": {
+                    "sessionId": sid,
+                    "nodeId": snap_clear_id
+                }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        click_cached_clear["result"]["isError"],
+        json!(false),
+        "original cached Clear nodeId must still resolve after 4 semantic actions: {click_cached_clear}"
+    );
+
+    // 4. Call MCP `desktop_click_element` by `{ role, name }` on "Clear" button
+    let click_resp = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_click_element",
+                "arguments": {
+                    "sessionId": sid,
+                    "role": "button",
+                    "name": "Clear"
+                }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        click_resp["result"]["isError"],
+        json!(false),
+        "desktop_click_element failed: {click_resp}"
+    );
+
+    // 5. Unknown/stale nodeId must fail closed AND record an Error entry in the Live MCP Feed (W6)
+    let bad_node_resp = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_click_element",
+                "arguments": {
+                    "sessionId": sid,
+                    "nodeId": "n99999"
+                }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_node_resp["result"]["isError"], json!(true));
+    assert!(
+        sess.mcp_activities().iter().any(|a| {
+            a.tool == "desktop_click_element"
+                && a.status == McpActivityStatus::Error
+                && a.error.as_deref().unwrap_or("").contains("n99999")
+        }),
+        "failed MCP semantic resolution must be visible in Live MCP Feed"
+    );
+
+    // 6. ActionSequence supports `type_element` + `pauseBeforeSubmit: true` (submit:true and pasted newline)
+    let seq = sess
+        .execute_action_sequence(
+            vec![ActionSequenceStepInput {
+                action: "type_element".into(),
+                tool: None,
+                args: Some(
+                    [
+                        ("automationId".to_string(), json!("NotepadEditor")),
+                        ("clearFirst".to_string(), json!(true)),
+                        ("text".to_string(), json!("Draft Before Submit")),
+                        ("submit".to_string(), json!(true)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+                arguments: None,
+                delay_after_ms: Some(40),
+                extra: Default::default(),
+            }],
+            ActionSource::Api,
+            true,
+            Some(50),
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(seq.status, ActionSequenceStatus::PausedBeforeSubmit);
+    assert!(seq.paused_before_submit);
+    assert_eq!(seq.steps[0].status, SequenceStepStatus::PausedBeforeSubmit);
+
+    let seq_paste_nl = sess
+        .execute_action_sequence(
+            vec![ActionSequenceStepInput {
+                action: "type_element".into(),
+                tool: None,
+                args: Some(
+                    [
+                        ("automationId".to_string(), json!("NotepadEditor")),
+                        ("text".to_string(), json!("line1\nline2")),
+                        ("method".to_string(), json!("paste")),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+                arguments: None,
+                delay_after_ms: None,
+                extra: Default::default(),
+            }],
+            ActionSource::Api,
+            true,
+            Some(20),
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(seq_paste_nl.status, ActionSequenceStatus::PausedBeforeSubmit);
+    assert_eq!(seq_paste_nl.completed_steps, 0);
+
+    // 7. Protected Zone covering Clear button blocks `desktop_click_element`
+    CONFIG_STORE
+        .update_host_guardrails(
+            SANDBOX_HOST_ID,
+            Some(vec!["win+l".into()]),
+            Some(vec![ProtectedZone {
+                name: "NoClearZone".into(),
+                x: clear_btn.rect.x.saturating_sub(4),
+                y: clear_btn.rect.y.saturating_sub(4),
+                width: clear_btn.rect.width + 8,
+                height: clear_btn.rect.height + 8,
+            }]),
+        )
+        .unwrap();
+
+    let blocked_resp = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_click_element",
+                "arguments": {
+                    "sessionId": sid,
+                    "role": "button",
+                    "name": "Clear"
+                }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(blocked_resp["result"]["isError"], json!(true));
+    let blocked_txt = blocked_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        blocked_txt.contains("NoClearZone"),
+        "expected ProtectedZone guardrail block, got: {blocked_txt}"
+    );
+
+    // 8. MCP ConfirmAll mode populates resolved bounding box & coordinates BEFORE approval
+    CONFIG_STORE
+        .update_host_guardrails(
+            SANDBOX_HOST_ID,
+            Some(vec!["win+l".into()]),
+            Some(vec![]),
+        )
+        .unwrap();
+    sess.set_mcp_approval_mode(McpApprovalMode::ConfirmAll);
+
+    let sid_clone = sid.clone();
+    let mcp_fut = tokio::spawn(async move {
+        handle_mcp_json_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 105,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_click_element",
+                    "arguments": {
+                        "sessionId": sid_clone,
+                        "role": "button",
+                        "name": "Save"
+                    }
+                }
+            }),
+            None,
+            None,
+        )
+        .await
+    });
+
+    // Wait for pending activity with resolved preview geometry
+    let mut pending_id = None;
+    for _ in 0..40 {
+        if let Some(rec) = sess
+            .mcp_activities()
+            .into_iter()
+            .find(|a| a.tool == "desktop_click_element" && a.status == McpActivityStatus::AwaitingApproval)
+        {
+            match rec.action {
+                Some(DesktopAction::ClickElement {
+                    resolved_x: Some(rx),
+                    resolved_y: Some(ry),
+                    resolved_rect: Some(rect),
+                    ..
+                }) => {
+                    assert!(rx > 0 && ry > 0 && !rect.is_empty());
+                    pending_id = Some(rec.id);
+                    break;
+                }
+                other => panic!("expected resolved ClickElement preview, got {other:?}"),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let aid = pending_id.expect("MCP ConfirmAll must enter AwaitingApproval with resolved preview");
+    assert!(sess.resolve_mcp_approval(&aid, false));
+    let denied = mcp_fut.await.unwrap().unwrap();
+    assert_eq!(denied["result"]["isError"], json!(true));
+
+    // 9. Password-field TypeElement redaction across MCP, ActionSequence, RecordedAction, HUD, and Error feed (B2 + W6)
+    let secret_pw = "UltraSecretPass!9876";
+    let mut ev_rx = sess.subscribe_events();
+
+    // 9a. Failing password TypeElement records Error in MCP feed without leaking plaintext
+    let failed_pwd = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 120,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_type_element",
+                "arguments": {
+                    "sessionId": sid,
+                    "role": "edit",
+                    "name": "Missing Password",
+                    "text": secret_pw
+                }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(failed_pwd["result"]["isError"], json!(true));
+
+    // 9b. Approved MCP ActionSequence with password-hinted TypeElement (ConfirmAll) never leaks plaintext
+    let sid_seq = sid.clone();
+    let ex = edit_after.rect.cx;
+    let ey = edit_after.rect.cy;
+    let seq_fut = tokio::spawn(async move {
+        handle_mcp_json_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 121,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_action_sequence",
+                    "arguments": {
+                        "sessionId": sid_seq,
+                        "pauseBeforeSubmit": false,
+                        "steps": [{
+                            "action": "type_element",
+                            "args": {
+                                "role": "edit",
+                                "name": "Master Password",
+                                "fallbackX": ex,
+                                "fallbackY": ey,
+                                "text": secret_pw
+                            }
+                        }]
+                    }
+                }
+            }),
+            None,
+            None,
+        )
+        .await
+    });
+    let mut seq_pending_id = None;
+    for _ in 0..50 {
+        if let Some(rec) = sess
+            .mcp_activities()
+            .into_iter()
+            .find(|a| a.tool == "desktop_action_sequence" && a.status == McpActivityStatus::AwaitingApproval)
+        {
+            assert!(
+                !rec.args_summary.contains(secret_pw) && !rec.label.contains(secret_pw),
+                "password leaked into pending MCP sequence activity: {rec:?}"
+            );
+            seq_pending_id = Some(rec.id);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let spid = seq_pending_id.expect("sequence password TypeElement must enter AwaitingApproval");
+    assert!(sess.resolve_mcp_approval(&spid, true));
+    let seq_ok_resp = seq_fut.await.unwrap().unwrap();
+    assert_eq!(seq_ok_resp["result"]["isError"], json!(false));
+
+    // Assert zero plaintext password across ALL MCP activities, recorded actions, and HUD events
+    for act in sess.mcp_activities() {
+        let dumped = serde_json::to_string(&act).unwrap();
+        assert!(
+            !dumped.contains(secret_pw),
+            "password leaked in McpActivityRecord: {dumped}"
+        );
+    }
+    for rec in sess.recorded_actions() {
+        let dumped = serde_json::to_string(&rec).unwrap();
+        assert!(
+            !dumped.contains(secret_pw),
+            "password leaked in RecordedAction: {dumped}"
+        );
+    }
+    while let Ok(ev) = ev_rx.try_recv() {
+        let dumped = serde_json::to_string(&ev).unwrap();
+        assert!(
+            !dumped.contains(secret_pw),
+            "password leaked in SessionStreamEvent: {dumped}"
+        );
+    }
+
+    // 10. Post-approval TOCTOU fail-closed verification (B1):
+    //     Prepare Save click on Notepad, switch foreground window to Calculator, then execute with
+    //     `reverify_after_approval = true` -> MUST fail closed and NOT click Calculator!
+    sess.set_mcp_approval_mode(McpApprovalMode::Auto);
+    let prepared_save = sess
+        .prepare_semantic_action_with_identity(DesktopAction::ClickElement {
+            target: UiElementSelector {
+                role: Some("button".into()),
+                name: Some("Save".into()),
+                ..Default::default()
+            },
+            button: None,
+            double_click: None,
+            resolved_x: None,
+            resolved_y: None,
+            resolved_rect: None,
+            resolved_label: None,
+        })
+        .await
+        .unwrap();
+
+    // Switch foreground window to Calculator
+    let _ = sess
+        .execute_action(
+            DesktopAction::Hotkey {
+                keys: vec!["win".into(), "r".into()],
+            },
+            ActionSource::Api,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let _ = sess
+        .execute_action(
+            DesktopAction::TypeText {
+                text: "calc".into(),
+                submit: Some(true),
+                newline_mode: None,
+                method: None,
+                restore_clipboard: None,
+            },
+            ActionSource::Api,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let toctou_err = sess
+        .execute_prepared_semantic_action(prepared_save, ActionSource::Mcp, false, true)
+        .await
+        .unwrap_err();
+    assert!(
+        toctou_err.contains("foreground application changed")
+            || toctou_err.contains("no longer present"),
+        "expected fail-closed TOCTOU error after window switch, got: {toctou_err}"
+    );
+
+    // 11. Targeted Auto OCR fallback on non-sparse UIA window (W1)
+    {
+        use versyxdesk_core::desktop::ocr::run_local_windows_ocr;
+        use versyxdesk_core::types::OcrFallbackMode;
+        let frame = sess.capture_raw_rgba().await.unwrap();
+        if let Ok(ocr_probe) = run_local_windows_ocr(&frame, None, false)
+            && let Some(sample_line) = ocr_probe
+                .lines
+                .iter()
+                .find(|l| l.text.trim().len() >= 4 && !l.text.contains("Clear") && !l.text.contains("Save"))
+        {
+            let target_word = sample_line.text.trim().to_string();
+            let auto_ocr = sess
+                .resolve_semantic_target(&UiElementSelector {
+                    name: Some(target_word),
+                    ocr_fallback: Some(OcrFallbackMode::Auto),
+                    ..Default::default()
+                })
+                .await;
+            if let Ok(resolved) = auto_ocr {
+                assert!(
+                    resolved.source == "ocr" || resolved.source == "sandbox",
+                    "unexpected resolution source: {}",
+                    resolved.source
+                );
+            }
+        }
+    }
+
+    // Also verify coordinate fallback resolves cleanly when semantic control doesn't exist
+    let fb_target = sess
+        .resolve_semantic_target(&UiElementSelector {
+            role: Some("button".into()),
+            name: Some("NonExistentControl".into()),
+            fallback_x: Some(120),
+            fallback_y: Some(140),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(fb_target.source, "coordinate_fallback");
+    assert_eq!((fb_target.x, fb_target.y), (120, 140));
+
+    // 12. AgentRunner Confirm password redaction (B2) & UI-Off enforcement (W4) via local mock Ollama server
+    {
+        let _agent_lock = GLOBAL_AGENT_TEST_LOCK.lock().await;
+        use axum::{Router, routing::post};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use versyxdesk_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
+        use versyxdesk_core::types::{AgentRunStatus, AgentStepStatus, AutonomyMode, ProviderId};
+
+        let turn_counter = Arc::new(AtomicUsize::new(0));
+        let tc = turn_counter.clone();
+        let mock_secret = "RunnerSecretPass!42";
+        let mock_app = Router::new()
+            .route(
+                "/api/show",
+                post(|_body: String| async {
+                    axum::Json(json!({
+                        "capabilities": ["vision", "tools"],
+                        "details": { "family": "qwen3", "parameter_size": "7B" }
+                    }))
+                }),
+            )
+            .route(
+                "/api/chat",
+                post(move |_body: String| {
+                    let tc = tc.clone();
+                    async move {
+                        let n = tc.fetch_add(1, Ordering::SeqCst);
+                        let resp = match n {
+                            // Turn 0 (Confirm mode): propose password-hinted type_element with fallback coords
+                            0 => json!({
+                                "model": "mock-vision",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Typing password",
+                                    "tool_calls": [{
+                                        "function": {
+                                            "name": "type_element",
+                                            "arguments": {
+                                                "role": "edit",
+                                                "name": "Vault Password",
+                                                "fallbackX": 300,
+                                                "fallbackY": 300,
+                                                "text": mock_secret
+                                            }
+                                        }
+                                    }]
+                                }
+                            }),
+                            // Turn 1 (UI-Off test): propose click_element while UI Off
+                            1 => json!({
+                                "model": "mock-vision",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Clicking semantic element",
+                                    "tool_calls": [{
+                                        "function": {
+                                            "name": "click_element",
+                                            "arguments": {
+                                                "role": "button",
+                                                "name": "Equals"
+                                            }
+                                        }
+                                    }]
+                                }
+                            }),
+                            _ => json!({
+                                "model": "mock-vision",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Done",
+                                    "tool_calls": [{
+                                        "function": {
+                                            "name": "finish",
+                                            "arguments": { "summary": "Finished", "success": true }
+                                        }
+                                    }]
+                                }
+                            }),
+                        };
+                        axum::Json(resp)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let mock_srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let orig_cfg = CONFIG_STORE.get_config();
+        let orig_ollama = orig_cfg.providers.ollama.clone();
+        let orig_uia = orig_cfg.agent.ui_automation_for_agent;
+        CONFIG_STORE
+            .update_provider_config(
+                ProviderId::Ollama,
+                json!({
+                    "baseUrl": format!("http://{}", mock_addr),
+                    "model": "mock-vision"
+                }),
+            )
+            .unwrap();
+        CONFIG_STORE.set_ui_automation_for_agent(true);
+
+        let _ = AGENT_RUNNER.stop_run();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        // 12a. Confirm mode redacts password BEFORE approval and never leaks it on AgentRunState
+        let run1 = AGENT_RUNNER
+            .start_run(StartAgentRunInput {
+                session_id: sid.clone(),
+                goal: "Enter password".into(),
+                display_goal: None,
+                provider: Some(ProviderId::Ollama),
+                autonomy_mode: Some(AutonomyMode::Confirm),
+                max_steps: Some(1),
+                grid_overlay: Some(false),
+            })
+            .unwrap();
+        let mut awaited_step_id = None;
+        for _ in 0..120 {
+            if let Some(cur) = AGENT_RUNNER.get_active_run() {
+                let dumped = serde_json::to_string(&cur).unwrap();
+                assert!(
+                    !dumped.contains(mock_secret),
+                    "password leaked in AgentRunState: {dumped}"
+                );
+                if cur.run_id == run1.run_id
+                    && cur.status == AgentRunStatus::AwaitingApproval
+                    && let Some(step_id) = cur.pending_approval_step_id
+                {
+                    awaited_step_id = Some(step_id);
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let step_id = awaited_step_id.unwrap_or_else(|| {
+            panic!(
+                "Confirm run must enter AwaitingApproval; active={:?}, hist={:?}",
+                AGENT_RUNNER.get_active_run(),
+                AGENT_RUNNER.get_run_history().first()
+            )
+        });
+        assert!(AGENT_RUNNER.resolve_approval(&step_id, true));
+        let mut run1_hist = None;
+        for _ in 0..120 {
+            if let Some(found) = AGENT_RUNNER
+                .get_run_history()
+                .into_iter()
+                .find(|r| r.run_id == run1.run_id)
+            {
+                run1_hist = Some(found);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let finished_run1 =
+            run1_hist.expect("Confirm run must finish and be recorded in AgentRunner history");
+        let hist_dump = serde_json::to_string(&finished_run1).unwrap();
+        assert!(
+            !hist_dump.contains(mock_secret),
+            "password leaked in AgentRunner history: {hist_dump}"
+        );
+
+        // 12b. UI-Off mode rejects ClickElement cleanly without invoking UIA (W4)
+        CONFIG_STORE.set_ui_automation_for_agent(false);
+        let run2 = AGENT_RUNNER
+            .start_run(StartAgentRunInput {
+                session_id: sid.clone(),
+                goal: "Click Equals".into(),
+                display_goal: None,
+                provider: Some(ProviderId::Ollama),
+                autonomy_mode: Some(AutonomyMode::Autonomous),
+                max_steps: Some(2),
+                grid_overlay: Some(false),
+            })
+            .unwrap();
+        let mut run2_hist = None;
+        for _ in 0..120 {
+            if let Some(found) = AGENT_RUNNER
+                .get_run_history()
+                .into_iter()
+                .find(|r| r.run_id == run2.run_id)
+            {
+                run2_hist = Some(found);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let latest_hist =
+            run2_hist.expect("UI-Off run must finish and be recorded in AgentRunner history");
+        assert!(
+            latest_hist.steps.iter().any(|s| {
+                s.status == AgentStepStatus::Error
+                    && s.error.as_deref().unwrap_or("").contains("UI Off")
+            }),
+            "UI-Off mode must reject click_element cleanly: {:?}",
+            latest_hist.steps
+        );
+
+        CONFIG_STORE.set_ui_automation_for_agent(orig_uia);
+        let _ = CONFIG_STORE.update_provider_config(
+            ProviderId::Ollama,
+            json!({
+                "baseUrl": orig_ollama.base_url,
+                "model": orig_ollama.model
+            }),
+        );
+        mock_srv.abort();
+    }
+
+    // Restore original guardrails and clean up session
+    let _ = CONFIG_STORE.update_host_guardrails(
+        SANDBOX_HOST_ID,
+        Some(prev_guardrails.blocked_hotkeys),
+        Some(prev_guardrails.protected_zones),
+    );
+    SESSION_MANAGER.delete_session(&sid);
+}
+
+#[test]
+fn m11_p1_type_element_guardrails_hotkeys_subset_and_protected_zones() {
+    use versyxdesk_core::types::UiElementSelector;
+
+    let base_type = DesktopAction::TypeElement {
+        target: UiElementSelector {
+            role: Some("edit".into()),
+            name: Some("Command".into()),
+            fallback_x: Some(150),
+            fallback_y: Some(150),
+            ..Default::default()
+        },
+        text: "hello".into(),
+        clear_first: Some(true),
+        submit: Some(false),
+        newline_mode: None,
+        method: None,
+        restore_clipboard: None,
+        resolved_x: None,
+        resolved_y: None,
+        resolved_rect: None,
+        resolved_label: None,
+        resolved_is_password: None,
+    };
+
+    // clearFirst blocked by ctrl+a, backspace, and subset modifier "ctrl"
+    let gr_ctrl_a = HostGuardrails {
+        blocked_hotkeys: vec!["ctrl+a".into()],
+        protected_zones: vec![],
+    };
+    assert!(
+        check_action_guardrails(&base_type, Some(&gr_ctrl_a))
+            .unwrap()
+            .contains("ctrl+a")
+    );
+    let gr_bs = HostGuardrails {
+        blocked_hotkeys: vec!["backspace".into()],
+        protected_zones: vec![],
+    };
+    assert!(
+        check_action_guardrails(&base_type, Some(&gr_bs))
+            .unwrap()
+            .contains("backspace")
+    );
+    let gr_ctrl_subset = HostGuardrails {
+        blocked_hotkeys: vec!["ctrl".into()],
+        protected_zones: vec![],
+    };
+    assert!(
+        check_action_guardrails(&base_type, Some(&gr_ctrl_subset))
+            .unwrap()
+            .contains("ctrl")
+    );
+
+    // Paste blocked by ctrl+v and pasted newline blocked by "enter" (W5!)
+    let paste_nl = DesktopAction::TypeElement {
+        target: UiElementSelector::default(),
+        text: "echo hi\nwhoami".into(),
+        clear_first: Some(false),
+        submit: Some(false),
+        newline_mode: None,
+        method: Some(TypeMethod::Paste),
+        restore_clipboard: None,
+        resolved_x: Some(400),
+        resolved_y: Some(400),
+        resolved_rect: None,
+        resolved_label: None,
+        resolved_is_password: None,
+    };
+    let gr_ctrl_v = HostGuardrails {
+        blocked_hotkeys: vec!["ctrl+v".into()],
+        protected_zones: vec![],
+    };
+    assert!(
+        check_action_guardrails(&paste_nl, Some(&gr_ctrl_v))
+            .unwrap()
+            .contains("ctrl+v")
+    );
+    let gr_enter = HostGuardrails {
+        blocked_hotkeys: vec!["enter".into()],
+        protected_zones: vec![],
+    };
+    assert!(
+        check_action_guardrails(&paste_nl, Some(&gr_enter))
+            .unwrap()
+            .contains("enter"),
+        "pasted newline must be blocked when enter is blocked"
+    );
+
+    // Multiline keys blocked by shift+enter (default) and enter (when newlineMode=enter)
+    let keys_nl = DesktopAction::TypeElement {
+        target: UiElementSelector::default(),
+        text: "line1\nline2".into(),
+        clear_first: Some(false),
+        submit: Some(false),
+        newline_mode: Some(NewlineMode::ShiftEnter),
+        method: Some(TypeMethod::Keys),
+        restore_clipboard: None,
+        resolved_x: Some(400),
+        resolved_y: Some(400),
+        resolved_rect: None,
+        resolved_label: None,
+        resolved_is_password: None,
+    };
+    let gr_shift_enter = HostGuardrails {
+        blocked_hotkeys: vec!["shift+enter".into()],
+        protected_zones: vec![],
+    };
+    assert!(
+        check_action_guardrails(&keys_nl, Some(&gr_shift_enter))
+            .unwrap()
+            .contains("shift+enter")
+    );
+
+    // ProtectedZone blocks TypeElement on BOTH unresolved fallback coords AND resolved coords
+    let gr_zone = HostGuardrails {
+        blocked_hotkeys: vec![],
+        protected_zones: vec![ProtectedZone {
+            name: "LockedInput".into(),
+            x: 100,
+            y: 100,
+            width: 100,
+            height: 100,
+        }],
+    };
+    assert!(
+        check_action_guardrails(&base_type, Some(&gr_zone))
+            .unwrap()
+            .contains("LockedInput"),
+        "unresolved fallback_x/y inside protected zone must be blocked"
+    );
+    let resolved_in_zone = DesktopAction::TypeElement {
+        target: UiElementSelector {
+            fallback_x: Some(500),
+            fallback_y: Some(500),
+            ..Default::default()
+        },
+        text: "hello".into(),
+        clear_first: Some(false),
+        submit: Some(false),
+        newline_mode: None,
+        method: None,
+        restore_clipboard: None,
+        resolved_x: Some(120),
+        resolved_y: Some(120),
+        resolved_rect: None,
+        resolved_label: None,
+        resolved_is_password: None,
+    };
+    assert!(
+        check_action_guardrails(&resolved_in_zone, Some(&gr_zone))
+            .unwrap()
+            .contains("LockedInput"),
+        "resolved_x/y inside protected zone must be blocked"
+    );
+}
+
+#[tokio::test]
+async fn m11_p2_record_to_playbook_uia_snap_compile_save_and_sandbox_replay() {
+    use versyxdesk_core::desktop::ui_tree::pick_best_point_hit_node;
+    use versyxdesk_core::playbooks::{
+        RenderedPlaybook, render_playbook_as_mcp_prompt, render_playbook_for_execution,
+    };
+    use versyxdesk_core::recorder::{PlaybookRecorder, RecordedControlSnap};
+    use versyxdesk_core::store::config::{CONFIG_STORE, SANDBOX_HOST_ID};
+    use versyxdesk_core::types::{
+        MouseButton, OcrFallbackMode, UiInspectOptions, UiInspectScope,
+    };
+
+    let sess = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, Some(1280), Some(720))
+        .expect("create sandbox session");
+    let sid = sess.id.clone();
+
+    // Ensure Sandbox Notepad is open and clean
+    let _ = sess
+        .execute_action(
+            DesktopAction::Hotkey {
+                keys: vec!["win".into(), "r".into()],
+            },
+            ActionSource::Api,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = sess
+        .execute_action(
+            DesktopAction::TypeText {
+                text: "notepad".into(),
+                submit: Some(true),
+                newline_mode: None,
+                method: None,
+                restore_clipboard: None,
+            },
+            ActionSource::Api,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let ui = sess
+        .inspect_ui(UiInspectOptions {
+            scope: UiInspectScope::Foreground,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let clear_node = ui
+        .nodes
+        .iter()
+        .find(|n| n.role == "button" && n.name == "Clear")
+        .expect("Clear button");
+    let edit_node = ui
+        .nodes
+        .iter()
+        .find(|n| n.automation_id.as_deref() == Some("NotepadEditor"))
+        .expect("NotepadEditor");
+
+    // 1. Simulate a live recording: click Clear button (with live Point UIA snap), click Notepad editor
+    //    (with live Point UIA snap), type parameterized message!
+    let mut rec = PlaybookRecorder::new(&sid, SANDBOX_HOST_ID);
+
+    let step_clear = rec
+        .record_mouse_down_at(clear_node.rect.cx, clear_node.rect.cy, MouseButton::Left, 100)
+        .unwrap();
+    rec.record_mouse_up(clear_node.rect.cx, clear_node.rect.cy, MouseButton::Left);
+    let clear_pt_ui = sess
+        .inspect_ui(UiInspectOptions {
+            scope: UiInspectScope::Point,
+            point_x: Some(clear_node.rect.cx),
+            point_y: Some(clear_node.rect.cy),
+            max_depth: Some(2),
+            max_nodes: Some(12),
+            ocr_fallback: OcrFallbackMode::Off,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let clear_hit =
+        pick_best_point_hit_node(&clear_pt_ui.nodes, clear_node.rect.cx, clear_node.rect.cy)
+            .expect("Point hit on Clear button");
+    assert!(rec.attach_uia_snap(
+        step_clear,
+        RecordedControlSnap::from_node(
+            &clear_hit,
+            clear_pt_ui.window_title,
+            clear_pt_ui.process_name
+        )
+    ));
+
+    let step_edit = rec
+        .record_mouse_down_at(edit_node.rect.cx, edit_node.rect.cy, MouseButton::Left, 600)
+        .unwrap();
+    rec.record_mouse_up(edit_node.rect.cx, edit_node.rect.cy, MouseButton::Left);
+    let edit_pt_ui = sess
+        .inspect_ui(UiInspectOptions {
+            scope: UiInspectScope::Point,
+            point_x: Some(edit_node.rect.cx),
+            point_y: Some(edit_node.rect.cy),
+            max_depth: Some(2),
+            max_nodes: Some(12),
+            ocr_fallback: OcrFallbackMode::Off,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let edit_hit =
+        pick_best_point_hit_node(&edit_pt_ui.nodes, edit_node.rect.cx, edit_node.rect.cy)
+            .expect("Point hit on NotepadEditor");
+    assert!(rec.attach_uia_snap(
+        step_edit,
+        RecordedControlSnap::from_node(
+            &edit_hit,
+            edit_pt_ui.window_title,
+            edit_pt_ui.process_name
+        )
+    ));
+
+    for (i, ch) in "Draft Note".chars().enumerate() {
+        rec.record_key_press_at(
+            &ch.to_string(),
+            Some(ch),
+            false,
+            false,
+            ch.is_uppercase(),
+            false,
+            900 + (i as u64) * 30,
+        );
+    }
+
+    // Parameterize the typing step as `{{note_body}}`
+    let type_step_id = rec.steps.last().unwrap().id;
+    rec.toggle_step_param(type_step_id);
+    rec.update_step_param(
+        type_step_id,
+        "note_body".into(),
+        "Default Note".into(),
+        true,
+        false,
+    );
+
+    // 2. Compile, save to ConfigStore, render with runtime param, and replay deterministically!
+    let upsert = rec
+        .compile_to_upsert_input(
+            "M11 P2 Recorded Notepad Flow".into(),
+            Some("Recorded semantic workflow".into()),
+            Some(SANDBOX_HOST_ID.into()),
+            false,
+        )
+        .expect("compile recorded workflow");
+    let saved_pb = CONFIG_STORE
+        .create_playbook(upsert)
+        .expect("save recorded playbook");
+
+    let mut params = HashMap::new();
+    params.insert("note_body".into(), "Replayed From Recording!".into());
+    let rendered = render_playbook_for_execution(&saved_pb, &params).unwrap();
+    let mcp_prompt = render_playbook_as_mcp_prompt(&saved_pb, &params).unwrap();
+    assert!(mcp_prompt.contains("click_element"));
+    assert!(mcp_prompt.contains("type_element"));
+    assert!(mcp_prompt.contains("Replayed From Recording!"));
+
+    match rendered {
+        RenderedPlaybook::ActionSequence {
+            steps,
+            pause_before_submit,
+            settle_ms,
+            redact_text_telemetry,
+        } => {
+            assert_eq!(steps.len(), 2, "Clear click + merged Notepad type_element");
+            let seq = sess
+                .execute_playbook_action_sequence(
+                    steps,
+                    ActionSource::Api,
+                    pause_before_submit,
+                    settle_ms,
+                    false,
+                    redact_text_telemetry,
+                )
+                .await
+                .unwrap();
+            assert!(seq.ok, "recorded playbook replay failed: {:?}", seq.steps);
+        }
+        other => panic!("expected ActionSequence, got {other:?}"),
+    }
+
+    // Verify Sandbox Notepad received the exact parameterized text
+    let ui_final = sess
+        .inspect_ui(UiInspectOptions {
+            scope: UiInspectScope::Foreground,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let final_edit = ui_final
+        .nodes
+        .iter()
+        .find(|n| n.automation_id.as_deref() == Some("NotepadEditor"))
+        .unwrap();
+    assert_eq!(final_edit.value.as_deref(), Some("Replayed From Recording!"));
+
+    // 3. Also verify >8 step (12-step) ActionSequence playbook runs cleanly via execute_playbook_action_sequence
+    //    while single-turn execute_action_sequence still enforces its 8-step cap!
+    let twelve_waits: Vec<ActionSequenceStepInput> = (0..12)
+        .map(|_| ActionSequenceStepInput {
+            action: "wait".into(),
+            tool: None,
+            args: Some([("ms".to_string(), json!(100))].into_iter().collect()),
+            arguments: None,
+            delay_after_ms: Some(0),
+            extra: HashMap::new(),
+        })
+        .collect();
+    assert!(
+        sess.execute_action_sequence(
+            twelve_waits.clone(),
+            ActionSource::Mcp,
+            false,
+            Some(0),
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .is_err(),
+        "MCP single-turn execute_action_sequence must keep 8-step cap"
+    );
+    let long_res = sess
+        .execute_playbook_action_sequence(twelve_waits, ActionSource::Api, false, Some(0), false, false)
+        .await
+        .unwrap();
+    assert!(long_res.ok);
+    assert_eq!(long_res.completed_steps, 12);
+
+    // Clean up saved test playbook & session
+    let _ = CONFIG_STORE.delete_playbook(&saved_pb.id);
+    SESSION_MANAGER.delete_session(&sid);
+}
+
+#[tokio::test]
+async fn m11_p3_gemini_openai_compat_antigravity_vault_backup_rest_and_agent_runs() {
+    use versyxdesk_core::agent::providers::harness::run_harness_step;
+    use versyxdesk_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
+    use versyxdesk_core::agent::tools::StepTurnContext;
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::backup::{
+        BackupExportOptions, BackupImportMode, decrypt_and_preview_backup, export_backup_bytes,
+    };
+    use versyxdesk_core::store::config::{ConfigStore, SANDBOX_HOST_ID};
+    use versyxdesk_core::types::{
+        AgentRunStatus, AutonomyMode, HarnessMode, HarnessPreset, OpenAICompatAuthStyle, ProviderId,
+    };
+
+    let _agent_guard = GLOBAL_AGENT_TEST_LOCK.lock().await;
+
+    // 1. Vault Passphrase + DPAPI at-rest sealing, lock RAM strip, and .vxdbackup roundtrip
+    let tmp_base = std::env::temp_dir().join(format!(
+        "versyxdesk-m11-p3-vault-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let src_dir = tmp_base.join("src");
+    let dst_dir = tmp_base.join("dst");
+    let store = ConfigStore::new_at(src_dir.clone());
+    store
+        .update_provider_config(
+            ProviderId::Gemini,
+            json!({
+                "apiKey": "AIza-M11-SECRET-GEMINI-KEY",
+                "baseUrl": "https://generativelanguage.googleapis.com",
+                "model": "gemini-2.5-flash"
+            }),
+        )
+        .expect("update gemini");
+    store
+        .update_provider_config(
+            ProviderId::OpenAICompat,
+            json!({
+                "preset": "azure",
+                "authStyle": "api_key_header",
+                "apiKey": "az-M11-SECRET-COMPAT-KEY",
+                "baseUrl": "https://demo.openai.azure.com/openai/deployments/gpt4o",
+                "model": "gpt-4o",
+                "apiVersion": "2024-10-21",
+                "supportsTools": true
+            }),
+        )
+        .expect("update openai-compat");
+
+    // SSRF link-local / trailing-dot / query-string URLs must be rejected atomically without mutating RAM
+    assert!(
+        store
+            .update_provider_config(
+                ProviderId::Gemini,
+                json!({ "baseUrl": "http://169.254.169.254/latest" })
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .update_provider_config(
+                ProviderId::Gemini,
+                json!({
+                    "baseUrl": "https://other.example.com",
+                    "model": "../bad"
+                })
+            )
+            .is_err()
+    );
+    // Atomic rollback check: rejected model patch must NOT have mutated baseUrl in RAM!
+    assert_eq!(
+        store.get_config().providers.gemini.base_url,
+        "https://generativelanguage.googleapis.com"
+    );
+    assert!(
+        store
+            .update_provider_config(
+                ProviderId::OpenAICompat,
+                json!({ "baseUrl": "http://metadata.google.internal./v1" })
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .update_provider_config(
+                ProviderId::OpenAICompat,
+                json!({
+                    "baseUrl": "https://other.example.com/v1",
+                    "apiKey": "should-not-stick",
+                    "apiVersion": "bad&version"
+                })
+            )
+            .is_err()
+    );
+    assert_eq!(
+        store.get_config().providers.openai_compat.api_key,
+        "az-M11-SECRET-COMPAT-KEY"
+    );
+
+    // Cross-origin baseUrl switch without explicit apiKey MUST clear the previous host's key!
+    store
+        .update_provider_config(
+            ProviderId::OpenAICompat,
+            json!({
+                "preset": "litellm",
+                "baseUrl": "http://127.0.0.1:4000/v1"
+            }),
+        )
+        .expect("switch origin");
+    assert!(
+        store.get_config().providers.openai_compat.api_key.is_empty(),
+        "switching OpenAI-Compat origin without a new apiKey must wipe previous vendor's key"
+    );
+    // Re-set Azure key for subsequent Vault & Backup roundtrip checks
+    store
+        .update_provider_config(
+            ProviderId::OpenAICompat,
+            json!({
+                "preset": "azure",
+                "authStyle": "api_key_header",
+                "apiKey": "az-M11-SECRET-COMPAT-KEY",
+                "baseUrl": "https://demo.openai.azure.com/openai/deployments/gpt4o",
+                "model": "gpt-4o",
+                "apiVersion": "2024-10-21",
+                "supportsTools": true
+            }),
+        )
+        .expect("restore azure config");
+
+    // Antigravity harness MUST auto-force MCP-only mode even if vision-loop is requested
+    store
+        .update_provider_config(
+            ProviderId::LocalHarness,
+            json!({
+                "harness": "antigravity",
+                "mode": "vision-loop"
+            }),
+        )
+        .expect("update antigravity");
+    assert_eq!(
+        store.get_config().providers.local_harness.harness,
+        HarnessPreset::Antigravity
+    );
+    assert_eq!(
+        store.get_config().providers.local_harness.mode,
+        HarnessMode::Mcp
+    );
+
+    // Enable Passphrase Vault, verify zero plaintext keys on disk, RAM wipe & mutation guard on lock
+    store
+        .configure_vault_passphrase("m11-vault-pass-2026", false, None, false)
+        .expect("configure passphrase vault");
+    let raw_disk = std::fs::read_to_string(src_dir.join("config.json")).unwrap();
+    assert!(!raw_disk.contains("AIza-M11-SECRET-GEMINI-KEY"));
+    assert!(!raw_disk.contains("az-M11-SECRET-COMPAT-KEY"));
+
+    store.lock_vault().expect("lock vault");
+    assert!(store.get_config().providers.gemini.api_key.is_empty());
+    assert!(store.get_config().providers.openai_compat.api_key.is_empty());
+    assert!(
+        store
+            .update_provider_config(ProviderId::Gemini, json!({ "model": "gemini-2.5-pro" }))
+            .is_err(),
+        "update_provider_config must fail closed while Vault is locked"
+    );
+
+    store
+        .unlock_vault_with_passphrase("m11-vault-pass-2026")
+        .expect("unlock vault");
+    assert_eq!(
+        store.get_config().providers.gemini.api_key,
+        "AIza-M11-SECRET-GEMINI-KEY"
+    );
+    assert_eq!(
+        store.get_config().providers.openai_compat.api_key,
+        "az-M11-SECRET-COMPAT-KEY"
+    );
+
+    // Sanitized config never exposes raw API keys
+    let san = store.get_sanitized_config();
+    assert!(san.providers.gemini.has_api_key);
+    assert!(!san.providers.gemini.api_key_preview.contains("SECRET-GEMINI"));
+    assert!(san.providers.openai_compat.has_api_key);
+    assert!(!san.providers.openai_compat.api_key_preview.contains("SECRET-COMPAT"));
+    assert_eq!(
+        san.providers.openai_compat.auth_style,
+        OpenAICompatAuthStyle::ApiKeyHeader
+    );
+
+    // Backup export + import into destination store roundtrips & re-seals secrets
+    let backup_bytes = export_backup_bytes(
+        &store,
+        &BackupExportOptions {
+            include_host_secrets: false,
+            include_ai_providers: true,
+            include_playbooks: false,
+            include_preferences: true,
+        },
+        "m11-backup-pass-2026",
+    )
+    .expect("export backup");
+    let raw_backup = std::str::from_utf8(&backup_bytes).unwrap();
+    assert!(!raw_backup.contains("AIza-M11-SECRET-GEMINI-KEY"));
+    assert!(!raw_backup.contains("az-M11-SECRET-COMPAT-KEY"));
+
+    let dst = ConfigStore::new_at(dst_dir.clone());
+    let dec = decrypt_and_preview_backup(&dst, &backup_bytes, "m11-backup-pass-2026")
+        .expect("preview backup");
+    dst.apply_backup(dec.payload, BackupImportMode::Merge)
+        .expect("apply backup");
+    assert_eq!(
+        dst.get_config().providers.gemini.api_key,
+        "AIza-M11-SECRET-GEMINI-KEY"
+    );
+    assert_eq!(
+        dst.get_config().providers.openai_compat.api_key,
+        "az-M11-SECRET-COMPAT-KEY"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_base);
+
+    // 2. Mock Gemini & OpenAI-Compatible servers wired through REST + live AgentRunner on Sandbox
+    let prev_cfg = CONFIG_STORE.get_config();
+    let app = build_router(None);
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+    let api_server = tokio::spawn(async move {
+        let _ = axum::serve(api_listener, app).await;
+    });
+    let api_base = format!("http://{api_addr}");
+
+    let mock_ai = axum::Router::new()
+        .route(
+            "/v1beta/models",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "models": [{
+                        "name": "models/gemini-2.5-flash",
+                        "displayName": "Gemini 2.5 Flash",
+                        "supportedGenerationMethods": ["generateContent"]
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/v1beta/models/gemini-2.5-flash:generateContent",
+            axum::routing::post(|_body: String| async {
+                axum::Json(json!({
+                    "modelVersion": "gemini-2.5-flash",
+                    "candidates": [{
+                        "content": {
+                            "parts": [{
+                                "functionCall": {
+                                    "name": "finish",
+                                    "args": { "summary": "Gemini Sandbox OK", "success": true }
+                                }
+                            }]
+                        }
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(json!({ "data": [{ "id": "local-vlm" }] }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(|_body: String| async {
+                axum::Json(json!({
+                    "model": "local-vlm",
+                    "choices": [{
+                        "message": {
+                            "tool_calls": [{
+                                "id": "tc1",
+                                "type": "function",
+                                "function": {
+                                    "name": "finish",
+                                    "arguments": "{\"summary\":\"OpenAI-Compat Sandbox OK\",\"success\":true}"
+                                }
+                            }]
+                        }
+                    }]
+                }))
+            }),
+        );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_ai).await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // REST configure Gemini + fetch models
+    let r_gem = client
+        .put(format!("{api_base}/api/providers/gemini"))
+        .json(&json!({
+            "apiKey": "AIza-mock-test",
+            "baseUrl": format!("http://{mock_addr}"),
+            "model": "gemini-2.5-flash"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_gem.status(), reqwest::StatusCode::OK);
+
+    let r_gem_models: Value = client
+        .get(format!("{api_base}/api/providers/gemini/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_gem_models["source"], "api");
+    assert_eq!(r_gem_models["models"][0]["id"], "gemini-2.5-flash");
+
+    // REST configure OpenAI-Compat + fetch models + SSRF reject
+    let r_ssrf = client
+        .put(format!("{api_base}/api/providers/openai-compat"))
+        .json(&json!({ "baseUrl": "http://169.254.169.254/v1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ssrf.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let r_oc = client
+        .put(format!("{api_base}/api/providers/openai-compat"))
+        .json(&json!({
+            "preset": "lmstudio",
+            "authStyle": "none",
+            "baseUrl": format!("http://{mock_addr}/v1"),
+            "model": "local-vlm",
+            "supportsTools": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_oc.status(), reqwest::StatusCode::OK);
+
+    let r_oc_models: Value = client
+        .get(format!("{api_base}/api/providers/openai-compat/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_oc_models["source"], "api");
+    assert_eq!(r_oc_models["models"][0]["id"], "local-vlm");
+
+    // REST Antigravity VisionLoop rejection check
+    let r_agy = client
+        .put(format!("{api_base}/api/providers/local-harness"))
+        .json(&json!({ "harness": "antigravity", "mode": "vision-loop" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_agy.status(), reqwest::StatusCode::OK);
+    let agy_cfg: Value = r_agy.json().await.unwrap();
+    assert_eq!(agy_cfg["providers"]["local-harness"]["harness"], "antigravity");
+    assert_eq!(agy_cfg["providers"]["local-harness"]["mode"], "mcp");
+
+    let (_abort_tx, abort_rx) = tokio::sync::watch::channel(false);
+    let dummy_ctx = StepTurnContext {
+        goal: "Test".into(),
+        desktop_width: 1280,
+        desktop_height: 720,
+        grid_overlay_enabled: false,
+        ui_automation_enabled: true,
+        step_number: 1,
+        max_steps: 2,
+        screenshot_base64: "iVBORw0KGgo=".into(),
+        ui_context: None,
+        history: vec![],
+        ask_only: false,
+    };
+    let agy_err = run_harness_step(&dummy_ctx, abort_rx).await.unwrap_err();
+    assert!(
+        agy_err.contains("MCP Native"),
+        "Antigravity VisionLoop must be blocked: {agy_err}"
+    );
+
+    // Live AgentRunner runs against Sandbox for both Gemini and OpenAI-Compat
+    let sess = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, None, None)
+        .expect("sandbox session");
+    let sid = sess.id.clone();
+
+    for (prov, expected_summary) in [
+        (ProviderId::Gemini, "Gemini Sandbox OK"),
+        (ProviderId::OpenAICompat, "OpenAI-Compat Sandbox OK"),
+    ] {
+        let run = AGENT_RUNNER
+            .start_run(StartAgentRunInput {
+                session_id: sid.clone(),
+                goal: "Complete check".into(),
+                display_goal: None,
+                provider: Some(prov),
+                autonomy_mode: Some(AutonomyMode::Autonomous),
+                max_steps: Some(3),
+                grid_overlay: Some(false),
+            })
+            .expect("start agent run");
+
+        let mut finished = None;
+        for _ in 0..80 {
+            if let Some(hist) = AGENT_RUNNER
+                .get_run_history()
+                .into_iter()
+                .find(|r| r.run_id == run.run_id)
+            {
+                finished = Some(hist);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let done = finished.expect("agent run should finish within 4s");
+        assert_eq!(done.status, AgentRunStatus::Completed, "run failed: {:?}", done.error);
+        assert_eq!(done.final_summary.as_deref(), Some(expected_summary));
+    }
+
+    // Cleanup & restore global CONFIG_STORE provider settings
+    SESSION_MANAGER.delete_session(&sid);
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::Gemini,
+        json!({
+            "apiKey": prev_cfg.providers.gemini.api_key,
+            "baseUrl": prev_cfg.providers.gemini.base_url,
+            "model": prev_cfg.providers.gemini.model,
+        }),
+    );
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::OpenAICompat,
+        json!({
+            "preset": prev_cfg.providers.openai_compat.preset,
+            "authStyle": prev_cfg.providers.openai_compat.auth_style,
+            "apiKey": prev_cfg.providers.openai_compat.api_key,
+            "baseUrl": prev_cfg.providers.openai_compat.base_url,
+            "model": prev_cfg.providers.openai_compat.model,
+            "apiVersion": prev_cfg.providers.openai_compat.api_version,
+            "supportsTools": prev_cfg.providers.openai_compat.supports_tools,
+        }),
+    );
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::LocalHarness,
+        json!({
+            "harness": prev_cfg.providers.local_harness.harness,
+            "mode": prev_cfg.providers.local_harness.mode,
+        }),
+    );
+    api_server.abort();
+    mock_server.abort();
+}
+
+#[tokio::test]
+async fn milestone11_phase4_concurrent_agents_unified_approvals_and_fleet_dispatch() {
+    let _agent_lock = GLOBAL_AGENT_TEST_LOCK.lock().await;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use versyxdesk_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
+    use versyxdesk_core::playbooks::UpsertPlaybookInput;
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::{CONFIG_STORE, SANDBOX_HOST_ID, UpsertHostInput};
+    use versyxdesk_core::types::{
+        ActionSequenceStepInput, AgentRunStatus, AutonomyMode, HostProtocol, McpApprovalMode,
+        PlaybookKind, PlaybookParam, ProviderId,
+    };
+
+    // Mock OpenAI-Compatible chat completions server that supports:
+    // - "CONFIRM_CLICK": proposes click(120, 120) on step 1, then finish on step 2
+    // - "SLOW_FINISH": sleeps 350ms then calls finish (for true concurrent overlap & selective stop)
+    // - otherwise: calls finish immediately
+    let mock_calls = Arc::new(AtomicUsize::new(0));
+    let mock_calls_c = mock_calls.clone();
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let calls = mock_calls_c.clone();
+            async move {
+                let _n = calls.fetch_add(1, Ordering::Relaxed);
+                let raw = serde_json::to_string(&body).unwrap_or_default();
+                let is_step2 = raw.contains("Step 2 of") || raw.contains("Recent actions taken:");
+                if raw.contains("SLOW_FINISH") {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+                if raw.contains("CONFIRM_CLICK") && !is_step2 {
+                    Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Clicking target button",
+                                "tool_calls": [{
+                                    "id": "call_click_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "click",
+                                        "arguments": "{\"x\":120,\"y\":120}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }))
+                } else {
+                    Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Completed task",
+                                "tool_calls": [{
+                                    "id": "call_done_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "finish",
+                                        "arguments": "{\"summary\":\"Concurrent run OK\",\"success\":true}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }))
+                }
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    let mock_server = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    // Save & configure OpenAI-Compat provider pointing to local mock
+    let prev_cfg = CONFIG_STORE.get_config();
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::OpenAICompat,
+        json!({
+            "preset": "custom",
+            "authStyle": "none",
+            "apiKey": "",
+            "baseUrl": format!("http://127.0.0.1:{mock_port}/v1"),
+            "model": "mock-vlm",
+            "supportsTools": true,
+        }),
+    );
+    let _ = CONFIG_STORE.update_agent_defaults(json!({
+        "activeProvider": "openai-compat",
+        "stepDelayMs": 20,
+    }));
+
+    // Start embedded REST/MCP server
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_port = api_listener.local_addr().unwrap().port();
+    let api_base = format!("http://127.0.0.1:{api_port}");
+    let api_server = tokio::spawn(async move {
+        let _ = axum::serve(api_listener, build_router(None)).await;
+    });
+    let client = reqwest::Client::new();
+
+    // 1. Open TWO independent Sandbox sessions concurrently
+    let sess_a = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, None, None)
+        .expect("sess_a");
+    let sess_b = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, None, None)
+        .expect("sess_b");
+    let sid_a = sess_a.id.clone();
+    let sid_b = sess_b.id.clone();
+
+    // 2. Concurrent runs across Session A and Session B + selective per-session Stop
+    let run_a = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid_a.clone(),
+            goal: "SLOW_FINISH task A".into(),
+            display_goal: None,
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Autonomous),
+            max_steps: Some(3),
+            grid_overlay: Some(false),
+        })
+        .expect("start run_a");
+    let run_b = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid_b.clone(),
+            goal: "SLOW_FINISH task B".into(),
+            display_goal: None,
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Autonomous),
+            max_steps: Some(3),
+            grid_overlay: Some(false),
+        })
+        .expect("start run_b");
+
+    // Duplicate run on Session A must be rejected while both A & B are running concurrently
+    let dup_err = AGENT_RUNNER.start_run(StartAgentRunInput {
+        session_id: sid_a.clone(),
+        goal: "Duplicate".into(),
+        display_goal: None,
+        provider: Some(ProviderId::OpenAICompat),
+        autonomy_mode: Some(AutonomyMode::Autonomous),
+        max_steps: Some(2),
+        grid_overlay: Some(false),
+    });
+    assert!(dup_err.is_err(), "same session must reject duplicate active run");
+
+    let run_state_resp: Value = client
+        .get(format!("{api_base}/api/agent/run?sessionId={sid_a}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(run_state_resp["activeRun"]["runId"], run_a.run_id);
+    assert!(
+        run_state_resp["activeRuns"].as_array().unwrap().len() >= 2,
+        "both concurrent runs must appear in activeRuns"
+    );
+
+    let health_resp: Value = client
+        .get(format!("{api_base}/api/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        health_resp["activeAgentRuns"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+            >= 2,
+        "health activeAgentRuns should list both concurrent runs: {health_resp}"
+    );
+
+    // Verify /ws/events?sessionId=<sid_b> delivers Session B's initial AgentRunUpdate even while
+    // Session A is the globally active session!
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut ws_tcp = tokio::net::TcpStream::connect(("127.0.0.1", api_port))
+            .await
+            .expect("connect /ws/events");
+        let req_txt = format!(
+            "GET /ws/events?sessionId={sid_b} HTTP/1.1\r\n\
+             Host: 127.0.0.1:{api_port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        ws_tcp.write_all(req_txt.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), ws_tcp.read(&mut tmp)).await {
+                Ok(Ok(n)) if n > 0 => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    let hay = String::from_utf8_lossy(&buf);
+                    if hay.contains("agent_run_update") && hay.contains(&run_b.run_id) {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let hay = String::from_utf8_lossy(&buf);
+        assert!(
+            hay.contains("101 Switching Protocols")
+                && hay.contains("agent_run_update")
+                && hay.contains(&run_b.run_id),
+            "/ws/events?sessionId=B must send initial AgentRunUpdate for run_b: {hay}"
+        );
+    }
+
+    // Malformed JSON to /api/agent/stop must return 400 Bad Request
+    let bad_stop = client
+        .post(format!("{api_base}/api/agent/stop"))
+        .header("content-type", "application/json")
+        .body("{invalid-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_stop.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Stop ONLY Session A via REST; Session B must finish cleanly as Completed
+    let stop_resp = client
+        .post(format!("{api_base}/api/agent/stop"))
+        .json(&json!({ "sessionId": sid_a }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_resp.status(), reqwest::StatusCode::OK);
+
+    let mut done_a = None;
+    let mut done_b = None;
+    for _ in 0..80 {
+        let hist = AGENT_RUNNER.get_run_history();
+        if done_a.is_none() {
+            done_a = hist.iter().find(|r| r.run_id == run_a.run_id).cloned();
+        }
+        if done_b.is_none() {
+            done_b = hist.iter().find(|r| r.run_id == run_b.run_id).cloned();
+        }
+        if done_a.is_some() && done_b.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(done_a.expect("run_a history").status, AgentRunStatus::Stopped);
+    assert_eq!(
+        done_b.expect("run_b history").status,
+        AgentRunStatus::Completed,
+        "stopping Session A must NOT stop Session B"
+    );
+
+    // 3. Unified Cross-Session Approvals Queue (Co-Pilot AgentStep on A + MCP McpCall on B)
+    let run_confirm = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid_a.clone(),
+            goal: "CONFIRM_CLICK on A".into(),
+            display_goal: None,
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Confirm),
+            max_steps: Some(4),
+            grid_overlay: Some(false),
+        })
+        .expect("start confirm run");
+
+    sess_b.set_mcp_approval_mode(McpApprovalMode::ConfirmAll);
+    let client_mcp = client.clone();
+    let mcp_url = format!("{api_base}/mcp");
+    let sid_b_mcp = sid_b.clone();
+    let mcp_call_task = tokio::spawn(async move {
+        client_mcp
+            .post(&mcp_url)
+            .header("x-versyxdesk-session", &sid_b_mcp)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_click",
+                    "arguments": { "x": 140, "y": 140 }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+
+    // Wait until both AgentStep (sid_a) and McpCall (sid_b) appear in GET /api/approvals
+    let mut agent_item: Option<Value> = None;
+    let mut mcp_item: Option<Value> = None;
+    for _ in 0..80 {
+        let appr: Value = client
+            .get(format!("{api_base}/api/approvals"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(arr) = appr["approvals"].as_array() {
+            agent_item = arr
+                .iter()
+                .find(|i| i["kind"] == "agent_step" && i["sessionId"] == sid_a)
+                .cloned();
+            mcp_item = arr
+                .iter()
+                .find(|i| i["kind"] == "mcp_call" && i["sessionId"] == sid_b)
+                .cloned();
+            if agent_item.is_some() && mcp_item.is_some() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let agent_item = agent_item.expect("AgentStep pending item should appear in /api/approvals");
+    let mcp_item = mcp_item.expect("McpCall pending item should appear in /api/approvals");
+
+    // Validation checks on POST /api/approvals/resolve:
+    // - empty itemId -> 400
+    // - mismatched sessionId on agent_step -> 404 (and MUST NOT resolve Session A's pending step!)
+    // - nonexistent itemId -> 404
+    let empty_item_resp = client
+        .post(format!("{api_base}/api/approvals/resolve"))
+        .json(&json!({
+            "kind": "agent_step",
+            "sessionId": sid_a,
+            "itemId": "   ",
+            "approved": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_item_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let mismatch_resp = client
+        .post(format!("{api_base}/api/approvals/resolve"))
+        .json(&json!({
+            "kind": "agent_step",
+            "sessionId": sid_b,
+            "itemId": agent_item["itemId"],
+            "approved": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        mismatch_resp.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "mismatched sessionId must NOT resolve another session's pending agent_step"
+    );
+
+    let missing_item_resp = client
+        .post(format!("{api_base}/api/approvals/resolve"))
+        .json(&json!({
+            "kind": "mcp_call",
+            "sessionId": sid_b,
+            "itemId": "nonexistent-approval-id",
+            "approved": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_item_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Approve AgentStep on A and Deny McpCall on B via POST /api/approvals/resolve
+    let res_ag = client
+        .post(format!("{api_base}/api/approvals/resolve"))
+        .json(&json!({
+            "kind": "agent_step",
+            "sessionId": sid_a,
+            "itemId": agent_item["itemId"],
+            "approved": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_ag.status(), reqwest::StatusCode::OK);
+
+    let res_mcp = client
+        .post(format!("{api_base}/api/approvals/resolve"))
+        .json(&json!({
+            "kind": "mcp_call",
+            "sessionId": sid_b,
+            "itemId": mcp_item["itemId"],
+            "approved": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_mcp.status(), reqwest::StatusCode::OK);
+
+    let mcp_reply = mcp_call_task.await.unwrap();
+    assert_eq!(mcp_reply["result"]["isError"], true);
+    sess_b.set_mcp_approval_mode(McpApprovalMode::Auto);
+
+    let mut done_confirm = None;
+    for _ in 0..80 {
+        if let Some(h) = AGENT_RUNNER
+            .get_run_history()
+            .into_iter()
+            .find(|r| r.run_id == run_confirm.run_id)
+        {
+            done_confirm = Some(h);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        done_confirm.expect("confirm run finished").status,
+        AgentRunStatus::Completed
+    );
+
+    // 4. Session disposal immediately aborts ONLY the deleted session's active run
+    let run_disp_a = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid_a.clone(),
+            goal: "CONFIRM_CLICK dispose A".into(),
+            display_goal: None,
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Confirm),
+            max_steps: Some(3),
+            grid_overlay: Some(false),
+        })
+        .expect("run_disp_a");
+    let run_disp_b = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid_b.clone(),
+            goal: "CONFIRM_CLICK keep B".into(),
+            display_goal: None,
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Confirm),
+            max_steps: Some(3),
+            grid_overlay: Some(false),
+        })
+        .expect("run_disp_b");
+    for _ in 0..60 {
+        let a_wait = AGENT_RUNNER
+            .get_active_run_for_session(&sid_a)
+            .is_some_and(|r| r.status == AgentRunStatus::AwaitingApproval);
+        let b_wait = AGENT_RUNNER
+            .get_active_run_for_session(&sid_b)
+            .is_some_and(|r| r.status == AgentRunStatus::AwaitingApproval);
+        if a_wait && b_wait {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    SESSION_MANAGER.delete_session(&sid_a);
+    let mut disp_a_stopped = false;
+    for _ in 0..40 {
+        if AGENT_RUNNER
+            .get_run_history()
+            .iter()
+            .any(|r| r.run_id == run_disp_a.run_id && r.status == AgentRunStatus::Stopped)
+        {
+            disp_a_stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(disp_a_stopped, "deleting Session A must stop its active run");
+    assert!(
+        AGENT_RUNNER
+            .get_active_run_for_session(&sid_b)
+            .is_some_and(|r| r.run_id == run_disp_b.run_id),
+        "deleting Session A must keep Session B's run alive"
+    );
+    // Stop Session B via POST /api/agent/stop { "runId": ... }
+    let stop_by_id_resp = client
+        .post(format!("{api_base}/api/agent/stop"))
+        .json(&json!({ "runId": run_disp_b.run_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_by_id_resp.status(), reqwest::StatusCode::OK);
+    // Also verify bodyless legacy POST /api/agent/stop and { "all": true } succeed cleanly
+    let legacy_stop_resp = client
+        .post(format!("{api_base}/api/agent/stop"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy_stop_resp.status(), reqwest::StatusCode::OK);
+    let stop_all_resp = client
+        .post(format!("{api_base}/api/agent/stop"))
+        .json(&json!({ "all": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_all_resp.status(), reqwest::StatusCode::OK);
+    SESSION_MANAGER.delete_session(&sid_b);
+
+    // 5. Multi-Host Fleet Playbook Dispatch (ActionSequence secret redaction + cross-host + Prompt cancel)
+    // Use two dedicated temporary Sandbox hosts so parallel integration tests sharing `sandbox-win11`
+    // are never affected by Fleet session reuse or cleanup.
+    let mk_temp_sandbox = |tag: &str| {
+        CONFIG_STORE.upsert_host(UpsertHostInput {
+            id: Some(format!(
+                "sandbox-fleet-{tag}-{}",
+                &uuid::Uuid::new_v4().to_string()[..8]
+            )),
+            name: format!("Fleet Test Sandbox {tag}"),
+            description: None,
+            protocol: Some(HostProtocol::Sandbox),
+            hostname: "localhost".into(),
+            port: Some(0),
+            username: None,
+            password: None,
+            domain: None,
+            security: None,
+            ignore_cert: None,
+            pinned_cert_sha256: None,
+            mac_address: None,
+            wol_broadcast: None,
+            ssh_tunnel: None,
+            width: None,
+            height: None,
+            dpi: None,
+            resize_method: None,
+            monitor_preset: None,
+            enable_wallpaper: None,
+            enable_font_smoothing: None,
+            enable_desktop_composition: None,
+            enable_audio: Some(false),
+            color_depth: None,
+            tags: None,
+        })
+    };
+    let first_sb = mk_temp_sandbox("a");
+    let first_sb_id = first_sb.id.clone();
+    let second_sb = mk_temp_sandbox("b");
+    let second_sb_id = second_sb.id.clone();
+
+    let seq_steps: Vec<ActionSequenceStepInput> = serde_json::from_value(json!([
+        { "action": "clipboard_set", "args": { "text": "{{secret_token}}" }, "delayAfterMs": 10 },
+        { "action": "wait", "args": { "ms": 20 } }
+    ]))
+    .expect("parse seq steps");
+
+    let seq_pb = CONFIG_STORE
+        .upsert_playbook(UpsertPlaybookInput {
+            id: None,
+            name: "Fleet Secret Seq Test".into(),
+            description: None,
+            host_id: Some(first_sb_id.clone()),
+            tags: vec![],
+            params: vec![PlaybookParam {
+                name: "secret_token".into(),
+                label: Some("Secret".into()),
+                description: None,
+                default_value: None,
+                required: true,
+                secret: true,
+            }],
+            kind: PlaybookKind::ActionSequence {
+                steps: seq_steps,
+                pause_before_submit: false,
+                settle_ms: Some(10),
+            },
+        })
+        .expect("create seq playbook");
+
+    // 5a. Unknown host -> 400
+    let bad_host_resp = client
+        .post(format!("{api_base}/api/playbooks/{}/fleet-run", seq_pb.id))
+        .json(&json!({
+            "hostIds": ["nonexistent-host-xyz"],
+            "params": { "secret_token": "SUPER-SECRET-FLEET-VAL-991" },
+            "allowCrossHost": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_host_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 5b. Host-scoped playbook across 2 hosts without allowCrossHost -> 409 Conflict
+    let conflict_resp = client
+        .post(format!("{api_base}/api/playbooks/{}/fleet-run", seq_pb.id))
+        .json(&json!({
+            "hostIds": [first_sb_id, second_sb_id],
+            "params": { "secret_token": "SUPER-SECRET-FLEET-VAL-991" },
+            "allowCrossHost": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // 5c. Valid multi-host ActionSequence dispatch with secret param redaction
+    let fleet_start: Value = client
+        .post(format!("{api_base}/api/playbooks/{}/fleet-run", seq_pb.id))
+        .json(&json!({
+            "hostIds": [first_sb_id, second_sb_id],
+            "params": { "secret_token": "SUPER-SECRET-FLEET-VAL-991" },
+            "allowCrossHost": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dispatch_id = fleet_start["dispatch"]["dispatchId"]
+        .as_str()
+        .expect("dispatchId")
+        .to_string();
+
+    let mut finished_dispatch = None;
+    for _ in 0..80 {
+        let d: Value = client
+            .get(format!("{api_base}/api/playbooks/fleet/{dispatch_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["dispatch"]["status"] != "running" {
+            finished_dispatch = Some(d["dispatch"].clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let finished_dispatch = finished_dispatch.expect("fleet sequence dispatch should finish");
+    assert_eq!(finished_dispatch["status"], "completed");
+    let targets = finished_dispatch["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    assert!(targets.iter().all(|t| t["state"] == "completed"));
+    let serialized = serde_json::to_string(&finished_dispatch).unwrap();
+    assert!(
+        !serialized.contains("SUPER-SECRET-FLEET-VAL-991"),
+        "secret parameter must NEVER appear in FleetDispatchRun"
+    );
+
+    // 5d. Prompt Fleet dispatch with secret param redaction + cancellation
+    let prompt_pb = CONFIG_STORE
+        .upsert_playbook(UpsertPlaybookInput {
+            id: None,
+            name: "Fleet Prompt Cancel Test".into(),
+            description: None,
+            host_id: None,
+            tags: vec![],
+            params: vec![PlaybookParam {
+                name: "prompt_secret".into(),
+                label: Some("Prompt Secret".into()),
+                description: None,
+                default_value: None,
+                required: true,
+                secret: true,
+            }],
+            kind: PlaybookKind::Prompt {
+                prompt: "CONFIRM_CLICK fleet cancel test token={{prompt_secret}}".into(),
+                autonomy_mode: Some(AutonomyMode::Confirm),
+                max_steps: Some(3),
+            },
+        })
+        .expect("create prompt playbook");
+
+    // 5d-i. show_sandbox == false rejects Sandbox targets in Fleet dispatch
+    let prev_show_sandbox = CONFIG_STORE.get_ui_preferences().show_sandbox;
+    CONFIG_STORE.set_show_sandbox(false);
+    let hidden_sb_resp = client
+        .post(format!("{api_base}/api/playbooks/{}/fleet-run", prompt_pb.id))
+        .json(&json!({
+            "hostIds": [first_sb_id],
+            "params": { "prompt_secret": "PROMPT-SECRET-XYZ-777" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        hidden_sb_resp.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "Fleet dispatch must reject Sandbox when show_sandbox == false"
+    );
+    CONFIG_STORE.set_show_sandbox(prev_show_sandbox);
+
+    let cancel_start: Value = client
+        .post(format!("{api_base}/api/playbooks/{}/fleet-run", prompt_pb.id))
+        .json(&json!({
+            "hostIds": [first_sb_id, second_sb_id],
+            "params": { "prompt_secret": "PROMPT-SECRET-XYZ-777" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cancel_did = cancel_start["dispatch"]["dispatchId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        !serde_json::to_string(&cancel_start)
+            .unwrap()
+            .contains("PROMPT-SECRET-XYZ-777"),
+        "prompt secret must NEVER appear in FleetDispatchRun response"
+    );
+
+    for _ in 0..60 {
+        let d: Value = client
+            .get(format!("{api_base}/api/playbooks/fleet/{cancel_did}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["dispatch"]["targets"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|t| t["state"] == "awaiting_approval"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Verify AgentRunState.goal also masks the Prompt secret
+    for run in AGENT_RUNNER.list_active_runs() {
+        assert!(
+            !run.goal.contains("PROMPT-SECRET-XYZ-777"),
+            "prompt secret must NEVER appear in AgentRunState.goal"
+        );
+    }
+
+    let cancel_resp = client
+        .post(format!("{api_base}/api/playbooks/fleet/{cancel_did}/cancel"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), reqwest::StatusCode::OK);
+
+    let mut cancelled_final = None;
+    for _ in 0..60 {
+        let d: Value = client
+            .get(format!("{api_base}/api/playbooks/fleet/{cancel_did}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["dispatch"]["status"] == "cancelled" {
+            cancelled_final = Some(d["dispatch"].clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        cancelled_final.is_some(),
+        "cancelled fleet dispatch should reach status=cancelled"
+    );
+
+    // 5e. Verify Fleet Dispatch & Approvals are strictly human-only (never exposed on MCP)
+    let mcp_tools: Value = client
+        .post(format!("{api_base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 100, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tool_names: Vec<&str> = mcp_tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(tool_names.len(), 22);
+    assert!(tool_names.iter().all(|n| !n.contains("fleet")));
+
+    // Cleanup ONLY sessions created for our dedicated temporary Sandbox hosts
+    for s in SESSION_MANAGER.list_sessions() {
+        if s.host_id == first_sb_id || s.host_id == second_sb_id {
+            AGENT_RUNNER.stop_run_for_session(&s.id);
+            SESSION_MANAGER.delete_session(&s.id);
+        }
+    }
+    let _ = CONFIG_STORE.delete_playbook(&seq_pb.id);
+    let _ = CONFIG_STORE.delete_playbook(&prompt_pb.id);
+    let _ = CONFIG_STORE.delete_host(&first_sb_id);
+    let _ = CONFIG_STORE.delete_host(&second_sb_id);
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::OpenAICompat,
+        json!({
+            "preset": prev_cfg.providers.openai_compat.preset,
+            "authStyle": prev_cfg.providers.openai_compat.auth_style,
+            "apiKey": prev_cfg.providers.openai_compat.api_key,
+            "baseUrl": prev_cfg.providers.openai_compat.base_url,
+            "model": prev_cfg.providers.openai_compat.model,
+            "apiVersion": prev_cfg.providers.openai_compat.api_version,
+            "supportsTools": prev_cfg.providers.openai_compat.supports_tools,
+        }),
+    );
+    let _ = CONFIG_STORE.update_agent_defaults(json!({
+        "activeProvider": prev_cfg.agent.active_provider,
+        "stepDelayMs": prev_cfg.agent.step_delay_ms,
+    }));
+    api_server.abort();
+    mock_server.abort();
+}
+
+#[tokio::test]
+async fn milestone11_phase5_region_watchers_visual_settle_change_playbook_and_rest() {
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use versyxdesk_core::desktop::watchers::{MAX_WATCHERS_PER_SESSION, REGION_WATCHER_MANAGER};
+    use versyxdesk_core::playbooks::UpsertPlaybookInput;
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::{CONFIG_STORE, SANDBOX_HOST_ID};
+    use versyxdesk_core::types::{ActionSequenceStepInput, PlaybookKind, PlaybookParam};
+
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_port = api_listener.local_addr().unwrap().port();
+    let api_base = format!("http://127.0.0.1:{api_port}");
+    let api_server = tokio::spawn(async move {
+        let _ = axum::serve(api_listener, build_router(None)).await;
+    });
+    let client = reqwest::Client::new();
+
+    // 1. Create a Sandbox session
+    let sess = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, None, None)
+        .expect("sandbox session");
+    let sid = sess.id.clone();
+
+    // 2. Create a VisualChange watcher over the main desktop area
+    let create_resp: Value = client
+        .post(format!("{api_base}/api/sessions/{sid}/watchers"))
+        .json(&json!({
+            "name": "Sandbox Change Watch",
+            "region": { "x": 40, "y": 40, "width": 900, "height": 560 },
+            "trigger": {
+                "type": "visual_change",
+                "changeThreshold": 0.002
+            },
+            "pollIntervalMs": 500,
+            "repeating": false,
+            "notifyToast": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(create_resp["ok"], true, "create watcher failed: {create_resp}");
+    let wid = create_resp["watcher"]["id"].as_str().unwrap().to_string();
+    assert_eq!(create_resp["watcher"]["status"], "armed");
+
+    // Wait briefly so watcher captures its initial baseline frame
+    tokio::time::sleep(Duration::from_millis(650)).await;
+
+    // Open Notepad inside Sandbox to produce a large visual change inside the watched rectangle
+    let _ = sess
+        .execute_action(
+            versyxdesk_core::types::DesktopAction::Hotkey {
+                keys: vec!["Win".into(), "r".into()],
+            },
+            versyxdesk_core::types::ActionSource::Human,
+        )
+        .await;
+    let _ = sess
+        .execute_action(
+            versyxdesk_core::types::DesktopAction::TypeText {
+                text: "notepad".into(),
+                submit: Some(true),
+                newline_mode: None,
+                method: None,
+                restore_clipboard: None,
+            },
+            versyxdesk_core::types::ActionSource::Human,
+        )
+        .await;
+
+    let mut triggered_change = false;
+    for _ in 0..40 {
+        let list: Value = client
+            .get(format!("{api_base}/api/sessions/{sid}/watchers"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(w) = list["watchers"]
+            .as_array()
+            .and_then(|a| a.iter().find(|w| w["id"] == wid))
+            && w["status"] == "triggered"
+            && w["triggerCount"].as_u64().unwrap_or(0) >= 1
+        {
+            triggered_change = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert!(triggered_change, "VisualChange watcher must fire after Sandbox window opens");
+
+    let all_resp: Value = client
+        .get(format!("{api_base}/api/watchers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        all_resp["alerts"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|al| al["watcherId"] == wid && al["sessionId"] == sid)),
+        "triggered watcher must record alert in GET /api/watchers: {all_resp}"
+    );
+
+    // 3. Toggle Re-arm / Pause / invalid action + Delete
+    let rearm: Value = client
+        .post(format!("{api_base}/api/sessions/{sid}/watchers/{wid}/toggle"))
+        .json(&json!({ "action": "rearm" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rearm["watcher"]["status"], "armed");
+
+    let pause: Value = client
+        .post(format!("{api_base}/api/sessions/{sid}/watchers/{wid}/toggle"))
+        .json(&json!({ "action": "pause" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pause["watcher"]["status"], "paused");
+
+    let bad_toggle = client
+        .post(format!("{api_base}/api/sessions/{sid}/watchers/{wid}/toggle"))
+        .json(&json!({ "action": "invalid_action" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_toggle.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let del_ok = client
+        .delete(format!("{api_base}/api/sessions/{sid}/watchers/{wid}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_ok.status(), reqwest::StatusCode::OK);
+    let del_404 = client
+        .delete(format!("{api_base}/api/sessions/{sid}/watchers/{wid}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_404.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 4. VisualSettle trigger + Auto-Trigger non-secret ActionSequence Playbook
+    let seq_steps: Vec<ActionSequenceStepInput> = serde_json::from_value(json!([
+        { "action": "clipboard_set", "args": { "text": "WATCHER-PLAYBOOK-FIRED" } }
+    ]))
+    .unwrap();
+    let auto_pb = CONFIG_STORE
+        .upsert_playbook(UpsertPlaybookInput {
+            id: None,
+            name: "Watcher Auto Clipboard Test".into(),
+            description: None,
+            host_id: None,
+            tags: vec![],
+            params: vec![],
+            kind: PlaybookKind::ActionSequence {
+                steps: seq_steps,
+                pause_before_submit: false,
+                settle_ms: Some(10),
+            },
+        })
+        .expect("create watcher playbook");
+
+    let settle_resp: Value = client
+        .post(format!("{api_base}/api/sessions/{sid}/watchers"))
+        .json(&json!({
+            "name": "Settle Auto Playbook",
+            "region": { "x": 10, "y": 10, "width": 200, "height": 120 },
+            "trigger": {
+                "type": "visual_settle",
+                "quietMs": 500,
+                "requireChangeFirst": false
+            },
+            "pollIntervalMs": 500,
+            "repeating": false,
+            "notifyToast": false,
+            "triggerPlaybookId": auto_pb.id
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(settle_resp["ok"], true, "create settle watcher failed: {settle_resp}");
+
+    let mut playbook_fired = false;
+    for _ in 0..40 {
+        if sess.clipboard_text() == "WATCHER-PLAYBOOK-FIRED" {
+            playbook_fired = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert!(
+        playbook_fired,
+        "VisualSettle watcher should auto-trigger non-secret ActionSequence playbook"
+    );
+
+    // 5. Reject binding Playbooks with secret: true parameters
+    let secret_pb = CONFIG_STORE
+        .upsert_playbook(UpsertPlaybookInput {
+            id: None,
+            name: "Watcher Secret Reject Test".into(),
+            description: None,
+            host_id: None,
+            tags: vec![],
+            params: vec![PlaybookParam {
+                name: "pw".into(),
+                label: None,
+                description: None,
+                default_value: None,
+                required: true,
+                secret: true,
+            }],
+            kind: PlaybookKind::Prompt {
+                prompt: "Use {{pw}}".into(),
+                autonomy_mode: None,
+                max_steps: None,
+            },
+        })
+        .expect("create secret playbook");
+
+    let secret_reject = client
+        .post(format!("{api_base}/api/sessions/{sid}/watchers"))
+        .json(&json!({
+            "name": "Should Reject Secret PB",
+            "region": { "x": 10, "y": 10, "width": 100, "height": 100 },
+            "trigger": { "type": "visual_change" },
+            "triggerPlaybookId": secret_pb.id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(secret_reject.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 5b. Reject binding Playbook scoped to a DIFFERENT host
+    let other_host_cfg = CONFIG_STORE.upsert_host(versyxdesk_core::store::config::UpsertHostInput {
+        id: Some(format!(
+            "watcher-other-host-{}",
+            &uuid::Uuid::new_v4().to_string()[..8]
+        )),
+        name: "Watcher Other Host".into(),
+        description: None,
+        protocol: Some(versyxdesk_core::types::HostProtocol::Sandbox),
+        hostname: "localhost".into(),
+        port: Some(0),
+        username: None,
+        password: None,
+        domain: None,
+        security: None,
+        ignore_cert: None,
+        pinned_cert_sha256: None,
+        mac_address: None,
+        wol_broadcast: None,
+        ssh_tunnel: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        tags: None,
+    });
+    let other_host_pb = CONFIG_STORE
+        .upsert_playbook(UpsertPlaybookInput {
+            id: None,
+            name: "Watcher Other Host Reject Test".into(),
+            description: None,
+            host_id: Some(other_host_cfg.id.clone()),
+            tags: vec![],
+            params: vec![],
+            kind: PlaybookKind::Prompt {
+                prompt: "Check".into(),
+                autonomy_mode: None,
+                max_steps: None,
+            },
+        })
+        .expect("create other-host playbook");
+    let other_host_reject = client
+        .post(format!("{api_base}/api/sessions/{sid}/watchers"))
+        .json(&json!({
+            "name": "Should Reject Other Host PB",
+            "region": { "x": 10, "y": 10, "width": 100, "height": 100 },
+            "trigger": { "type": "visual_change" },
+            "triggerPlaybookId": other_host_pb.id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_host_reject.status(), reqwest::StatusCode::BAD_REQUEST);
+    let _ = CONFIG_STORE.delete_playbook(&other_host_pb.id);
+    let _ = CONFIG_STORE.delete_host(&other_host_cfg.id);
+
+    // 5c. VisualSettle with `requireChangeFirst: true` stays Armed while static, then fires after
+    //     a visual change + quiet period!
+    let rcf_resp: Value = client
+        .post(format!("{api_base}/api/sessions/{sid}/watchers"))
+        .json(&json!({
+            "name": "Settle After Change",
+            "region": { "x": 40, "y": 40, "width": 900, "height": 560 },
+            "trigger": {
+                "type": "visual_settle",
+                "quietMs": 500,
+                "changeThreshold": 0.002,
+                "requireChangeFirst": true
+            },
+            "pollIntervalMs": 500,
+            "repeating": false,
+            "notifyToast": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rcf_wid = rcf_resp["watcher"]["id"].as_str().unwrap().to_string();
+    // Stay quiet for 1.1s (> quietMs) -> MUST remain `armed` because no change occurred yet!
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let rcf_check: Value = client
+        .get(format!("{api_base}/api/sessions/{sid}/watchers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rcf_state = rcf_check["watchers"]
+        .as_array()
+        .and_then(|a| a.iter().find(|w| w["id"] == rcf_wid))
+        .and_then(|w| w["status"].as_str());
+    assert_eq!(
+        rcf_state,
+        Some("armed"),
+        "VisualSettle(requireChangeFirst=true) must NOT trigger while pixels stay static"
+    );
+    // Now cause a change (open Calculator inside Sandbox) and let it settle -> MUST trigger!
+    let _ = sess
+        .execute_action(
+            versyxdesk_core::types::DesktopAction::Hotkey {
+                keys: vec!["Win".into(), "r".into()],
+            },
+            versyxdesk_core::types::ActionSource::Human,
+        )
+        .await;
+    let _ = sess
+        .execute_action(
+            versyxdesk_core::types::DesktopAction::TypeText {
+                text: "calc".into(),
+                submit: Some(true),
+                newline_mode: None,
+                method: None,
+                restore_clipboard: None,
+            },
+            versyxdesk_core::types::ActionSource::Human,
+        )
+        .await;
+    let mut rcf_triggered = false;
+    for _ in 0..40 {
+        let cur: Value = client
+            .get(format!("{api_base}/api/sessions/{sid}/watchers"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if cur["watchers"]
+            .as_array()
+            .and_then(|a| a.iter().find(|w| w["id"] == rcf_wid))
+            .is_some_and(|w| w["status"] == "triggered")
+        {
+            rcf_triggered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        rcf_triggered,
+        "VisualSettle(requireChangeFirst=true) must trigger after change + quiet period"
+    );
+
+    // 5d. Verify bodyless toggle (Content-Type omitted) works via `parse_optional_json_body`
+    let bodyless_toggle = client
+        .post(format!("{api_base}/api/sessions/{sid}/watchers/{rcf_wid}/toggle"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bodyless_toggle.status(), reqwest::StatusCode::OK);
+
+    // 6. Per-session watcher cap (MAX_WATCHERS_PER_SESSION = 8) + global MAX_TOTAL_WATCHERS (24) + disposal cleanup
+    let mut cap_sids = Vec::new();
+    for _ in 0..4 {
+        let cs = SESSION_MANAGER
+            .create_session(SANDBOX_HOST_ID, None, None)
+            .expect("cap session");
+        cap_sids.push(cs.id.clone());
+    }
+    let cap_sid = cap_sids[0].clone();
+    for i in 0..MAX_WATCHERS_PER_SESSION {
+        let r = client
+            .post(format!("{api_base}/api/sessions/{cap_sid}/watchers"))
+            .json(&json!({
+                "name": format!("Cap Watch {i}"),
+                "region": { "x": 0, "y": 0, "width": 64, "height": 64 },
+                "trigger": { "type": "visual_change" },
+                "pollIntervalMs": 5000,
+                "notifyToast": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::CREATED);
+    }
+    let over_cap = client
+        .post(format!("{api_base}/api/sessions/{cap_sid}/watchers"))
+        .json(&json!({
+            "name": "Cap Watch Overflow",
+            "region": { "x": 0, "y": 0, "width": 64, "height": 64 },
+            "trigger": { "type": "visual_change" },
+            "notifyToast": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_cap.status(), reqwest::StatusCode::CONFLICT);
+
+    // Fill remaining global slots across the other cap sessions until MAX_TOTAL_WATCHERS (24) triggers 409
+    let mut hit_global_cap = false;
+    'outer: for extra_sid in &cap_sids[1..] {
+        for i in 0..MAX_WATCHERS_PER_SESSION {
+            let r = client
+                .post(format!("{api_base}/api/sessions/{extra_sid}/watchers"))
+                .json(&json!({
+                    "name": format!("Global Cap {i}"),
+                    "region": { "x": 0, "y": 0, "width": 64, "height": 64 },
+                    "trigger": { "type": "visual_change" },
+                    "pollIntervalMs": 5000,
+                    "notifyToast": false
+                }))
+                .send()
+                .await
+                .unwrap();
+            if r.status() == reqwest::StatusCode::CONFLICT {
+                hit_global_cap = true;
+                break 'outer;
+            }
+            assert_eq!(r.status(), reqwest::StatusCode::CREATED);
+        }
+    }
+    assert!(hit_global_cap, "MAX_TOTAL_WATCHERS (24) must reject with 409 Conflict");
+
+    // Deleting sessions immediately cleans up all their watchers
+    for s in &cap_sids {
+        SESSION_MANAGER.delete_session(s);
+        assert!(
+            REGION_WATCHER_MANAGER.list_session_watchers(s).is_empty(),
+            "deleting session must remove all its Region Watchers immediately"
+        );
+    }
+
+    // 7. Verify `seq == 0` 1×1 placeholder frames on connecting non-Sandbox sessions are skipped
+    //    (must never false-trigger VisualSettle or fail OCR on the 1×1 placeholder!)
+    let unreach_host = CONFIG_STORE.upsert_host(versyxdesk_core::store::config::UpsertHostInput {
+        id: Some(format!(
+            "watcher-seq0-{}",
+            &uuid::Uuid::new_v4().to_string()[..8]
+        )),
+        name: "Watcher Seq0 Test Host".into(),
+        description: None,
+        protocol: Some(versyxdesk_core::types::HostProtocol::Native),
+        hostname: "192.0.2.199".into(),
+        port: Some(14689),
+        username: None,
+        password: Some("VXD-DEMO-SEQ0".into()),
+        domain: None,
+        security: None,
+        ignore_cert: None,
+        pinned_cert_sha256: None,
+        mac_address: None,
+        wol_broadcast: None,
+        ssh_tunnel: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        tags: None,
+    });
+    let seq0_sess = SESSION_MANAGER
+        .create_session(&unreach_host.id, None, None)
+        .expect("create connecting native session");
+    let seq0_sid = seq0_sess.id.clone();
+    let seq0_resp: Value = client
+        .post(format!("{api_base}/api/sessions/{seq0_sid}/watchers"))
+        .json(&json!({
+            "name": "Seq0 Placeholder Guard",
+            "region": { "x": 10, "y": 10, "width": 100, "height": 100 },
+            "trigger": {
+                "type": "visual_settle",
+                "quietMs": 500,
+                "requireChangeFirst": false
+            },
+            "pollIntervalMs": 500,
+            "notifyToast": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let seq0_wid = seq0_resp["watcher"]["id"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(850)).await;
+    let seq0_list = REGION_WATCHER_MANAGER.list_session_watchers(&seq0_sid);
+    let seq0_w = seq0_list.iter().find(|w| w.id == seq0_wid).unwrap();
+    assert_eq!(
+        seq0_w.status,
+        versyxdesk_core::types::RegionWatcherStatus::Armed,
+        "seq == 0 placeholder must never trigger VisualSettle"
+    );
+    assert_eq!(seq0_w.trigger_count, 0);
+    assert!(seq0_w.last_checked_at.is_none());
+    SESSION_MANAGER.delete_session(&seq0_sid);
+    let _ = CONFIG_STORE.delete_host(&unreach_host.id);
+
+    // 8. Verify Region Watchers are strictly human-only (never exposed on MCP)
+    let mcp_tools: Value = client
+        .post(format!("{api_base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 101, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tool_names: Vec<&str> = mcp_tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(tool_names.len(), 22);
+    assert!(tool_names.iter().all(|n| !n.contains("watch")));
+
+    // Cleanup
+    SESSION_MANAGER.delete_session(&sid);
+    let _ = CONFIG_STORE.delete_playbook(&auto_pb.id);
+    let _ = CONFIG_STORE.delete_playbook(&secret_pb.id);
+    api_server.abort();
+}
+
 
 
 

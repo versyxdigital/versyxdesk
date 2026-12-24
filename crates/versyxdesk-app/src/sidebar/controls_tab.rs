@@ -1,5 +1,7 @@
 use crate::assets::VersyxIcon;
-use crate::state::{OverlayHighlightTarget, VersyxDeskWorkbench, ViewportDrawTarget};
+use crate::state::{
+    OverlayHighlightTarget, RegionWatcherTriggerMode, VersyxDeskWorkbench, ViewportDrawTarget,
+};
 use crate::theme;
 use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
 use versyxdesk_core::desktop::keysyms::WINDOWS_SHORTCUTS;
@@ -7,7 +9,13 @@ use versyxdesk_core::desktop::native_proto::{
     DisplayModeEntry, FileTransferDirection, HostInstallMode, HostUpdatePhase,
     HostUpdateStatusPayload, PowerActionKind, SUPPORTED_DPI_SCALE_PRESETS,
 };
-use versyxdesk_core::types::{FileTransferState, HostProtocol, SessionInfo};
+use versyxdesk_core::desktop::watchers::{
+    MAX_WATCHERS_PER_SESSION, WatcherToggleAction, playbook_eligible_for_watcher,
+};
+use versyxdesk_core::types::{
+    FileTransferState, HostProtocol, OcrMatchMode, RegionWatcherStatus, RegionWatcherTrigger,
+    SessionInfo,
+};
 use versyxdesk_core::updater::SemVer;
 use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -2999,6 +3007,7 @@ pub fn render_controls_tab(
                                 let rname_edit = reg.name.clone();
                                 let rname_hover = reg.name.clone();
                                 let rname_del = reg.name.clone();
+                                let reg_for_watch = reg.clone();
                                 let copy_tag = format!("reg:{ix}");
                                 let is_copied = wb.is_copied(&copy_tag);
                                 let reg_lower = reg.name.to_lowercase();
@@ -3080,6 +3089,36 @@ pub fn render_controls_tab(
                                             .gap(px(4.))
                                             .child(
                                                 div()
+                                                    .id(("reg-watch", ix))
+                                                    .px(px(5.))
+                                                    .py(px(2.))
+                                                    .rounded_sm()
+                                                    .bg(theme::signal_live_bg())
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(9.5))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::signal_live_text())
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(rgba(0x22c55e33)))
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new(
+                                                            "Watch this Saved Region for visual settle, change, or OCR alerts",
+                                                        )
+                                                        .build(window, cx)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.open_watcher_creator_from_saved_region(
+                                                                &reg_for_watch,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child("Watch"),
+                                            )
+                                            .child(
+                                                div()
                                                     .id(("reg-edit", ix))
                                                     .p(px(4.))
                                                     .rounded_sm()
@@ -3154,6 +3193,8 @@ pub fn render_controls_tab(
                             })),
                     ),
                 )
+                // ---------------- 4B. REGION WATCHERS & SMART ALERTS ----------------
+                .child(render_region_watchers_card(wb, active_info, has_session, cx))
                 // ---------------- 5. AGENT GUARDRAILS ----------------
                 .child(
                     div()
@@ -4393,6 +4434,879 @@ fn render_remote_host_update_card(
                 )
             }),
     }
+}
+
+fn render_region_watchers_card(
+    wb: &VersyxDeskWorkbench,
+    active_info: Option<&SessionInfo>,
+    has_session: bool,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement + use<> {
+    let active_sid = active_info.map(|i| i.id.as_str());
+    let active_host_id = active_info.map(|i| i.host_id.as_str()).unwrap_or("");
+    let session_watchers: Vec<_> = wb
+        .all_watchers
+        .iter()
+        .filter(|w| active_sid == Some(w.session_id.as_str()))
+        .cloned()
+        .collect();
+    let count = session_watchers.len();
+    let eligible_playbooks: Vec<_> = wb
+        .playbooks
+        .iter()
+        .filter(|pb| playbook_eligible_for_watcher(pb, active_host_id))
+        .cloned()
+        .collect();
+    let draft_mode = wb.watcher_draft_mode;
+    let draft_ocr_mode = wb.watcher_draft_ocr_mode;
+
+    div()
+        .rounded(px(theme::RADIUS_MD))
+        .bg(theme::bg_card())
+        .border_1()
+        .border_color(theme::border_hairline())
+        .p(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        // Header row
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text_secondary())
+                                .child("REGION WATCHERS"),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.))
+                                .py(px(0.5))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(if count > 0 {
+                                    theme::signal_live_bg()
+                                } else {
+                                    theme::bg_pill()
+                                })
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(9.5))
+                                .text_color(if count > 0 {
+                                    theme::signal_live_text()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .child(format!("{count}/{MAX_WATCHERS_PER_SESSION}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .id("rw-draw-btn")
+                                .px(px(7.))
+                                .py(px(2.5))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(if has_session {
+                                    theme::signal_live_bg()
+                                } else {
+                                    theme::bg_pill()
+                                })
+                                .border_1()
+                                .border_color(if has_session {
+                                    theme::signal_live_border()
+                                } else {
+                                    theme::border_subtle()
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if has_session {
+                                    theme::signal_live_text()
+                                } else {
+                                    theme::text_dim()
+                                })
+                                .when(has_session, |b| {
+                                    b.cursor_pointer().hover(|s| s.bg(rgba(0x22c55e33)))
+                                })
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Drag a screen region on the live desktop to watch for settle, change, or OCR alerts")
+                                        .build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_viewport_draw(
+                                        ViewportDrawTarget::RegionWatcher,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(Icon::new(IconName::Frame).size(px(10.5)))
+                                .child("+ Watch Region"),
+                        ),
+                ),
+        )
+        // Subtitle hint when empty & form closed
+        .when(session_watchers.is_empty() && !wb.watcher_form_open, |card| {
+            card.child(
+                div()
+                    .text_size(px(theme::TEXT_XS))
+                    .text_color(theme::text_muted())
+                    .child("Watch any screen region for visual settle, pixel change, or offline Windows OCR text — firing a Windows toast or Playbook automatically."),
+            )
+        })
+        // Inline Region Watcher Creator
+        .when(wb.watcher_form_open, |card| {
+            let region_summary = match (wb.watcher_draft_region, wb.watcher_draft_region_name.as_deref()) {
+                (Some(r), Some(rn)) => {
+                    format!("{rn} · {}×{} @ ({}, {})", r.width, r.height, r.x, r.y)
+                }
+                (Some(r), None) => format!("{}×{} @ ({}, {})", r.width, r.height, r.x, r.y),
+                (None, _) => "No region selected yet — click Draw on Canvas".to_string(),
+            };
+            let has_region = wb.watcher_draft_region.is_some();
+
+            card.child(
+                div()
+                    .w_full()
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::signal_live_border())
+                    .p(px(9.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    // Name input
+                    .child(theme::styled_input(&wb.control_inputs.watcher_name))
+                    // Selected region badge + redraw
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(7.))
+                            .py(px(5.))
+                            .rounded(px(theme::RADIUS_XS))
+                            .bg(theme::bg_input())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(10.))
+                                    .text_color(if has_region {
+                                        theme::signal_live_text()
+                                    } else {
+                                        theme::text_muted()
+                                    })
+                                    .child(region_summary),
+                            )
+                            .child(
+                                div()
+                                    .id("rw-redraw-btn")
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .py(px(1.5))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::bg_pill())
+                                    .text_size(px(10.))
+                                    .text_color(theme::text_secondary())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.start_viewport_draw(
+                                            ViewportDrawTarget::RegionWatcher,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Draw"),
+                            ),
+                    )
+                    // Trigger Mode segmented pills
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .children([
+                                (0usize, "Visual Settle", RegionWatcherTriggerMode::VisualSettle),
+                                (1usize, "Visual Change", RegionWatcherTriggerMode::VisualChange),
+                                (2usize, "OCR Text", RegionWatcherTriggerMode::OcrMatch),
+                            ]
+                            .into_iter()
+                            .map(|(ix, lbl, mode)| {
+                                let active = draft_mode == mode;
+                                div()
+                                    .id(("rw-mode", ix))
+                                    .flex_1()
+                                    .py(px(3.5))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(if active {
+                                        theme::bg_selected()
+                                    } else {
+                                        theme::bg_input()
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        theme::border_strong()
+                                    } else {
+                                        theme::border_subtle()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if active {
+                                        theme::text_white()
+                                    } else {
+                                        theme::text_muted()
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.watcher_draft_mode = mode;
+                                        this.watcher_form_error = None;
+                                        cx.notify();
+                                    }))
+                                    .child(lbl)
+                            })),
+                    )
+                    // VisualSettle quiet duration presets
+                    .when(draft_mode == RegionWatcherTriggerMode::VisualSettle, |form| {
+                        form.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(10.))
+                                        .text_color(theme::text_muted())
+                                        .child("Quiet for"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.))
+                                        .children([(1_000u64, "1s"), (3_000, "3s"), (5_000, "5s"), (10_000, "10s")].into_iter().enumerate().map(|(ix, (ms, lbl))| {
+                                            let active = wb.watcher_draft_quiet_ms == ms;
+                                            div()
+                                                .id(("rw-quiet", ix))
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(theme::RADIUS_XS))
+                                                .bg(if active {
+                                                    theme::bg_selected()
+                                                } else {
+                                                    theme::bg_input()
+                                                })
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(10.))
+                                                .text_color(if active {
+                                                    theme::text_white()
+                                                } else {
+                                                    theme::text_muted()
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.watcher_draft_quiet_ms = ms;
+                                                    cx.notify();
+                                                }))
+                                                .child(lbl)
+                                        })),
+                                ),
+                        )
+                    })
+                    // OCR Text match options
+                    .when(draft_mode == RegionWatcherTriggerMode::OcrMatch, |form| {
+                        form.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(theme::styled_input(&wb.control_inputs.watcher_ocr_pattern))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.))
+                                                .children([
+                                                    (0usize, "Contains", OcrMatchMode::Contains),
+                                                    (1usize, "Exact", OcrMatchMode::Exact),
+                                                    (2usize, "Wildcard", OcrMatchMode::Wildcard),
+                                                ]
+                                                .into_iter()
+                                                .map(|(ix, lbl, om)| {
+                                                    let active = draft_ocr_mode == om;
+                                                    div()
+                                                        .id(("rw-om", ix))
+                                                        .px(px(5.5))
+                                                        .py(px(1.5))
+                                                        .rounded(px(theme::RADIUS_XS))
+                                                        .bg(if active {
+                                                            theme::bg_selected()
+                                                        } else {
+                                                            theme::bg_input()
+                                                        })
+                                                        .text_size(px(10.))
+                                                        .text_color(if active {
+                                                            theme::text_white()
+                                                        } else {
+                                                            theme::text_muted()
+                                                        })
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.watcher_draft_ocr_mode = om;
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(lbl)
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .child(
+                                                    div()
+                                                        .id("rw-ocr-case")
+                                                        .px(px(5.))
+                                                        .py(px(1.5))
+                                                        .rounded(px(theme::RADIUS_XS))
+                                                        .bg(if wb.watcher_draft_case_sensitive {
+                                                            theme::bg_selected()
+                                                        } else {
+                                                            theme::bg_input()
+                                                        })
+                                                        .font_family(theme::MONO_FONT)
+                                                        .text_size(px(10.))
+                                                        .text_color(
+                                                            if wb.watcher_draft_case_sensitive {
+                                                                theme::text_white()
+                                                            } else {
+                                                                theme::text_dim()
+                                                            },
+                                                        )
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.watcher_draft_case_sensitive =
+                                                                !this.watcher_draft_case_sensitive;
+                                                            cx.notify();
+                                                        }))
+                                                        .child("Aa"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("rw-ocr-inv")
+                                                        .px(px(5.))
+                                                        .py(px(1.5))
+                                                        .rounded(px(theme::RADIUS_XS))
+                                                        .bg(if wb.watcher_draft_invert {
+                                                            theme::amber_bg()
+                                                        } else {
+                                                            theme::bg_input()
+                                                        })
+                                                        .font_family(theme::MONO_FONT)
+                                                        .text_size(px(10.))
+                                                        .text_color(if wb.watcher_draft_invert {
+                                                            theme::amber_200()
+                                                        } else {
+                                                            theme::text_dim()
+                                                        })
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.watcher_draft_invert =
+                                                                !this.watcher_draft_invert;
+                                                            cx.notify();
+                                                        }))
+                                                        .child("Invert"),
+                                                ),
+                                        ),
+                                ),
+                        )
+                    })
+                    // Poll interval selector
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(10.))
+                                    .text_color(theme::text_muted())
+                                    .child("Poll every"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.))
+                                    .children(
+                                        [(500u64, "0.5s"), (1_500, "1.5s"), (3_000, "3s"), (5_000, "5s")]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(ix, (ms, lbl))| {
+                                                let active = wb.watcher_draft_poll_ms == ms;
+                                                div()
+                                                    .id(("rw-poll", ix))
+                                                    .px(px(6.))
+                                                    .py(px(2.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(if active {
+                                                        theme::bg_selected()
+                                                    } else {
+                                                        theme::bg_input()
+                                                    })
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(10.))
+                                                    .text_color(if active {
+                                                        theme::text_white()
+                                                    } else {
+                                                        theme::text_muted()
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.watcher_draft_poll_ms = ms;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(lbl)
+                                            }),
+                                    ),
+                            ),
+                    )
+                    // Toast & Repeating toggles
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                Checkbox::new("rw-toast-chk")
+                                    .xsmall()
+                                    .checked(wb.watcher_draft_notify_toast)
+                                    .label("Windows Toast")
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.watcher_draft_notify_toast = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Checkbox::new("rw-repeat-chk")
+                                    .xsmall()
+                                    .checked(wb.watcher_draft_repeating)
+                                    .label("Repeating")
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.watcher_draft_repeating = *checked;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    // Optional Playbook auto-trigger selector (non-secret playbooks only)
+                    .when(!eligible_playbooks.is_empty(), |form| {
+                        form.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(9.5))
+                                        .text_color(theme::text_dim())
+                                        .child("AUTO-RUN PLAYBOOK ON TRIGGER (OPTIONAL)"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(3.))
+                                        .child(
+                                            div()
+                                                .id("rw-pb-none")
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(theme::RADIUS_XS))
+                                                .bg(if wb.watcher_draft_playbook_id.is_none() {
+                                                    theme::bg_selected()
+                                                } else {
+                                                    theme::bg_input()
+                                                })
+                                                .text_size(px(10.))
+                                                .text_color(
+                                                    if wb.watcher_draft_playbook_id.is_none() {
+                                                        theme::text_white()
+                                                    } else {
+                                                        theme::text_muted()
+                                                    },
+                                                )
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.watcher_draft_playbook_id = None;
+                                                    cx.notify();
+                                                }))
+                                                .child("None"),
+                                        )
+                                        .children(eligible_playbooks.iter().enumerate().map(
+                                            |(ix, pb)| {
+                                                let active = wb
+                                                    .watcher_draft_playbook_id
+                                                    .as_deref()
+                                                    == Some(pb.id.as_str());
+                                                let pid = pb.id.clone();
+                                                div()
+                                                    .id(("rw-pb", ix))
+                                                    .max_w(px(200.))
+                                                    .truncate()
+                                                    .px(px(6.))
+                                                    .py(px(2.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(if active {
+                                                        theme::bg_selected()
+                                                    } else {
+                                                        theme::bg_input()
+                                                    })
+                                                    .text_size(px(10.))
+                                                    .text_color(if active {
+                                                        theme::text_white()
+                                                    } else {
+                                                        theme::text_muted()
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.watcher_draft_playbook_id =
+                                                            Some(pid.clone());
+                                                        cx.notify();
+                                                    }))
+                                                    .child(pb.name.clone())
+                                            },
+                                        )),
+                                ),
+                        )
+                    })
+                    // Error banner
+                    .when_some(wb.watcher_form_error.clone(), |form, err| {
+                        form.child(
+                            div()
+                                .w_full()
+                                .px(px(7.))
+                                .py(px(4.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(theme::rose_bg())
+                                .text_size(px(theme::TEXT_XS))
+                                .text_color(theme::rose_200())
+                                .child(err),
+                        )
+                    })
+                    // Footer buttons
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("rw-cancel-btn")
+                                    .px(px(8.))
+                                    .py(px(3.5))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(theme::bg_pill())
+                                    .text_size(px(theme::TEXT_XS))
+                                    .text_color(theme::text_secondary())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.watcher_form_open = false;
+                                        this.watcher_form_error = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("rw-arm-btn")
+                                    .px(px(10.))
+                                    .py(px(3.5))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(theme::signal_live_bg())
+                                    .border_1()
+                                    .border_color(theme::signal_live_border())
+                                    .text_size(px(theme::TEXT_XS))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::signal_live_text())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgba(0x22c55e33)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_create_region_watcher(window, cx);
+                                    }))
+                                    .child("Arm Watcher"),
+                            ),
+                    ),
+            )
+        })
+        // Active session watchers list
+        .when(!session_watchers.is_empty(), |card| {
+            card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .children(session_watchers.into_iter().enumerate().map(|(ix, w)| {
+                        let wid_hover = w.id.clone();
+                        let wid_toggle = w.id.clone();
+                        let wid_del = w.id.clone();
+                        let sid_toggle = w.session_id.clone();
+                        let sid_del = w.session_id.clone();
+                        let is_highlighted = wb.hovered_overlay.as_ref().is_some_and(|h| {
+                            matches!(h, OverlayHighlightTarget::RegionWatcher(id) if id == &w.id)
+                        });
+                        let (st_txt, st_bg, st_col, toggle_lbl, toggle_act) = match w.status {
+                            RegionWatcherStatus::Armed => (
+                                "ARMED",
+                                theme::signal_live_bg(),
+                                theme::signal_live_text(),
+                                "Pause",
+                                WatcherToggleAction::Pause,
+                            ),
+                            RegionWatcherStatus::Paused => (
+                                "PAUSED",
+                                theme::bg_white_06(),
+                                theme::text_muted(),
+                                "Resume",
+                                WatcherToggleAction::Resume,
+                            ),
+                            RegionWatcherStatus::Triggered => (
+                                "TRIGGERED",
+                                theme::amber_bg(),
+                                theme::amber_200(),
+                                "Re-arm",
+                                WatcherToggleAction::Rearm,
+                            ),
+                            RegionWatcherStatus::Error => (
+                                "ERROR",
+                                theme::rose_bg(),
+                                theme::rose_300(),
+                                "Re-arm",
+                                WatcherToggleAction::Rearm,
+                            ),
+                        };
+                        let trig_desc = match &w.trigger {
+                            RegionWatcherTrigger::VisualSettle { quiet_ms, .. } => {
+                                format!("Settle {:.1}s", *quiet_ms as f64 / 1000.0)
+                            }
+                            RegionWatcherTrigger::VisualChange { .. } => "Visual Change".into(),
+                            RegionWatcherTrigger::OcrMatch {
+                                pattern, invert, ..
+                            } => {
+                                if *invert {
+                                    format!("OCR !\"{pattern}\"")
+                                } else {
+                                    format!("OCR \"{pattern}\"")
+                                }
+                            }
+                        };
+                        let sub = format!(
+                            "{trig_desc} · {}×{} ({}x)",
+                            w.region.width, w.region.height, w.trigger_count
+                        );
+                        let snippet = w
+                            .last_error
+                            .clone()
+                            .or_else(|| w.last_ocr_snippet.clone().filter(|s| !s.is_empty()));
+
+                        div()
+                            .id(("rw-row", ix))
+                            .w_full()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(theme::bg_input())
+                            .border_1()
+                            .border_color(if is_highlighted {
+                                theme::signal_live_border()
+                            } else {
+                                theme::border_subtle()
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    this.set_hovered_overlay(
+                                        Some(OverlayHighlightTarget::RegionWatcher(
+                                            wid_hover.clone(),
+                                        )),
+                                        cx,
+                                    );
+                                } else if this.hovered_overlay.as_ref().is_some_and(|h| {
+                                    matches!(h, OverlayHighlightTarget::RegionWatcher(id) if id == &wid_hover)
+                                }) {
+                                    this.set_hovered_overlay(None, cx);
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(theme::TEXT_XS))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::text_primary())
+                                            .child(w.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .px(px(4.5))
+                                                    .py(px(0.5))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(st_bg)
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(9.))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(st_col)
+                                                    .child(st_txt),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("rw-toggle", ix))
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::bg_pill())
+                                                    .text_size(px(9.5))
+                                                    .text_color(theme::text_secondary())
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme::bg_pill_hover())
+                                                            .text_color(theme::text_white())
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.toggle_region_watcher(
+                                                            &sid_toggle,
+                                                            &wid_toggle,
+                                                            toggle_act,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(toggle_lbl),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("rw-del", ix))
+                                                    .size(px(18.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_color(theme::rose_300())
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme::rose_bg()))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.delete_region_watcher(
+                                                            &sid_del, &wid_del, cx,
+                                                        );
+                                                    }))
+                                                    .child(Icon::new(IconName::Close).size(px(10.))),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(10.))
+                                    .text_color(theme::text_dim())
+                                    .child(sub),
+                            )
+                            .when_some(snippet, |row, snip| {
+                                row.child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(10.))
+                                        .text_color(if w.last_error.is_some() {
+                                            theme::rose_300()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .child(snip),
+                                )
+                            })
+                    })),
+            )
+        })
 }
 
 #[cfg(test)]

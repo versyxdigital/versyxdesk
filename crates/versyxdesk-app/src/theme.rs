@@ -43,6 +43,8 @@ pub enum SidebarTab {
 pub enum ProvidersSubTab {
     Anthropic,
     OpenAISub,
+    Gemini,
+    OpenAICompat,
     LocalHarness,
     Ollama,
 }
@@ -656,6 +658,87 @@ pub fn contain_rect(container: Bounds<gpui::Pixels>, img_w: f32, img_h: f32) -> 
         point(px(ox + (cw - dw) * 0.5), px(oy + (ch - dh) * 0.5)),
         size(px(dw), px(dh)),
     )
+}
+
+/// Extracts the printable text character produced by a GPUI `Keystroke`, honoring Windows
+/// CapsLock inversion on `key_char` (which Windows GPUI delivers without CapsLock applied)
+/// and mapping `"space"` without command modifiers to `' '` even when `key_char` is `None`.
+pub fn keystroke_to_typed_char(ks: &Keystroke, capslock_on: bool) -> Option<char> {
+    if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+        return None;
+    }
+    let lower = ks.key.to_ascii_lowercase();
+    if lower == "space" {
+        return Some(' ');
+    }
+    let is_non_printable_named = matches!(
+        lower.as_str(),
+        "enter"
+            | "return"
+            | "tab"
+            | "backspace"
+            | "escape"
+            | "delete"
+            | "insert"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
+            | "up"
+            | "down"
+            | "left"
+            | "right"
+            | "capslock"
+            | "numlock"
+            | "printscreen"
+            | "pause"
+            | "menu"
+            | "f1"
+            | "f2"
+            | "f3"
+            | "f4"
+            | "f5"
+            | "f6"
+            | "f7"
+            | "f8"
+            | "f9"
+            | "f10"
+            | "f11"
+            | "f12"
+    );
+    if is_non_printable_named {
+        return None;
+    }
+    if let Some(ref ch_str) = ks.key_char {
+        let mut chars = ch_str.chars();
+        if let Some(mut ch) = chars.next()
+            && chars.next().is_none()
+            && !ch.is_control()
+        {
+            if capslock_on && ch.is_ascii_alphabetic() {
+                ch = if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                };
+            }
+            return Some(ch);
+        }
+    }
+    let mut chars = ks.key.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() || ch.is_control() {
+        return None;
+    }
+    if ch.is_ascii_alphabetic() {
+        Some(if ks.modifiers.shift ^ capslock_on {
+            ch.to_ascii_uppercase()
+        } else {
+            ch.to_ascii_lowercase()
+        })
+    } else {
+        Some(ch)
+    }
 }
 
 /// Maps a GPUI `Keystroke` into an X11 keysym, honoring Shift/CapsLock-produced characters

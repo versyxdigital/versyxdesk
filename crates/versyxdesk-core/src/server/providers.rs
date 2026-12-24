@@ -1,4 +1,4 @@
-use crate::agent::providers::{anthropic, harness, ollama, openai_sub};
+use crate::agent::providers::{anthropic, gemini, harness, ollama, openai_compat, openai_sub};
 use crate::store::config::CONFIG_STORE;
 use crate::types::ProviderId;
 use axum::extract::{Path, Query};
@@ -18,6 +18,15 @@ pub fn router() -> Router<()> {
         .route("/api/providers/{provider}/test", post(test_provider_route))
         .route("/api/providers/anthropic/models", get(anthropic_models))
         .route("/api/providers/openai-sub/models", get(openai_sub_models))
+        .route("/api/providers/gemini/models", get(gemini_models))
+        .route(
+            "/api/providers/openai-compat/models",
+            get(openai_compat_models),
+        )
+        .route(
+            "/api/providers/local-harness/antigravity/models",
+            get(antigravity_models),
+        )
         .route(
             "/api/providers/openai-sub/oauth/status",
             get(openai_oauth_status),
@@ -67,6 +76,8 @@ async fn update_provider(
     let parsed = match provider.as_str() {
         "anthropic" => ProviderId::Anthropic,
         "openai-sub" => ProviderId::OpenAISub,
+        "gemini" => ProviderId::Gemini,
+        "openai-compat" => ProviderId::OpenAICompat,
         "local-harness" => ProviderId::LocalHarness,
         "ollama" => ProviderId::Ollama,
         other => {
@@ -87,6 +98,8 @@ async fn test_provider_route(Path(provider): Path<String>) -> impl IntoResponse 
     let parsed = match provider.as_str() {
         "anthropic" => ProviderId::Anthropic,
         "openai-sub" => ProviderId::OpenAISub,
+        "gemini" => ProviderId::Gemini,
+        "openai-compat" => ProviderId::OpenAICompat,
         "local-harness" => ProviderId::LocalHarness,
         "ollama" => ProviderId::Ollama,
         other => {
@@ -110,6 +123,35 @@ async fn anthropic_models() -> impl IntoResponse {
 async fn openai_sub_models() -> impl IntoResponse {
     let (models, source) = openai_sub::fetch_openai_sub_models().await;
     Json(json!({ "models": models, "source": source }))
+}
+
+async fn gemini_models() -> impl IntoResponse {
+    let (models, source) = gemini::fetch_gemini_models().await;
+    Json(json!({ "models": models, "source": source }))
+}
+
+async fn openai_compat_models() -> impl IntoResponse {
+    let res = openai_compat::fetch_openai_compat_models().await;
+    Json(json!({
+        "models": res.models,
+        "source": res.source,
+        "error": res.error,
+        "presets": openai_compat::OPENAI_COMPAT_PRESETS,
+    }))
+}
+
+async fn antigravity_models() -> impl IntoResponse {
+    let bin = CONFIG_STORE.get_config().providers.local_harness.binary_path;
+    match harness::list_antigravity_models((!bin.trim().is_empty()).then_some(bin.as_str())).await {
+        Ok(models) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "models": models })),
+        ),
+        Err(err) => (
+            StatusCode::OK,
+            Json(json!({ "ok": false, "models": [], "error": err })),
+        ),
+    }
 }
 
 async fn openai_oauth_status() -> impl IntoResponse {

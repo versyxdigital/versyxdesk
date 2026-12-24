@@ -3,15 +3,19 @@ use crate::theme::{self, ProvidersSubTab};
 use versyxdesk_core::agent::providers::anthropic::DiscoveredModel;
 use versyxdesk_core::agent::providers::harness::HARNESS_TIMEOUT_PRESETS;
 use versyxdesk_core::agent::providers::ollama;
+use versyxdesk_core::agent::providers::openai_compat::OPENAI_COMPAT_PRESETS;
 use versyxdesk_core::agent::providers::openai_sub;
 use versyxdesk_core::store::config::CONFIG_STORE;
-use versyxdesk_core::types::{HarnessMode, HarnessPreset, OpenAISubMode, ProviderId};
+use versyxdesk_core::types::{
+    HarnessMode, HarnessPreset, OpenAICompatAuthStyle, OpenAISubMode, ProviderId,
+};
 use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
     rgba,
 };
 use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName};
 
 fn format_timeout_summary(ms: u64) -> String {
@@ -51,8 +55,10 @@ fn harness_supports_mcp(id: HarnessPreset) -> bool {
         id,
         HarnessPreset::Claude
             | HarnessPreset::Codex
+            | HarnessPreset::Antigravity
             | HarnessPreset::Opencode
             | HarnessPreset::Gemini
+            | HarnessPreset::Goose
     )
 }
 
@@ -65,8 +71,10 @@ pub fn render_providers_tab(
     let active_prov = cfg.agent.active_provider;
     let anth = &cfg.providers.anthropic;
     let oai = &cfg.providers.openai_sub;
+    let gem = &cfg.providers.gemini;
+    let oc = &cfg.providers.openai_compat;
 
-    let cards: [(&str, &str, ProvidersSubTab, ProviderId); 4] = [
+    let cards: [(&str, &str, ProvidersSubTab, ProviderId); 6] = [
         (
             "Anthropic API",
             "Claude key + vision tools",
@@ -80,8 +88,20 @@ pub fn render_providers_tab(
             ProviderId::OpenAISub,
         ),
         (
+            "Google Gemini",
+            "Gemini 2.5 API + tools",
+            ProvidersSubTab::Gemini,
+            ProviderId::Gemini,
+        ),
+        (
+            "OpenAI-Compat",
+            "OpenRouter, LM Studio, Azure",
+            ProvidersSubTab::OpenAICompat,
+            ProviderId::OpenAICompat,
+        ),
+        (
             "Local Harness",
-            "Claude Code, OpenCode, CLI",
+            "Claude, Codex, agy CLI",
             ProvidersSubTab::LocalHarness,
             ProviderId::LocalHarness,
         ),
@@ -104,7 +124,7 @@ pub fn render_providers_tab(
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                // ---------------- 2x2 PROVIDER SELECTOR CARDS ----------------
+                // ---------------- 2x3 PROVIDER SELECTOR CARDS ----------------
                 .child(
                     div()
                         .w_full()
@@ -146,12 +166,16 @@ pub fn render_providers_tab(
                                     }))
                                     .child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
                                             .flex()
                                             .items_center()
                                             .justify_between()
                                             .gap(px(4.))
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
                                                     .truncate()
                                                     .text_size(px(theme::TEXT_SM))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
@@ -174,6 +198,7 @@ pub fn render_providers_tab(
                                     )
                                     .child(
                                         div()
+                                            .w_full()
                                             .truncate()
                                             .text_size(px(theme::TEXT_XS))
                                             .text_color(theme::text_muted())
@@ -259,6 +284,10 @@ pub fn render_providers_tab(
                     }
                     ProvidersSubTab::OpenAISub => {
                         render_openai_sub_card(wb, oai, cx).into_any_element()
+                    }
+                    ProvidersSubTab::Gemini => render_gemini_card(wb, gem, cx).into_any_element(),
+                    ProvidersSubTab::OpenAICompat => {
+                        render_openai_compat_card(wb, oc, cx).into_any_element()
                     }
                     ProvidersSubTab::LocalHarness => {
                         render_local_harness_card(wb, cx).into_any_element()
@@ -347,8 +376,9 @@ fn render_anthropic_card(
             wb.anthropic_custom_model_mode,
             &wb.provider_inputs.anthropic_model,
             cx.listener(|this, _, _, cx| {
-                this.anthropic_model_dropdown_open = !this.anthropic_model_dropdown_open;
-                this.openai_model_dropdown_open = false;
+                let next = !this.anthropic_model_dropdown_open;
+                this.close_provider_dropdowns();
+                this.anthropic_model_dropdown_open = next;
                 cx.notify();
             }),
             cx.listener(|this, _, _, cx| {
@@ -988,8 +1018,9 @@ fn render_openai_sub_card(
             wb.openai_custom_model_mode,
             &wb.provider_inputs.openai_model,
             cx.listener(|this, _, _, cx| {
-                this.openai_model_dropdown_open = !this.openai_model_dropdown_open;
-                this.anthropic_model_dropdown_open = false;
+                let next = !this.openai_model_dropdown_open;
+                this.close_provider_dropdowns();
+                this.openai_model_dropdown_open = next;
                 cx.notify();
             }),
             cx.listener(|this, _, _, cx| {
@@ -1016,11 +1047,549 @@ fn render_openai_sub_card(
         ))
 }
 
+fn render_gemini_card(
+    wb: &VersyxDeskWorkbench,
+    gem: &versyxdesk_core::types::SanitizedGeminiConfig,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement {
+    let cur_model = wb.provider_inputs.gemini_model.read(cx).value().to_string();
+    let display_model = wb
+        .gemini_models
+        .iter()
+        .find(|m| m.id == cur_model)
+        .map(|m| m.display_name.clone())
+        .unwrap_or_else(|| {
+            if cur_model.trim().is_empty() {
+                "Select Gemini model…".to_string()
+            } else {
+                cur_model.clone()
+            }
+        });
+    let is_live = wb.gemini_models_source == "api";
+
+    div()
+        .rounded(px(theme::RADIUS_MD))
+        .bg(theme::bg_card())
+        .border_1()
+        .border_color(theme::border_hairline())
+        .p(px(14.))
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(theme::TEXT_BASE))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_white())
+                        .child("Google Gemini API"),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(if gem.has_api_key {
+                                    theme::signal_live_bg()
+                                } else {
+                                    theme::amber_bg()
+                                })
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(if gem.has_api_key {
+                                    theme::signal_live_text()
+                                } else {
+                                    theme::amber_300()
+                                })
+                                .child(if gem.has_api_key {
+                                    format!("Key {}", gem.api_key_preview)
+                                } else {
+                                    "No Key".to_string()
+                                }),
+                        )
+                        .when(gem.has_api_key, |hdr| {
+                            hdr.child(
+                                div()
+                                    .id("gem-clear-key")
+                                    .px(px(5.))
+                                    .py(px(2.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(theme::text_muted())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::rose_bg()).text_color(theme::rose_300())
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.clear_saved_provider_api_key(
+                                            ProviderId::Gemini,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Clear"),
+                            )
+                        })
+                        .when(is_live, |hdr| {
+                            hdr.child(cap_badge(
+                                "LIVE",
+                                theme::signal_live_bg(),
+                                theme::signal_live_text(),
+                            ))
+                        }),
+                ),
+        )
+        .child(field(
+            "Gemini API Key (sent via x-goog-api-key header)",
+            theme::styled_secret_input(&wb.provider_inputs.gemini_key),
+        ))
+        .child(render_model_dropdown(
+            "gem-model",
+            "Model",
+            None,
+            &display_model,
+            &cur_model,
+            &wb.gemini_models,
+            wb.gemini_model_dropdown_open,
+            wb.gemini_custom_model_mode,
+            &wb.provider_inputs.gemini_model,
+            cx.listener(|this, _, _, cx| {
+                let next = !this.gemini_model_dropdown_open;
+                this.close_provider_dropdowns();
+                this.gemini_model_dropdown_open = next;
+                cx.notify();
+            }),
+            cx.listener(|this, _, _, cx| {
+                this.gemini_custom_model_mode = !this.gemini_custom_model_mode;
+                this.gemini_model_dropdown_open = false;
+                cx.notify();
+            }),
+            |mid, cx| {
+                Box::new(cx.listener(move |this, _, window, cx| {
+                    this.provider_inputs
+                        .gemini_model
+                        .update(cx, |st, cx| st.set_value(mid.clone(), window, cx));
+                    this.gemini_model_dropdown_open = false;
+                    this.gemini_custom_model_mode = false;
+                    cx.notify();
+                }))
+            },
+            cx,
+        ))
+        .child(field(
+            "API Base URL",
+            theme::styled_input(&wb.provider_inputs.gemini_base_url),
+        ))
+        .child(
+            div()
+                .flex()
+                .gap(px(10.))
+                .child(div().flex_1().min_w_0().child(field(
+                    "Max Tokens",
+                    theme::styled_input(&wb.provider_inputs.gemini_max_tokens),
+                )))
+                .child(div().flex_1().min_w_0().child(field(
+                    "Thinking Budget",
+                    theme::styled_input(&wb.provider_inputs.gemini_thinking),
+                ))),
+        )
+        .child(provider_card_footer(
+            wb.provider_testing,
+            ProviderId::Gemini,
+            cx,
+        ))
+}
+
+fn render_openai_compat_card(
+    wb: &VersyxDeskWorkbench,
+    oc: &versyxdesk_core::types::SanitizedOpenAICompatConfig,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement {
+    let cur_model = wb
+        .provider_inputs
+        .openai_compat_model
+        .read(cx)
+        .value()
+        .to_string();
+    let display_model = wb
+        .openai_compat_models
+        .iter()
+        .find(|m| m.id == cur_model)
+        .map(|m| m.display_name.clone())
+        .unwrap_or_else(|| {
+            if cur_model.trim().is_empty() {
+                "Select or enter model ID…".to_string()
+            } else {
+                cur_model.clone()
+            }
+        });
+    let auth = wb.openai_compat_auth_draft;
+    let tools_on = wb.openai_compat_supports_tools_draft;
+    let is_azure = wb.openai_compat_preset_draft.eq_ignore_ascii_case("azure");
+
+    div()
+        .rounded(px(theme::RADIUS_MD))
+        .bg(theme::bg_card())
+        .border_1()
+        .border_color(theme::border_hairline())
+        .p(px(14.))
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(theme::TEXT_BASE))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_white())
+                        .child("OpenAI-Compatible"),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .when(auth != OpenAICompatAuthStyle::None, |hdr| {
+                            hdr.child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(if oc.has_api_key {
+                                        theme::signal_live_bg()
+                                    } else {
+                                        theme::amber_bg()
+                                    })
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(if oc.has_api_key {
+                                        theme::signal_live_text()
+                                    } else {
+                                        theme::amber_300()
+                                    })
+                                    .child(if oc.has_api_key {
+                                        format!("Key {}", oc.api_key_preview)
+                                    } else {
+                                        "No Key".to_string()
+                                    }),
+                            )
+                            .when(oc.has_api_key, |h2| {
+                                h2.child(
+                                    div()
+                                        .id("oc-clear-key")
+                                        .px(px(5.))
+                                        .py(px(2.))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .text_color(theme::text_muted())
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(theme::rose_bg()).text_color(theme::rose_300())
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.clear_saved_provider_api_key(
+                                                ProviderId::OpenAICompat,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Clear"),
+                                )
+                            })
+                        }),
+                ),
+        )
+        // Preset chips
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_XS))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_muted())
+                        .child("Endpoint Preset"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .children(OPENAI_COMPAT_PRESETS.iter().enumerate().map(|(ix, p)| {
+                            let pid = p.id;
+                            let active = wb
+                                .openai_compat_preset_draft
+                                .eq_ignore_ascii_case(pid);
+                            div()
+                                .id(("oc-preset", ix))
+                                .px(px(8.))
+                                .py(px(4.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(if active {
+                                    theme::bg_selected()
+                                } else {
+                                    theme::bg_input()
+                                })
+                                .border_1()
+                                .border_color(if active {
+                                    theme::border_strong()
+                                } else {
+                                    theme::border_subtle()
+                                })
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if active {
+                                    theme::text_white()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    if active {
+                                        s
+                                    } else {
+                                        s.bg(theme::bg_hover()).text_color(theme::text_white())
+                                    }
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.apply_openai_compat_preset(pid, window, cx);
+                                }))
+                                .child(p.label)
+                        })),
+                ),
+        )
+        .child(field(
+            "Base URL",
+            theme::styled_input(&wb.provider_inputs.openai_compat_base_url),
+        ))
+        // Auth style segmented switcher
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_XS))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_muted())
+                        .child("Authentication Header"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .p(px(2.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::bg_input())
+                        .grid()
+                        .grid_cols(3)
+                        .gap(px(2.))
+                        .child(seg_btn(
+                            ("oc-auth", 0),
+                            "Bearer",
+                            auth == OpenAICompatAuthStyle::Bearer,
+                            cx.listener(|this, _, _, cx| {
+                                this.openai_compat_auth_draft = OpenAICompatAuthStyle::Bearer;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(seg_btn(
+                            ("oc-auth", 1),
+                            "api-key",
+                            auth == OpenAICompatAuthStyle::ApiKeyHeader,
+                            cx.listener(|this, _, _, cx| {
+                                this.openai_compat_auth_draft =
+                                    OpenAICompatAuthStyle::ApiKeyHeader;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(seg_btn(
+                            ("oc-auth", 2),
+                            "None (Local)",
+                            auth == OpenAICompatAuthStyle::None,
+                            cx.listener(|this, _, _, cx| {
+                                this.openai_compat_auth_draft = OpenAICompatAuthStyle::None;
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        )
+        .when(auth != OpenAICompatAuthStyle::None, |card| {
+            card.child(field(
+                if auth == OpenAICompatAuthStyle::ApiKeyHeader {
+                    "API Key (api-key header)"
+                } else {
+                    "API Key (Bearer token)"
+                },
+                theme::styled_secret_input(&wb.provider_inputs.openai_compat_key),
+            ))
+        })
+        .child(render_model_dropdown(
+            "oc-model",
+            "Model",
+            Some(
+                div()
+                    .id("oc-refresh-btn")
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .font_family(theme::MONO_FONT)
+                    .text_size(px(theme::TEXT_2XS))
+                    .text_color(theme::text_muted())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::bg_white_06()).text_color(theme::text_white()))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Err(err) =
+                            this.persist_provider_draft(ProviderId::OpenAICompat, window, cx)
+                        {
+                            this.provider_banner = Some((BannerKind::Error, err));
+                            cx.notify();
+                            return;
+                        }
+                        this.refresh_openai_compat_models(true, cx);
+                    }))
+                    .child("Fetch Models")
+                    .into_any_element(),
+            ),
+            &display_model,
+            &cur_model,
+            &wb.openai_compat_models,
+            wb.openai_compat_model_dropdown_open,
+            wb.openai_compat_custom_model_mode || wb.openai_compat_models.is_empty(),
+            &wb.provider_inputs.openai_compat_model,
+            cx.listener(|this, _, _, cx| {
+                let next = !this.openai_compat_model_dropdown_open;
+                this.close_provider_dropdowns();
+                this.openai_compat_model_dropdown_open = next;
+                cx.notify();
+            }),
+            cx.listener(|this, _, _, cx| {
+                this.openai_compat_custom_model_mode = !this.openai_compat_custom_model_mode;
+                this.openai_compat_model_dropdown_open = false;
+                cx.notify();
+            }),
+            |mid, cx| {
+                Box::new(cx.listener(move |this, _, window, cx| {
+                    this.provider_inputs
+                        .openai_compat_model
+                        .update(cx, |st, cx| st.set_value(mid.clone(), window, cx));
+                    this.openai_compat_model_dropdown_open = false;
+                    this.openai_compat_custom_model_mode = false;
+                    cx.notify();
+                }))
+            },
+            cx,
+        ))
+        .child(
+            div()
+                .flex()
+                .gap(px(10.))
+                .child(div().flex_1().min_w_0().child(field(
+                    "Max Tokens",
+                    theme::styled_input(&wb.provider_inputs.openai_compat_max_tokens),
+                )))
+                .child(div().flex_1().min_w_0().child(field(
+                    if is_azure {
+                        "Azure api-version"
+                    } else {
+                        "API Version (optional)"
+                    },
+                    theme::styled_input(&wb.provider_inputs.openai_compat_api_version),
+                ))),
+        )
+        // Native tool calling toggle
+        .child(
+            div()
+                .id("oc-tools-toggle")
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(theme::bg_input())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .cursor_pointer()
+                .hover(|s| s.border_color(theme::border_strong()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.openai_compat_supports_tools_draft =
+                        !this.openai_compat_supports_tools_draft;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(theme::TEXT_XS))
+                        .text_color(theme::text_primary())
+                        .child("Native Function Calling (auto-falls back to JSON if unsupported)"),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(1.5))
+                        .rounded(px(theme::RADIUS_XS))
+                        .bg(if tools_on {
+                            theme::signal_live_bg()
+                        } else {
+                            theme::bg_pill()
+                        })
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(theme::TEXT_2XS))
+                        .text_color(if tools_on {
+                            theme::signal_live_text()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .child(if tools_on { "TOOLS ON" } else { "JSON MODE" }),
+                ),
+        )
+        .child(provider_card_footer(
+            wb.provider_testing,
+            ProviderId::OpenAICompat,
+            cx,
+        ))
+}
+
 fn render_local_harness_card(
     wb: &VersyxDeskWorkbench,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
-    let is_mcp = wb.harness_mode_draft == HarnessMode::Mcp;
+    let is_mcp_only = wb.harness_preset_draft.is_mcp_only();
+    let is_antigravity = wb.harness_preset_draft == HarnessPreset::Antigravity;
+    let is_mcp = is_mcp_only || wb.harness_mode_draft == HarnessMode::Mcp;
     let is_custom = wb.harness_preset_draft == HarnessPreset::Custom;
     let effective_timeout_ms = wb
         .provider_inputs
@@ -1119,6 +1688,12 @@ fn render_local_harness_card(
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.harness_preset_draft = preset;
+                            if preset.is_mcp_only() {
+                                this.harness_mode_draft = HarnessMode::Mcp;
+                                if this.antigravity_models.is_empty() {
+                                    this.refresh_antigravity_models(cx);
+                                }
+                            }
                             cx.notify();
                         }))
                         .child(
@@ -1283,16 +1858,161 @@ fn render_local_harness_card(
                         cx.notify();
                     }),
                 ))
-                .child(seg_btn(
-                    ("hmode", 1),
-                    "Vision-Loop JSON",
-                    !is_mcp,
-                    cx.listener(|this, _, _, cx| {
-                        this.harness_mode_draft = HarnessMode::VisionLoop;
-                        cx.notify();
-                    }),
-                )),
+                .child(if is_mcp_only {
+                    div()
+                        .id(("hmode", 1usize))
+                        .min_w_0()
+                        .h(px(28.))
+                        .px(px(6.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(|window, cx| {
+                            Tooltip::new(
+                                "Antigravity CLI (agy) runs exclusively in MCP Native mode so Antigravity remains the agent harness (ToS Section 6 compliant).",
+                            )
+                            .build(window, cx)
+                        })
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_dim())
+                                .child("MCP Only (ToS)"),
+                        )
+                        .into_any_element()
+                } else {
+                    seg_btn(
+                        ("hmode", 1),
+                        "Vision-Loop JSON",
+                        !is_mcp,
+                        cx.listener(|this, _, _, cx| {
+                            this.harness_mode_draft = HarnessMode::VisionLoop;
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element()
+                }),
         )
+        .when(is_antigravity, |card| {
+            let cur_model = wb
+                .provider_inputs
+                .harness_model
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            card.child(
+                div()
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(theme::bg_input())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .p(px(9.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text_secondary())
+                                    .child(format!(
+                                        "ANTIGRAVITY MODELS ({})",
+                                        wb.antigravity_models.len()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("agy-models-refresh")
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(theme::text_muted())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::bg_hover()).text_color(theme::text_white())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_antigravity_models(cx);
+                                    }))
+                                    .child(if wb.antigravity_models_loading {
+                                        "Loading…"
+                                    } else {
+                                        "Refresh `agy models`"
+                                    }),
+                            ),
+                    )
+                    .when(wb.antigravity_models.is_empty(), |box_div| {
+                        box_div.child(
+                            div()
+                                .text_size(px(theme::TEXT_XS))
+                                .text_color(theme::text_dim())
+                                .child("Leave Model Override blank to use your default Antigravity model, or click Refresh to list live `agy models`."),
+                        )
+                    })
+                    .when(!wb.antigravity_models.is_empty(), |box_div| {
+                        box_div.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.))
+                                .children(wb.antigravity_models.iter().take(12).enumerate().map(
+                                    |(ix, m)| {
+                                        let mid = m.id.clone();
+                                        let active = cur_model == m.id;
+                                        div()
+                                            .id(("agy-mchip", ix))
+                                            .px(px(7.))
+                                            .py(px(3.))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .bg(if active {
+                                                theme::bg_selected()
+                                            } else {
+                                                theme::bg_card()
+                                            })
+                                            .border_1()
+                                            .border_color(if active {
+                                                theme::border_strong()
+                                            } else {
+                                                theme::border_subtle()
+                                            })
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(10.))
+                                            .text_color(if active {
+                                                theme::text_white()
+                                            } else {
+                                                theme::text_secondary()
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme::bg_hover())
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.provider_inputs.harness_model.update(
+                                                    cx,
+                                                    |st, cx| st.set_value(mid.clone(), window, cx),
+                                                );
+                                                cx.notify();
+                                            }))
+                                            .child(m.display_name.clone())
+                                    },
+                                )),
+                        )
+                    }),
+            )
+        })
         .child(field(
             "Binary Override",
             theme::styled_input(&wb.provider_inputs.harness_binary),
@@ -1584,7 +2304,7 @@ fn render_ollama_card(
                                 .ollama_model
                                 .update(cx, |st, cx| st.set_value(mname.clone(), window, cx));
                             // Persist edited baseUrl / num_ctx / keep_alive along with selected model!
-                            this.persist_provider_draft(ProviderId::Ollama, window, cx);
+                            let _ = this.persist_provider_draft(ProviderId::Ollama, window, cx);
                             let _ = CONFIG_STORE.update_agent_defaults(
                                 serde_json::json!({ "activeProvider": ProviderId::Ollama }),
                             );
@@ -1799,20 +2519,24 @@ fn render_model_dropdown(
                         .items_center()
                         .gap(px(6.))
                         .when_some(right_action, |r, act| r.child(act))
-                        .child(
-                            div()
-                                .id((id_prefix, 900usize))
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(px(4.))
-                                .font_family(theme::MONO_FONT)
-                                .text_size(px(theme::TEXT_2XS))
-                                .text_color(theme::text_muted())
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme::bg_white_06()).text_color(theme::text_white()))
-                                .on_click(on_toggle_custom)
-                                .child(if custom_mode { "Dropdown" } else { "Custom" }),
-                        ),
+                        .when(!models.is_empty() || !custom_mode, |r| {
+                            r.child(
+                                div()
+                                    .id((id_prefix, 900usize))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(theme::text_muted())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::bg_white_06()).text_color(theme::text_white())
+                                    })
+                                    .on_click(on_toggle_custom)
+                                    .child(if custom_mode { "Dropdown" } else { "Custom" }),
+                            )
+                        }),
                 ),
         );
 

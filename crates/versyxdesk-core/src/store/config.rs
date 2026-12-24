@@ -10,13 +10,14 @@ use crate::store::vault::{
     unwrap_dek_with_passphrase, wrap_dek_with_dpapi_hello, wrap_dek_with_passphrase,
 };
 use crate::types::{
-    AgentDefaultsConfig, AnthropicProviderConfig, AppConfig, AutonomyMode, HarnessMode,
-    HarnessPreset, HostConfig, HostGuardrails, HostProtocol, HostPublicConfig,
-    LocalHarnessProviderConfig, MonitorPreset, OllamaProviderConfig, OpenAIOAuthTokens,
-    OpenAISubMode, OpenAISubProviderConfig, Playbook, ProviderId, ProvidersConfig, RdpSecurity,
-    ResizeMethod, SanitizedAnthropicConfig, SanitizedConfig, SanitizedOpenAISubConfig,
-    SanitizedProvidersConfig, SavedRegion, SshTunnelConfig, SshTunnelPublicConfig, UiPreferences,
-    UpdatePreferences,
+    AgentDefaultsConfig, AnthropicProviderConfig, AppConfig, AutonomyMode, GeminiProviderConfig,
+    HarnessMode, HarnessPreset, HostConfig, HostGuardrails, HostProtocol, HostPublicConfig,
+    LocalHarnessProviderConfig, MonitorPreset, OllamaProviderConfig, OpenAICompatAuthStyle,
+    OpenAICompatProviderConfig, OpenAIOAuthTokens, OpenAISubMode, OpenAISubProviderConfig,
+    Playbook, ProviderId, ProvidersConfig, RdpSecurity, ResizeMethod, SanitizedAnthropicConfig,
+    SanitizedConfig, SanitizedGeminiConfig, SanitizedOpenAICompatConfig,
+    SanitizedOpenAISubConfig, SanitizedProvidersConfig, SavedRegion, SshTunnelConfig,
+    SshTunnelPublicConfig, UiPreferences, UpdatePreferences,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
@@ -223,7 +224,7 @@ fn apply_sddl_dacl(path: &Path, sddl: &str) -> Result<(), String> {
     }
 }
 
-fn is_path_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_path_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -665,6 +666,17 @@ fn default_config() -> AppConfig {
                 codex_base_url: "https://chatgpt.com/backend-api/codex".into(),
                 oauth_tokens: None,
             },
+            gemini: GeminiProviderConfig {
+                api_key: std::env::var("GEMINI_API_KEY")
+                    .or_else(|_| std::env::var("GOOGLE_API_KEY"))
+                    .unwrap_or_default(),
+                base_url: std::env::var("GEMINI_BASE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "https://generativelanguage.googleapis.com".into()),
+                ..Default::default()
+            },
+            openai_compat: OpenAICompatProviderConfig::default(),
             local_harness: LocalHarnessProviderConfig {
                 harness: HarnessPreset::Claude,
                 binary_path: String::new(),
@@ -865,6 +877,16 @@ pub enum PlaybookStoreError {
     Invalid(String),
 }
 
+impl std::fmt::Display for PlaybookStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict(msg) | Self::NotFound(msg) | Self::Invalid(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for PlaybookStoreError {}
+
 fn sanitize_loaded_playbooks(raw: Vec<Playbook>, hosts: &[HostConfig]) -> Vec<Playbook> {
     let valid_host_ids: std::collections::HashSet<&str> =
         hosts.iter().map(|h| h.id.as_str()).collect();
@@ -923,6 +945,8 @@ fn strip_secrets_for_locked_ram(cfg: &mut AppConfig) {
     }
     cfg.providers.anthropic.api_key.clear();
     cfg.providers.openai_sub.api_key.clear();
+    cfg.providers.gemini.api_key.clear();
+    cfg.providers.openai_compat.api_key.clear();
     if let Some(ref mut oauth) = cfg.providers.openai_sub.oauth_tokens {
         oauth.access_token.clear();
         oauth.refresh_token = None;
@@ -1036,6 +1060,22 @@ fn unseal_config_from_disk(cfg: &mut AppConfig, dek: Option<&[u8; 32]>) -> Unsea
         &mut cfg.providers.openai_sub.api_key,
         "provider:openai:api_key",
         "OpenAI API key",
+        mode,
+        dek,
+        &mut report,
+    );
+    unseal_single_secret(
+        &mut cfg.providers.gemini.api_key,
+        "provider:gemini:api_key",
+        "Google Gemini API key",
+        mode,
+        dek,
+        &mut report,
+    );
+    unseal_single_secret(
+        &mut cfg.providers.openai_compat.api_key,
+        "provider:openai-compat:api_key",
+        "OpenAI-Compatible API key",
         mode,
         dek,
         &mut report,
@@ -1191,6 +1231,20 @@ fn seal_config_for_disk(
         dek,
         preserved,
     )?;
+    disk.providers.gemini.api_key = seal_single_secret(
+        &disk.providers.gemini.api_key,
+        "provider:gemini:api_key",
+        mode,
+        dek,
+        preserved,
+    )?;
+    disk.providers.openai_compat.api_key = seal_single_secret(
+        &disk.providers.openai_compat.api_key,
+        "provider:openai-compat:api_key",
+        mode,
+        dek,
+        preserved,
+    )?;
     if let Some(ref mut oauth) = disk.providers.openai_sub.oauth_tokens {
         oauth.access_token = seal_single_secret(
             &oauth.access_token,
@@ -1333,6 +1387,11 @@ impl ConfigStore {
         strip_secrets_for_locked_ram(&mut cfg);
         drop(vstate);
         drop(cfg);
+        if std::ptr::eq(self, &*CONFIG_STORE) {
+            crate::desktop::watchers::REGION_WATCHER_MANAGER.clear_all();
+            crate::fleet::FLEET_DISPATCHER.cancel_all();
+            crate::agent::runner::AGENT_RUNNER.stop_all_runs();
+        }
         self.vault_lock_tx.send_replace(true);
         Ok(self.get_vault_status())
     }
@@ -1672,8 +1731,52 @@ impl ConfigStore {
         }
 
         let ai_providers_imported = if payload.include_ai_providers
-            && let Some(providers) = payload.providers
+            && let Some(mut providers) = payload.providers
         {
+            if providers.local_harness.harness.is_mcp_only() {
+                providers.local_harness.mode = HarnessMode::Mcp;
+            }
+            // Defense-in-depth: validate/normalize imported Gemini & OpenAI-Compat URLs/models/apiVersion
+            match crate::agent::providers::gemini::normalize_gemini_base_url(
+                &providers.gemini.base_url,
+            ) {
+                Ok(u) => providers.gemini.base_url = u,
+                Err(_) => {
+                    providers.gemini.base_url =
+                        crate::agent::providers::gemini::DEFAULT_GEMINI_BASE_URL.into();
+                    providers.gemini.api_key.clear();
+                }
+            }
+            match crate::agent::providers::gemini::validate_gemini_model_id(&providers.gemini.model)
+            {
+                Ok(m) => providers.gemini.model = m,
+                Err(_) => {
+                    providers.gemini.model =
+                        crate::agent::providers::gemini::DEFAULT_GEMINI_MODEL.into();
+                }
+            }
+            if !providers.openai_compat.base_url.trim().is_empty() {
+                match crate::agent::providers::openai_compat::validate_openai_compat_base_url(
+                    &providers.openai_compat.base_url,
+                ) {
+                    Ok(u) => providers.openai_compat.base_url = u,
+                    Err(_) => {
+                        providers.openai_compat.base_url.clear();
+                        providers.openai_compat.api_key.clear();
+                    }
+                }
+            }
+            if let Some(ref v) = providers.openai_compat.api_version {
+                let t = v.trim();
+                if t.is_empty()
+                    || t.len() > 64
+                    || !t
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+                {
+                    providers.openai_compat.api_version = None;
+                }
+            }
             cfg.providers = providers;
             vstate
                 .preserved_unreadable
@@ -1840,6 +1943,9 @@ impl ConfigStore {
         }
         parsed.providers.ollama.base_url =
             normalize_ollama_base_url(Some(&parsed.providers.ollama.base_url));
+        if parsed.providers.local_harness.harness.is_mcp_only() {
+            parsed.providers.local_harness.mode = HarnessMode::Mcp;
+        }
         parsed.playbooks = sanitize_loaded_playbooks(parsed.playbooks, &parsed.hosts);
         parsed
     }
@@ -1875,8 +1981,19 @@ impl ConfigStore {
                 && let Ok(c) = serde_json::from_value(oai.clone()) {
                     defaults.providers.openai_sub = c;
                 }
+            if let Some(gem) = p.get("gemini")
+                && let Ok(c) = serde_json::from_value(gem.clone()) {
+                    defaults.providers.gemini = c;
+                }
+            if let Some(oc) = p.get("openai-compat")
+                && let Ok(c) = serde_json::from_value(oc.clone()) {
+                    defaults.providers.openai_compat = c;
+                }
             if let Some(lh) = p.get("local-harness")
-                && let Ok(c) = serde_json::from_value(lh.clone()) {
+                && let Ok(mut c) = serde_json::from_value::<LocalHarnessProviderConfig>(lh.clone()) {
+                    if c.harness.is_mcp_only() {
+                        c.mode = HarnessMode::Mcp;
+                    }
                     defaults.providers.local_harness = c;
                 }
             if let Some(ol) = p.get("ollama")
@@ -2825,60 +2942,67 @@ impl ConfigStore {
         provider: ProviderId,
         patch: serde_json::Value,
     ) -> Result<(), String> {
+        if self.is_vault_locked() {
+            return Err("Unlock the Security Vault before modifying AI provider settings.".into());
+        }
         let mut cfg = self.inner.write().expect("config rwlock");
         match provider {
             ProviderId::Anthropic => {
+                let mut next = cfg.providers.anthropic.clone();
                 if let Some(k) = patch.get("apiKey").and_then(|v| v.as_str())
-                    && k != "__UNCHANGED__" {
-                        cfg.providers.anthropic.api_key = k.to_string();
-                    }
+                    && k != "__UNCHANGED__"
+                {
+                    next.api_key = k.to_string();
+                }
                 if let Some(u) = patch.get("baseUrl").and_then(|v| v.as_str()) {
-                    cfg.providers.anthropic.base_url = u.to_string();
+                    next.base_url = u.to_string();
                 }
                 if let Some(m) = patch.get("model").and_then(|v| v.as_str()) {
-                    cfg.providers.anthropic.model = m.to_string();
+                    next.model = m.to_string();
                 }
                 if let Some(mt) = patch.get("maxTokens").and_then(|v| v.as_u64()) {
-                    cfg.providers.anthropic.max_tokens = mt.clamp(64, 32_768) as u32;
+                    next.max_tokens = mt.clamp(64, 32_768) as u32;
                 }
                 if let Some(tb_val) = patch.get("thinkingBudget") {
                     if tb_val.is_null() {
-                        cfg.providers.anthropic.thinking_budget = None;
+                        next.thinking_budget = None;
                     } else if let Some(tb) = tb_val.as_u64() {
-                        cfg.providers.anthropic.thinking_budget =
-                            if tb == 0 { None } else { Some(tb as u32) };
+                        next.thinking_budget = if tb == 0 { None } else { Some(tb as u32) };
                     }
                 }
+                cfg.providers.anthropic = next;
             }
             ProviderId::OpenAISub => {
+                let mut next = cfg.providers.openai_sub.clone();
                 if let Some(m) = patch.get("mode").and_then(|v| serde_json::from_value(v.clone()).ok()) {
-                    cfg.providers.openai_sub.mode = m;
+                    next.mode = m;
                 }
                 if let Some(m) = patch.get("model").and_then(|v| v.as_str()) {
-                    cfg.providers.openai_sub.model = m.to_string();
+                    next.model = m.to_string();
                 }
                 if let Some(k) = patch.get("apiKey").and_then(|v| v.as_str())
-                    && k != "__UNCHANGED__" {
-                        cfg.providers.openai_sub.api_key = k.to_string();
-                    }
+                    && k != "__UNCHANGED__"
+                {
+                    next.api_key = k.to_string();
+                }
                 if let Some(u) = patch.get("baseUrl").and_then(|v| v.as_str()) {
-                    cfg.providers.openai_sub.base_url = u.to_string();
+                    next.base_url = u.to_string();
                 }
                 if let Some(u) = patch.get("codexBaseUrl").and_then(|v| v.as_str()) {
-                    cfg.providers.openai_sub.codex_base_url = u.to_string();
+                    next.codex_base_url = u.to_string();
                 }
                 if let Some(oauth_val) = patch.get("oauthTokens") {
                     if oauth_val.is_null() {
-                        cfg.providers.openai_sub.oauth_tokens = None;
+                        next.oauth_tokens = None;
                     } else if let Ok(tokens) = serde_json::from_value::<OpenAIOAuthTokens>(oauth_val.clone()) {
-                        cfg.providers.openai_sub.oauth_tokens = Some(tokens);
+                        next.oauth_tokens = Some(tokens);
                     }
                 }
                 if let Some(raw_tok) = patch.get("oauthAccessToken").and_then(|v| v.as_str()) {
                     let trimmed = raw_tok.trim();
                     if !trimmed.is_empty() && trimmed != "__UNCHANGED__" {
                         let meta = extract_openai_account_meta(trimmed, None);
-                        cfg.providers.openai_sub.oauth_tokens = Some(OpenAIOAuthTokens {
+                        next.oauth_tokens = Some(OpenAIOAuthTokens {
                             access_token: trimmed.to_string(),
                             refresh_token: None,
                             id_token: None,
@@ -2890,51 +3014,184 @@ impl ConfigStore {
                         });
                     }
                 }
+                cfg.providers.openai_sub = next;
             }
-            ProviderId::LocalHarness => {
-                if let Some(h) = patch.get("harness").and_then(|v| serde_json::from_value(v.clone()).ok()) {
-                    cfg.providers.local_harness.harness = h;
-                }
-                if let Some(b) = patch.get("binaryPath").and_then(|v| v.as_str()) {
-                    cfg.providers.local_harness.binary_path = b.to_string();
-                }
-                if let Some(m) = patch.get("mode").and_then(|v| serde_json::from_value(v.clone()).ok()) {
-                    cfg.providers.local_harness.mode = m;
+            ProviderId::Gemini => {
+                let prev_origin =
+                    crate::agent::normalized_url_origin(&cfg.providers.gemini.base_url);
+                let mut next = cfg.providers.gemini.clone();
+                if let Some(u) = patch.get("baseUrl").and_then(|v| v.as_str()) {
+                    next.base_url = crate::agent::providers::gemini::normalize_gemini_base_url(u)?;
                 }
                 if let Some(m) = patch.get("model").and_then(|v| v.as_str()) {
-                    cfg.providers.local_harness.model = m.to_string();
+                    let trimmed = m.trim();
+                    if !trimmed.is_empty() {
+                        next.model =
+                            crate::agent::providers::gemini::validate_gemini_model_id(trimmed)?;
+                    }
+                }
+                let explicit_key = patch
+                    .get("apiKey")
+                    .and_then(|v| v.as_str())
+                    .filter(|k| *k != "__UNCHANGED__");
+                let clear_key = patch
+                    .get("clearApiKey")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if clear_key {
+                    next.api_key.clear();
+                } else if let Some(k) = explicit_key {
+                    next.api_key = k.trim().to_string();
+                } else {
+                    let next_origin = crate::agent::normalized_url_origin(&next.base_url);
+                    if prev_origin.is_some() && prev_origin != next_origin {
+                        // Never carry an API key across a base URL origin change.
+                        next.api_key.clear();
+                    }
+                }
+                if let Some(mt) = patch.get("maxTokens").and_then(|v| v.as_u64()) {
+                    next.max_tokens = mt.clamp(256, 65_536) as u32;
+                }
+                if let Some(tb_val) = patch.get("thinkingBudget") {
+                    if tb_val.is_null() {
+                        next.thinking_budget = None;
+                    } else if let Some(tb) = tb_val.as_u64() {
+                        next.thinking_budget = if tb == 0 {
+                            None
+                        } else {
+                            Some(tb.min(32_768) as u32)
+                        };
+                    }
+                }
+                cfg.providers.gemini = next;
+            }
+            ProviderId::OpenAICompat => {
+                let prev_origin =
+                    crate::agent::normalized_url_origin(&cfg.providers.openai_compat.base_url);
+                let mut next = cfg.providers.openai_compat.clone();
+                if let Some(p) = patch.get("preset").and_then(|v| v.as_str()) {
+                    let clean = p.trim().to_ascii_lowercase();
+                    if !clean.is_empty() && clean.len() <= 32 {
+                        next.preset = clean;
+                    }
+                }
+                if let Some(u) = patch.get("baseUrl").and_then(|v| v.as_str()) {
+                    let trimmed = u.trim();
+                    if !trimmed.is_empty() {
+                        next.base_url =
+                            crate::agent::providers::openai_compat::validate_openai_compat_base_url(
+                                trimmed,
+                            )?;
+                    } else {
+                        next.base_url.clear();
+                    }
+                }
+                if let Some(a) = patch
+                    .get("authStyle")
+                    .and_then(|v| serde_json::from_value::<OpenAICompatAuthStyle>(v.clone()).ok())
+                {
+                    next.auth_style = a;
+                }
+                let explicit_key = patch
+                    .get("apiKey")
+                    .and_then(|v| v.as_str())
+                    .filter(|k| *k != "__UNCHANGED__");
+                let clear_key = patch
+                    .get("clearApiKey")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if clear_key {
+                    next.api_key.clear();
+                } else if let Some(k) = explicit_key {
+                    next.api_key = k.trim().to_string();
+                } else {
+                    let next_origin = crate::agent::normalized_url_origin(&next.base_url);
+                    if prev_origin.is_some() && prev_origin != next_origin {
+                        // Never leak an API key (e.g. OpenRouter) across preset/host origin switches!
+                        next.api_key.clear();
+                    }
+                }
+                if let Some(m) = patch.get("model").and_then(|v| v.as_str()) {
+                    next.model = m.trim().to_string();
+                }
+                if let Some(ver_val) = patch.get("apiVersion") {
+                    if ver_val.is_null() {
+                        next.api_version = None;
+                    } else if let Some(v) = ver_val.as_str() {
+                        let trimmed = v.trim();
+                        if trimmed.is_empty() {
+                            next.api_version = None;
+                        } else if trimmed.len() <= 64
+                            && trimmed
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+                        {
+                            next.api_version = Some(trimmed.to_string());
+                        } else {
+                            return Err(format!("Invalid apiVersion \"{trimmed}\"."));
+                        }
+                    }
+                }
+                if let Some(mt) = patch.get("maxTokens").and_then(|v| v.as_u64()) {
+                    next.max_tokens = mt.clamp(128, 32_768) as u32;
+                }
+                if let Some(st) = patch.get("supportsTools").and_then(|v| v.as_bool()) {
+                    next.supports_tools = st;
+                }
+                cfg.providers.openai_compat = next;
+            }
+            ProviderId::LocalHarness => {
+                let mut next = cfg.providers.local_harness.clone();
+                if let Some(h) = patch.get("harness").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+                    next.harness = h;
+                }
+                if let Some(b) = patch.get("binaryPath").and_then(|v| v.as_str()) {
+                    next.binary_path = b.to_string();
+                }
+                if let Some(m) = patch.get("mode").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+                    next.mode = m;
+                }
+                // Enforce ToS-compliant MCP-only mode for Antigravity CLI (agy).
+                if next.harness.is_mcp_only() {
+                    next.mode = HarnessMode::Mcp;
+                }
+                if let Some(m) = patch.get("model").and_then(|v| v.as_str()) {
+                    next.model = m.to_string();
                 }
                 if let Some(a) = patch.get("extraArgs").and_then(|v| v.as_str()) {
-                    cfg.providers.local_harness.extra_args = a.to_string();
+                    next.extra_args = a.to_string();
                 }
                 if let Some(t) = patch.get("customCommandTemplate").and_then(|v| v.as_str()) {
-                    cfg.providers.local_harness.custom_command_template = t.to_string();
+                    next.custom_command_template = t.to_string();
                 }
                 if let Some(ms_val) = patch.get("timeoutMs") {
                     if let Some(ms) = ms_val.as_f64() {
-                        cfg.providers.local_harness.timeout_ms = if ms.is_finite() && ms >= 0.0 {
+                        next.timeout_ms = if ms.is_finite() && ms >= 0.0 {
                             ms.round().min(2_147_000_000.0) as u64
                         } else {
                             120_000
                         };
                     } else {
-                        cfg.providers.local_harness.timeout_ms = 120_000;
+                        next.timeout_ms = 120_000;
                     }
                 }
+                cfg.providers.local_harness = next;
             }
             ProviderId::Ollama => {
+                let mut next = cfg.providers.ollama.clone();
                 if let Some(u) = patch.get("baseUrl").and_then(|v| v.as_str()) {
-                    cfg.providers.ollama.base_url = normalize_ollama_base_url(Some(u));
+                    next.base_url = normalize_ollama_base_url(Some(u));
                 }
                 if let Some(m) = patch.get("model").and_then(|v| v.as_str()) {
-                    cfg.providers.ollama.model = m.to_string();
+                    next.model = m.to_string();
                 }
                 if let Some(nc) = patch.get("numCtx").and_then(|v| v.as_u64()) {
-                    cfg.providers.ollama.num_ctx = nc as u32;
+                    next.num_ctx = nc as u32;
                 }
                 if let Some(ka) = patch.get("keepAlive").and_then(|v| v.as_str()) {
-                    cfg.providers.ollama.keep_alive = ka.to_string();
+                    next.keep_alive = ka.to_string();
                 }
+                cfg.providers.ollama = next;
             }
         }
         self.save_locked(&cfg);
@@ -3110,6 +3367,25 @@ impl ConfigStore {
                     codex_cli_auth_path: codex.path,
                     codex_cli_email: codex.tokens.as_ref().and_then(|t| t.email.clone()),
                     codex_cli_plan_type: codex.tokens.as_ref().and_then(|t| t.plan_type.clone()),
+                },
+                gemini: SanitizedGeminiConfig {
+                    has_api_key: !c.providers.gemini.api_key.is_empty(),
+                    api_key_preview: mask(&c.providers.gemini.api_key),
+                    base_url: c.providers.gemini.base_url,
+                    model: c.providers.gemini.model,
+                    max_tokens: c.providers.gemini.max_tokens,
+                    thinking_budget: c.providers.gemini.thinking_budget,
+                },
+                openai_compat: SanitizedOpenAICompatConfig {
+                    preset: c.providers.openai_compat.preset,
+                    has_api_key: !c.providers.openai_compat.api_key.is_empty(),
+                    api_key_preview: mask(&c.providers.openai_compat.api_key),
+                    auth_style: c.providers.openai_compat.auth_style,
+                    base_url: c.providers.openai_compat.base_url,
+                    model: c.providers.openai_compat.model,
+                    api_version: c.providers.openai_compat.api_version,
+                    max_tokens: c.providers.openai_compat.max_tokens,
+                    supports_tools: c.providers.openai_compat.supports_tools,
                 },
                 local_harness: c.providers.local_harness,
                 ollama: c.providers.ollama,

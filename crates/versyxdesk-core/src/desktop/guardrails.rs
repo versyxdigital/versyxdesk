@@ -183,6 +183,20 @@ fn segment_intersects_rect(
     t0 <= t1
 }
 
+fn matches_blocked_combo<'a>(
+    blocked_entries: &'a [(String, HashSet<String>)],
+    combo: &str,
+) -> Option<&'a str> {
+    let req_set = hotkey_token_set(combo);
+    if req_set.is_empty() {
+        return None;
+    }
+    blocked_entries
+        .iter()
+        .find(|(_, blocked_tokens)| blocked_tokens.is_subset(&req_set))
+        .map(|(sig, _)| sig.as_str())
+}
+
 pub fn check_action_guardrails(
     action: &DesktopAction,
     guardrails: Option<&HostGuardrails>,
@@ -200,7 +214,6 @@ pub fn check_action_guardrails(
         })
         .filter(|(sig, set)| !sig.is_empty() && !set.is_empty())
         .collect();
-    let blocked_set: HashSet<&str> = blocked_entries.iter().map(|(s, _)| s.as_str()).collect();
 
     if !blocked_entries.is_empty() {
         match action {
@@ -232,10 +245,10 @@ pub fn check_action_guardrails(
             DesktopAction::PressKey { key } => {
                 let single = [key.clone()];
                 let sig = normalize_hotkey_signature(single.as_slice());
-                if !sig.is_empty() && blocked_set.contains(sig.as_str()) {
+                if let Some(blocked_sig) = matches_blocked_combo(&blocked_entries, &sig) {
                     return Some(format!(
                         "Blocked by host guardrail: key \"{}\" is protected on this host.",
-                        sig
+                        blocked_sig
                     ));
                 }
             }
@@ -246,25 +259,80 @@ pub fn check_action_guardrails(
                 method,
                 ..
             } => {
-                if *method == Some(TypeMethod::Paste) && blocked_set.contains("ctrl+v") {
-                    return Some(
-                        "Blocked by host guardrail: paste uses protected hotkey \"ctrl+v\".".into(),
-                    );
+                if *method == Some(TypeMethod::Paste)
+                    && let Some(blocked_sig) = matches_blocked_combo(&blocked_entries, "ctrl+v")
+                {
+                    return Some(format!(
+                        "Blocked by host guardrail: paste uses protected hotkey \"{blocked_sig}\"."
+                    ));
                 }
-                if submit.unwrap_or(false) && blocked_set.contains("enter") {
-                    return Some(
-                        "Blocked by host guardrail: submit uses protected key \"enter\".".into(),
-                    );
+                if submit.unwrap_or(false)
+                    && let Some(blocked_sig) = matches_blocked_combo(&blocked_entries, "enter")
+                {
+                    return Some(format!(
+                        "Blocked by host guardrail: submit uses protected key \"{blocked_sig}\"."
+                    ));
                 }
                 if text.contains('\n') || text.contains('\r') {
-                    let nl_sig = if *newline_mode == Some(NewlineMode::Enter) {
+                    let nl_sig = if *method == Some(TypeMethod::Paste)
+                        || *newline_mode == Some(NewlineMode::Enter)
+                    {
                         "enter"
                     } else {
                         "shift+enter"
                     };
-                    if blocked_set.contains(nl_sig) {
+                    if let Some(blocked_sig) = matches_blocked_combo(&blocked_entries, nl_sig) {
                         return Some(format!(
-                            "Blocked by host guardrail: newline uses protected shortcut \"{nl_sig}\"."
+                            "Blocked by host guardrail: newline uses protected shortcut \"{blocked_sig}\"."
+                        ));
+                    }
+                }
+            }
+            DesktopAction::TypeElement {
+                text,
+                clear_first,
+                submit,
+                newline_mode,
+                method,
+                ..
+            } => {
+                if clear_first.unwrap_or(false) {
+                    if let Some(blocked_sig) = matches_blocked_combo(&blocked_entries, "ctrl+a") {
+                        return Some(format!(
+                            "Blocked by host guardrail: clearFirst uses protected hotkey \"{blocked_sig}\"."
+                        ));
+                    }
+                    if let Some(blocked_sig) = matches_blocked_combo(&blocked_entries, "backspace") {
+                        return Some(format!(
+                            "Blocked by host guardrail: clearFirst uses protected key \"{blocked_sig}\"."
+                        ));
+                    }
+                }
+                if *method == Some(TypeMethod::Paste)
+                    && let Some(blocked_sig) = matches_blocked_combo(&blocked_entries, "ctrl+v")
+                {
+                    return Some(format!(
+                        "Blocked by host guardrail: paste uses protected hotkey \"{blocked_sig}\"."
+                    ));
+                }
+                if submit.unwrap_or(false)
+                    && let Some(blocked_sig) = matches_blocked_combo(&blocked_entries, "enter")
+                {
+                    return Some(format!(
+                        "Blocked by host guardrail: submit uses protected key \"{blocked_sig}\"."
+                    ));
+                }
+                if text.contains('\n') || text.contains('\r') {
+                    let nl_sig = if *method == Some(TypeMethod::Paste)
+                        || *newline_mode == Some(NewlineMode::Enter)
+                    {
+                        "enter"
+                    } else {
+                        "shift+enter"
+                    };
+                    if let Some(blocked_sig) = matches_blocked_combo(&blocked_entries, nl_sig) {
+                        return Some(format!(
+                            "Blocked by host guardrail: newline uses protected shortcut \"{blocked_sig}\"."
                         ));
                     }
                 }
@@ -281,6 +349,24 @@ pub fn check_action_guardrails(
             | DesktopAction::DoubleClick { x, y }
             | DesktopAction::RightClick { x, y }
             | DesktopAction::Scroll { x, y, .. } => points.push((*x, *y)),
+            DesktopAction::ClickElement {
+                target,
+                resolved_x,
+                resolved_y,
+                ..
+            }
+            | DesktopAction::TypeElement {
+                target,
+                resolved_x,
+                resolved_y,
+                ..
+            } => {
+                if let (Some(x), Some(y)) = (*resolved_x, *resolved_y) {
+                    points.push((x, y));
+                } else if let (Some(fx), Some(fy)) = (target.fallback_x, target.fallback_y) {
+                    points.push((fx, fy));
+                }
+            }
             DesktopAction::Drag {
                 from_x,
                 from_y,

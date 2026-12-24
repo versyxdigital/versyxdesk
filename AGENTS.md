@@ -25,7 +25,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
 │   └── release.yml                    # Main push: release builds, SHA256SUMS, GitHub Release
 ├── docs/
 │   ├── ARCHITECTURE.md                # 3-crate architecture, threading, storage, testing
-│   ├── AGENT-API.md                   # MCP server (20 tools, Prompts & Resources/SSE), REST API, WebSockets, AI providers
+│   ├── AGENT-API.md                   # MCP server (22 tools, Prompts & Resources/SSE), REST API, WebSockets, AI providers
 │   ├── NATIVE-PROTOCOL.md             # Versyx Native v2 TLS 1.3 + DXGI protocol & host agent
 │   ├── UI-GUIDE.md                    # Versyx monochrome design system & GPUI/Taffy cookbook
 │   ├── ROADMAP.md                     # Tracked feature & release roadmap (keep updated)
@@ -41,11 +41,13 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   │   │                          # direct_native, direct_rdp (ironrdp + RDPSND audio), direct_vnc, sandbox,
     │   │   │                          # framebuffer, canvas, dvr_cache (two-tier 1920px cache),
     │   │   │                          # dvr_export (WebP/GIF/MP4/Markdown), keysyms, protocol, visual_diff,
-    │   │   │                          # guardrails, session_manager
-    │   │   ├── agent/                 # runner, tools, providers/{anthropic,openai_sub,ollama,harness}
+    │   │   │                          # watchers (Region Watchers & linear-time OCR alerts), guardrails, session_manager
+    │   │   ├── agent/                 # runner, tools, providers/{anthropic,openai_sub,gemini,openai_compat,ollama,harness}
     │   │   ├── diagnostics.rs         # Zero-secret Markdown diagnostics builder, MCP setup snippets, local probe
-    │   │   ├── playbooks.rs           # Reusable Prompt & ActionSequence workflows, {{param}} interpolation, built-ins
-    │   │   ├── mcp/                   # mod.rs (20 MCP tools, Prompts, Resources) + sse.rs (Streamable HTTP SSE registry)
+    │   │   ├── fleet.rs               # Multi-host Fleet Playbook dispatcher (Prompt & ActionSequence fan-out, human-only)
+    │   │   ├── playbooks.rs           # Reusable Prompt & ActionSequence workflows (up to 24 steps), {{param}} interpolation, built-ins
+    │   │   ├── recorder.rs            # Pure-Rust Record-to-Playbook workflow recorder, UIA snap & password masking compiler
+    │   │   ├── mcp/                   # mod.rs (22 MCP tools, Prompts, Resources) + sse.rs (Streamable HTTP SSE registry)
     │   │   ├── server/                # Axum HTTP/WS/SSE router (/api/*, /api/backup/*, /api/vault/*, /mcp) + security_guard_middleware
     │   │   ├── store/                 # config.rs (atomic JSON, masking, ACLs), vault.rs (DPAPI, Hello, Argon2id+XChaCha20),
     │   │   │                          # backup.rs (.vxdbackup encrypted export/preview/import)
@@ -62,6 +64,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
         └── src/                       # main, assets, audio (cpal), clipboard (auto-sync watcher),
                                        # keyboard_grab (WH_KEYBOARD_LL), monitor_window (pop-out GPUI windows),
+                                       # notifications (Win32 STA Shell_NotifyIconW toasts),
                                        # state, theme, topbar, viewport, launcher, host_modal, vault_modal,
                                        # help_drawer, update_modal, color_picker, markdown, mermaid,
                                        # sidebar/{agent_tab,dvr_tab,controls_tab,providers_tab}

@@ -1,11 +1,17 @@
 use crate::assets::VersyxIcon;
 use crate::markdown::{MarkdownVariant, render_copy_response_button, render_markdown};
-use crate::state::{PlaybookEditorKind, PlaybookScopeFilter, VersyxDeskWorkbench};
+use crate::state::{
+    PlaybookEditorKind, PlaybookRecordingState, PlaybookScopeFilter, RecorderUiMode,
+    VersyxDeskWorkbench,
+};
 use crate::theme::{self, SidebarTab};
 use versyxdesk_core::agent::runner::AGENT_RUNNER;
+use versyxdesk_core::fleet::MAX_FLEET_TARGETS;
+use versyxdesk_core::recorder::RecordedStepKind;
 use versyxdesk_core::types::{
     AgentRunState, AgentRunStatus, AgentStepRecord, AgentStepStatus, AutonomyMode, DesktopAction,
-    McpActivityStatus, McpApprovalMode, Playbook, PlaybookKind, ProviderId, SessionInfo,
+    FleetDispatchRun, FleetDispatchStatus, FleetTargetState, McpActivityStatus, McpApprovalMode,
+    PendingApprovalKind, Playbook, PlaybookKind, ProviderId, SessionInfo,
 };
 use gpui::{
     Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
@@ -40,6 +46,19 @@ pub fn render_agent_tab(
             "OpenAI Sub",
             wb.sanitized_config.providers.openai_sub.model.clone(),
         ),
+        ProviderId::Gemini => (
+            "Google Gemini",
+            wb.sanitized_config.providers.gemini.model.clone(),
+        ),
+        ProviderId::OpenAICompat => {
+            let oc = &wb.sanitized_config.providers.openai_compat;
+            let model_str = if oc.model.trim().is_empty() {
+                oc.preset.clone()
+            } else {
+                oc.model.clone()
+            };
+            ("OpenAI-Compat", model_str)
+        }
         ProviderId::LocalHarness => {
             let h = &wb.sanitized_config.providers.local_harness;
             let t_lbl = if h.timeout_ms == 0 {
@@ -71,22 +90,44 @@ pub fn render_agent_tab(
     let is_running = wb
         .active_run
         .as_ref()
-        .map(|r| {
-            matches!(
-                r.status,
-                AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
-            )
-        })
-        .unwrap_or(false);
+        .is_some_and(|r| r.status.is_live());
+
+    let active_sid = active_info.map(|i| i.id.as_str());
+    let total_active_runs = wb.active_runs.iter().filter(|r| r.status.is_live()).count();
+    let show_scope_toggle = active_sid.is_some()
+        && (wb.agent_runs_scope_all
+            || total_active_runs > 1
+            || (total_active_runs > 0 && !is_running)
+            || wb.sessions.len() > 1
+            || wb
+                .run_history
+                .iter()
+                .any(|r| active_sid.is_some_and(|sid| r.session_id != sid)));
 
     // Borrow runs directly without deep-cloning step histories on every render
     let mut all_runs: Vec<&AgentRunState> = Vec::new();
-    if let Some(ref ar) = wb.active_run {
-        all_runs.push(ar);
-    }
-    for r in &wb.run_history {
-        if wb.active_run.as_ref().map(|a| a.run_id.as_str()) != Some(r.run_id.as_str()) {
-            all_runs.push(r);
+    let mut seen_run_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    if wb.agent_runs_scope_all || active_sid.is_none() {
+        for r in &wb.active_runs {
+            if seen_run_ids.insert(r.run_id.as_str()) {
+                all_runs.push(r);
+            }
+        }
+        for r in &wb.run_history {
+            if seen_run_ids.insert(r.run_id.as_str()) {
+                all_runs.push(r);
+            }
+        }
+    } else if let Some(sid) = active_sid {
+        if let Some(ref ar) = wb.active_run
+            && seen_run_ids.insert(ar.run_id.as_str())
+        {
+            all_runs.push(ar);
+        }
+        for r in &wb.run_history {
+            if r.session_id == sid && seen_run_ids.insert(r.run_id.as_str()) {
+                all_runs.push(r);
+            }
         }
     }
 
@@ -119,16 +160,20 @@ pub fn render_agent_tab(
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::bg_white_03()))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.providers_subtab = match active_provider {
+                            let subtab = match active_provider {
                                 ProviderId::Anthropic => crate::theme::ProvidersSubTab::Anthropic,
                                 ProviderId::OpenAISub => crate::theme::ProvidersSubTab::OpenAISub,
+                                ProviderId::Gemini => crate::theme::ProvidersSubTab::Gemini,
+                                ProviderId::OpenAICompat => {
+                                    crate::theme::ProvidersSubTab::OpenAICompat
+                                }
                                 ProviderId::LocalHarness => {
                                     crate::theme::ProvidersSubTab::LocalHarness
                                 }
                                 ProviderId::Ollama => crate::theme::ProvidersSubTab::Ollama,
                             };
                             this.sidebar_tab = SidebarTab::Providers;
-                            cx.notify();
+                            this.select_provider_card(subtab, active_provider, cx);
                         }))
                         .child(
                             div()
@@ -270,6 +315,11 @@ pub fn render_agent_tab(
                                 .flex()
                                 .flex_col()
                                 .gap(px(12.))
+                                // Unified Cross-Session Pending Approvals Queue (Mission Control renders this
+                                // inline on the main canvas when `active_info.is_none()`, avoiding duplicate rendering)
+                                .when(has_session && !wb.all_pending_approvals.is_empty(), |col| {
+                                    col.child(render_unified_approvals_card(wb, "sb", cx))
+                                })
                                 // Live MCP Activity Stream (collapsible; pending approvals always remain visible)
                                 .when(!wb.mcp_activities.is_empty(), |col| {
                                     let collapsed = wb.mcp_stream_collapsed;
@@ -372,8 +422,12 @@ pub fn render_agent_tab(
                                                 visible_items.into_iter().enumerate().map(|(ix, rec)| {
                                                     let is_wait = rec.status
                                                         == McpActivityStatus::AwaitingApproval;
-                                                    let is_mcp_uia =
-                                                        rec.tool == "desktop_inspect_ui";
+                                                    let is_mcp_uia = matches!(
+                                                        rec.tool.as_str(),
+                                                        "desktop_inspect_ui"
+                                                            | "desktop_click_element"
+                                                            | "desktop_type_element"
+                                                    );
                                                     let status_str = match rec.status {
                                                         McpActivityStatus::AwaitingApproval => {
                                                             "awaiting"
@@ -597,9 +651,98 @@ pub fn render_agent_tab(
                                     window,
                                     cx,
                                 ))
+                                // Multi-Session Run Scope Filter (`This Session` | `All Sessions`)
+                                .when(show_scope_toggle, |col| {
+                                    let all_scope = wb.agent_runs_scope_all;
+                                    let all_label = if total_active_runs > 0 {
+                                        format!("All ({total_active_runs} active)")
+                                    } else {
+                                        "All Sessions".to_string()
+                                    };
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(theme::TEXT_2XS))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::text_dim())
+                                                    .child("AGENT RUNS"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(2.))
+                                                    .p(px(2.))
+                                                    .rounded(px(theme::RADIUS_SM))
+                                                    .bg(theme::bg_input())
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .child(
+                                                        div()
+                                                            .id("ag-runs-scope-session")
+                                                            .px(px(6.))
+                                                            .py(px(1.5))
+                                                            .rounded(px(theme::RADIUS_XS))
+                                                            .bg(if !all_scope {
+                                                                theme::bg_selected()
+                                                            } else {
+                                                                rgba(0x00000000).into()
+                                                            })
+                                                            .text_size(px(10.))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(if !all_scope {
+                                                                theme::text_white()
+                                                            } else {
+                                                                theme::text_muted()
+                                                            })
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.agent_runs_scope_all = false;
+                                                                cx.notify();
+                                                            }))
+                                                            .child("This Session"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("ag-runs-scope-all")
+                                                            .px(px(6.))
+                                                            .py(px(1.5))
+                                                            .rounded(px(theme::RADIUS_XS))
+                                                            .bg(if all_scope {
+                                                                theme::bg_selected()
+                                                            } else {
+                                                                rgba(0x00000000).into()
+                                                            })
+                                                            .text_size(px(10.))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(if all_scope {
+                                                                theme::text_white()
+                                                            } else {
+                                                                theme::text_muted()
+                                                            })
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.agent_runs_scope_all = true;
+                                                                cx.notify();
+                                                            }))
+                                                            .child(all_label),
+                                                    ),
+                                            ),
+                                    )
+                                })
                                 // Run History Cards (keyed by stable run_id hash, not shifting list index!)
                                 .children(all_runs.into_iter().map(|run| {
-                                    render_run_card(wb, run, cx)
+                                    let show_host = wb.agent_runs_scope_all
+                                        || active_sid.is_none()
+                                        || active_sid.is_some_and(|sid| sid != run.session_id);
+                                    render_run_card(wb, run, show_host, cx)
                                 })),
                         ),
                 )
@@ -869,8 +1012,9 @@ pub fn render_agent_tab(
                                             s.bg(rgba(0xef444438)).text_color(theme::text_white())
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            AGENT_RUNNER.stop_run();
-                                            this.refresh_all_snapshots(cx);
+                                            if let Some(sid) = this.active_session_id.clone() {
+                                                this.stop_agent_run_for_session(&sid, false, cx);
+                                            }
                                         }))
                                         .child("■  Stop Agent")
                                         .into_any_element()
@@ -1004,9 +1148,15 @@ fn run_total_duration_ms(run: &AgentRunState) -> Option<u64> {
 fn render_run_card(
     wb: &VersyxDeskWorkbench,
     run: &AgentRunState,
+    show_host_badge: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     let run_key = stable_hash_id(&run.run_id);
+    let is_live_run = run.status.is_live();
+    let host_label = wb.session_host_label(&run.session_id);
+    let session_still_open = wb.sessions.iter().any(|s| s.id == run.session_id);
+    let run_sid_jump = run.session_id.clone();
+    let run_id_stop = run.run_id.clone();
     let (status_txt, status_bg, status_col) = match run.status {
         AgentRunStatus::Running => ("RUNNING", theme::signal_live_bg(), theme::signal_live_text()),
         AgentRunStatus::Paused => ("PAUSED", theme::amber_bg(), theme::amber_300()),
@@ -1189,6 +1339,34 @@ fn render_run_card(
                                         }))
                                         .child(Icon::new(IconName::Plus).size(px(10.)))
                                 })
+                                .when(is_live_run, |hdr| {
+                                    hdr.child(
+                                        div()
+                                            .id(("run-stop", run_key))
+                                            .flex_none()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .bg(theme::rose_bg())
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(9.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::rose_200())
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(rgba(0xef444438))
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.stop_agent_run_by_id(&run_id_stop, cx);
+                                            }))
+                                            .child("Stop"),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .flex_none()
@@ -1207,11 +1385,61 @@ fn render_run_card(
                 .child(
                     div()
                         .pl(px(19.))
-                        .truncate()
-                        .font_family(theme::MONO_FONT)
-                        .text_size(px(theme::TEXT_2XS))
-                        .text_color(theme::text_dim())
-                        .child(meta_line),
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .when(show_host_badge, |row| {
+                            row.child(
+                                div()
+                                    .id(("run-host-jump", run_key))
+                                    .flex_none()
+                                    .px(px(5.))
+                                    .py(px(0.5))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::bg_pill())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(9.5))
+                                    .text_color(if session_still_open {
+                                        theme::text_primary()
+                                    } else {
+                                        theme::text_dim()
+                                    })
+                                    .when(session_still_open, |b| {
+                                        b.cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme::bg_pill_hover())
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.jump_to_session(
+                                                    &run_sid_jump,
+                                                    false,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                    })
+                                    .child(host_label),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(theme::text_dim())
+                                .child(meta_line),
+                        ),
                 ),
         )
         // Collapsible Execution Trace / Steps Section
@@ -1427,6 +1655,7 @@ fn render_step_box(
     };
 
     let is_inspect_ui = is_inspect_ui_step(step);
+    let is_semantic_ui = is_semantic_ui_step(step);
     let (status_icon, status_color) = match step.status {
         AgentStepStatus::Completed => (IconName::CircleCheck, theme::signal_live_text()),
         AgentStepStatus::AwaitingApproval => (IconName::TriangleAlert, theme::amber_300()),
@@ -1506,7 +1735,7 @@ fn render_step_box(
                                 .text_color(theme::text_dim())
                                 .child(format!("#{}", step.step_number)),
                         )
-                        .when(is_inspect_ui, |row| {
+                        .when(is_semantic_ui, |row| {
                             row.child(
                                 div()
                                     .flex_none()
@@ -1780,6 +2009,17 @@ fn is_inspect_ui_step(step: &AgentStepRecord) -> bool {
     matches!(step.action, Some(DesktopAction::InspectUi { .. }))
 }
 
+fn is_semantic_ui_step(step: &AgentStepRecord) -> bool {
+    matches!(
+        step.action,
+        Some(
+            DesktopAction::InspectUi { .. }
+                | DesktopAction::ClickElement { .. }
+                | DesktopAction::TypeElement { .. }
+        )
+    )
+}
+
 fn filter_visible_playbooks<'a>(
     playbooks: &'a [Playbook],
     scope: PlaybookScopeFilter,
@@ -1810,14 +2050,32 @@ fn render_playbooks_section(
     let visible = filter_visible_playbooks(&wb.playbooks, wb.playbooks_scope, active_host_id);
     let visible_count = visible.len();
 
-    let force_open = wb.playbook_editor_open || wb.playbook_runner.is_some();
+    let is_recording = wb.is_recording_active_session();
+    let is_reviewing_rec = wb
+        .playbook_recording
+        .as_ref()
+        .is_some_and(|r| r.mode == RecorderUiMode::Review);
+    let rec_step_count = wb
+        .playbook_recording
+        .as_ref()
+        .map(|r| r.recorder.steps.len())
+        .unwrap_or(0);
+    let has_session = active_info.is_some();
+    let force_open = wb.playbook_editor_open
+        || wb.playbook_runner.is_some()
+        || is_reviewing_rec
+        || (has_session
+            && (wb.fleet_drawer.is_some()
+                || wb
+                    .fleet_runs
+                    .iter()
+                    .any(|f| f.status == FleetDispatchStatus::Running)));
     let collapsed = if force_open {
         false
     } else {
         wb.playbooks_collapsed.unwrap_or(!runs_empty)
     };
     let next_collapsed = !collapsed;
-    let has_session = active_info.is_some();
 
     let scope_pill = |id: &'static str,
                       label: &'static str,
@@ -1925,6 +2183,8 @@ fn render_playbooks_section(
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_2XS))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1964,6 +2224,115 @@ fn render_playbooks_section(
                             wb.playbooks_scope,
                             cx,
                         ))
+                        .when(has_session, |row| {
+                            row.child(
+                                div()
+                                    .id("pb-rec-btn")
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(if is_recording {
+                                        theme::rose_bg()
+                                    } else {
+                                        theme::bg_pill()
+                                    })
+                                    .border_1()
+                                    .border_color(if is_recording {
+                                        theme::rose_border()
+                                    } else {
+                                        theme::border_subtle()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_size(px(10.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if is_recording {
+                                        theme::rose_200()
+                                    } else {
+                                        theme::text_primary()
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        if is_recording {
+                                            s.bg(rgba(0xef444444)).text_color(theme::text_white())
+                                        } else {
+                                            s.bg(theme::bg_pill_hover())
+                                                .text_color(theme::text_white())
+                                        }
+                                    })
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new(
+                                            "Record manual clicks, typing & hotkeys into a reusable Playbook",
+                                        )
+                                        .build(window, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        if this.is_recording_active_session() {
+                                            this.stop_playbook_recording_for_review(window, cx);
+                                        } else {
+                                            this.start_playbook_recording(window, cx);
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(5.5))
+                                            .rounded_full()
+                                            .bg(theme::rose_400()),
+                                    )
+                                    .child(if is_recording {
+                                        format!("Stop ({rec_step_count})")
+                                    } else {
+                                        "Rec".to_string()
+                                    }),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("pb-fleet-hdr")
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(if wb.fleet_drawer.is_some() {
+                                    theme::bg_selected()
+                                } else {
+                                    theme::bg_pill()
+                                })
+                                .border_1()
+                                .border_color(if wb.fleet_drawer.is_some() {
+                                    theme::border_strong()
+                                } else {
+                                    theme::border_subtle()
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(3.))
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                })
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Run a Playbook concurrently across multiple Windows PCs")
+                                        .build(window, cx)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if this.fleet_drawer.is_some() {
+                                        this.close_fleet_dispatch(cx);
+                                    } else {
+                                        this.open_fleet_dispatch(None, window, cx);
+                                    }
+                                }))
+                                .child("Fleet"),
+                        )
                         .child(
                             div()
                                 .id("pb-new-btn")
@@ -2018,6 +2387,22 @@ fn render_playbooks_section(
                                 }),
                         )
                     })
+                    // Inline Review & Parameterize Recording Panel
+                    .when_some(
+                        wb.playbook_recording
+                            .as_ref()
+                            .filter(|r| r.mode == RecorderUiMode::Review),
+                        |col, rec| {
+                            col.child(render_playbook_recording_review_card(wb, rec, cx))
+                        },
+                    )
+                    // Inline Multi-Host Fleet Playbook Dispatch & Progress Panel (only mount in sidebar
+                    // when a session is active; on Mission Control `launcher.rs` owns the single
+                    // mounted instance so `Entity<InputState>` fields are never rendered twice!)
+                    .when(
+                        has_session && (wb.fleet_drawer.is_some() || !wb.fleet_runs.is_empty()),
+                        |col| col.child(render_fleet_dispatch_panel(wb, "sb", cx)),
+                    )
                     // Inline Playbook Editor
                     .when(wb.playbook_editor_open, |col| {
                         col.child(render_playbook_editor_card(
@@ -2039,6 +2424,662 @@ fn render_playbooks_section(
                     ),
             )
         })
+}
+
+fn render_playbook_recording_review_card(
+    wb: &VersyxDeskWorkbench,
+    rec: &PlaybookRecordingState,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement + use<> {
+    let step_count = rec.recorder.steps.len();
+    let has_saved_host = wb.hosts.iter().any(|h| h.id == rec.host_id);
+    let is_host_scoped = rec.host_scoped && has_saved_host;
+    let pause_before_submit = rec.pause_before_submit;
+    let pending_snaps = rec.pending_uia_snaps;
+    let err_msg = rec.error.clone();
+    let template_collisions = rec.recorder.literal_template_collisions();
+    let step_word = if step_count == 1 { "STEP" } else { "STEPS" };
+
+    div()
+        .w_full()
+        .rounded(px(theme::RADIUS_SM))
+        .bg(theme::bg_elevated())
+        .border_1()
+        .border_color(theme::rose_border())
+        .p(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        // Header
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(theme::rose_400()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text_white())
+                                .child(format!("REVIEW RECORDING · {step_count} {step_word}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("pb-rec-rev-close")
+                        .flex_none()
+                        .size(px(20.))
+                        .rounded(px(theme::RADIUS_XS))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(theme::text_muted())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_playbook_recording(cx);
+                        }))
+                        .child(Icon::new(IconName::Close).size(px(11.))),
+                ),
+        )
+        // Name & Description inputs
+        .child(theme::styled_input(&rec.inputs.name))
+        .child(theme::styled_input(&rec.inputs.description))
+        // Scope & Pause before Enter toggles
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .id("pb-rec-scope-global")
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(if !is_host_scoped {
+                                    theme::bg_selected()
+                                } else {
+                                    theme::bg_input()
+                                })
+                                .text_size(px(10.))
+                                .text_color(if !is_host_scoped {
+                                    theme::text_white()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(ref mut r) = this.playbook_recording {
+                                        r.host_scoped = false;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("Global"),
+                        )
+                        .child(
+                            div()
+                                .id("pb-rec-scope-host")
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(if is_host_scoped {
+                                    theme::bg_selected()
+                                } else {
+                                    theme::bg_input()
+                                })
+                                .text_size(px(10.))
+                                .text_color(if !has_saved_host {
+                                    theme::text_dim()
+                                } else if is_host_scoped {
+                                    theme::text_white()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .when(has_saved_host, |el| {
+                                    el.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(ref mut r) = this.playbook_recording {
+                                            r.host_scoped = true;
+                                            cx.notify();
+                                        }
+                                    }))
+                                })
+                                .child("This Host"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("pb-rec-pause-submit")
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(theme::RADIUS_XS))
+                        .bg(if pause_before_submit {
+                            theme::amber_bg()
+                        } else {
+                            theme::bg_input()
+                        })
+                        .text_size(px(10.))
+                        .text_color(if pause_before_submit {
+                            theme::amber_200()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(ref mut r) = this.playbook_recording {
+                                r.pause_before_submit = !r.pause_before_submit;
+                                cx.notify();
+                            }
+                        }))
+                        .child(if pause_before_submit {
+                            "Pause before Enter: On"
+                        } else {
+                            "Pause before Enter: Off"
+                        }),
+                ),
+        )
+        // Recorded step cards
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .children(rec.recorder.steps.iter().enumerate().map(|(ix, step)| {
+                    let step_id = step.id;
+                    let param_inputs = rec.inputs.step_param_inputs.get(&step_id).cloned();
+                    let live_param_name = param_inputs
+                        .as_ref()
+                        .map(|(n, _)| n.read(cx).value().to_string());
+                    let summary = step.summary_label_with_param_override(live_param_name.as_deref());
+                    let has_snap = matches!(step.kind, RecordedStepKind::Click { .. })
+                        && step
+                            .snap
+                            .as_ref()
+                            .is_some_and(|s| s.has_semantic_identity());
+                    let use_sem = step.use_semantic;
+                    let is_type = matches!(step.kind, RecordedStepKind::TypeText { .. });
+                    let is_redacted_pwd = matches!(
+                        step.kind,
+                        RecordedStepKind::TypeText {
+                            redacted_literal: true,
+                            ..
+                        }
+                    );
+                    let param_cfg = step.param.clone();
+                    let param_on = param_cfg.as_ref().is_some_and(|p| p.enabled);
+                    let param_secret = param_cfg.as_ref().is_some_and(|p| p.secret);
+                    let param_req = param_cfg.as_ref().is_some_and(|p| p.required);
+                    let can_up = ix > 0;
+                    let can_down = ix + 1 < step_count;
+
+                    div()
+                        .w_full()
+                        .rounded(px(theme::RADIUS_XS))
+                        .bg(theme::bg_card())
+                        .border_1()
+                        .border_color(if is_redacted_pwd {
+                            theme::amber_border()
+                        } else {
+                            theme::border_subtle()
+                        })
+                        .p(px(6.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(10.))
+                                                .text_color(theme::text_dim())
+                                                .child(format!("{}.", ix + 1)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .text_color(theme::text_primary())
+                                                .child(summary),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.))
+                                        // Semantic UIA vs Coords toggle
+                                        .when(has_snap, |r| {
+                                            r.child(
+                                                div()
+                                                    .id(("pb-rec-sem", step_id as usize))
+                                                    .px(px(4.5))
+                                                    .py(px(1.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(if use_sem {
+                                                        theme::sky_bg()
+                                                    } else {
+                                                        theme::bg_input()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if use_sem {
+                                                        theme::sky_border()
+                                                    } else {
+                                                        theme::border_subtle()
+                                                    })
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(9.5))
+                                                    .text_color(if use_sem {
+                                                        theme::sky_200()
+                                                    } else {
+                                                        theme::text_muted()
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.toggle_recorded_step_semantic(
+                                                            step_id, cx,
+                                                        );
+                                                    }))
+                                                    .child(if use_sem { "UIA" } else { "XY" }),
+                                            )
+                                        })
+                                        // {{param}} toggle for TypeText steps
+                                        .when(is_type, |r| {
+                                            r.child(
+                                                div()
+                                                    .id(("pb-rec-param", step_id as usize))
+                                                    .px(px(4.5))
+                                                    .py(px(1.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(if param_on {
+                                                        theme::amber_bg()
+                                                    } else {
+                                                        theme::bg_input()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if param_on {
+                                                        theme::amber_border()
+                                                    } else {
+                                                        theme::border_subtle()
+                                                    })
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(9.5))
+                                                    .text_color(if param_on {
+                                                        theme::amber_200()
+                                                    } else {
+                                                        theme::text_muted()
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.toggle_recorded_step_param(
+                                                                step_id, window, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child("{{p}}"),
+                                            )
+                                        })
+                                        // Reorder up/down + delete
+                                        .child(
+                                            div()
+                                                .id(("pb-rec-up", step_id as usize))
+                                                .px(px(3.))
+                                                .py(px(1.))
+                                                .rounded(px(theme::RADIUS_XS))
+                                                .text_size(px(10.))
+                                                .text_color(if can_up {
+                                                    theme::text_muted()
+                                                } else {
+                                                    theme::text_dim()
+                                                })
+                                                .when(can_up, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(theme::bg_hover())
+                                                                .text_color(theme::text_white())
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.move_recorded_step_up(ix, cx);
+                                                            },
+                                                        ))
+                                                })
+                                                .child("↑"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("pb-rec-dn", step_id as usize))
+                                                .px(px(3.))
+                                                .py(px(1.))
+                                                .rounded(px(theme::RADIUS_XS))
+                                                .text_size(px(10.))
+                                                .text_color(if can_down {
+                                                    theme::text_muted()
+                                                } else {
+                                                    theme::text_dim()
+                                                })
+                                                .when(can_down, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(theme::bg_hover())
+                                                                .text_color(theme::text_white())
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.move_recorded_step_down(
+                                                                    ix, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                })
+                                                .child("↓"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("pb-rec-del", step_id as usize))
+                                                .size(px(16.))
+                                                .rounded(px(theme::RADIUS_XS))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_color(theme::text_muted())
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(theme::rose_bg())
+                                                        .text_color(theme::rose_300())
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.delete_recorded_step(ix, cx);
+                                                }))
+                                                .child(Icon::new(IconName::Close).size(px(9.5))),
+                                        ),
+                                ),
+                        )
+                        // Parameter config sub-panel when {{p}} enabled
+                        .when(param_on, |card| {
+                            card.child(
+                                div()
+                                    .w_full()
+                                    .pt(px(4.))
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .when(is_redacted_pwd, |pcol| {
+                                        pcol.child(
+                                            div()
+                                                .w_full()
+                                                .text_size(px(10.))
+                                                .text_color(theme::amber_300())
+                                                .child(
+                                                    "Password field detected — literal input wiped & locked as secret parameter.",
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .when_some(
+                                                param_inputs.as_ref().map(|(n, _)| n.clone()),
+                                                |row, name_in| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .child(theme::styled_compact_input(
+                                                                &name_in,
+                                                            )),
+                                                    )
+                                                },
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("pb-rec-preq", step_id as usize))
+                                                    .flex_none()
+                                                    .px(px(5.))
+                                                    .py(px(2.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(if param_req {
+                                                        theme::bg_selected()
+                                                    } else {
+                                                        theme::bg_input()
+                                                    })
+                                                    .text_size(px(10.))
+                                                    .text_color(if param_req {
+                                                        theme::text_white()
+                                                    } else {
+                                                        theme::text_dim()
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.toggle_recorded_step_param_required(
+                                                                step_id, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(if param_req { "Req" } else { "Opt" }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("pb-rec-psec", step_id as usize))
+                                                    .flex_none()
+                                                    .px(px(5.))
+                                                    .py(px(2.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(if param_secret {
+                                                        theme::amber_bg()
+                                                    } else {
+                                                        theme::bg_input()
+                                                    })
+                                                    .text_size(px(10.))
+                                                    .text_color(if param_secret {
+                                                        theme::amber_200()
+                                                    } else {
+                                                        theme::text_dim()
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.toggle_recorded_step_param_secret(
+                                                                step_id, window, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(if param_secret {
+                                                        "Secret"
+                                                    } else {
+                                                        "Plain"
+                                                    }),
+                                            ),
+                                    )
+                                    .when(!param_secret, |pcol| {
+                                        pcol.when_some(
+                                            param_inputs.as_ref().map(|(_, d)| d.clone()),
+                                            |c, def_in| {
+                                                c.child(theme::styled_compact_input(&def_in))
+                                            },
+                                        )
+                                    }),
+                            )
+                        })
+                })),
+        )
+        .when(!template_collisions.is_empty(), |col| {
+            let names = template_collisions
+                .iter()
+                .map(|n| format!("{{{{{n}}}}}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            col.child(
+                div()
+                    .w_full()
+                    .px(px(6.))
+                    .py(px(4.))
+                    .rounded(px(theme::RADIUS_XS))
+                    .bg(theme::amber_bg())
+                    .border_1()
+                    .border_color(theme::amber_border())
+                    .text_size(px(10.))
+                    .text_color(theme::amber_200())
+                    .child(format!(
+                        "Note: literal text or a UIA label also contains {names}, which will interpolate at run time."
+                    )),
+            )
+        })
+        .when_some(err_msg, |col, msg| {
+            col.child(
+                div()
+                    .w_full()
+                    .text_size(px(theme::TEXT_2XS))
+                    .text_color(theme::rose_300())
+                    .child(msg),
+            )
+        })
+        // Footer buttons
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(10.))
+                        .text_color(theme::text_dim())
+                        .child(if pending_snaps > 0 {
+                            "Resolving UI snaps…".to_string()
+                        } else if wb.playbook_sequence_running {
+                            "Sequence running…".to_string()
+                        } else {
+                            "Click+Type on inputs auto-merges".to_string()
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id("pb-rec-discard")
+                                .flex_none()
+                                .px(px(9.))
+                                .py(px(4.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::bg_pill())
+                                .text_size(px(theme::TEXT_XS))
+                                .text_color(theme::text_secondary())
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_playbook_recording(cx);
+                                }))
+                                .child("Discard"),
+                        )
+                        .child(
+                            div()
+                                .id("pb-rec-save")
+                                .flex_none()
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(if pending_snaps > 0 {
+                                    theme::bg_pill()
+                                } else {
+                                    theme::btn_primary_bg()
+                                })
+                                .border_1()
+                                .border_color(if pending_snaps > 0 {
+                                    theme::border_subtle()
+                                } else {
+                                    theme::btn_primary_border()
+                                })
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if pending_snaps > 0 {
+                                    theme::text_dim()
+                                } else {
+                                    theme::text_white()
+                                })
+                                .when(pending_snaps == 0, |btn| {
+                                    btn.cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(theme::btn_primary_hover())
+                                                .border_color(theme::btn_primary_border_hover())
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_recorded_playbook(cx);
+                                        }))
+                                })
+                                .child(if pending_snaps > 0 {
+                                    "Verifying UI…"
+                                } else {
+                                    "Save Playbook"
+                                }),
+                        ),
+                ),
+        )
 }
 
 fn render_playbook_editor_card(
@@ -2498,6 +3539,7 @@ fn render_playbook_row(
 ) -> impl IntoElement + use<> {
     let pb_key = stable_hash_id(&pb.id);
     let pb_for_run = pb.clone();
+    let pb_id_fleet = pb.id.clone();
     let pb_for_dup = pb.clone();
     let pb_for_edit = pb.clone();
     let pb_id_del = pb.id.clone();
@@ -2660,6 +3702,31 @@ fn render_playbook_row(
                                     this.trigger_playbook(&pb_for_run, window, cx);
                                 }))
                                 .child(run_label),
+                        )
+                        .child(
+                            div()
+                                .id(("pb-fleet", pb_key))
+                                .px(px(6.))
+                                .py(px(3.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(theme::bg_pill())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_secondary())
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                })
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Run this playbook across multiple Windows PCs")
+                                        .build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_fleet_dispatch(Some(pb_id_fleet.clone()), window, cx);
+                                }))
+                                .child("Fleet"),
                         )
                         .child(
                             div()
@@ -2862,6 +3929,921 @@ fn render_playbook_row(
         })
 }
 
+/// Renders the Unified Cross-Session Pending Approvals Queue card covering both built-in Co-Pilot
+/// (`AgentStep`) and external MCP (`McpCall`) approval gates across every open session.
+pub fn render_unified_approvals_card(
+    wb: &VersyxDeskWorkbench,
+    id_prefix: &'static str,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement + use<> {
+    let count = wb.all_pending_approvals.len();
+    div()
+        .w_full()
+        .rounded(px(theme::RADIUS_MD))
+        .bg(theme::amber_bg_dark())
+        .border_1()
+        .border_color(theme::amber_border())
+        .p(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .size(px(6.5))
+                                .rounded_full()
+                                .bg(theme::amber_400()),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::amber_200())
+                                .child(format!("PENDING APPROVALS ({count})")),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(9.5))
+                        .text_color(theme::text_muted())
+                        .child("ALL SESSIONS"),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .children(wb.all_pending_approvals.iter().map(|item| {
+                    let key = stable_hash_id(&format!(
+                        "{id_prefix}:{}:{}:{}",
+                        item.session_id,
+                        item.item_id,
+                        match item.kind {
+                            PendingApprovalKind::AgentStep => "ag",
+                            PendingApprovalKind::McpCall => "mcp",
+                        }
+                    ));
+                    let kind_badge = match item.kind {
+                        PendingApprovalKind::AgentStep => "CO-PILOT",
+                        PendingApprovalKind::McpCall => "MCP",
+                    };
+                    let host_name = item.host_name.clone();
+                    let summary = item.action_summary.clone();
+                    let sid_jump = item.session_id.clone();
+                    let item_approve = item.clone();
+                    let item_deny = item.clone();
+                    let is_active_sess =
+                        wb.active_session_id.as_deref() == Some(item.session_id.as_str());
+
+                    div()
+                        .w_full()
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::bg_card())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .p(px(8.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .px(px(4.5))
+                                                .py(px(0.5))
+                                                .rounded(px(theme::RADIUS_XS))
+                                                .bg(theme::amber_bg())
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(9.5))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme::amber_200())
+                                                .child(kind_badge),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(theme::TEXT_XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::text_white())
+                                                .child(host_name),
+                                        ),
+                                )
+                                .when(!is_active_sess, |row| {
+                                    row.child(
+                                        div()
+                                            .id(("ua-jump", key))
+                                            .flex_none()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .bg(theme::bg_pill())
+                                            .text_size(px(10.))
+                                            .text_color(theme::text_secondary())
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme::bg_pill_hover())
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.jump_to_session(&sid_jump, true, window, cx);
+                                            }))
+                                            .child("Jump"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_XS))
+                                .text_color(theme::text_secondary())
+                                .child(summary),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id(("ua-ok", key))
+                                        .flex_1()
+                                        .py(px(4.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::signal_live_bg())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::signal_live_text())
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba(0x22c55e33)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.resolve_unified_approval(&item_approve, true, cx);
+                                        }))
+                                        .child("Approve"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("ua-no", key))
+                                        .flex_1()
+                                        .py(px(4.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::rose_bg())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::rose_300())
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(rgba(0xef444438))
+                                                .text_color(theme::rose_200())
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.resolve_unified_approval(&item_deny, false, cx);
+                                        }))
+                                        .child("Deny"),
+                                ),
+                        )
+                })),
+        )
+}
+
+/// Renders the Multi-Host Fleet Playbook Dispatch configuration drawer (when open) AND
+/// live/recent Fleet Dispatch progress cards (shared cleanly between Mission Control and Agent sidebar).
+pub fn render_fleet_dispatch_panel(
+    wb: &VersyxDeskWorkbench,
+    id_prefix: &'static str,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement + use<> {
+    let eligible_hosts = wb.fleet_eligible_hosts();
+    let connected_host_ids: std::collections::HashSet<&str> = wb
+        .sessions
+        .iter()
+        .filter(|s| s.connected)
+        .map(|s| s.host_id.as_str())
+        .collect();
+    let recent_dispatches: Vec<&FleetDispatchRun> = wb.fleet_runs.iter().take(3).collect();
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        // Fleet Dispatch Config Card (when open)
+        .when_some(wb.fleet_drawer.as_ref(), |col, drawer| {
+            let selected_pb = wb.playbooks.iter().find(|p| p.id == drawer.playbook_id);
+            let selected_count = drawer
+                .selected_host_ids
+                .iter()
+                .filter(|hid| eligible_hosts.iter().any(|h| &h.id == *hid))
+                .count();
+            let cross_host_warn = selected_pb
+                .and_then(|pb| pb.host_id.as_deref())
+                .is_some_and(|scoped_hid| {
+                    drawer
+                        .selected_host_ids
+                        .iter()
+                        .any(|hid| hid.as_str() != scoped_hid)
+                });
+            let hdr_key = stable_hash_id(&format!("{id_prefix}:fleet-drawer"));
+
+            col.child(
+                div()
+                    .w_full()
+                    .rounded(px(theme::RADIUS_MD))
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::border_strong())
+                    .p(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    // Header
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_white())
+                                            .child("FLEET PLAYBOOK DISPATCH"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(0.5))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .bg(theme::bg_pill())
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(9.5))
+                                            .text_color(theme::text_muted())
+                                            .child(format!("{selected_count}/{MAX_FLEET_TARGETS}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("fl-close", hdr_key))
+                                    .size(px(20.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(theme::text_dim())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_fleet_dispatch(cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).size(px(11.))),
+                            ),
+                    )
+                    // Step 1: Playbook selector chips
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(10.))
+                                    .text_color(theme::text_muted())
+                                    .child("1. SELECT PLAYBOOK"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(4.))
+                                    .children(wb.playbooks.iter().map(|pb| {
+                                        let is_sel = pb.id == drawer.playbook_id;
+                                        let pb_id = pb.id.clone();
+                                        let chip_key = stable_hash_id(&format!(
+                                            "{id_prefix}:fl-pb:{}",
+                                            pb.id
+                                        ));
+                                        let is_seq =
+                                            matches!(pb.kind, PlaybookKind::ActionSequence { .. });
+                                        div()
+                                            .id(("fl-pb", chip_key))
+                                            .px(px(7.))
+                                            .py(px(3.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(if is_sel {
+                                                theme::bg_selected()
+                                            } else {
+                                                theme::bg_input()
+                                            })
+                                            .border_1()
+                                            .border_color(if is_sel {
+                                                theme::border_strong()
+                                            } else {
+                                                theme::border_subtle()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .text_size(px(theme::TEXT_XS))
+                                            .text_color(if is_sel {
+                                                theme::text_white()
+                                            } else {
+                                                theme::text_secondary()
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme::bg_pill_hover())
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.select_fleet_playbook(
+                                                    pb_id.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(pb.name.clone())
+                                            .when(is_seq, |chip| {
+                                                chip.child(
+                                                    div()
+                                                        .font_family(theme::MONO_FONT)
+                                                        .text_size(px(9.))
+                                                        .text_color(theme::amber_200())
+                                                        .child("SEQ"),
+                                                )
+                                            })
+                                    })),
+                            ),
+                    )
+                    // Step 2: Target Windows PCs checklist
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(10.))
+                                            .text_color(theme::text_muted())
+                                            .child("2. TARGET HOSTS"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .id(("fl-all", hdr_key))
+                                                    .text_size(px(10.))
+                                                    .text_color(theme::text_secondary())
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.text_color(theme::text_white()))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.select_all_fleet_hosts(cx);
+                                                    }))
+                                                    .child("Select All"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("fl-none", hdr_key))
+                                                    .text_size(px(10.))
+                                                    .text_color(theme::text_dim())
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.text_color(theme::text_white()))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.clear_fleet_hosts(cx);
+                                                    }))
+                                                    .child("Clear"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(5.))
+                                    .children(eligible_hosts.iter().map(|host| {
+                                        let checked = drawer.selected_host_ids.contains(&host.id);
+                                        let is_conn = connected_host_ids.contains(host.id.as_str());
+                                        let hid = host.id.clone();
+                                        let hkey = stable_hash_id(&format!(
+                                            "{id_prefix}:fl-host:{}",
+                                            host.id
+                                        ));
+                                        div()
+                                            .id(("fl-host", hkey))
+                                            .px(px(8.))
+                                            .py(px(4.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(if checked {
+                                                theme::bg_selected()
+                                            } else {
+                                                theme::bg_input()
+                                            })
+                                            .border_1()
+                                            .border_color(if checked {
+                                                theme::border_strong()
+                                            } else {
+                                                theme::border_subtle()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .text_size(px(theme::TEXT_XS))
+                                            .text_color(if checked {
+                                                theme::text_white()
+                                            } else {
+                                                theme::text_secondary()
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme::bg_pill_hover())
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_fleet_host(hid.clone(), cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .size(px(5.5))
+                                                    .rounded_full()
+                                                    .bg(if is_conn {
+                                                        theme::signal_live()
+                                                    } else if checked {
+                                                        theme::text_white()
+                                                    } else {
+                                                        theme::text_dim()
+                                                    }),
+                                            )
+                                            .child(host.name.clone())
+                                            .child(
+                                                div()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(9.5))
+                                                    .text_color(if checked {
+                                                        theme::signal_live_text()
+                                                    } else {
+                                                        theme::text_dim()
+                                                    })
+                                                    .child(if checked { "✓" } else { "+" }),
+                                            )
+                                    })),
+                            ),
+                    )
+                    // Optional cross-host notice for host-scoped playbooks
+                    .when(cross_host_warn, |card| {
+                        card.child(
+                            div()
+                                .w_full()
+                                .px(px(8.))
+                                .py(px(5.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::amber_bg())
+                                .text_size(px(theme::TEXT_XS))
+                                .text_color(theme::amber_200())
+                                .child("Note: This playbook was originally scoped to a single host and will run across all selected targets."),
+                        )
+                    })
+                    // Step 3: Shared parameters (if any)
+                    .when(!drawer.fields.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(10.))
+                                        .text_color(theme::text_muted())
+                                        .child("3. PARAMETERS"),
+                                )
+                                .children(drawer.fields.iter().map(|(param, input_ent)| {
+                                    let lbl = param.label.as_deref().unwrap_or(&param.name);
+                                    let req_star = if param.required { " *" } else { "" };
+                                    let input_el = if param.secret {
+                                        theme::styled_secret_input(input_ent)
+                                    } else {
+                                        theme::styled_input(input_ent)
+                                    };
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.))
+                                        .child(
+                                            div()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(10.))
+                                                .text_color(theme::text_secondary())
+                                                .child(format!("{lbl}{req_star}")),
+                                        )
+                                        .child(input_el)
+                                })),
+                        )
+                    })
+                    // Inline validation error
+                    .when_some(drawer.error.clone(), |card, err| {
+                        card.child(
+                            div()
+                                .w_full()
+                                .px(px(8.))
+                                .py(px(5.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::rose_bg())
+                                .text_size(px(theme::TEXT_XS))
+                                .text_color(theme::rose_200())
+                                .child(err),
+                        )
+                    })
+                    // Footer Actions
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id(("fl-cancel", hdr_key))
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(theme::bg_pill())
+                                    .text_size(px(theme::TEXT_XS))
+                                    .text_color(theme::text_secondary())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_fleet_dispatch(cx);
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id(("fl-submit", hdr_key))
+                                    .px(px(12.))
+                                    .py(px(4.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(if selected_count > 0 {
+                                        theme::signal_live_bg()
+                                    } else {
+                                        theme::bg_pill()
+                                    })
+                                    .border_1()
+                                    .border_color(if selected_count > 0 {
+                                        theme::signal_live_border()
+                                    } else {
+                                        theme::border_subtle()
+                                    })
+                                    .text_size(px(theme::TEXT_XS))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if selected_count > 0 {
+                                        theme::signal_live_text()
+                                    } else {
+                                        theme::text_dim()
+                                    })
+                                    .when(selected_count > 0, |btn| {
+                                        btn.cursor_pointer().hover(|s| s.bg(rgba(0x22c55e33)))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_fleet_dispatch(cx);
+                                    }))
+                                    .child(format!(
+                                        "Dispatch to {selected_count} Host{}",
+                                        if selected_count == 1 { "" } else { "s" }
+                                    )),
+                            ),
+                    ),
+            )
+        })
+        // Live & Recent Fleet Dispatches
+        .children(recent_dispatches.into_iter().map(|dispatch| {
+            let dkey = stable_hash_id(&format!("{id_prefix}:fl-run:{}", dispatch.dispatch_id));
+            let is_running = dispatch.status == FleetDispatchStatus::Running;
+            let (st_label, st_bg, st_col) = match dispatch.status {
+                FleetDispatchStatus::Running => {
+                    ("RUNNING", theme::signal_live_bg(), theme::signal_live_text())
+                }
+                FleetDispatchStatus::Completed => {
+                    ("DONE", theme::signal_live_bg(), theme::signal_live_text())
+                }
+                FleetDispatchStatus::PartialFailure => {
+                    ("PARTIAL", theme::amber_bg(), theme::amber_200())
+                }
+                FleetDispatchStatus::Failed => ("FAILED", theme::rose_bg(), theme::rose_300()),
+                FleetDispatchStatus::Cancelled => {
+                    ("CANCELLED", theme::bg_white_06(), theme::text_muted())
+                }
+            };
+            let did_cancel = dispatch.dispatch_id.clone();
+            let did_dismiss = dispatch.dispatch_id.clone();
+
+            div()
+                .w_full()
+                .rounded(px(theme::RADIUS_MD))
+                .bg(theme::bg_card())
+                .border_1()
+                .border_color(if is_running {
+                    theme::border_strong()
+                } else {
+                    theme::border_hairline()
+                })
+                .p(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(9.5))
+                                        .text_color(theme::text_dim())
+                                        .child("FLEET"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(theme::TEXT_SM))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::text_white())
+                                        .child(dispatch.playbook_name.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .when(is_running, |row| {
+                                    row.child(
+                                        div()
+                                            .id(("fl-stop", dkey))
+                                            .px(px(6.))
+                                            .py(px(1.5))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .bg(theme::rose_bg())
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(9.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::rose_200())
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(rgba(0xef444438))
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.cancel_fleet_dispatch(did_cancel.clone(), cx);
+                                            }))
+                                            .child("Stop Fleet"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .bg(st_bg)
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(9.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(st_col)
+                                        .child(st_label),
+                                )
+                                .when(!is_running, |row| {
+                                    row.child(
+                                        div()
+                                            .id(("fl-dismiss", dkey))
+                                            .size(px(18.))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(theme::text_dim())
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme::bg_pill_hover())
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("Dismiss finished Fleet dispatch")
+                                                    .build(window, cx)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dismiss_fleet_dispatch(
+                                                    did_dismiss.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(Icon::new(IconName::Close).size(px(10.))),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .children(dispatch.targets.iter().map(|t| {
+                            let tkey = stable_hash_id(&format!(
+                                "{id_prefix}:fl-t:{}:{}",
+                                dispatch.dispatch_id, t.host_id
+                            ));
+                            let (dot_col, state_txt) = match t.state {
+                                FleetTargetState::Queued => (theme::text_dim(), "QUEUED"),
+                                FleetTargetState::Connecting => (theme::amber_400(), "CONNECTING"),
+                                FleetTargetState::Running => (theme::signal_live(), "RUNNING"),
+                                FleetTargetState::AwaitingApproval => {
+                                    (theme::amber_400(), "APPROVAL")
+                                }
+                                FleetTargetState::PausedBeforeSubmit => {
+                                    (theme::amber_400(), "PAUSED")
+                                }
+                                FleetTargetState::Completed => (theme::signal_live(), "DONE"),
+                                FleetTargetState::Failed => (theme::rose_400(), "FAILED"),
+                                FleetTargetState::Cancelled => (theme::text_dim(), "CANCELLED"),
+                            };
+                            let jump_sid = t.session_id.clone().filter(|sid| {
+                                wb.sessions.iter().any(|s| &s.id == sid)
+                            });
+
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px(px(7.))
+                                .py(px(5.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::bg_input())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(6.))
+                                                .rounded_full()
+                                                .bg(dot_col),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .max_w(px(140.))
+                                                .truncate()
+                                                .text_size(px(theme::TEXT_XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::text_primary())
+                                                .child(t.host_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(10.))
+                                                .text_color(theme::text_dim())
+                                                .child(t.message.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .child(
+                                            div()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(9.5))
+                                                .text_color(dot_col)
+                                                .child(state_txt),
+                                        )
+                                        .when_some(jump_sid, |row, sid| {
+                                            row.child(
+                                                div()
+                                                    .id(("fl-jump", tkey))
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::bg_pill())
+                                                    .text_size(px(9.5))
+                                                    .text_color(theme::text_secondary())
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme::bg_pill_hover())
+                                                            .text_color(theme::text_white())
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.jump_to_session(
+                                                                &sid, true, window, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child("Jump"),
+                                            )
+                                        }),
+                                )
+                        })),
+                )
+        }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2942,6 +4924,7 @@ mod tests {
     fn identifies_inspect_ui_steps_for_badge_rendering() {
         let mut step = mk_step(AgentStepStatus::Completed, None, Some("UI Tree (uia)"));
         assert!(!is_inspect_ui_step(&step));
+        assert!(!is_semantic_ui_step(&step));
         step.action = Some(DesktopAction::InspectUi {
             scope: None,
             filter_text: Some("Save".into()),
@@ -2949,6 +4932,23 @@ mod tests {
             ocr_fallback: None,
         });
         assert!(is_inspect_ui_step(&step));
+        assert!(is_semantic_ui_step(&step));
+
+        step.action = Some(DesktopAction::ClickElement {
+            target: versyxdesk_core::types::UiElementSelector {
+                role: Some("button".into()),
+                name: Some("Save".into()),
+                ..Default::default()
+            },
+            button: None,
+            double_click: None,
+            resolved_x: Some(100),
+            resolved_y: Some(200),
+            resolved_rect: None,
+            resolved_label: None,
+        });
+        assert!(!is_inspect_ui_step(&step));
+        assert!(is_semantic_ui_step(&step));
     }
 
     #[test]

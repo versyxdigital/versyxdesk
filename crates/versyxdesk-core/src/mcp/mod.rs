@@ -2,6 +2,7 @@ pub mod sse;
 
 use crate::desktop::session_manager::{
     DesktopSession, MAX_CONCURRENT_SESSIONS, SESSION_MANAGER, format_action_label,
+    is_action_password_sensitive, redact_action_text_payload,
 };
 use crate::desktop::ui_tree::{MAX_UI_DEPTH, MAX_UI_NODES};
 use crate::mcp::sse::{MCP_SSE_REGISTRY, VersyxResourceUri, parse_versyx_resource_uri};
@@ -128,6 +129,75 @@ pub fn mcp_tool_definitions() -> Value {
                         "description": "Optional list of control roles to keep (e.g. [\"button\", \"edit\", \"menuitem\"])"
                     }
                 }
+            }
+        },
+        {
+            "name": "desktop_click_element",
+            "description": "Atomically resolve a live Windows UI Automation control (or local Windows OCR text fallback) by nodeId or { role, name, automationId } right before clicking — cutting vision tokens and preventing layout-shift misclicks while enforcing Protected Zones and Ghost Action Previews.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": "string" },
+                    "nodeId": { "type": "string", "description": "Node ID from a prior desktop_inspect_ui response (re-resolved live before clicking)" },
+                    "role": { "type": "string", "description": "Control role (button, edit, menuitem, checkbox, radio, combobox, hyperlink, tabitem, listitem, etc.)" },
+                    "name": { "type": "string", "description": "Control name/label or OCR text to match" },
+                    "automationId": { "type": "string", "description": "Optional Win32/UIA AutomationId" },
+                    "matchMode": { "type": "string", "enum": ["contains", "exact", "starts_with"], "description": "Name matching mode (default 'contains')" },
+                    "index": { "type": "number", "description": "0-based match index when multiple controls match (default 0)" },
+                    "scope": { "type": "string", "enum": ["foreground", "desktop"], "description": "UI tree scope (default 'foreground')" },
+                    "region": {
+                        "type": "object",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "width": { "type": "number" },
+                            "height": { "type": "number" }
+                        }
+                    },
+                    "regionName": { "type": "string", "description": "Optional saved region name to narrow resolution" },
+                    "ocrFallback": { "type": "string", "enum": ["auto", "always", "off"], "description": "Local Windows OCR fallback mode (default 'auto')" },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default 'left')" },
+                    "doubleClick": { "type": "boolean", "description": "Double-click the resolved control (default false)" },
+                    "fallbackX": { "type": "number", "description": "Optional fallback desktop X coordinate if semantic resolution fails" },
+                    "fallbackY": { "type": "number", "description": "Optional fallback desktop Y coordinate if semantic resolution fails" }
+                }
+            }
+        },
+        {
+            "name": "desktop_type_element",
+            "description": "Atomically resolve a live Windows UI Automation input control by nodeId or { role, name, automationId }, click to focus it, optionally clear existing text, and type or paste text — enforcing Protected Zones, Ghost Action Previews, and password field redaction.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": "string" },
+                    "nodeId": { "type": "string", "description": "Node ID from a prior desktop_inspect_ui response" },
+                    "role": { "type": "string", "description": "Control role (e.g. 'edit', 'combobox', 'document')" },
+                    "name": { "type": "string", "description": "Control label or OCR text to match" },
+                    "automationId": { "type": "string", "description": "Optional Win32/UIA AutomationId" },
+                    "matchMode": { "type": "string", "enum": ["contains", "exact", "starts_with"] },
+                    "index": { "type": "number" },
+                    "scope": { "type": "string", "enum": ["foreground", "desktop"] },
+                    "region": {
+                        "type": "object",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "width": { "type": "number" },
+                            "height": { "type": "number" }
+                        }
+                    },
+                    "regionName": { "type": "string" },
+                    "ocrFallback": { "type": "string", "enum": ["auto", "always", "off"] },
+                    "text": { "type": "string", "description": "Text to type or paste into the resolved control" },
+                    "clearFirst": { "type": "boolean", "description": "Select all (Ctrl+A) and Backspace before typing (default false)" },
+                    "submit": { "type": "boolean", "description": "Press Enter after typing (default false)" },
+                    "newlineMode": { "type": "string", "enum": ["shift_enter", "enter"] },
+                    "method": { "type": "string", "enum": ["keys", "paste"] },
+                    "restoreClipboard": { "type": "boolean" },
+                    "fallbackX": { "type": "number" },
+                    "fallbackY": { "type": "number" }
+                },
+                "required": ["text"]
             }
         },
         {
@@ -680,8 +750,11 @@ pub async fn execute_mcp_tool(
             let Some(steps_val) = args.get("steps").and_then(|v| v.as_array()) else {
                 return mcp_err("desktop_action_sequence requires a \"steps\" array.");
             };
-            if steps_val.len() > 8 {
-                return mcp_err("Action sequence supports at most 8 steps per call.");
+            if steps_val.len() > crate::playbooks::MAX_SINGLE_TURN_SEQUENCE_STEPS {
+                return mcp_err(format!(
+                    "Action sequence supports at most {} steps per call.",
+                    crate::playbooks::MAX_SINGLE_TURN_SEQUENCE_STEPS
+                ));
             }
             let mut steps = Vec::new();
             for sv in steps_val {
@@ -729,11 +802,12 @@ pub async fn execute_mcp_tool(
                 .map(String::from);
             let cp_max_width = json_finite_u32(args.get("checkpointMaxWidth")).map(|n| n.clamp(64, 4096));
 
+            let safe_seq_summary = sanitize_sequence_args_summary(args, &summary);
             let res = session
                 .track_mcp_call(
                     name,
                     &format!("Action sequence ({} steps)", steps.len()),
-                    &summary,
+                    &safe_seq_summary,
                     None,
                     false, // per-step Co-Pilot gating happens inside execute_action_sequence!
                     || async {
@@ -931,6 +1005,80 @@ pub async fn execute_mcp_tool(
             res.unwrap_or_else(mcp_err)
         }
 
+        "desktop_click_element" | "desktop_type_element" => {
+            let (dw, dh) = session.dimensions();
+            let raw_action = match map_mutating_mcp_action(name, args, dw, dh) {
+                Ok(a) => a,
+                Err(e) => {
+                    let safe_err_summary = if name == "desktop_type_element" {
+                        sanitize_type_element_args_summary(args, &summary)
+                    } else {
+                        summary.clone()
+                    };
+                    session.record_mcp_error(name, &format!("{name} (invalid args)"), &safe_err_summary, &e);
+                    return mcp_err(e);
+                }
+            };
+            // Resolve target live BEFORE Co-Pilot/MCP approval so Ghost Action Preview displays
+            // exact bounding box, target reticle, and Protected Zone checks while awaiting approval.
+            let prepared = match session
+                .prepare_semantic_action_with_identity(raw_action.clone())
+                .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    let is_pwd_err = session.is_action_password_sensitive_for_session(&raw_action);
+                    let safe_err_summary = if is_pwd_err || name == "desktop_type_element" {
+                        sanitize_type_element_args_summary(args, &summary)
+                    } else {
+                        summary.clone()
+                    };
+                    let err_act = if is_pwd_err {
+                        redact_action_text_payload(&raw_action)
+                    } else {
+                        raw_action.clone()
+                    };
+                    let err_label = format_action_label(&err_act);
+                    session.record_mcp_error(name, &err_label, &safe_err_summary, &e);
+                    return mcp_err(e);
+                }
+            };
+            let is_pwd_preview = is_action_password_sensitive(&prepared.action);
+            let safe_summary = if is_pwd_preview {
+                sanitize_type_element_args_summary(args, &summary)
+            } else {
+                summary.clone()
+            };
+            let label = format_action_label(&prepared.action);
+            let action_ref = prepared.action.clone();
+            let session_exec = session.clone();
+            let res = session
+                .track_mcp_call_with_approval(
+                    name,
+                    &label,
+                    &safe_summary,
+                    Some(&action_ref),
+                    true,
+                    move |waited_for_approval| async move {
+                        let (msg, resolved) = session_exec
+                            .execute_prepared_semantic_action(
+                                prepared,
+                                ActionSource::Mcp,
+                                is_pwd_preview,
+                                waited_for_approval,
+                            )
+                            .await?;
+                        Ok(mcp_ok(vec![mcp_text(json!({
+                            "ok": true,
+                            "action": msg,
+                            "resolved": resolved,
+                        }))]))
+                    },
+                )
+                .await;
+            res.unwrap_or_else(mcp_err)
+        }
+
         "desktop_clipboard" => {
             if let Some(txt) = args.get("text").and_then(|v| v.as_str()) {
                 let action = DesktopAction::ClipboardSet {
@@ -983,6 +1131,64 @@ pub async fn execute_mcp_tool(
     }
 }
 
+fn sanitize_type_element_args_summary(args: &Value, fallback: &str) -> String {
+    let mut cloned = args.clone();
+    if let Some(obj) = cloned.as_object_mut()
+        && obj.contains_key("text")
+    {
+        obj.insert("text".to_string(), Value::String("••••".to_string()));
+        return serde_json::to_string(&cloned)
+            .unwrap_or_else(|_| "{\"text\":\"••••\"}".to_string())
+            .chars()
+            .take(120)
+            .collect();
+    }
+    fallback.chars().take(120).collect()
+}
+
+fn sanitize_sequence_args_summary(args: &Value, fallback: &str) -> String {
+    let mut cloned = args.clone();
+    let mut modified = false;
+    if let Some(steps) = cloned.get_mut("steps").and_then(|v| v.as_array_mut()) {
+        for step in steps {
+            let act_name = step
+                .get("action")
+                .or_else(|| step.get("tool"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(
+                act_name.as_str(),
+                "type_element" | "desktop_type_element" | "typeelement"
+            ) {
+                for key in ["args", "arguments"] {
+                    if let Some(sub) = step.get_mut(key).and_then(|v| v.as_object_mut())
+                        && sub.contains_key("text")
+                    {
+                        sub.insert("text".to_string(), Value::String("••••".to_string()));
+                        modified = true;
+                    }
+                }
+                if let Some(obj) = step.as_object_mut()
+                    && obj.contains_key("text")
+                {
+                    obj.insert("text".to_string(), Value::String("••••".to_string()));
+                    modified = true;
+                }
+            }
+        }
+    }
+    if modified {
+        serde_json::to_string(&cloned)
+            .unwrap_or_else(|_| fallback.to_string())
+            .chars()
+            .take(120)
+            .collect()
+    } else {
+        fallback.to_string()
+    }
+}
+
 fn map_mutating_mcp_action(
     name: &str,
     args: &Value,
@@ -1019,6 +1225,73 @@ fn map_mutating_mcp_action(
             x: clamp_x(req_num("x")?),
             y: clamp_y(req_num("y")?),
         }),
+        "desktop_click_element" => {
+            let target =
+                crate::agent::tools::parse_ui_element_selector(args, width, height)?;
+            let button = match args.get("button") {
+                None | Some(Value::Null) => Some(MouseButton::Left),
+                Some(Value::String(s)) if s == "left" => Some(MouseButton::Left),
+                Some(Value::String(s)) if s == "right" => Some(MouseButton::Right),
+                Some(Value::String(s)) if s == "middle" => Some(MouseButton::Middle),
+                Some(other) => {
+                    return Err(format!(
+                        "Invalid button \"{other}\". Expected left, right, or middle."
+                    ));
+                }
+            };
+            let double_click = match args.get("doubleClick") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => (*b).then_some(true),
+                Some(_) => return Err("\"doubleClick\" must be a boolean.".into()),
+            };
+            Ok(DesktopAction::ClickElement {
+                target,
+                button,
+                double_click,
+                resolved_x: None,
+                resolved_y: None,
+                resolved_rect: None,
+                resolved_label: None,
+            })
+        }
+        "desktop_type_element" => {
+            let target =
+                crate::agent::tools::parse_ui_element_selector(args, width, height)?;
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "desktop_type_element requires string \"text\"".to_string())?
+                .to_string();
+            let clear_first = match args.get("clearFirst") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => (*b).then_some(true),
+                Some(_) => return Err("\"clearFirst\" must be a boolean.".into()),
+            };
+            let newline_mode = match args.get("newlineMode").and_then(|v| v.as_str()) {
+                Some("enter") => Some(NewlineMode::Enter),
+                Some("shift_enter") | None => Some(NewlineMode::ShiftEnter),
+                Some(other) => return Err(format!("Invalid newlineMode \"{other}\"")),
+            };
+            let method = match args.get("method").and_then(|v| v.as_str()) {
+                Some("paste") => Some(TypeMethod::Paste),
+                Some("keys") | None => Some(TypeMethod::Keys),
+                Some(other) => return Err(format!("Invalid method \"{other}\"")),
+            };
+            Ok(DesktopAction::TypeElement {
+                target,
+                text,
+                clear_first,
+                submit: Some(args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false)),
+                newline_mode,
+                method,
+                restore_clipboard: args.get("restoreClipboard").and_then(|v| v.as_bool()),
+                resolved_x: None,
+                resolved_y: None,
+                resolved_rect: None,
+                resolved_label: None,
+                resolved_is_password: None,
+            })
+        }
         "desktop_drag" => Ok(DesktopAction::Drag {
             from_x: clamp_x(req_num("fromX")?),
             from_y: clamp_y(req_num("fromY")?),

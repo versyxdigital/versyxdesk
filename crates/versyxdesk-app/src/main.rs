@@ -11,6 +11,7 @@ mod launcher;
 mod markdown;
 mod mermaid;
 mod monitor_window;
+mod notifications;
 mod sidebar;
 mod state;
 mod theme;
@@ -393,6 +394,7 @@ fn main() -> anyhow::Result<()> {
                         let _ = wb_close.update(cx, |this, cx| {
                             this.disable_keyboard_grab(cx);
                             this.close_all_popout_windows(cx);
+                            this.desktop_notifier.shutdown();
                         });
                         true
                     });

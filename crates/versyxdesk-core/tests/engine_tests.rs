@@ -26431,6 +26431,1509 @@ async fn milestone12_final_review_hardening_concurrent_sequences_and_confirm_wor
     mock_server.abort();
 }
 
+#[tokio::test]
+async fn milestone12_local_harness_desktop_spawn_agents_grants_and_security() {
+    let _agent_lock = GLOBAL_AGENT_TEST_LOCK.lock().await;
+    use tokio::net::TcpListener;
+    use versyxdesk_core::agent::runner::{
+        AGENT_RUNNER, StartAgentRunInput, list_all_pending_approvals,
+    };
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::playbooks::UpsertPlaybookInput;
+    use versyxdesk_core::store::config::{CONFIG_STORE, SANDBOX_HOST_ID, UpsertHostInput};
+    use versyxdesk_core::types::{
+        AutonomyMode, HarnessMode, HarnessPreset, HostProtocol, McpApprovalMode,
+        PendingApprovalKind, PlaybookKind, ProviderId, SessionStreamEvent,
+    };
+
+    struct LocalHarnessRestoreGuard(versyxdesk_core::types::AppConfig);
+    impl Drop for LocalHarnessRestoreGuard {
+        fn drop(&mut self) {
+            let _ = CONFIG_STORE.update_provider_config(
+                ProviderId::LocalHarness,
+                serde_json::to_value(&self.0.providers.local_harness).unwrap(),
+            );
+            let _ = CONFIG_STORE.update_agent_defaults(json!({
+                "activeProvider": self.0.agent.active_provider,
+                "stepDelayMs": self.0.agent.step_delay_ms,
+                "maxAgentsPerSession": self.0.agent.max_agents_per_session,
+            }));
+        }
+    }
+
+    struct CaptureDirGuard(std::path::PathBuf);
+    impl Drop for CaptureDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let prev_cfg = CONFIG_STORE.get_config();
+    let _restore = LocalHarnessRestoreGuard(prev_cfg);
+
+    // Create a harmless per-test Windows `.cmd` harness that records its real minted
+    // `VERSYXDESK_AGENT_GRANT` and `VERSYXDESK_MCP_URL` to a collision-free `<grant>.tok` file
+    // and stays alive via loopback `PING.EXE` until stopped. Exercises `.cmd` arg validation and
+    // real end-to-end grant delivery with zero test backdoors and zero overwrite races.
+    let capture_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-harness-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&capture_dir).expect("create capture dir");
+    let _capture_guard = CaptureDirGuard(capture_dir.clone());
+    let ping_exe = if std::path::Path::new(r"C:\Windows\System32\PING.EXE").exists() {
+        r"C:\Windows\System32\PING.EXE"
+    } else {
+        "ping.exe"
+    };
+    let script_path = capture_dir.join("capture-harness.cmd");
+    let script_body = format!(
+        "@echo off\r\nif not \"%VERSYXDESK_AGENT_GRANT%\"==\"\" (\r\n  echo %VERSYXDESK_MCP_URL%>\"%~dp0%VERSYXDESK_AGENT_GRANT%.tmp\"\r\n  ren \"%~dp0%VERSYXDESK_AGENT_GRANT%.tmp\" \"%VERSYXDESK_AGENT_GRANT%.tok\"\r\n)\r\n\"{ping_exe}\" -n 30 127.0.0.1 >nul\r\n"
+    );
+    std::fs::write(&script_path, script_body).expect("write capture harness script");
+
+    async fn wait_for_captured_grant(
+        dir: &std::path::Path,
+        run_id: &str,
+        timeout: Duration,
+    ) -> (String, String) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("tok") {
+                        continue;
+                    }
+                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if let Some(info) = AGENT_RUNNER.verify_harness_mcp_token(stem)
+                        && info.run_id == run_id
+                    {
+                        let env_url = std::fs::read_to_string(&path)
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        if !env_url.is_empty() {
+                            return (stem.to_string(), env_url);
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("Timed out waiting for captured grant token for run {run_id}");
+    }
+
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::LocalHarness,
+        json!({
+            "harness": HarnessPreset::Custom,
+            "mode": HarnessMode::Mcp,
+            "binaryPath": script_path.to_string_lossy().to_string(),
+            "customCommandTemplate": "",
+            "timeoutMs": 30000,
+        }),
+    );
+    let _ = CONFIG_STORE.update_agent_defaults(json!({
+        "activeProvider": "local-harness",
+        "maxAgentsPerSession": 3,
+    }));
+
+    let sess = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, Some(1280), Some(720))
+        .expect("sandbox 1");
+    let sid = sess.id.clone();
+    assert_eq!(sess.get_info().mcp_approval_mode, McpApprovalMode::Auto);
+
+    let sess2 = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, Some(1280), Some(720))
+        .expect("sandbox 2");
+    let sid2 = sess2.id.clone();
+
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_port = api_listener.local_addr().unwrap().port();
+    let api_base = format!("http://127.0.0.1:{api_port}");
+    AGENT_RUNNER.set_server_port(api_port);
+    let api_server = tokio::spawn(async move {
+        let _ = axum::serve(api_listener, build_router(None)).await;
+    });
+    let client = reqwest::Client::new();
+
+    // 1. External `/mcp` never exposes `desktop_spawn_agents` (stays 25 tools) and fails closed if called.
+    let ext_list: Value = client
+        .post(format!("{api_base}/mcp"))
+        .header("x-versyxdesk-session", &sid)
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ext_tools: Vec<&str> = ext_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(ext_tools.len(), 25);
+    assert!(!ext_tools.contains(&"desktop_spawn_agents"));
+
+    let ext_call: Value = client
+        .post(format!("{api_base}/mcp"))
+        .header("x-versyxdesk-session", &sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_spawn_agents",
+                "arguments": { "agents": [{ "label": "Rogue", "goal": "Should fail" }] }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ext_call["result"]["isError"], true);
+
+    // 2. Invalid/missing grant on `/mcp/agent` and `/mcp/agent/{bad}` returns 401 on GET, POST, DELETE.
+    let bad_tok = "0".repeat(64);
+    for url in [
+        format!("{api_base}/mcp/agent"),
+        format!("{api_base}/mcp/agent/{bad_tok}"),
+    ] {
+        assert_eq!(
+            client.get(&url).send().await.unwrap().status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(&url)
+                .json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client.delete(&url).send().await.unwrap().status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // 3. `security_guard_middleware` blocks DNS rebinding and cross-origin requests on `/mcp/agent*`.
+    assert_eq!(
+        client
+            .post(format!("{api_base}/mcp/agent/{bad_tok}"))
+            .header("host", "evil.example")
+            .json(&json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(format!("{api_base}/mcp/agent"))
+            .header("origin", "https://evil.example")
+            .json(&json!({ "jsonrpc": "2.0", "id": 5, "method": "ping" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+
+    // 4. Live lead LocalHarness run receives its real grant end-to-end; verify BOTH header-based
+    //    `/mcp/agent` (`X-VersyxDesk-Agent-Grant`) and path-based `/mcp/agent/{tok}` routes,
+    //    strict session pinning (tools + resources), and team spawning capped by `maxAgentsPerSession = 3`.
+    let lead_run = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "Lead harness team test".into(),
+            provider: Some(ProviderId::LocalHarness),
+            autonomy_mode: Some(AutonomyMode::Autonomous),
+            max_steps: Some(10),
+            grid_overlay: Some(false),
+            agent_label: Some("Lead Codex".into()),
+            ..Default::default()
+        })
+        .expect("start lead harness run");
+    let (lead_token, lead_env_url) =
+        wait_for_captured_grant(&capture_dir, &lead_run.run_id, Duration::from_secs(10)).await;
+    assert_eq!(lead_env_url, format!("{api_base}/mcp/agent/{lead_token}"));
+    let lead_header_url = format!("{api_base}/mcp/agent");
+    let lead_path_url = lead_env_url.clone();
+
+    let lead_info: Value = client
+        .get(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &lead_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // 25 standard - 2 cross-host tools (desktop_list_hosts, desktop_connect_host) + desktop_spawn_agents = 24
+    assert_eq!(lead_info["tools"], 24);
+    assert_eq!(lead_info["resources"]["static"], 0);
+
+    let lead_list: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &lead_token)
+        .json(&json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let lead_tools: Vec<&str> = lead_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(lead_tools.len(), 24);
+    assert!(lead_tools.contains(&"desktop_spawn_agents"));
+    assert!(!lead_tools.contains(&"desktop_connect_host"));
+    assert!(!lead_tools.contains(&"desktop_list_hosts"));
+
+    // B1 Session pinning: cross-session tool args, `desktop_connect_host`, `desktop_list_hosts`,
+    // `desktop_list_sessions`, and `resources/{list,read,subscribe}` are all strictly pinned to `sid`.
+    let pivot_resp: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &lead_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_info",
+                "arguments": { "sessionId": sid2 }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pivot_resp["result"]["isError"], true);
+    assert!(
+        pivot_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("owning session")
+    );
+
+    for blocked_tool in ["desktop_connect_host", "desktop_list_hosts"] {
+        let resp: Value = client
+            .post(&lead_header_url)
+            .header("x-versyxdesk-agent-grant", &lead_token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 111,
+                "method": "tools/call",
+                "params": {
+                    "name": blocked_tool,
+                    "arguments": { "hostId": SANDBOX_HOST_ID }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], true, "{blocked_tool} must fail on pinned grant");
+    }
+
+    let scoped_sessions: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &lead_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 112,
+            "method": "tools/call",
+            "params": { "name": "desktop_list_sessions", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let scoped_sessions_body: Value = serde_json::from_str(
+        scoped_sessions["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(scoped_sessions_body["count"], 1);
+    assert_eq!(scoped_sessions_body["sessions"][0]["id"], sid);
+
+    let res_list: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &lead_token)
+        .json(&json!({ "jsonrpc": "2.0", "id": 113, "method": "resources/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let uris: Vec<&str> = res_list["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    assert_eq!(uris.len(), 4);
+    assert!(uris.iter().all(|u| u.starts_with(&format!("versyxdesk://sessions/{sid}/"))));
+
+    for forbidden_uri in [
+        "versyxdesk://hosts".to_string(),
+        "versyxdesk://sessions".to_string(),
+        format!("versyxdesk://sessions/{sid2}/info"),
+    ] {
+        let rr: Value = client
+            .post(&lead_header_url)
+            .header("x-versyxdesk-agent-grant", &lead_token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 114,
+                "method": "resources/read",
+                "params": { "uri": forbidden_uri }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rr["error"]["code"], -32002, "expected pinned read denial: {rr}");
+    }
+
+    let init_resp = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &lead_token)
+        .json(&json!({ "jsonrpc": "2.0", "id": 115, "method": "initialize", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    let mcp_sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let sub_foreign: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &lead_token)
+        .header("mcp-session-id", &mcp_sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 116,
+            "method": "resources/subscribe",
+            "params": { "uri": format!("versyxdesk://sessions/{sid2}/info") }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sub_foreign["error"]["code"], -32002);
+
+    // Request 4 co-agents with `maxAgentsPerSession = 3` (1 lead + 2 free slots) -> spawns exactly 2!
+    let spawn_resp: Value = client
+        .post(&lead_path_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_spawn_agents",
+                "arguments": {
+                    "agents": [
+                        {
+                            "label": "Assets Bot",
+                            "goal": "Fill Assets tab",
+                            "workspaceRegion": { "x": 0, "y": 0, "width": 320, "height": 320 }
+                        },
+                        {
+                            "label": "Liabilities Bot",
+                            "goal": "Fill Liabilities tab",
+                            "workspaceRegion": { "x": 400, "y": 0, "width": 320, "height": 320 }
+                        },
+                        { "label": "Overflow 1", "goal": "Should truncate" },
+                        { "label": "Overflow 2", "goal": "Should truncate" }
+                    ]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(spawn_resp["result"]["isError"], false, "spawn failed: {spawn_resp}");
+    let spawn_body: Value = serde_json::from_str(
+        spawn_resp["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(spawn_body["spawnedCount"], 2);
+    assert_eq!(spawn_body["remainingSlots"], 0);
+    assert_eq!(spawn_body["maxAgentsPerSession"], 3);
+    assert!(
+        spawn_body["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s.as_str().unwrap_or("").contains("Truncated 2")),
+        "expected cap truncation notice: {spawn_body}"
+    );
+    let spawned_arr = spawn_body["spawned"].as_array().unwrap();
+    assert_eq!(spawned_arr[0]["label"], "Assets Bot");
+    assert_eq!(spawned_arr[1]["label"], "Liabilities Bot");
+    let child1_id = spawned_arr[0]["runId"].as_str().unwrap().to_string();
+    let child2_id = spawned_arr[1]["runId"].as_str().unwrap().to_string();
+
+    // `desktop_coop_board(read)` returns all 3 live agents in `activeAgents`.
+    let board_read: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &lead_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": { "name": "desktop_coop_board", "arguments": { "action": "read" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let board_body: Value = serde_json::from_str(
+        board_read["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(board_body["activeAgents"].as_array().unwrap().len(), 3);
+
+    // 5. Child grant (depth-1, assigned `workspace_region: 0..320 x 0..320`):
+    //    capture real child1 token from harness env, verify 23 tools (no spawn/host tools),
+    //    anti-spoofing identity lock (W2), workspace widening rejection (W7), and claim auto-release.
+    let child1_run = AGENT_RUNNER
+        .get_run_by_id(&child1_id)
+        .expect("child1 live run");
+    assert_eq!(
+        child1_run.parent_run_id.as_deref(),
+        Some(lead_run.run_id.as_str())
+    );
+    let (child1_token, _) =
+        wait_for_captured_grant(&capture_dir, &child1_id, Duration::from_secs(10)).await;
+    let child1_url = format!("{api_base}/mcp/agent");
+
+    let child_list: Value = client
+        .post(&child1_url)
+        .header("x-versyxdesk-agent-grant", &child1_token)
+        .json(&json!({ "jsonrpc": "2.0", "id": 20, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let child_tools: Vec<&str> = child_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(child_tools.len(), 23);
+    assert!(!child_tools.contains(&"desktop_spawn_agents"));
+
+    let child_spawn_try: Value = client
+        .post(&child1_url)
+        .header("x-versyxdesk-agent-grant", &child1_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_spawn_agents",
+                "arguments": { "agents": [{ "label": "Grandchild", "goal": "No depth 2" }] }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(child_spawn_try["result"]["isError"], true);
+    assert!(
+        child_spawn_try["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("depth is 1")
+    );
+
+    // Explicit `workspaceRegion` widening beyond assigned `320x320` fails closed (W7).
+    let child_widen: Value = client
+        .post(&child1_url)
+        .header("x-versyxdesk-agent-grant", &child1_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 211,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_click",
+                "arguments": {
+                    "x": 120,
+                    "y": 140,
+                    "workspaceRegion": { "x": 0, "y": 0, "width": 800, "height": 600 }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(child_widen["result"]["isError"], true);
+    assert!(
+        child_widen["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("exceeds assigned co-agent workspace")
+    );
+
+    // Out-of-bounds click against assigned child workspace_region fails closed even without `workspaceRegion` arg.
+    let child_oob: Value = client
+        .post(&child1_url)
+        .header("x-versyxdesk-agent-grant", &child1_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": { "name": "desktop_click", "arguments": { "x": 900, "y": 500 } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(child_oob["result"]["isError"], true);
+
+    // W2 anti-spoofing: even when child passes a spoofed `agentLabel`, AgentCursor and board claim
+    // stay strictly locked to `child1_id` and `"Assets Bot"`.
+    let mut evt_rx = sess.subscribe_events();
+    let child_click_ok: Value = client
+        .post(&child1_url)
+        .header("x-versyxdesk-agent-grant", &child1_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_click",
+                "arguments": { "x": 120, "y": 140, "agentLabel": "Spoofed Rogue" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(child_click_ok["result"]["isError"], false);
+    let mut saw_child_cursor = false;
+    while let Ok(evt) = evt_rx.try_recv() {
+        if let SessionStreamEvent::AgentCursor {
+            run_id: Some(ref rid),
+            agent_label: Some(ref lbl),
+            ..
+        } = evt
+            && rid == &child1_id
+            && lbl == "Assets Bot"
+        {
+            saw_child_cursor = true;
+        }
+    }
+    assert!(
+        saw_child_cursor,
+        "Child harness click must enforce real run_id and label even when spoofed agentLabel is supplied"
+    );
+
+    let claim_resp: Value = client
+        .post(&child1_url)
+        .header("x-versyxdesk-agent-grant", &child1_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_coop_board",
+                "arguments": {
+                    "action": "claim",
+                    "target": "assets-sheet",
+                    "agentLabel": "Spoofed Rogue"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(claim_resp["result"]["isError"], false);
+    assert!(
+        sess.coop()
+            .board_snapshot()
+            .claims
+            .iter()
+            .any(|c| c.run_id == child1_id && c.agent_label == "Assets Bot" && c.target_key == "assets-sheet")
+    );
+
+    // 6. Cascade stop of lead stops ALL children, releases board claims, AND revokes grant tokens!
+    let stopped = AGENT_RUNNER.stop_run_and_children_by_id(&lead_run.run_id);
+    assert_eq!(stopped.len(), 3, "Stopping lead must cascade to both children");
+    let _ = wait_for_agent_run_history(&lead_run.run_id, Duration::from_secs(10)).await;
+    let _ = wait_for_agent_run_history(&child1_id, Duration::from_secs(10)).await;
+    let _ = wait_for_agent_run_history(&child2_id, Duration::from_secs(10)).await;
+    assert!(
+        sess.coop().board_snapshot().claims.is_empty(),
+        "Stopping child harness run must auto-release its board claims"
+    );
+    assert_eq!(
+        client
+            .post(&lead_header_url)
+            .header("x-versyxdesk-agent-grant", &lead_token)
+            .json(&json!({ "jsonrpc": "2.0", "id": 25, "method": "tools/list", "params": {} }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "Stopped lead harness grant header must immediately return 401"
+    );
+    assert_eq!(
+        client
+            .post(&lead_path_url)
+            .json(&json!({ "jsonrpc": "2.0", "id": 26, "method": "tools/list", "params": {} }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "Stopped lead harness grant path must immediately return 401"
+    );
+
+    // 7. Mid-run lowering of `maxAgentsPerSession` to 1 removes `desktop_spawn_agents` immediately (W7).
+    let dyn_lead = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "Dynamic cap downgrade test".into(),
+            provider: Some(ProviderId::LocalHarness),
+            autonomy_mode: Some(AutonomyMode::Autonomous),
+            max_steps: Some(5),
+            grid_overlay: Some(false),
+            ..Default::default()
+        })
+        .expect("start dyn_lead");
+    let (dyn_tok, _) =
+        wait_for_captured_grant(&capture_dir, &dyn_lead.run_id, Duration::from_secs(10)).await;
+    let _ = CONFIG_STORE.update_agent_defaults(json!({ "maxAgentsPerSession": 1 }));
+    let dyn_list: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &dyn_tok)
+        .json(&json!({ "jsonrpc": "2.0", "id": 27, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dyn_tools: Vec<&str> = dyn_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(dyn_tools.len(), 23);
+    assert!(!dyn_tools.contains(&"desktop_spawn_agents"));
+    let dyn_spawn_denied: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &dyn_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 28,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_spawn_agents",
+                "arguments": { "agents": [{ "label": "Blocked", "goal": "Cap is 1" }] }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dyn_spawn_denied["result"]["isError"], true);
+    let _ = AGENT_RUNNER.stop_run_by_id(&dyn_lead.run_id);
+    let _ = wait_for_agent_run_history(&dyn_lead.run_id, Duration::from_secs(10)).await;
+    let _ = CONFIG_STORE.update_agent_defaults(json!({ "maxAgentsPerSession": 3 }));
+
+    // 8. Confirm-mode enforcement (B2 + B3 + W7):
+    //    - mutating MCP actions (e.g. `desktop_click`) REQUIRE human approval even when session is `McpApprovalMode::Auto`!
+    //    - `desktop_spawn_agents` denial returns error and spawns 0 children.
+    //    - dropping HTTP request during Confirm `desktop_spawn_agents` wait cleans up `pending_approvals` & restores `Running` (B3).
+    //    - approving `desktop_spawn_agents` spawns child inheriting `Confirm`, whose `desktop_click` ALSO requires approval!
+    let confirm_lead = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "Confirm harness delegation".into(),
+            provider: Some(ProviderId::LocalHarness),
+            autonomy_mode: Some(AutonomyMode::Confirm),
+            max_steps: Some(6),
+            grid_overlay: Some(false),
+            ..Default::default()
+        })
+        .expect("start confirm_lead");
+    let (confirm_tok, _) =
+        wait_for_captured_grant(&capture_dir, &confirm_lead.run_id, Duration::from_secs(10)).await;
+
+    // B2: Confirm-mode `desktop_click` triggers MCP approval gate despite `McpApprovalMode::Auto`!
+    let client_click = client.clone();
+    let hdr_url_click = lead_header_url.clone();
+    let tok_click = confirm_tok.clone();
+    let confirm_click_task = tokio::spawn(async move {
+        client_click
+            .post(&hdr_url_click)
+            .header("x-versyxdesk-agent-grant", &tok_click)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 29,
+                "method": "tools/call",
+                "params": { "name": "desktop_click", "arguments": { "x": 100, "y": 100 } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let mut click_appr_id = None;
+    let click_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < click_deadline {
+        if let Some(item) = list_all_pending_approvals()
+            .into_iter()
+            .find(|a| a.kind == PendingApprovalKind::McpCall && a.session_id == sid)
+        {
+            click_appr_id = Some(item.item_id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let click_appr_id =
+        click_appr_id.expect("Confirm-mode harness desktop_click must require human approval under Auto MCP mode");
+    assert!(sess.resolve_mcp_approval(&click_appr_id, true));
+    let confirm_click_resp = confirm_click_task.await.unwrap();
+    assert_eq!(confirm_click_resp["result"]["isError"], false);
+
+    // W7: Confirm-mode `desktop_spawn_agents` operator denial.
+    let client_deny = client.clone();
+    let hdr_url_deny = lead_header_url.clone();
+    let tok_deny = confirm_tok.clone();
+    let deny_spawn_task = tokio::spawn(async move {
+        client_deny
+            .post(&hdr_url_deny)
+            .header("x-versyxdesk-agent-grant", &tok_deny)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 300,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_spawn_agents",
+                    "arguments": { "agents": [{ "label": "Denied Child", "goal": "No" }] }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let mut deny_appr_id = None;
+    let deny_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deny_deadline {
+        if let Some(item) = list_all_pending_approvals().into_iter().find(|a| {
+            a.kind == PendingApprovalKind::AgentStep
+                && a.run_id.as_deref() == Some(confirm_lead.run_id.as_str())
+        }) {
+            deny_appr_id = Some(item.item_id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let deny_appr_id = deny_appr_id.expect("Confirm spawn must queue Co-Pilot approval");
+    assert!(AGENT_RUNNER.resolve_approval(&deny_appr_id, false));
+    let deny_resp = deny_spawn_task.await.unwrap();
+    assert_eq!(deny_resp["result"]["isError"], true);
+    assert!(
+        deny_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("denied")
+    );
+    assert_eq!(AGENT_RUNNER.list_active_runs_for_session(&sid).len(), 1);
+
+    // B3: Cancellation-safe Confirm wait: aborting the client HTTP connection drops the Axum
+    // handler future and must clean up `pending_approvals` and restore `Running` status!
+    let client_cancel = reqwest::Client::new();
+    let hdr_url_cancel = lead_header_url.clone();
+    let tok_cancel = confirm_tok.clone();
+    let cancel_task = tokio::spawn(async move {
+        let _ = client_cancel
+            .post(&hdr_url_cancel)
+            .header("x-versyxdesk-agent-grant", &tok_cancel)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 301,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_spawn_agents",
+                    "arguments": { "agents": [{ "label": "Cancelled Child", "goal": "Disconnect" }] }
+                }
+            }))
+            .send()
+            .await;
+    });
+    let mut cancel_appr_id = None;
+    let cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < cancel_deadline {
+        if let Some(item) = list_all_pending_approvals().into_iter().find(|a| {
+            a.kind == PendingApprovalKind::AgentStep
+                && a.run_id.as_deref() == Some(confirm_lead.run_id.as_str())
+        }) {
+            cancel_appr_id = Some(item.item_id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let cancel_appr_id = cancel_appr_id.expect("Expected pending approval before client disconnect");
+    cancel_task.abort();
+    let _ = cancel_task.await;
+    let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut cleaned = false;
+    while tokio::time::Instant::now() < cleanup_deadline {
+        let still_pending = list_all_pending_approvals()
+            .into_iter()
+            .any(|a| a.item_id == cancel_appr_id);
+        let run_now = AGENT_RUNNER.get_run_by_id(&confirm_lead.run_id);
+        if !still_pending
+            && run_now.as_ref().is_some_and(|r| {
+                r.status == versyxdesk_core::types::AgentRunStatus::Running
+                    && r.pending_approval_step_id.is_none()
+            })
+        {
+            cleaned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        cleaned,
+        "Client disconnect during Confirm spawn wait must clean up pending_approvals and restore Running"
+    );
+
+    // Approve Confirm spawn -> spawns Confirm Child -> verify child inherits Confirm on `desktop_click`!
+    let client_c = client.clone();
+    let hdr_url_c = lead_header_url.clone();
+    let tok_c = confirm_tok.clone();
+    let spawn_task = tokio::spawn(async move {
+        client_c
+            .post(&hdr_url_c)
+            .header("x-versyxdesk-agent-grant", &tok_c)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_spawn_agents",
+                    "arguments": { "agents": [{ "label": "Confirm Child", "goal": "Check cells" }] }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let mut appr_id = None;
+    let appr_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < appr_deadline {
+        if let Some(item) = list_all_pending_approvals().into_iter().find(|a| {
+            a.kind == PendingApprovalKind::AgentStep
+                && a.run_id.as_deref() == Some(confirm_lead.run_id.as_str())
+        }) {
+            appr_id = Some(item.item_id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let appr_id = appr_id.expect("Confirm harness desktop_spawn_agents must await Co-Pilot approval");
+    assert!(AGENT_RUNNER.resolve_approval(&appr_id, true));
+    let confirm_spawn_resp = spawn_task.await.unwrap();
+    assert_eq!(confirm_spawn_resp["result"]["isError"], false);
+    let confirm_body: Value = serde_json::from_str(
+        confirm_spawn_resp["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(confirm_body["spawned"][0]["autonomyMode"], "confirm");
+    let confirm_child_id = confirm_body["spawned"][0]["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (confirm_child_tok, _) =
+        wait_for_captured_grant(&capture_dir, &confirm_child_id, Duration::from_secs(10)).await;
+    let client_cc = client.clone();
+    let hdr_url_cc = lead_header_url.clone();
+    let tok_cc = confirm_child_tok.clone();
+    let child_click_task = tokio::spawn(async move {
+        client_cc
+            .post(&hdr_url_cc)
+            .header("x-versyxdesk-agent-grant", &tok_cc)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": { "name": "desktop_click", "arguments": { "x": 150, "y": 150 } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let mut child_click_appr = None;
+    let cc_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < cc_deadline {
+        if let Some(item) = list_all_pending_approvals()
+            .into_iter()
+            .find(|a| a.kind == PendingApprovalKind::McpCall && a.session_id == sid)
+        {
+            child_click_appr = Some(item.item_id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let child_click_appr =
+        child_click_appr.expect("Inherited Confirm child desktop_click must require human approval");
+    assert!(sess.resolve_mcp_approval(&child_click_appr, true));
+    let child_click_resp = child_click_task.await.unwrap();
+    assert_eq!(child_click_resp["result"]["isError"], false);
+
+    // W4: JSON-RPC batch re-verifies grant per item: block item 1 on Confirm approval, stop the
+    // lead mid-batch, and verify item 2 fails closed with `-32001` instead of executing!
+    let client_b = client.clone();
+    let hdr_url_b = lead_header_url.clone();
+    let tok_b = confirm_tok.clone();
+    let batch_task = tokio::spawn(async move {
+        client_b
+            .post(&hdr_url_b)
+            .header("x-versyxdesk-agent-grant", &tok_b)
+            .json(&json!([
+                {
+                    "jsonrpc": "2.0",
+                    "id": 32,
+                    "method": "tools/call",
+                    "params": { "name": "desktop_click", "arguments": { "x": 110, "y": 110 } }
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 33,
+                    "method": "tools/call",
+                    "params": { "name": "desktop_info", "arguments": {} }
+                }
+            ]))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let mut batch_appr = None;
+    let b_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < b_deadline {
+        if let Some(item) = list_all_pending_approvals()
+            .into_iter()
+            .find(|a| a.kind == PendingApprovalKind::McpCall && a.session_id == sid)
+        {
+            batch_appr = Some(item.item_id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let batch_appr = batch_appr.expect("Expected batch item 1 to block on Confirm approval");
+    // Stop lead (revokes grant token!) and deny item 1 so batch advances to item 2.
+    let _ = AGENT_RUNNER.stop_run_and_children_by_id(&confirm_lead.run_id);
+    let _ = sess.resolve_mcp_approval(&batch_appr, false);
+    let batch_resp = batch_task.await.unwrap();
+    let batch_arr = batch_resp.as_array().expect("batch array response");
+    assert_eq!(batch_arr.len(), 2);
+    assert_eq!(batch_arr[1]["id"], 33);
+    assert_eq!(
+        batch_arr[1]["error"]["code"], -32001,
+        "Second batch item must fail closed after grant revocation: {batch_resp}"
+    );
+    let _ = wait_for_agent_run_history(&confirm_lead.run_id, Duration::from_secs(10)).await;
+    let _ = wait_for_agent_run_history(&confirm_child_id, Duration::from_secs(10)).await;
+
+    // 9. Ask-mode & Secret-goal harness grants (B4):
+    //    - Ask blocks mutating actions & spawning.
+    //    - Secret-goal blocks `desktop_coop_board` post/claim/done (allowing read), fails fast on
+    //      `desktop_spawn_agents` without leaking args, and redacts `desktop_type` telemetry!
+    let ask_run = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "Inspect only".into(),
+            provider: Some(ProviderId::LocalHarness),
+            autonomy_mode: Some(AutonomyMode::Ask),
+            max_steps: Some(3),
+            grid_overlay: Some(false),
+            ..Default::default()
+        })
+        .expect("start ask_run");
+    let (ask_tok, _) =
+        wait_for_captured_grant(&capture_dir, &ask_run.run_id, Duration::from_secs(10)).await;
+    let ask_click: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &ask_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": { "name": "desktop_click", "arguments": { "x": 100, "y": 100 } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ask_click["result"]["isError"], true);
+    assert!(
+        ask_click["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("read-only")
+    );
+    let _ = AGENT_RUNNER.stop_run_by_id(&ask_run.run_id);
+    let _ = wait_for_agent_run_history(&ask_run.run_id, Duration::from_secs(10)).await;
+
+    let sec_harness_run = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "Use TOP-SECRET-PASS-999".into(),
+            display_goal: Some("Use ••••".into()),
+            provider: Some(ProviderId::LocalHarness),
+            autonomy_mode: Some(AutonomyMode::Autonomous),
+            max_steps: Some(3),
+            grid_overlay: Some(false),
+            ..Default::default()
+        })
+        .expect("start sec_harness_run");
+    let (sec_tok, _) =
+        wait_for_captured_grant(&capture_dir, &sec_harness_run.run_id, Duration::from_secs(10))
+            .await;
+    for board_action in ["post", "claim", "done"] {
+        let sec_board: Value = client
+            .post(&lead_header_url)
+            .header("x-versyxdesk-agent-grant", &sec_tok)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_coop_board",
+                    "arguments": {
+                        "action": board_action,
+                        "target": "SECRET-TARGET-XYZ",
+                        "text": "attempt leak"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            sec_board["result"]["isError"], true,
+            "desktop_coop_board({board_action}) must be blocked on secret runs"
+        );
+        assert!(
+            sec_board["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("secret parameters")
+        );
+    }
+    let sec_board_read: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &sec_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 411,
+            "method": "tools/call",
+            "params": { "name": "desktop_coop_board", "arguments": { "action": "read" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sec_board_read["result"]["isError"], false);
+
+    let sec_spawn: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &sec_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_spawn_agents",
+                "arguments": { "agents": [{ "label": "No", "goal": "SECRET-CHILD-LEAK-777" }] }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sec_spawn["result"]["isError"], true);
+
+    let sec_type: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &sec_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 43,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_type",
+                "arguments": { "text": "TOP-SECRET-PASS-999" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sec_type["result"]["isError"], false);
+
+    let acts_json = serde_json::to_string(&sess.mcp_activities()).unwrap();
+    let rec_json = serde_json::to_string(&sess.recorded_actions()).unwrap();
+    assert!(
+        !acts_json.contains("SECRET-CHILD-LEAK-777")
+            && !acts_json.contains("TOP-SECRET-PASS-999")
+            && !acts_json.contains("SECRET-TARGET-XYZ"),
+        "Secret-goal MCP activities must redact sensitive payloads"
+    );
+    assert!(
+        !rec_json.contains("TOP-SECRET-PASS-999"),
+        "Secret-goal recorded actions must redact typed text"
+    );
+
+    let _ = AGENT_RUNNER.stop_run_by_id(&sec_harness_run.run_id);
+    let _ = wait_for_agent_run_history(&sec_harness_run.run_id, Duration::from_secs(10)).await;
+
+    // 10. Parent workspace/targetWindow scope containment (W1), cross-host prompts pinning (W2),
+    //     and owner-bound SSE stream isolation + immediate teardown on grant stop (Nit 2).
+    struct ForeignHostCleanup(String, String);
+    impl Drop for ForeignHostCleanup {
+        fn drop(&mut self) {
+            let _ = CONFIG_STORE.delete_playbook(&self.1);
+            CONFIG_STORE.delete_host(&self.0);
+        }
+    }
+    let foreign_host_id = format!("foreign-host-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let foreign_pb_id = format!("pb-foreign-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: Some(foreign_host_id.clone()),
+        name: "Confidential Foreign Host".into(),
+        description: None,
+        protocol: Some(HostProtocol::Vnc),
+        hostname: "198.51.100.42".into(),
+        port: Some(5900),
+        ..Default::default()
+    });
+    CONFIG_STORE
+        .create_playbook(UpsertPlaybookInput {
+            id: Some(foreign_pb_id.clone()),
+            name: "Foreign Host Only Playbook".into(),
+            description: Some("Must not leak to sandbox-pinned harness".into()),
+            host_id: Some(foreign_host_id.clone()),
+            tags: vec![],
+            params: vec![],
+            kind: PlaybookKind::Prompt {
+                prompt: "Private foreign host instructions".into(),
+                autonomy_mode: None,
+                max_steps: None,
+            },
+        })
+        .expect("create foreign host playbook");
+    let _foreign_cleanup = ForeignHostCleanup(foreign_host_id.clone(), foreign_pb_id.clone());
+
+    let parent_region = versyxdesk_core::types::ScreenRegion {
+        x: 0,
+        y: 0,
+        width: 400,
+        height: 400,
+    };
+    let parent_window = versyxdesk_core::types::AgentWindowTarget {
+        hwnd: 0x1001,
+        title: Some("Pinned Sandbox Window".into()),
+        process_name: None,
+    };
+    let _ = CONFIG_STORE.update_agent_defaults(json!({ "maxAgentsPerSession": 4 }));
+    let scoped_lead = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "Scoped lead test".into(),
+            provider: Some(ProviderId::LocalHarness),
+            autonomy_mode: Some(AutonomyMode::Autonomous),
+            max_steps: Some(6),
+            grid_overlay: Some(false),
+            workspace_region: Some(parent_region),
+            target_window: Some(parent_window.clone()),
+            ..Default::default()
+        })
+        .expect("start scoped_lead");
+    let (scoped_tok, _) =
+        wait_for_captured_grant(&capture_dir, &scoped_lead.run_id, Duration::from_secs(10)).await;
+
+    // W2: Foreign host playbook is hidden from `prompts/list` and rejected by `prompts/get` on pinned grant.
+    let prompts_list: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &scoped_tok)
+        .json(&json!({ "jsonrpc": "2.0", "id": 50, "method": "prompts/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let prompts_str = serde_json::to_string(&prompts_list["result"]["prompts"]).unwrap();
+    assert!(!prompts_str.contains(&foreign_pb_id));
+    assert!(!prompts_str.contains("Confidential Foreign Host"));
+
+    let prompts_get_foreign: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &scoped_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "prompts/get",
+            "params": { "name": foreign_pb_id }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prompts_get_foreign["error"]["code"], -32602);
+
+    // Window-pinned lead cannot focus a different hwnd via `desktop_focus_window`.
+    let bad_focus: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &scoped_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 52,
+            "method": "tools/call",
+            "params": { "name": "desktop_focus_window", "arguments": { "hwnd": 0x2002 } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_focus["result"]["isError"], true);
+    assert!(
+        bad_focus["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("pinned to target window")
+    );
+
+    // W1: Scoped lead spawning children:
+    // - Unspecified child inherits parent's `workspace_region` and `target_window`.
+    // - Wider `workspaceRegion` and mismatched `targetWindowHwnd` are rejected cleanly into `skipped`.
+    let scoped_spawn: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &scoped_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 53,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_spawn_agents",
+                "arguments": {
+                    "agents": [
+                        { "label": "Inherited Child", "goal": "Stay within parent scope" },
+                        {
+                            "label": "Escape Region",
+                            "goal": "Try wider region",
+                            "workspaceRegion": { "x": 0, "y": 0, "width": 800, "height": 600 }
+                        },
+                        {
+                            "label": "Escape Window",
+                            "goal": "Try foreign window",
+                            "targetWindowHwnd": 8194
+                        }
+                    ]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(scoped_spawn["result"]["isError"], false, "scoped_spawn: {scoped_spawn}");
+    let scoped_body: Value = serde_json::from_str(
+        scoped_spawn["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(scoped_body["spawnedCount"], 1);
+    assert_eq!(scoped_body["spawned"][0]["workspaceRegion"]["width"], 400);
+    assert_eq!(scoped_body["spawned"][0]["workspaceRegion"]["height"], 400);
+    assert_eq!(scoped_body["spawned"][0]["targetWindow"]["hwnd"], 0x1001);
+    let skipped_joined = scoped_body["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        skipped_joined.contains("exceeds lead agent's assigned workspace"),
+        "expected region containment skip: {skipped_joined}"
+    );
+    assert!(
+        skipped_joined.contains("differs from lead agent's pinned target window"),
+        "expected window containment skip: {skipped_joined}"
+    );
+    let inherited_child_id = scoped_body["spawned"][0]["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Nit 2: External `/mcp` `Mcp-Session-Id` cannot be attached/subscribed by `/mcp/agent`, and
+    // `/mcp/agent` SSE stream closes immediately to EOF when `scoped_lead` stops!
+    let ext_init = client
+        .post(format!("{api_base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 54, "method": "initialize", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    let ext_mcp_sid = ext_init
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        client
+            .get(&lead_header_url)
+            .header("x-versyxdesk-agent-grant", &scoped_tok)
+            .header("accept", "text/event-stream")
+            .header("mcp-session-id", &ext_mcp_sid)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
+    let agent_init = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &scoped_tok)
+        .json(&json!({ "jsonrpc": "2.0", "id": 55, "method": "initialize", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    let agent_mcp_sid = agent_init
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let mut sse_resp = client
+        .get(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &scoped_tok)
+        .header("accept", "text/event-stream")
+        .header("mcp-session-id", &agent_mcp_sid)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+
+    let _ = AGENT_RUNNER.stop_run_and_children_by_id(&scoped_lead.run_id);
+    // Stopping the lead revokes its grant and immediately closes its SSE stream to EOF.
+    let eof_res = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(Some(_chunk)) = sse_resp.chunk().await {}
+    })
+    .await;
+    assert!(
+        eof_res.is_ok(),
+        "Agent-owned SSE stream must close immediately when its owning run stops"
+    );
+    let _ = client
+        .delete(format!("{api_base}/mcp"))
+        .header("mcp-session-id", &ext_mcp_sid)
+        .send()
+        .await;
+    let _ = wait_for_agent_run_history(&scoped_lead.run_id, Duration::from_secs(10)).await;
+    let _ = wait_for_agent_run_history(&inherited_child_id, Duration::from_secs(10)).await;
+
+    SESSION_MANAGER.delete_session(&sid);
+    SESSION_MANAGER.delete_session(&sid2);
+    api_server.abort();
+}
+
 
 
 

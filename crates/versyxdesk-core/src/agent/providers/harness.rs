@@ -6,7 +6,7 @@ use crate::agent::tools::{
 use crate::desktop::coop::MAX_AGENTS_PER_SESSION_HARD_CAP;
 use crate::desktop::native_proto::validate_dir_chain_no_disallowed_reparse;
 use crate::store::config::{CONFIG_STORE, is_path_symlink_or_reparse, restrict_path_to_owner};
-use crate::types::{HarnessPreset, LocalHarnessProviderConfig};
+use crate::types::{AgentWindowTarget, HarnessPreset, LocalHarnessProviderConfig, ScreenRegion};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Serialize;
 use serde_json::json;
@@ -18,6 +18,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
+use zeroize::Zeroizing;
 
 const MAX_CAPTURE_BYTES: usize = 128 * 1024;
 #[cfg(target_os = "windows")]
@@ -368,7 +369,7 @@ fn sweep_stale_tmp_files(tmp_dir: &Path) {
                 && path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("agy-ws-"))
+                    .is_some_and(|n| n.starts_with("agy-ws-") || n.starts_with("claude-mcp-"))
             {
                 let _ = std::fs::remove_dir_all(&path);
             }
@@ -465,6 +466,18 @@ pub fn prepare_antigravity_ephemeral_workspace(
     mcp_url: &str,
     api_token: Option<&str>,
 ) -> Result<PathBuf, String> {
+    prepare_antigravity_ephemeral_workspace_with_grant(base_tmp_dir, mcp_url, api_token, None)
+}
+
+/// Builds an isolated, owner-restricted ephemeral Antigravity workspace passing any per-run
+/// `X-VersyxDesk-Agent-Grant` header (and optional `Authorization: Bearer` header) strictly inside
+/// owner-only ACL config files rather than process command lines.
+pub fn prepare_antigravity_ephemeral_workspace_with_grant(
+    base_tmp_dir: &Path,
+    mcp_url: &str,
+    api_token: Option<&str>,
+    agent_grant_token: Option<&str>,
+) -> Result<PathBuf, String> {
     std::fs::create_dir_all(base_tmp_dir)
         .map_err(|e| format!("Failed creating temp directory: {e}"))?;
     validate_dir_chain_no_disallowed_reparse(base_tmp_dir)?;
@@ -473,11 +486,13 @@ pub fn prepare_antigravity_ephemeral_workspace(
         .map_err(|e| format!("Failed creating ephemeral Antigravity workspace: {e}"))?;
     let mut rollback_guard = TempDirGuard(Some(ws_dir.clone()));
 
-    let has_token = api_token.is_some_and(|t| !t.is_empty());
+    let has_token = api_token.is_some_and(|t| !t.is_empty())
+        || agent_grant_token.is_some_and(|t| !t.is_empty())
+        || mcp_url.contains("/mcp/agent/");
     if let Err(err) = restrict_path_to_owner(&ws_dir) {
         if has_token {
             return Err(format!(
-                "Refusing to write bearer token to ephemeral Antigravity workspace without owner-only ACL: {err}"
+                "Refusing to write bearer or agent grant token to ephemeral Antigravity workspace without owner-only ACL: {err}"
             ));
         }
         tracing::warn!(
@@ -486,15 +501,20 @@ pub fn prepare_antigravity_ephemeral_workspace(
         );
     }
 
-    let server_entry = if let Some(tok) = api_token.filter(|t| !t.is_empty()) {
+    let mut headers = serde_json::Map::new();
+    if let Some(tok) = api_token.filter(|t| !t.is_empty()) {
+        headers.insert("Authorization".into(), json!(format!("Bearer {tok}")));
+    }
+    if let Some(grant) = agent_grant_token.filter(|t| !t.is_empty()) {
+        headers.insert("X-VersyxDesk-Agent-Grant".into(), json!(grant));
+    }
+    let server_entry = if headers.is_empty() {
+        json!({ "url": mcp_url })
+    } else {
         json!({
             "url": mcp_url,
-            "headers": {
-                "Authorization": format!("Bearer {tok}")
-            }
+            "headers": headers,
         })
-    } else {
-        json!({ "url": mcp_url })
     };
     let mcp_cfg = json!({
         "mcpServers": {
@@ -521,6 +541,119 @@ pub fn prepare_antigravity_ephemeral_workspace(
 
     rollback_guard.0 = None;
     Ok(ws_dir)
+}
+
+/// Builds an isolated, owner-restricted ephemeral directory and `mcp.json` for Claude Code CLI.
+/// Validates the parent directory chain for disallowed reparse points and applies owner-only ACLs
+/// on the per-run subdirectory BEFORE writing any bearer or agent grant token to disk.
+pub fn prepare_claude_ephemeral_mcp_config(
+    base_tmp_dir: &Path,
+    mcp_url: &str,
+    api_token: Option<&str>,
+    agent_grant_token: Option<&str>,
+) -> Result<(PathBuf, PathBuf), String> {
+    std::fs::create_dir_all(base_tmp_dir)
+        .map_err(|e| format!("Failed creating temp directory: {e}"))?;
+    validate_dir_chain_no_disallowed_reparse(base_tmp_dir)?;
+    let cfg_dir = base_tmp_dir.join(format!("claude-mcp-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&cfg_dir)
+        .map_err(|e| format!("Failed creating ephemeral Claude MCP dir: {e}"))?;
+    let mut rollback_guard = TempDirGuard(Some(cfg_dir.clone()));
+
+    let has_secret = api_token.is_some_and(|t| !t.is_empty())
+        || agent_grant_token.is_some_and(|t| !t.is_empty())
+        || mcp_url.contains("/mcp/agent/");
+    if let Err(err) = restrict_path_to_owner(&cfg_dir) {
+        if has_secret {
+            return Err(format!(
+                "Refusing to write Claude MCP config with bearer or agent grant token without owner-only ACL: {err}"
+            ));
+        }
+        tracing::warn!(
+            "Failed restricting ephemeral Claude MCP dir ACL on {}: {err}",
+            cfg_dir.display()
+        );
+    }
+
+    let mut headers = serde_json::Map::new();
+    if let Some(tok) = api_token.filter(|t| !t.is_empty()) {
+        headers.insert("Authorization".into(), json!(format!("Bearer {tok}")));
+    }
+    if let Some(grant) = agent_grant_token.filter(|t| !t.is_empty()) {
+        headers.insert("X-VersyxDesk-Agent-Grant".into(), json!(grant));
+    }
+    let server_entry = if headers.is_empty() {
+        json!({
+            "type": "http",
+            "url": mcp_url,
+        })
+    } else {
+        json!({
+            "type": "http",
+            "url": mcp_url,
+            "headers": headers,
+        })
+    };
+    let mcp_cfg_json = json!({
+        "mcpServers": {
+            "versyxdesk": server_entry
+        }
+    });
+    let cfg_bytes = serde_json::to_vec_pretty(&mcp_cfg_json)
+        .map_err(|e| format!("Failed serializing Claude MCP config: {e}"))?;
+    let cfg_path = cfg_dir.join("mcp.json");
+    std::fs::write(&cfg_path, cfg_bytes)
+        .map_err(|e| format!("Failed writing Claude MCP config: {e}"))?;
+
+    rollback_guard.0 = None;
+    Ok((cfg_dir, cfg_path))
+}
+
+/// Scrubs per-run agent grant tokens (exact match, `/mcp/agent/<hex>` URLs, and
+/// `X-VersyxDesk-Agent-Grant` header echoes) plus any configured `VERSYXDESK_API_TOKEN` from
+/// harness stdout/stderr, HUD events, and error strings so live secrets never leak into logs or UI.
+pub fn scrub_harness_secrets(
+    text: &str,
+    grant_token: Option<&str>,
+    api_token: Option<&str>,
+) -> String {
+    let mut out = text.to_string();
+    if let Some(tok) = grant_token.filter(|t| !t.is_empty()) {
+        out = out.replace(tok, "[REDACTED]");
+    }
+    if let Some(tok) = api_token.filter(|t| !t.is_empty()) {
+        out = out.replace(tok, "[REDACTED]");
+    }
+    // Redact any `/mcp/agent/<16..=128 hex>` URL segment regardless of case or origin.
+    const MARKER: &str = "/mcp/agent/";
+    if out.contains(MARKER) {
+        let mut scrubbed = String::with_capacity(out.len());
+        let bytes = out.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if out[i..].starts_with(MARKER) {
+                scrubbed.push_str(MARKER);
+                i += MARKER.len();
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+                let hex_len = i - start;
+                if (16..=128).contains(&hex_len) {
+                    scrubbed.push_str("[REDACTED]");
+                } else {
+                    scrubbed.push_str(&out[start..i]);
+                }
+            } else if let Some(ch) = out[i..].chars().next() {
+                scrubbed.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        out = scrubbed;
+    }
+    out
 }
 
 fn build_platform_command(binary_path: &Path, args: &[String]) -> Command {
@@ -868,6 +1001,22 @@ pub async fn run_harness_step(
     })
 }
 
+/// Cooperative multi-agent context injected into a Local CLI Harness prompt so lead harnesses
+/// know how to delegate via `desktop_spawn_agents` and spawned child harnesses stay scoped to
+/// their assigned identity/workspace without attempting recursive spawning.
+#[derive(Debug, Clone)]
+pub struct HarnessCoopPromptContext {
+    pub agent_label: String,
+    pub agent_color: String,
+    pub is_child: bool,
+    pub has_secret_goal: bool,
+    pub can_spawn_agents: bool,
+    pub remaining_slots: usize,
+    pub max_agents: u32,
+    pub workspace_region: Option<ScreenRegion>,
+    pub target_window: Option<AgentWindowTarget>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_harness_mcp_prompt(
     session_id: &str,
@@ -879,16 +1028,46 @@ pub fn build_harness_mcp_prompt(
     ask_only: bool,
     ui_automation_for_agent: bool,
 ) -> String {
+    build_harness_mcp_prompt_with_coop(
+        session_id,
+        host_name,
+        desktop_width,
+        desktop_height,
+        goal,
+        mcp_url,
+        ask_only,
+        ui_automation_for_agent,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_harness_mcp_prompt_with_coop(
+    session_id: &str,
+    host_name: &str,
+    desktop_width: u32,
+    desktop_height: u32,
+    goal: &str,
+    mcp_url: &str,
+    ask_only: bool,
+    ui_automation_for_agent: bool,
+    coop_ctx: Option<&HarnessCoopPromptContext>,
+) -> String {
     let guidance = match (ask_only, ui_automation_for_agent) {
         (true, true) => "ASK-ONLY MODE: Inspect desktop_inspect_ui (semantic UI tree + OCR) and/or desktop_screenshot and answer the user's question WITHOUT performing mutating clicks/keys/typing.".to_string(),
         (true, false) => "ASK-ONLY MODE (UI Tree Off): Inspect desktop_screenshot (do not call desktop_inspect_ui) and answer the user's question WITHOUT performing mutating clicks/keys/typing.".to_string(),
         (false, true) => "Prefer desktop_inspect_ui + semantic actions (desktop_click_element / desktop_type_element) to inspect and target controls by nodeId or { role, name } with automatic local OCR fallback, alongside desktop_screenshot, desktop_click / desktop_action_sequence / desktop_paste / desktop_wait_for_change / desktop_hotkey to accomplish the goal, then verify on screen.".to_string(),
         (false, false) => "UI Tree Off: Use desktop_screenshot (with grid/region if needed; do not call desktop_inspect_ui), desktop_click / desktop_action_sequence / desktop_paste / desktop_wait_for_change / desktop_hotkey to accomplish the goal, then verify on screen.".to_string(),
     };
-    let max_agents = CONFIG_STORE
-        .get_config()
-        .agent
-        .max_agents_per_session
+    let max_agents = coop_ctx
+        .map(|c| c.max_agents)
+        .unwrap_or_else(|| {
+            CONFIG_STORE
+                .get_config()
+                .agent
+                .max_agents_per_session
+                .clamp(1, MAX_AGENTS_PER_SESSION_HARD_CAP)
+        })
         .clamp(1, MAX_AGENTS_PER_SESSION_HARD_CAP);
     let mut lines = vec![
         format!(
@@ -898,10 +1077,58 @@ pub fn build_harness_mcp_prompt(
         format!("MCP URL: {mcp_url}"),
         guidance,
     ];
-    if !ask_only && max_agents > 1 {
-        lines.push(format!(
-            "Cooperative Multi-Agent Support: This VersyxDesk session allows up to {max_agents} concurrent subagents sharing a fair FIFO input lease. If you parallelize subtasks across subagents, use desktop_list_windows / desktop_focus_window to target separate windows, desktop_coop_board (read/post/claim/done) to coordinate without colliding, pass distinct agentLabel (and optional workspaceRegion) values, and pass expectedInputEpoch from desktop_screenshot / desktop_inspect_ui to guard against stale frames."
-        ));
+    if !ask_only {
+        if let Some(ctx) = coop_ctx {
+            if ctx.has_secret_goal {
+                // Runs carrying secret parameters disallow multi-agent delegation and coordination
+                // board writes — never prompt the model to call disabled tools.
+                lines.push(format!(
+                    "Secret Parameter Policy: You are running as \"{}\" with secret parameters. Multi-agent spawning and Shared Coordination Board writes are disabled on this run; pass expectedInputEpoch from desktop_screenshot / desktop_inspect_ui on mutating desktop actions.",
+                    ctx.agent_label
+                ));
+            } else if ctx.is_child {
+                let mut scope_parts = Vec::new();
+                if let Some(r) = ctx.workspace_region {
+                    scope_parts.push(format!(
+                        "assigned workspaceRegion x={}, y={}, width={}, height={}",
+                        r.x, r.y, r.width, r.height
+                    ));
+                }
+                if let Some(ref tw) = ctx.target_window {
+                    let t_label = tw
+                        .title
+                        .as_deref()
+                        .or(tw.process_name.as_deref())
+                        .unwrap_or("target window");
+                    scope_parts.push(format!(
+                        "assigned target window \"{t_label}\" (hwnd={}; call desktop_focus_window before typing/clicking)",
+                        tw.hwnd
+                    ));
+                }
+                let scope_note = if scope_parts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Stay strictly within your {}.", scope_parts.join(" and "))
+                };
+                lines.push(format!(
+                    "VersyxDesk Co-Agent Identity: You are co-agent \"{}\" working concurrently with peer VersyxDesk agents on this desktop.{scope_note} Pass agentLabel: \"{}\" and expectedInputEpoch from desktop_screenshot / desktop_inspect_ui on mutating desktop actions. Use desktop_coop_board (read/claim/post/done) to claim your target before editing and announce completion so peers do not collide. You are a depth-1 worker agent and cannot spawn further sub-agents.",
+                    ctx.agent_label, ctx.agent_label
+                ));
+            } else if ctx.can_spawn_agents && ctx.remaining_slots > 0 && max_agents > 1 {
+                lines.push(format!(
+                    "VersyxDesk Multi-Agent Team Delegation: You are lead agent \"{}\" on a session allowing up to {max_agents} concurrent VersyxDesk Co-Agents ({} additional slot(s) currently free). Whenever the user asks to spawn/launch multiple VersyxDesk Co-Agents — or when the goal splits cleanly into independent parallel subtasks (separate form sections, windows/terminals, spreadsheet sections, or canvas regions) — call the `desktop_spawn_agents` MCP tool with an array of `{{ label, goal, workspaceRegion?, workspaceRegionName?, targetWindowHwnd?, maxSteps? }}` specs. Each spawned co-agent launches as a real concurrent VersyxDesk agent in the Active Agents roster sharing a fair FIFO input lease. Use desktop_list_windows / desktop_focus_window for separate windows, desktop_coop_board (read/post/claim/done — `read` also returns live `activeAgents` status) to coordinate without colliding, and pass expectedInputEpoch from desktop_screenshot / desktop_inspect_ui to guard against stale frames.",
+                    ctx.agent_label, ctx.remaining_slots
+                ));
+            } else if max_agents > 1 {
+                lines.push(format!(
+                    "Cooperative Multi-Agent Support: This VersyxDesk session allows up to {max_agents} concurrent agents sharing a fair FIFO input lease. Use desktop_list_windows / desktop_focus_window to target separate windows, desktop_coop_board (read/post/claim/done) to coordinate without colliding, pass distinct agentLabel (and optional workspaceRegion) values, and pass expectedInputEpoch from desktop_screenshot / desktop_inspect_ui to guard against stale frames."
+                ));
+            }
+        } else if max_agents > 1 {
+            lines.push(format!(
+                "Cooperative Multi-Agent Support: This VersyxDesk session allows up to {max_agents} concurrent subagents sharing a fair FIFO input lease. If you parallelize subtasks across subagents, use desktop_list_windows / desktop_focus_window to target separate windows, desktop_coop_board (read/post/claim/done) to coordinate without colliding, pass distinct agentLabel (and optional workspaceRegion) values, and pass expectedInputEpoch from desktop_screenshot / desktop_inspect_ui to guard against stale frames."
+            ));
+        }
     }
     lines.push(String::new());
     lines.push(format!("User Goal: {goal}"));
@@ -921,44 +1148,95 @@ pub async fn run_harness_mcp_task(
     on_output: Option<HarnessOutputCallback>,
     abort_rx: watch::Receiver<bool>,
 ) -> Result<String, String> {
-    let cfg = CONFIG_STORE.get_config().providers.local_harness;
-    let mcp_url = format!("http://127.0.0.1:{server_port}/mcp?sessionId={session_id}");
-
-    let mcp_prompt = build_harness_mcp_prompt(
+    run_harness_mcp_task_with_coop(
         session_id,
         host_name,
         desktop_width,
         desktop_height,
         goal,
-        &mcp_url,
+        server_port,
+        None,
+        None,
         ask_only,
         ui_automation_for_agent,
+        on_output,
+        abort_rx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_harness_mcp_task_with_coop(
+    session_id: &str,
+    host_name: &str,
+    desktop_width: u32,
+    desktop_height: u32,
+    goal: &str,
+    server_port: u16,
+    grant_token: Option<&str>,
+    coop_ctx: Option<&HarnessCoopPromptContext>,
+    ask_only: bool,
+    ui_automation_for_agent: bool,
+    on_output: Option<HarnessOutputCallback>,
+    abort_rx: watch::Receiver<bool>,
+) -> Result<String, String> {
+    let cfg = CONFIG_STORE.get_config().providers.local_harness;
+    let display_mcp_url = format!("http://127.0.0.1:{server_port}/mcp?sessionId={session_id}");
+    let clean_grant = grant_token.map(str::trim).filter(|s| !s.is_empty());
+    let agent_header_mcp_url = format!("http://127.0.0.1:{server_port}/mcp/agent");
+    // Path-scoped fallback URL used only by URL-only presets (`Opencode`, `Custom`).
+    let agent_path_mcp_url: Option<Zeroizing<String>> = clean_grant
+        .map(|tok| Zeroizing::new(format!("http://127.0.0.1:{server_port}/mcp/agent/{tok}")));
+    let api_tok = std::env::var("VERSYXDESK_API_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+        .map(Zeroizing::new);
+
+    let mcp_prompt = build_harness_mcp_prompt_with_coop(
+        session_id,
+        host_name,
+        desktop_width,
+        desktop_height,
+        goal,
+        &display_mcp_url,
+        ask_only,
+        ui_automation_for_agent,
+        coop_ctx,
     );
 
     let extra = split_extra_args(&cfg.extra_args);
     let validated_model = validate_model_name(&cfg.model)?;
     let mut args = Vec::new();
-    let mut _tmp_mcp_guard = TempPathGuard(None);
     let mut _tmp_dir_guard = TempDirGuard(None);
     let mut cmd_cwd: Option<PathBuf> = None;
-    let mut cmd_env: Vec<(&str, String)> = vec![
-        ("VERSYXDESK_MCP_URL", mcp_url.clone()),
-        ("VERSYXDESK_SESSION_ID", session_id.to_string()),
+    // Never export a live grant token in `VERSYXDESK_MCP_URL` for presets that pass the grant via
+    // headers (`Codex`, `Claude`, `Antigravity`). Only `Opencode` / `Custom` receive the path URL.
+    let mut cmd_env: Vec<(&str, Zeroizing<String>)> = vec![
+        ("VERSYXDESK_SESSION_ID", Zeroizing::new(session_id.to_string())),
     ];
 
     let bin_path = if cfg.harness == HarnessPreset::Custom
         && !cfg.custom_command_template.trim().is_empty()
     {
+        let custom_mcp_url = agent_path_mcp_url
+            .as_deref()
+            .map(String::as_str)
+            .unwrap_or(&display_mcp_url);
+        cmd_env.push(("VERSYXDESK_MCP_URL", Zeroizing::new(custom_mcp_url.to_string())));
+        if let Some(tok) = clean_grant {
+            cmd_env.push(("VERSYXDESK_AGENT_GRANT", Zeroizing::new(tok.to_string())));
+        }
         let model_str = validated_model.as_deref().unwrap_or("");
         let (bin, tmpl_args) = resolve_custom_command_tokens(
             &cfg,
             &[
-                ("{mcp_url}", mcp_url.as_str()),
+                ("{mcp_url}", custom_mcp_url),
                 ("{session_id}", session_id),
                 ("{model}", model_str),
                 ("{goal}", goal),
             ],
-        )?;
+        )
+        .map_err(|e| scrub_harness_secrets(&e, clean_grant, api_tok.as_deref().map(String::as_str)))?;
         args.extend(tmpl_args);
         args.extend(extra);
         bin
@@ -966,26 +1244,28 @@ pub async fn run_harness_mcp_task(
         let bin = resolve_configured_binary(&cfg)?;
         match cfg.harness {
             HarnessPreset::Claude => {
+                cmd_env.push(("VERSYXDESK_MCP_URL", Zeroizing::new(display_mcp_url.clone())));
                 let tmp_dir = CONFIG_STORE.get_data_dir().join("tmp");
-                let mcp_url_cl = mcp_url.clone();
-                let mcp_cfg_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
-                    let _ = std::fs::create_dir_all(&tmp_dir);
-                    sweep_stale_tmp_files(&tmp_dir);
-                    let path = tmp_dir.join(format!("mcp-{}.json", uuid::Uuid::new_v4()));
-                    let mcp_cfg_json = json!({
-                        "mcpServers": {
-                            "versyxdesk": {
-                                "type": "http",
-                                "url": mcp_url_cl,
-                            }
-                        }
-                    });
-                    std::fs::write(&path, serde_json::to_string_pretty(&mcp_cfg_json).unwrap())
-                        .map_err(|e| format!("Failed writing Claude MCP config: {e}"))?;
-                    Ok(path)
-                })
-                .await
-                .map_err(|e| format!("Claude MCP setup task failed: {e}"))??;
+                let claude_url = if clean_grant.is_some() {
+                    agent_header_mcp_url.clone()
+                } else {
+                    display_mcp_url.clone()
+                };
+                let api_tok_cl = api_tok.clone();
+                let grant_cl = clean_grant.map(|s| Zeroizing::new(s.to_string()));
+                let (cfg_dir, mcp_cfg_path) =
+                    tokio::task::spawn_blocking(move || -> Result<(PathBuf, PathBuf), String> {
+                        let _ = std::fs::create_dir_all(&tmp_dir);
+                        sweep_stale_tmp_files(&tmp_dir);
+                        prepare_claude_ephemeral_mcp_config(
+                            &tmp_dir,
+                            &claude_url,
+                            api_tok_cl.as_deref().map(String::as_str),
+                            grant_cl.as_deref().map(String::as_str),
+                        )
+                    })
+                    .await
+                    .map_err(|e| format!("Claude MCP setup task failed: {e}"))??;
 
                 args.extend([
                     "-p".into(),
@@ -1000,19 +1280,39 @@ pub async fn run_harness_mcp_task(
                     args.extend(["--model".into(), m.clone()]);
                 }
                 args.extend(extra);
-                _tmp_mcp_guard = TempPathGuard(Some(mcp_cfg_path));
+                _tmp_dir_guard = TempDirGuard(Some(cfg_dir));
             }
             HarnessPreset::Codex => {
+                cmd_env.push(("VERSYXDESK_MCP_URL", Zeroizing::new(display_mcp_url.clone())));
+                let codex_url = if let Some(tok) = clean_grant {
+                    cmd_env.push(("VERSYXDESK_AGENT_GRANT", Zeroizing::new(tok.to_string())));
+                    agent_header_mcp_url.as_str()
+                } else {
+                    display_mcp_url.as_str()
+                };
                 args.extend([
                     "exec".into(),
                     "--skip-git-repo-check".into(),
                     "--sandbox".into(),
                     "read-only".into(),
                     "-c".into(),
-                    format!("mcp_servers.versyxdesk.url=\"{mcp_url}\""),
+                    format!("mcp_servers.versyxdesk.url=\"{codex_url}\""),
                     "-c".into(),
                     "mcp_servers.versyxdesk.default_tools_approval_mode=\"approve\"".into(),
                 ]);
+                if clean_grant.is_some() {
+                    args.extend([
+                        "-c".into(),
+                        "mcp_servers.versyxdesk.env_http_headers.X-VersyxDesk-Agent-Grant=\"VERSYXDESK_AGENT_GRANT\"".into(),
+                    ]);
+                }
+                if api_tok.is_some() {
+                    args.extend([
+                        "-c".into(),
+                        "mcp_servers.versyxdesk.bearer_token_env_var=\"VERSYXDESK_API_TOKEN\""
+                            .into(),
+                    ]);
+                }
                 if let Some(ref m) = validated_model {
                     args.extend(["--model".into(), m.clone()]);
                 }
@@ -1020,18 +1320,23 @@ pub async fn run_harness_mcp_task(
                 args.push("-".into());
             }
             HarnessPreset::Antigravity => {
+                cmd_env.push(("VERSYXDESK_MCP_URL", Zeroizing::new(display_mcp_url.clone())));
                 let tmp_dir = CONFIG_STORE.get_data_dir().join("tmp");
-                let mcp_url_cl = mcp_url.clone();
-                let api_tok = std::env::var("VERSYXDESK_API_TOKEN")
-                    .ok()
-                    .filter(|t| !t.is_empty());
+                let agy_url = if clean_grant.is_some() {
+                    agent_header_mcp_url.clone()
+                } else {
+                    display_mcp_url.clone()
+                };
+                let api_tok_cl = api_tok.clone();
+                let grant_cl = clean_grant.map(|s| Zeroizing::new(s.to_string()));
                 let ws_dir = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
                     let _ = std::fs::create_dir_all(&tmp_dir);
                     sweep_stale_tmp_files(&tmp_dir);
-                    prepare_antigravity_ephemeral_workspace(
+                    prepare_antigravity_ephemeral_workspace_with_grant(
                         &tmp_dir,
-                        &mcp_url_cl,
-                        api_tok.as_deref(),
+                        &agy_url,
+                        api_tok_cl.as_deref().map(String::as_str),
+                        grant_cl.as_deref().map(String::as_str),
                     )
                 })
                 .await
@@ -1056,6 +1361,14 @@ pub async fn run_harness_mcp_task(
                 _tmp_dir_guard = TempDirGuard(Some(ws_dir));
             }
             HarnessPreset::Opencode => {
+                let opencode_url = agent_path_mcp_url
+                    .as_deref()
+                    .map(String::as_str)
+                    .unwrap_or(&display_mcp_url);
+                cmd_env.push(("VERSYXDESK_MCP_URL", Zeroizing::new(opencode_url.to_string())));
+                if let Some(tok) = clean_grant {
+                    cmd_env.push(("VERSYXDESK_AGENT_GRANT", Zeroizing::new(tok.to_string())));
+                }
                 args.push("run".into());
                 if let Some(ref m) = validated_model {
                     args.extend(["--model".into(), m.clone()]);
@@ -1063,6 +1376,14 @@ pub async fn run_harness_mcp_task(
                 args.extend(extra);
             }
             _ => {
+                let fallback_url = agent_path_mcp_url
+                    .as_deref()
+                    .map(String::as_str)
+                    .unwrap_or(&display_mcp_url);
+                cmd_env.push(("VERSYXDESK_MCP_URL", Zeroizing::new(fallback_url.to_string())));
+                if let Some(tok) = clean_grant {
+                    cmd_env.push(("VERSYXDESK_AGENT_GRANT", Zeroizing::new(tok.to_string())));
+                }
                 args.extend(extra);
             }
         }
@@ -1077,11 +1398,43 @@ pub async fn run_harness_mcp_task(
         cmd.current_dir(cwd);
     }
     for (k, v) in cmd_env.drain(..) {
-        cmd.env(k, v);
+        cmd.env(k, v.as_str());
     }
 
-    let (code, stdout, stderr) =
-        run_child_with_streaming(cmd, Some(mcp_prompt), timeout, on_output, abort_rx).await?;
+    let scrub_grant_arc: Option<Arc<Zeroizing<String>>> =
+        clean_grant.map(|s| Arc::new(Zeroizing::new(s.to_string())));
+    let scrub_api_arc: Option<Arc<Zeroizing<String>>> = api_tok.clone().map(Arc::new);
+    let scrubbed_on_output: Option<HarnessOutputCallback> = on_output.map(|inner| {
+        let g = scrub_grant_arc.clone();
+        let a = scrub_api_arc.clone();
+        let cb: HarnessOutputCallback = Arc::new(move |line: &str| {
+            let safe = scrub_harness_secrets(
+                line,
+                g.as_deref().map(|s| s.as_str()),
+                a.as_deref().map(|s| s.as_str()),
+            );
+            inner(&safe);
+        });
+        cb
+    });
+
+    let (code, raw_stdout, raw_stderr) =
+        run_child_with_streaming(cmd, Some(mcp_prompt), timeout, scrubbed_on_output, abort_rx)
+            .await
+            .map_err(|e| {
+                scrub_harness_secrets(&e, clean_grant, api_tok.as_deref().map(String::as_str))
+            })?;
+
+    let stdout = scrub_harness_secrets(
+        &raw_stdout,
+        clean_grant,
+        api_tok.as_deref().map(String::as_str),
+    );
+    let stderr = scrub_harness_secrets(
+        &raw_stderr,
+        clean_grant,
+        api_tok.as_deref().map(String::as_str),
+    );
 
     if code != 0 && stdout.trim().is_empty() {
         return Err(format!(
@@ -1153,5 +1506,165 @@ invalid line without separator
         drop(guard);
         assert!(!ws.exists(), "TempDirGuard must clean up ephemeral workspace on drop");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn harness_coop_prompt_delegates_lead_scopes_child_and_batch_url_has_no_ampersand() {
+        let lead_ctx = HarnessCoopPromptContext {
+            agent_label: "Agent 1".into(),
+            agent_color: "#22c55e".into(),
+            is_child: false,
+            has_secret_goal: false,
+            can_spawn_agents: true,
+            remaining_slots: 7,
+            max_agents: 8,
+            workspace_region: None,
+            target_window: None,
+        };
+        let lead_prompt = build_harness_mcp_prompt_with_coop(
+            "sess-1",
+            "WORKSTATION-01",
+            1920,
+            1080,
+            "Spawn 8 co-agents for balance ledger",
+            "http://127.0.0.1:4680/mcp?sessionId=sess-1",
+            false,
+            true,
+            Some(&lead_ctx),
+        );
+        assert!(lead_prompt.contains("desktop_spawn_agents"));
+        assert!(lead_prompt.contains("7 additional slot(s)"));
+        assert!(!lead_prompt.contains("/mcp/agent/"));
+
+        let secret_ctx = HarnessCoopPromptContext {
+            agent_label: "Agent 1".into(),
+            agent_color: "#22c55e".into(),
+            is_child: false,
+            has_secret_goal: true,
+            can_spawn_agents: false,
+            remaining_slots: 7,
+            max_agents: 8,
+            workspace_region: None,
+            target_window: None,
+        };
+        let secret_prompt = build_harness_mcp_prompt_with_coop(
+            "sess-1",
+            "WORKSTATION-01",
+            1920,
+            1080,
+            "Sign in with secret",
+            "http://127.0.0.1:4680/mcp?sessionId=sess-1",
+            false,
+            true,
+            Some(&secret_ctx),
+        );
+        assert!(secret_prompt.contains("Secret Parameter Policy"));
+        assert!(!secret_prompt.contains("desktop_spawn_agents"));
+        assert!(!secret_prompt.contains("desktop_coop_board (read/post/claim/done)"));
+
+        let child_ctx = HarnessCoopPromptContext {
+            agent_label: "Assets Analyst".into(),
+            agent_color: "#38bdf8".into(),
+            is_child: true,
+            has_secret_goal: false,
+            can_spawn_agents: false,
+            remaining_slots: 0,
+            max_agents: 8,
+            workspace_region: Some(ScreenRegion {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 720,
+            }),
+            target_window: Some(AgentWindowTarget {
+                hwnd: 0x2004,
+                title: Some("Excel — Ledger".into()),
+                process_name: Some("EXCEL.EXE".into()),
+            }),
+        };
+        let child_prompt = build_harness_mcp_prompt_with_coop(
+            "sess-1",
+            "WORKSTATION-01",
+            1920,
+            1080,
+            "Fill Assets sheet",
+            "http://127.0.0.1:4680/mcp?sessionId=sess-1",
+            false,
+            true,
+            Some(&child_ctx),
+        );
+        assert!(child_prompt.contains("Assets Analyst"));
+        assert!(child_prompt.contains("workspaceRegion x=0, y=0, width=640, height=720"));
+        assert!(child_prompt.contains("hwnd=8196"));
+        assert!(child_prompt.contains("cannot spawn further sub-agents"));
+        assert!(!child_prompt.contains("call the `desktop_spawn_agents`"));
+
+        // Header-based Codex args carry zero grant tokens in argv AND pass Windows `.cmd` guard cleanly.
+        let codex_args = vec![
+            "exec".to_string(),
+            "--skip-git-repo-check".to_string(),
+            "--sandbox".to_string(),
+            "read-only".to_string(),
+            "-c".to_string(),
+            "mcp_servers.versyxdesk.url=\"http://127.0.0.1:4680/mcp/agent\"".to_string(),
+            "-c".to_string(),
+            "mcp_servers.versyxdesk.env_http_headers.X-VersyxDesk-Agent-Grant=\"VERSYXDESK_AGENT_GRANT\"".to_string(),
+            "-c".to_string(),
+            "mcp_servers.versyxdesk.bearer_token_env_var=\"VERSYXDESK_API_TOKEN\"".to_string(),
+        ];
+        assert!(
+            validate_windows_batch_args(Path::new(r"C:\Tools\codex.cmd"), &codex_args).is_ok()
+        );
+    }
+
+    #[test]
+    fn claude_ephemeral_mcp_config_writes_headers_and_cleans_up_on_drop() {
+        let base = std::env::temp_dir().join(format!(
+            "versyxdesk-claude-cfg-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let grant_tok = "b".repeat(64);
+        let (dir, file) = prepare_claude_ephemeral_mcp_config(
+            &base,
+            "http://127.0.0.1:4680/mcp/agent",
+            Some("demo-api-token"),
+            Some(&grant_tok),
+        )
+        .expect("claude config created");
+
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["versyxdesk"]["url"],
+            "http://127.0.0.1:4680/mcp/agent"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["versyxdesk"]["headers"]["Authorization"],
+            "Bearer demo-api-token"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["versyxdesk"]["headers"]["X-VersyxDesk-Agent-Grant"],
+            grant_tok
+        );
+
+        let guard = TempDirGuard(Some(dir.clone()));
+        drop(guard);
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scrub_harness_secrets_redacts_exact_and_path_tokens() {
+        let grant = "a1b2c3d4".repeat(8);
+        let other = "DEADBEEF".repeat(8);
+        let api = "vxd-demo-api-secret";
+        let raw = format!(
+            "Failed connecting to http://127.0.0.1:4680/mcp/agent/{grant} and /mcp/agent/{other} with bearer {api} and raw {grant}"
+        );
+        let scrubbed = scrub_harness_secrets(&raw, Some(&grant), Some(api));
+        assert!(!scrubbed.contains(&grant));
+        assert!(!scrubbed.contains(&other));
+        assert!(!scrubbed.contains(api));
+        assert!(scrubbed.contains("/mcp/agent/[REDACTED]"));
     }
 }

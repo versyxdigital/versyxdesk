@@ -25,11 +25,14 @@ use crate::types::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
+use rand::Rng as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq as _;
 use tokio::sync::{oneshot, watch};
+use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Default)]
 pub struct StartAgentRunInput {
@@ -60,6 +63,108 @@ pub struct StartAgentRunInput {
 
 const MAX_AGENT_RUN_HISTORY: usize = 60;
 
+/// Verified snapshot of an active, per-run Local Harness MCP grant issued by `AgentRunner`.
+/// Strictly bound to a single live `LocalHarness` run and its owning `session_id`.
+/// Never contains the raw grant token itself.
+#[derive(Debug, Clone)]
+pub struct HarnessMcpGrantInfo {
+    pub run_id: String,
+    pub session_id: String,
+    pub parent_run_id: Option<String>,
+    pub autonomy_mode: AutonomyMode,
+    pub max_steps: u32,
+    pub grid_overlay: bool,
+    pub has_secret_goal: bool,
+    pub can_spawn_agents: bool,
+    pub agent_label: String,
+    pub agent_color: String,
+    pub workspace_region: Option<ScreenRegion>,
+    pub target_window: Option<AgentWindowTarget>,
+}
+
+struct HarnessMcpGrant {
+    token: Zeroizing<String>,
+    info: HarnessMcpGrantInfo,
+}
+
+/// Result returned when a lead `LocalHarness` run calls `desktop_spawn_agents` over MCP.
+#[derive(Debug, Clone)]
+pub struct HarnessSpawnOutcome {
+    pub spawned: Vec<AgentRunState>,
+    pub skipped: Vec<String>,
+    pub remaining_slots: usize,
+    pub max_agents_per_session: u32,
+}
+
+struct HarnessMcpGrantGuard {
+    run_id: String,
+}
+
+impl Drop for HarnessMcpGrantGuard {
+    fn drop(&mut self) {
+        AGENT_RUNNER.revoke_harness_mcp_grant(&self.run_id);
+    }
+}
+
+struct PendingHarnessSpawnApprovalGuard {
+    run_id: String,
+    step_id: String,
+    session: Arc<DesktopSession>,
+    step_started: Instant,
+    disarmed: bool,
+}
+
+impl Drop for PendingHarnessSpawnApprovalGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let cancelled = if let Ok(mut active) = AGENT_RUNNER.active_runs.lock() {
+            if let Ok(mut approvals) = AGENT_RUNNER.pending_approvals.lock() {
+                approvals.remove(&self.step_id);
+            }
+            if let Some(parent) = active.get_mut(&self.run_id) {
+                let mut updated_step = None;
+                if let Some(st) = parent.steps.iter_mut().find(|s| s.id == self.step_id) {
+                    st.status = AgentStepStatus::Denied;
+                    st.error = Some("Approval request cancelled (MCP client disconnected).".into());
+                    st.duration_ms = Some(self.step_started.elapsed().as_millis() as u64);
+                    updated_step = Some(st.clone());
+                }
+                if parent.pending_approval_step_id.as_deref() == Some(self.step_id.as_str()) {
+                    parent.pending_approval_step_id = None;
+                }
+                if parent.status == AgentRunStatus::AwaitingApproval {
+                    parent.status = AgentRunStatus::Running;
+                }
+                Some((updated_step, parent.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        AGENT_RUNNER.bump_revision();
+        if let Some((step_opt, parent_clone)) = cancelled {
+            if let Some(st) = step_opt {
+                self.session
+                    .broadcast_event(SessionStreamEvent::AgentStepUpdate {
+                        run_id: self.run_id.clone(),
+                        step: st,
+                    });
+            }
+            self.session
+                .broadcast_event(SessionStreamEvent::AgentRunUpdate { run: parent_clone });
+        }
+    }
+}
+
+struct ConstrainedChildScope {
+    workspace_region: Option<ScreenRegion>,
+    workspace_region_name: Option<String>,
+    target_window: Option<AgentWindowTarget>,
+}
+
 struct PendingAgentApproval {
     session_id: String,
     host_id: String,
@@ -85,6 +190,9 @@ pub struct AgentRunner {
     abort_txs: Mutex<HashMap<String, (String, watch::Sender<bool>)>>,
     /// Pending Co-Pilot step approvals keyed by `step_id`.
     pending_approvals: Mutex<HashMap<String, PendingAgentApproval>>,
+    /// Ephemeral per-run MCP grants for live `LocalHarness` MCP runs, keyed by `run_id`.
+    /// Revoked immediately on finish, stop, panic/drop, or Vault Lock.
+    harness_mcp_grants: Mutex<HashMap<String, HarnessMcpGrant>>,
 }
 
 impl AgentRunner {
@@ -96,6 +204,7 @@ impl AgentRunner {
             history: Mutex::new(Vec::new()),
             abort_txs: Mutex::new(HashMap::new()),
             pending_approvals: Mutex::new(HashMap::new()),
+            harness_mcp_grants: Mutex::new(HashMap::new()),
         }
     }
 
@@ -279,12 +388,16 @@ impl AgentRunner {
                 &mut active,
                 &self.abort_txs,
                 &self.pending_approvals,
+                &self.harness_mcp_grants,
                 &rid,
             ) {
                 stopped.push(r);
             }
         }
         drop(active);
+        for r in &stopped {
+            crate::mcp::sse::MCP_SSE_REGISTRY.remove_sessions_for_run(&r.run_id);
+        }
         if !stopped.is_empty() {
             self.bump_revision();
         }
@@ -310,12 +423,16 @@ impl AgentRunner {
                 &mut active,
                 &self.abort_txs,
                 &self.pending_approvals,
+                &self.harness_mcp_grants,
                 &rid,
             ) {
                 stopped.push(r);
             }
         }
         drop(active);
+        for r in &stopped {
+            crate::mcp::sse::MCP_SSE_REGISTRY.remove_sessions_for_run(&r.run_id);
+        }
         if !stopped.is_empty() {
             self.bump_revision();
         }
@@ -337,8 +454,10 @@ impl AgentRunner {
         active: &mut HashMap<String, AgentRunState>,
         abort_txs: &Mutex<HashMap<String, (String, watch::Sender<bool>)>>,
         pending_approvals: &Mutex<HashMap<String, PendingAgentApproval>>,
+        harness_mcp_grants: &Mutex<HashMap<String, HarnessMcpGrant>>,
         run_id: &str,
     ) -> Option<AgentRunState> {
+        harness_mcp_grants.lock().unwrap().remove(run_id);
         if let Some((_, tx)) = abort_txs.lock().unwrap().remove(run_id) {
             let _ = tx.send(true);
         }
@@ -370,6 +489,7 @@ impl AgentRunner {
     /// `POST /api/agent/stop { "all": true }`).
     pub fn stop_all_runs(&self) -> Vec<AgentRunState> {
         let mut active = self.active_runs.lock().unwrap();
+        self.harness_mcp_grants.lock().unwrap().clear();
         for (_, (_, tx)) in self.abort_txs.lock().unwrap().drain() {
             let _ = tx.send(true);
         }
@@ -387,6 +507,7 @@ impl AgentRunner {
             }
         }
         drop(active);
+        crate::mcp::sse::MCP_SSE_REGISTRY.remove_all_agent_sessions();
         if !stopped.is_empty() {
             self.bump_revision();
         }
@@ -532,10 +653,14 @@ impl AgentRunner {
             .filter(|s| !s.is_empty())
             .map(String::from);
 
+        let use_harness_mcp = provider == ProviderId::LocalHarness
+            && (cfg.providers.local_harness.mode == HarnessMode::Mcp
+                || cfg.providers.local_harness.harness.is_mcp_only());
+
         let (abort_tx, abort_rx) = watch::channel(false);
         let run_state = {
             // Hold `active_runs` atomically across cap checks, depth-1 parent validation, slot
-            // assignment, and insertion to eliminate TOCTOU races.
+            // assignment, grant minting, and insertion to eliminate TOCTOU races.
             let mut active = self.active_runs.lock().unwrap();
             if session.is_disposed() {
                 return Err(format!("Session {} has already been closed.", session.id));
@@ -625,6 +750,14 @@ impl AgentRunner {
                 .unwrap()
                 .insert(run_state.run_id.clone(), (session.id.clone(), abort_tx));
             active.insert(run_state.run_id.clone(), run_state.clone());
+            if use_harness_mcp {
+                self.issue_harness_mcp_grant_locked(
+                    &run_state,
+                    grid_overlay,
+                    has_secret_goal,
+                    max_per_session as u32,
+                );
+            }
             run_state
         };
         self.bump_revision();
@@ -641,6 +774,7 @@ impl AgentRunner {
                     spawned,
                     execution_goal,
                     has_secret_goal,
+                    use_harness_mcp,
                     grid_overlay,
                     cfg.agent.ui_automation_for_agent,
                     cfg.agent.step_delay_ms,
@@ -768,15 +902,10 @@ impl AgentRunner {
 
     fn spawn_agents_denial_reason(
         parent_run_id: Option<&str>,
-        provider: ProviderId,
         has_secret_goal: bool,
     ) -> Option<&'static str> {
         if parent_run_id.is_some() {
             Some("Co-agents cannot recursively spawn sub-agents (max delegation depth is 1).")
-        } else if provider == ProviderId::LocalHarness {
-            Some(
-                "Built-in spawn_agents delegation is disabled for Local Harness runs (use the harness's native subagents over MCP instead).",
-            )
         } else if has_secret_goal {
             Some(
                 "Multi-agent delegation is disabled on runs with secret parameters to prevent secret disclosure.",
@@ -786,13 +915,590 @@ impl AgentRunner {
         }
     }
 
-    fn count_total_live_runs(&self) -> usize {
-        self.active_runs
+    fn session_and_total_live_counts(&self, session_id: &str) -> (usize, usize) {
+        let active = self.active_runs.lock().unwrap();
+        let mut on_session = 0usize;
+        let mut total = 0usize;
+        for r in active.values() {
+            if Self::is_live_status(r.status) {
+                total += 1;
+                if r.session_id == session_id {
+                    on_session += 1;
+                }
+            }
+        }
+        (on_session, total)
+    }
+
+    /// Returns `(remaining_slots, max_agents_per_session)` for `session_id` bounded by both the
+    /// user-configured per-session cap (`1..=8`) and global `MAX_TOTAL_ACTIVE_AGENT_RUNS` (`16`).
+    pub fn remaining_agent_slots_for_session(&self, session_id: &str) -> (usize, u32) {
+        let max_per_session = CONFIG_STORE
+            .get_config()
+            .agent
+            .max_agents_per_session
+            .clamp(1, MAX_AGENTS_PER_SESSION_HARD_CAP);
+        let (live_on_session, total_live) = self.session_and_total_live_counts(session_id);
+        let remaining = (max_per_session as usize)
+            .saturating_sub(live_on_session)
+            .min(MAX_TOTAL_ACTIVE_AGENT_RUNS.saturating_sub(total_live));
+        (remaining, max_per_session)
+    }
+
+    /// Issues an ephemeral 256-bit hex MCP grant token bound strictly to a live `LocalHarness` run.
+    /// Called synchronously inside `start_run` while `active_runs` is held so there is zero
+    /// startup race between run launch and MCP authentication.
+    fn issue_harness_mcp_grant_locked(
+        &self,
+        run: &AgentRunState,
+        grid_overlay: bool,
+        has_secret_goal: bool,
+        max_per_session: u32,
+    ) -> Zeroizing<String> {
+        let raw_bytes: [u8; 32] = rand::rng().random();
+        let mut hex_tok = String::with_capacity(64);
+        for b in raw_bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex_tok, "{b:02x}");
+        }
+        let token = Zeroizing::new(hex_tok);
+        let can_spawn_agents = run.parent_run_id.is_none()
+            && !has_secret_goal
+            && run.autonomy_mode != AutonomyMode::Ask
+            && max_per_session > 1;
+        let info = HarnessMcpGrantInfo {
+            run_id: run.run_id.clone(),
+            session_id: run.session_id.clone(),
+            parent_run_id: run.parent_run_id.clone(),
+            autonomy_mode: run.autonomy_mode,
+            max_steps: run.max_steps,
+            grid_overlay,
+            has_secret_goal,
+            can_spawn_agents,
+            agent_label: run
+                .agent_label
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Agent".to_string()),
+            agent_color: run
+                .agent_color
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| agent_color_for_slot(0).to_string()),
+            workspace_region: run.workspace_region,
+            target_window: run.target_window.clone(),
+        };
+        self.harness_mcp_grants.lock().unwrap().insert(
+            run.run_id.clone(),
+            HarnessMcpGrant {
+                token: token.clone(),
+                info,
+            },
+        );
+        token
+    }
+
+    fn get_harness_mcp_token(&self, run_id: &str) -> Option<Zeroizing<String>> {
+        self.harness_mcp_grants
             .lock()
             .unwrap()
-            .values()
-            .filter(|r| Self::is_live_status(r.status))
-            .count()
+            .get(run_id)
+            .map(|g| g.token.clone())
+    }
+
+    pub fn revoke_harness_mcp_grant(&self, run_id: &str) {
+        if let Ok(mut grants) = self.harness_mcp_grants.lock() {
+            grants.remove(run_id);
+        }
+        crate::mcp::sse::MCP_SSE_REGISTRY.remove_sessions_for_run(run_id);
+    }
+
+    fn region_contained_in_parent(inner: ScreenRegion, outer: ScreenRegion) -> bool {
+        let inner_r = inner.x.saturating_add(inner.width);
+        let inner_b = inner.y.saturating_add(inner.height);
+        let outer_r = outer.x.saturating_add(outer.width);
+        let outer_b = outer.y.saturating_add(outer.height);
+        inner.x >= outer.x && inner.y >= outer.y && inner_r <= outer_r && inner_b <= outer_b
+    }
+
+    /// Enforces that depth-1 co-agents cannot widen or escape a workspace region or target window
+    /// assigned to their lead parent run. Unspecified child bounds inherit the parent's bounds.
+    fn constrain_child_scope_to_parent(
+        session: &DesktopSession,
+        parent_region: Option<ScreenRegion>,
+        parent_window: Option<&AgentWindowTarget>,
+        spec_region: Option<ScreenRegion>,
+        spec_region_name: Option<String>,
+        spec_window: Option<AgentWindowTarget>,
+    ) -> Result<ConstrainedChildScope, String> {
+        let (dw, dh) = session.dimensions();
+        let (workspace_region, workspace_region_name) = match parent_region {
+            Some(pr) => {
+                let explicit_or_named = if spec_region.is_some() || spec_region_name.is_some() {
+                    session.resolve_region(spec_region, spec_region_name.as_deref())?
+                } else {
+                    None
+                };
+                match explicit_or_named {
+                    Some(r) => {
+                        let norm = normalize_region(
+                            PartialRegion {
+                                x: r.x as f64,
+                                y: r.y as f64,
+                                width: r.width as f64,
+                                height: r.height as f64,
+                            },
+                            dw,
+                            dh,
+                        )?;
+                        if !Self::region_contained_in_parent(norm, pr) {
+                            return Err(format!(
+                                "Child workspaceRegion ({}x{} at {},{}) exceeds lead agent's assigned workspace ({}x{} at {},{}).",
+                                norm.width,
+                                norm.height,
+                                norm.x,
+                                norm.y,
+                                pr.width,
+                                pr.height,
+                                pr.x,
+                                pr.y
+                            ));
+                        }
+                        (Some(norm), None)
+                    }
+                    None => (Some(pr), None),
+                }
+            }
+            None => (spec_region, spec_region_name),
+        };
+
+        let target_window = match parent_window {
+            Some(pw) => match spec_window {
+                Some(sw) => {
+                    if sw.hwnd != pw.hwnd {
+                        return Err(format!(
+                            "Child targetWindow hwnd {} differs from lead agent's pinned target window hwnd {}.",
+                            sw.hwnd, pw.hwnd
+                        ));
+                    }
+                    Some(sw)
+                }
+                None => Some(pw.clone()),
+            },
+            None => spec_window,
+        };
+
+        Ok(ConstrainedChildScope {
+            workspace_region,
+            workspace_region_name,
+            target_window,
+        })
+    }
+
+    /// Constant-time verification of a per-run `/mcp/agent` grant token.
+    /// Fails closed when the Vault is locked, the token is invalid/revoked, or the owning run is
+    /// no longer live.
+    pub fn verify_harness_mcp_token(&self, token: &str) -> Option<HarnessMcpGrantInfo> {
+        if CONFIG_STORE.is_vault_locked()
+            || token.len() != 64
+            || !token.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let token_bytes = token.as_bytes();
+        let matched = {
+            let grants = self.harness_mcp_grants.lock().unwrap();
+            let mut found: Option<HarnessMcpGrantInfo> = None;
+            for g in grants.values() {
+                if g.token.len() == token_bytes.len()
+                    && bool::from(g.token.as_bytes().ct_eq(token_bytes))
+                {
+                    found = Some(g.info.clone());
+                }
+            }
+            found
+        }?;
+
+        // Ensure the owning run is still live in `active_runs` (rejects stopped/finished runs).
+        let still_live = {
+            let active = self.active_runs.lock().unwrap();
+            active
+                .get(&matched.run_id)
+                .is_some_and(|r| Self::is_live_status(r.status))
+        };
+        if !still_live {
+            self.revoke_harness_mcp_grant(&matched.run_id);
+            return None;
+        }
+
+        // Refresh dynamic `can_spawn_agents` against live `maxAgentsPerSession` config so lowering
+        // the slider to 1 immediately disables spawning mid-run.
+        let max_per_session = CONFIG_STORE
+            .get_config()
+            .agent
+            .max_agents_per_session
+            .clamp(1, MAX_AGENTS_PER_SESSION_HARD_CAP);
+        let mut out = matched;
+        out.can_spawn_agents = out.parent_run_id.is_none()
+            && !out.has_secret_goal
+            && out.autonomy_mode != AutonomyMode::Ask
+            && max_per_session > 1;
+        Some(out)
+    }
+
+    /// Executes `desktop_spawn_agents` on behalf of a verified live depth-0 `LocalHarness` lead
+    /// run, enforcing depth-1, secret-goal, Ask-mode, `maxAgentsPerSession`, global cap, and
+    /// `Confirm` Co-Pilot operator approval (inheriting `Confirm` on spawned children).
+    pub async fn spawn_co_agents_from_harness_mcp(
+        &self,
+        grant: &HarnessMcpGrantInfo,
+        agents: Vec<SpawnCoAgentSpec>,
+        extra_truncated: usize,
+    ) -> Result<HarnessSpawnOutcome, String> {
+        if CONFIG_STORE.is_vault_locked() {
+            return Err("Unlock the Security Vault before spawning co-agents.".into());
+        }
+        if let Some(msg) =
+            Self::spawn_agents_denial_reason(grant.parent_run_id.as_deref(), grant.has_secret_goal)
+        {
+            return Err(msg.to_string());
+        }
+        if grant.autonomy_mode == AutonomyMode::Ask {
+            return Err("Ask mode is read-only — spawning co-agents is disabled.".into());
+        }
+        let Some(session) = SESSION_MANAGER.get_session(&grant.session_id) else {
+            return Err(format!("Session not found: {}", grant.session_id));
+        };
+
+        let max_per_session = CONFIG_STORE
+            .get_config()
+            .agent
+            .max_agents_per_session
+            .clamp(1, MAX_AGENTS_PER_SESSION_HARD_CAP);
+        let (live_on_session, total_live) = self.session_and_total_live_counts(&grant.session_id);
+        let remaining = (max_per_session as usize)
+            .saturating_sub(live_on_session)
+            .min(MAX_TOTAL_ACTIVE_AGENT_RUNS.saturating_sub(total_live));
+        if max_per_session <= 1 || remaining == 0 {
+            let msg = if max_per_session <= 1 {
+                "Multi-agent delegation is disabled when maxAgentsPerSession is set to 1."
+                    .to_string()
+            } else if MAX_TOTAL_ACTIVE_AGENT_RUNS.saturating_sub(total_live) == 0 {
+                format!(
+                    "Maximum global active agent limit ({MAX_TOTAL_ACTIVE_AGENT_RUNS}) reached across all open sessions."
+                )
+            } else {
+                format!(
+                    "No free agent slots remaining on this session (limit: {max_per_session})."
+                )
+            };
+            return Err(msg);
+        }
+
+        let requested_count = agents.len();
+        let planned: Vec<SpawnCoAgentSpec> = agents.into_iter().take(remaining).collect();
+        if planned.is_empty() {
+            return Err(
+                "desktop_spawn_agents requires at least 1 valid co-agent specification.".into(),
+            );
+        }
+        let truncated_by_cap = requested_count
+            .saturating_sub(planned.len())
+            .saturating_add(extra_truncated);
+
+        let preview_names: Vec<String> = planned
+            .iter()
+            .enumerate()
+            .map(|(idx, sp)| {
+                sp.label
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("Co-Agent {}", idx + 1))
+            })
+            .collect();
+        let spawn_summary = format!(
+            "Spawn {} co-agent{}: {}",
+            planned.len(),
+            if planned.len() == 1 { "" } else { "s" },
+            preview_names.join(", ")
+        );
+        let (preview_action, _) =
+            DesktopAction::SpawnAgents { agents: planned.clone() }.prepare_for_preview();
+
+        let step_started = Instant::now();
+        let step_id = format!("step-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let step_ts = Utc::now().to_rfc3339();
+        let is_confirm = grant.autonomy_mode == AutonomyMode::Confirm;
+
+        // Atomically verify liveness + active grant, reject overlapping Confirm spawn waits,
+        // allocate `step_number`, push the step, and register `pending_approvals` under ONE lock.
+        let (mut abort_rx, mut step, confirm_rx, initial_parent_snapshot) = {
+            let mut active = self.active_runs.lock().unwrap();
+            let has_grant = self
+                .harness_mcp_grants
+                .lock()
+                .unwrap()
+                .contains_key(&grant.run_id);
+            let Some(parent) = active.get_mut(&grant.run_id) else {
+                return Err("Lead harness run is no longer active.".into());
+            };
+            if !Self::is_live_status(parent.status) || !has_grant {
+                return Err("Lead harness run is no longer active.".into());
+            }
+            if is_confirm && parent.pending_approval_step_id.is_some() {
+                return Err(
+                    "Another desktop_spawn_agents approval is already pending for this run. Wait for the operator to resolve it first."
+                        .into(),
+                );
+            }
+            let abort_rx = self
+                .abort_txs
+                .lock()
+                .unwrap()
+                .get(&grant.run_id)
+                .map(|(_, tx)| tx.subscribe())
+                .ok_or_else(|| "Lead harness run is no longer active.".to_string())?;
+            let step_num = (parent.steps.len() as u32).saturating_add(1);
+            let step = AgentStepRecord {
+                id: step_id.clone(),
+                step_number: step_num,
+                timestamp: step_ts.clone(),
+                status: if is_confirm {
+                    AgentStepStatus::AwaitingApproval
+                } else {
+                    AgentStepStatus::Executing
+                },
+                thought: Some("Delegating subtasks via desktop_spawn_agents MCP tool.".into()),
+                assistant_text: None,
+                action: Some(preview_action),
+                action_summary: Some(spawn_summary.clone()),
+                screenshot_data_url: None,
+                duration_ms: None,
+                error: None,
+            };
+            parent.steps.push(step.clone());
+            let confirm_rx = if is_confirm {
+                parent.status = AgentRunStatus::AwaitingApproval;
+                parent.pending_approval_step_id = Some(step_id.clone());
+                let (tx, rx) = oneshot::channel();
+                self.pending_approvals.lock().unwrap().insert(
+                    step_id.clone(),
+                    PendingAgentApproval {
+                        session_id: session.id.clone(),
+                        host_id: session.host.id.clone(),
+                        host_name: session.host.name.clone(),
+                        run_id: grant.run_id.clone(),
+                        label: format!("Co-Pilot Step {}", step.step_number),
+                        action_summary: spawn_summary.clone(),
+                        agent_label: Some(grant.agent_label.clone()),
+                        agent_color: Some(grant.agent_color.clone()),
+                        timestamp: step_ts,
+                        tx,
+                    },
+                );
+                Some(rx)
+            } else {
+                None
+            };
+            (abort_rx, step, confirm_rx, parent.clone())
+        };
+
+        // Arm cancellation guard BEFORE any `.await` so Axum request cancellation/client disconnect
+        // during Confirm approval wait never leaks zombie entries in `pending_approvals` or leaves
+        // the lead run stuck in `AwaitingApproval`.
+        let mut approval_guard = is_confirm.then(|| PendingHarnessSpawnApprovalGuard {
+            run_id: grant.run_id.clone(),
+            step_id: step_id.clone(),
+            session: session.clone(),
+            step_started,
+            disarmed: false,
+        });
+
+        self.bump_revision();
+        session.broadcast_event(SessionStreamEvent::AgentStepUpdate {
+            run_id: grant.run_id.clone(),
+            step: step.clone(),
+        });
+        session.broadcast_event(SessionStreamEvent::AgentRunUpdate {
+            run: initial_parent_snapshot,
+        });
+
+        let update_parent_step = |step_snapshot: &AgentStepRecord,
+                                  new_status: Option<AgentRunStatus>,
+                                  pending_step: Option<Option<String>>| {
+            let mut active = self.active_runs.lock().unwrap();
+            let Some(parent) = active.get_mut(&grant.run_id) else {
+                return;
+            };
+            if let Some(existing) = parent.steps.iter_mut().find(|s| s.id == step_snapshot.id) {
+                *existing = step_snapshot.clone();
+            } else {
+                parent.steps.push(step_snapshot.clone());
+            }
+            if let Some(st) = new_status
+                && parent.status != AgentRunStatus::Stopped
+            {
+                parent.status = st;
+            }
+            if let Some(ps) = pending_step {
+                parent.pending_approval_step_id = ps;
+            }
+            let parent_clone = parent.clone();
+            drop(active);
+            self.bump_revision();
+            session.broadcast_event(SessionStreamEvent::AgentStepUpdate {
+                run_id: grant.run_id.clone(),
+                step: step_snapshot.clone(),
+            });
+            session.broadcast_event(SessionStreamEvent::AgentRunUpdate { run: parent_clone });
+        };
+
+        if let Some(rx) = confirm_rx {
+            session.broadcast_event(SessionStreamEvent::AgentHud {
+                text: format!("Co-Pilot awaiting approval: {spawn_summary}"),
+                kind: "warning".into(),
+                timestamp: Utc::now().timestamp_millis(),
+            });
+
+            let approved = tokio::select! {
+                r = rx => r.unwrap_or(false),
+                _ = async {
+                    loop {
+                        if *abort_rx.borrow() { break; }
+                        if abort_rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => false,
+            };
+
+            if let Some(ref mut g) = approval_guard {
+                g.disarmed = true;
+            }
+            self.pending_approvals.lock().unwrap().remove(&step_id);
+            self.bump_revision();
+
+            if !approved || *abort_rx.borrow() {
+                let was_abort = *abort_rx.borrow();
+                let err_msg = if was_abort {
+                    "Stopped by user.".to_string()
+                } else {
+                    "Action denied by operator.".to_string()
+                };
+                step.status = AgentStepStatus::Denied;
+                step.error = Some(err_msg.clone());
+                step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                update_parent_step(
+                    &step,
+                    Some(if was_abort {
+                        AgentRunStatus::Stopped
+                    } else {
+                        AgentRunStatus::Running
+                    }),
+                    Some(None),
+                );
+                return Err(err_msg);
+            }
+
+            step.status = AgentStepStatus::Executing;
+            update_parent_step(&step, Some(AgentRunStatus::Running), Some(None));
+        }
+
+        let mut spawned = Vec::new();
+        let mut skipped = Vec::new();
+        if truncated_by_cap > 0 {
+            skipped.push(format!(
+                "Truncated {truncated_by_cap} extra co-agent spec(s) to respect maxAgentsPerSession={max_per_session}"
+            ));
+        }
+        for spec in planned {
+            if *abort_rx.borrow() || CONFIG_STORE.is_vault_locked() {
+                break;
+            }
+            let child_scope = match Self::constrain_child_scope_to_parent(
+                &session,
+                grant.workspace_region,
+                grant.target_window.as_ref(),
+                spec.workspace_region,
+                spec.workspace_region_name,
+                spec.target_window,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    skipped.push(e);
+                    continue;
+                }
+            };
+            let child_steps = spec
+                .max_steps
+                .unwrap_or(grant.max_steps)
+                .clamp(1, grant.max_steps);
+            match self.start_run(StartAgentRunInput {
+                session_id: grant.session_id.clone(),
+                goal: spec.goal,
+                display_goal: None,
+                provider: Some(ProviderId::LocalHarness),
+                // Strictly inherit parent autonomy mode — never escalate Confirm -> Autonomous.
+                autonomy_mode: Some(grant.autonomy_mode),
+                max_steps: Some(child_steps),
+                grid_overlay: Some(grant.grid_overlay),
+                parent_run_id: Some(grant.run_id.clone()),
+                agent_label: spec.label,
+                agent_color: None,
+                workspace_region: child_scope.workspace_region,
+                workspace_region_name: child_scope.workspace_region_name,
+                target_window: child_scope.target_window,
+            }) {
+                Ok(child) => spawned.push(child),
+                Err(e) => skipped.push(e),
+            }
+        }
+
+        if *abort_rx.borrow() {
+            step.status = AgentStepStatus::Denied;
+            step.error = Some("Stopped by user.".into());
+            step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+            update_parent_step(&step, Some(AgentRunStatus::Stopped), Some(None));
+            return Err("Stopped by user.".into());
+        }
+
+        if spawned.is_empty() {
+            let err_msg = if skipped.is_empty() {
+                "No co-agents could be spawned.".to_string()
+            } else {
+                skipped.join("; ")
+            };
+            step.status = AgentStepStatus::Error;
+            step.error = Some(err_msg.clone());
+            step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+            update_parent_step(&step, None, None);
+            return Err(err_msg);
+        }
+
+        let launched_labels: Vec<String> = spawned
+            .iter()
+            .map(|c| {
+                let lbl = c.agent_label.as_deref().unwrap_or(&c.run_id);
+                format!("{lbl} ({})", c.run_id)
+            })
+            .collect();
+        let mut outcome_msg = format!("Spawned: {}", launched_labels.join(", "));
+        if !skipped.is_empty() {
+            outcome_msg.push_str(&format!(" (skipped: {})", skipped.join("; ")));
+        }
+        step.status = AgentStepStatus::Completed;
+        step.assistant_text = Some(outcome_msg);
+        step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+        update_parent_step(&step, None, None);
+
+        let (remaining_after, max_after) = self.remaining_agent_slots_for_session(&grant.session_id);
+        Ok(HarnessSpawnOutcome {
+            spawned,
+            skipped,
+            remaining_slots: remaining_after,
+            max_agents_per_session: max_after,
+        })
     }
 
     fn push_history_stripped(&self, run: &AgentRunState) {
@@ -814,6 +1520,7 @@ impl AgentRunner {
         mut run: AgentRunState,
         execution_goal: String,
         has_secret_goal: bool,
+        use_harness_mcp: bool,
         grid_overlay: bool,
         ui_automation_for_agent: bool,
         step_delay_ms: u64,
@@ -837,11 +1544,28 @@ impl AgentRunner {
         };
 
         let cfg = CONFIG_STORE.get_config();
-        let use_harness_mcp = run.provider == ProviderId::LocalHarness
-            && (cfg.providers.local_harness.mode == HarnessMode::Mcp
-                || cfg.providers.local_harness.harness.is_mcp_only());
 
         if use_harness_mcp {
+            let _grant_guard = HarnessMcpGrantGuard {
+                run_id: run.run_id.clone(),
+            };
+            // Abort early before writing temp MCP configs or spawning any CLI child process if
+            // the run was already stopped before `execute_run_loop` was scheduled.
+            let grant_token = if *abort_rx.borrow() {
+                None
+            } else {
+                self.get_harness_mcp_token(&run.run_id)
+            };
+            let Some(grant_token) = grant_token else {
+                drop(_grant_guard);
+                run.status = AgentRunStatus::Stopped;
+                run.ended_at = Some(Utc::now().to_rfc3339());
+                cleanup_guard.release_auto_mode_once();
+                self.finish_run(&session, &mut run);
+                cleanup_guard.finished = true;
+                return;
+            };
+
             let (dw, dh) = session.dimensions();
             let step_id = format!("step-{}", &uuid::Uuid::new_v4().to_string()[..8]);
             let mut step = AgentStepRecord {
@@ -888,19 +1612,59 @@ impl AgentRunner {
             });
 
             let port = self.server_port();
-            let res = harness::run_harness_mcp_task(
+            let (remaining_slots, max_agents) =
+                self.remaining_agent_slots_for_session(&session.id);
+            let can_spawn_via_mcp = run.parent_run_id.is_none()
+                && !has_secret_goal
+                && run.autonomy_mode != AutonomyMode::Ask
+                && max_agents > 1
+                && remaining_slots > 0;
+            let coop_ctx = harness::HarnessCoopPromptContext {
+                agent_label: run
+                    .agent_label
+                    .clone()
+                    .unwrap_or_else(|| "Agent 1".to_string()),
+                agent_color: run
+                    .agent_color
+                    .clone()
+                    .unwrap_or_else(|| agent_color_for_slot(0).to_string()),
+                is_child: run.parent_run_id.is_some(),
+                has_secret_goal,
+                can_spawn_agents: can_spawn_via_mcp,
+                remaining_slots,
+                max_agents,
+                workspace_region: run.workspace_region,
+                target_window: run.target_window.clone(),
+            };
+
+            let res = harness::run_harness_mcp_task_with_coop(
                 &session.id,
                 &session.host.name,
                 dw,
                 dh,
                 &execution_goal,
                 port,
+                Some(grant_token.as_str()),
+                Some(&coop_ctx),
                 run.autonomy_mode == AutonomyMode::Ask,
                 ui_automation_for_agent,
                 Some(on_line),
                 abort_rx.clone(),
             )
             .await;
+
+            // Preserve any delegation steps (e.g. `desktop_spawn_agents`) appended to `active_runs`
+            // while the harness process was executing before updating step 1 and finalizing.
+            if let Some(live_steps) = self
+                .active_runs
+                .lock()
+                .unwrap()
+                .get(&run.run_id)
+                .map(|r| r.steps.clone())
+            {
+                run.steps = live_steps;
+            }
+            drop(_grant_guard);
 
             step.duration_ms = Some(started.elapsed().as_millis() as u64);
             match res {
@@ -1117,8 +1881,7 @@ impl AgentRunner {
                 .agent
                 .max_agents_per_session
                 .clamp(1, MAX_AGENTS_PER_SESSION_HARD_CAP);
-            let live_on_session = self.count_live_runs_for_session(&session.id);
-            let total_live = self.count_total_live_runs();
+            let (live_on_session, total_live) = self.session_and_total_live_counts(&session.id);
             let remaining_agent_slots = (max_per_session as usize)
                 .saturating_sub(live_on_session)
                 .min(MAX_TOTAL_ACTIVE_AGENT_RUNS.saturating_sub(total_live))
@@ -1126,8 +1889,7 @@ impl AgentRunner {
             let can_spawn_agents = run.parent_run_id.is_none()
                 && !has_secret_goal
                 && max_per_session > 1
-                && run.autonomy_mode != AutonomyMode::Ask
-                && run.provider != ProviderId::LocalHarness;
+                && run.autonomy_mode != AutonomyMode::Ask;
             let peer_roster_summary = self.build_peer_roster_summary(&session.id, &run.run_id);
             let board_xml_live = session.coop().format_board_xml();
             let show_coop_identity = live_on_session > 1
@@ -1506,7 +2268,6 @@ impl AgentRunner {
             if let DesktopAction::SpawnAgents { agents } = action {
                 let deny_reason = Self::spawn_agents_denial_reason(
                     run.parent_run_id.as_deref(),
-                    run.provider,
                     has_secret_goal,
                 );
 
@@ -1536,8 +2297,7 @@ impl AgentRunner {
                     .max_agents_per_session
                     .clamp(1, MAX_AGENTS_PER_SESSION_HARD_CAP)
                     as usize;
-                let live_count = self.count_live_runs_for_session(&session.id);
-                let total_live = self.count_total_live_runs();
+                let (live_count, total_live) = self.session_and_total_live_counts(&session.id);
                 let remaining = max_per_session
                     .saturating_sub(live_count)
                     .min(MAX_TOTAL_ACTIVE_AGENT_RUNS.saturating_sub(total_live));
@@ -1693,6 +2453,20 @@ impl AgentRunner {
                     if *abort_rx.borrow() {
                         break;
                     }
+                    let child_scope = match Self::constrain_child_scope_to_parent(
+                        &session,
+                        run.workspace_region,
+                        run.target_window.as_ref(),
+                        spec.workspace_region,
+                        spec.workspace_region_name,
+                        spec.target_window,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            spawn_errors.push(e);
+                            continue;
+                        }
+                    };
                     let child_steps = spec
                         .max_steps
                         .unwrap_or(run.max_steps)
@@ -1709,9 +2483,9 @@ impl AgentRunner {
                         parent_run_id: Some(run.run_id.clone()),
                         agent_label: spec.label,
                         agent_color: None,
-                        workspace_region: spec.workspace_region,
-                        workspace_region_name: spec.workspace_region_name,
-                        target_window: spec.target_window,
+                        workspace_region: child_scope.workspace_region,
+                        workspace_region_name: child_scope.workspace_region_name,
+                        target_window: child_scope.target_window,
                     }) {
                         Ok(child) => {
                             let lbl = child
@@ -2196,6 +2970,8 @@ impl AgentRunner {
         {
             let mut active_guard = self.active_runs.lock().unwrap();
             active_guard.remove(&run.run_id);
+            let mut grants = self.harness_mcp_grants.lock().unwrap();
+            grants.remove(&run.run_id);
             let mut abort_guard = self.abort_txs.lock().unwrap();
             abort_guard.remove(&run.run_id);
             let mut approvals = self.pending_approvals.lock().unwrap();
@@ -2245,6 +3021,9 @@ impl Drop for RunCleanupGuard {
         }
         let mut snapshot_to_emit = None;
         if let Ok(mut active_guard) = AGENT_RUNNER.active_runs.lock() {
+            if let Ok(mut grants) = AGENT_RUNNER.harness_mcp_grants.lock() {
+                grants.remove(&self.run_id);
+            }
             if let Ok(mut abort_guard) = AGENT_RUNNER.abort_txs.lock() {
                 abort_guard.remove(&self.run_id);
             }
@@ -2314,22 +3093,15 @@ mod tests {
     use crate::types::ControlMode;
 
     #[test]
-    fn spawn_agents_denial_reason_enforces_depth1_harness_and_secret_policies() {
+    fn spawn_agents_denial_reason_enforces_depth1_and_secret_policies() {
+        assert!(AgentRunner::spawn_agents_denial_reason(None, false).is_none());
         assert!(
-            AgentRunner::spawn_agents_denial_reason(None, ProviderId::OpenAISub, false).is_none()
-        );
-        assert!(
-            AgentRunner::spawn_agents_denial_reason(Some("run-lead"), ProviderId::Anthropic, false)
+            AgentRunner::spawn_agents_denial_reason(Some("run-lead"), false)
                 .unwrap()
                 .contains("depth is 1")
         );
         assert!(
-            AgentRunner::spawn_agents_denial_reason(None, ProviderId::LocalHarness, false)
-                .unwrap()
-                .contains("Local Harness")
-        );
-        assert!(
-            AgentRunner::spawn_agents_denial_reason(None, ProviderId::Gemini, true)
+            AgentRunner::spawn_agents_denial_reason(None, true)
                 .unwrap()
                 .contains("secret parameters")
         );

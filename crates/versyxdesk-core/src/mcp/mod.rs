@@ -1,22 +1,24 @@
 pub mod sse;
 
+use crate::agent::runner::{AGENT_RUNNER, HarnessMcpGrantInfo};
 use crate::desktop::coop::{
-    LeaseCursorTag, PRE_OBSERVE_LEASE_WAIT_MS, agent_color_for_label,
-    check_action_workspace_bounds, sanitize_agent_label,
+    LeaseCursorTag, MAX_AGENTS_PER_SESSION_HARD_CAP, PRE_OBSERVE_LEASE_WAIT_MS,
+    agent_color_for_label, check_action_workspace_bounds, sanitize_agent_label,
 };
 use crate::desktop::session_manager::{
     ActionExecError, DesktopSession, MAX_CONCURRENT_SESSIONS, PreparedSemanticAction,
-    SESSION_MANAGER, format_action_label, is_action_password_sensitive, redact_action_text_payload,
+    SESSION_MANAGER, format_action_label, format_action_label_redacted,
+    is_action_password_sensitive, redact_action_text_payload,
 };
 use crate::desktop::ui_tree::{MAX_UI_DEPTH, MAX_UI_NODES};
 use crate::desktop::visual_diff::{PartialRegion, normalize_region};
 use crate::mcp::sse::{MCP_SSE_REGISTRY, VersyxResourceUri, parse_versyx_resource_uri};
 use crate::store::config::{CONFIG_STORE, ConfigStore};
 use crate::types::{
-    ActionSequenceStepInput, ActionSource, CapturedScreenshot, CoopBoardKind, DesktopAction,
-    HostProtocol, MouseButton, NewlineMode, OcrFallbackMode, SavedRegion, ScreenRegion,
-    ScreenshotScope, TypeMethod, UiInspectOptions, UiInspectScope, VisualWaitMode,
-    VisualWaitOptions,
+    ActionSequenceStepInput, ActionSource, AgentWindowTarget, AutonomyMode, CapturedScreenshot,
+    CoopBoardKind, DesktopAction, HostProtocol, MouseButton, NewlineMode, OcrFallbackMode,
+    SavedRegion, ScreenRegion, ScreenshotScope, SpawnCoAgentSpec, TypeMethod, UiInspectOptions,
+    UiInspectScope, VisualWaitMode, VisualWaitOptions,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -537,6 +539,101 @@ pub fn mcp_tool_definitions() -> Value {
     tools
 }
 
+/// Returns the MCP tool list for a request:
+/// - External `/mcp` clients (`grant == None`) receive the standard 25 tools (never `desktop_spawn_agents`).
+/// - Session-pinned Local Harness grants (`grant == Some`) omit cross-host discovery/connect tools
+///   (`desktop_list_hosts`, `desktop_connect_host`) and dynamically append `desktop_spawn_agents`
+///   ONLY for verified live depth-0 leads with free session slots.
+pub fn mcp_tool_definitions_for_grant(grant: Option<&HarnessMcpGrantInfo>) -> Value {
+    let mut tools = mcp_tool_definitions();
+    let Some(g) = grant else {
+        return tools;
+    };
+    if let Some(arr) = tools.as_array_mut() {
+        arr.retain(|t| {
+            !matches!(
+                t.get("name").and_then(|v| v.as_str()),
+                Some("desktop_list_hosts" | "desktop_connect_host")
+            )
+        });
+    }
+    if !g.can_spawn_agents {
+        return tools;
+    }
+    let (remaining, max_per_session) = AGENT_RUNNER.remaining_agent_slots_for_session(&g.session_id);
+    if max_per_session <= 1 || remaining == 0 {
+        return tools;
+    }
+    if let Some(arr) = tools.as_array_mut() {
+        arr.push(json!({
+            "name": "desktop_spawn_agents",
+            "description": format!(
+                "Spawn 1 to {remaining} parallel VersyxDesk Co-Agents inside this desktop session (up to {max_per_session} total concurrent agents). Each spawned worker appears as its own live agent in the VersyxDesk Active Agents roster, inherits this run's safety/approval policy (depth-1 only), shares the fair FIFO input lease, and coordinates via desktop_coop_board."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agents": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": (MAX_AGENTS_PER_SESSION_HARD_CAP as usize).saturating_sub(1),
+                        "description": "Co-agents to launch concurrently (capped by remaining session slots).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "label": {
+                                    "type": "string",
+                                    "description": "Short role name shown in the VersyxDesk roster & viewport cursor pill (e.g. 'Assets Analyst', 'Form Section 2', 'Terminal 1')"
+                                },
+                                "goal": {
+                                    "type": "string",
+                                    "description": "Clear, self-contained subtask goal for this co-agent"
+                                },
+                                "workspaceRegion": {
+                                    "type": "object",
+                                    "description": "Optional pixel bounds { x, y, width, height } scoping this co-agent's work area",
+                                    "properties": {
+                                        "x": { "type": "number" },
+                                        "y": { "type": "number" },
+                                        "width": { "type": "number" },
+                                        "height": { "type": "number" }
+                                    },
+                                    "required": ["x", "y", "width", "height"]
+                                },
+                                "workspaceRegionName": {
+                                    "type": "string",
+                                    "description": "Optional saved region name on this host"
+                                },
+                                "targetWindowHwnd": {
+                                    "type": "number",
+                                    "description": "Optional positive window handle (hwnd) from desktop_list_windows scoping this co-agent to a specific window"
+                                },
+                                "targetWindow": {
+                                    "type": "object",
+                                    "description": "Optional target window { hwnd, title?, processName? } from desktop_list_windows",
+                                    "properties": {
+                                        "hwnd": { "type": "number" },
+                                        "title": { "type": "string" },
+                                        "processName": { "type": "string" }
+                                    },
+                                    "required": ["hwnd"]
+                                },
+                                "maxSteps": {
+                                    "type": "number",
+                                    "description": "Optional step cap for this co-agent (1..50)"
+                                }
+                            },
+                            "required": ["goal"]
+                        }
+                    }
+                },
+                "required": ["agents"]
+            }
+        }));
+    }
+    tools
+}
+
 fn parse_region_obj(v: Option<&Value>) -> Result<Option<ScreenRegion>, String> {
     parse_region_obj_named(v, "region")
 }
@@ -686,10 +783,47 @@ struct McpCoopCallOpts {
     workspace_region: Option<ScreenRegion>,
 }
 
+fn is_ask_mode_blocked_mcp_call(name: &str, args: &Value) -> bool {
+    match name {
+        "desktop_list_hosts"
+        | "desktop_list_sessions"
+        | "desktop_info"
+        | "desktop_screenshot"
+        | "desktop_inspect_ui"
+        | "desktop_list_windows"
+        | "desktop_wait_for_change" => false,
+        "desktop_coop_board" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("read");
+            action != "read"
+        }
+        "desktop_regions" => args.get("action").and_then(|v| v.as_str()) != Some("list"),
+        "desktop_files" => !matches!(
+            args.get("action").and_then(|v| v.as_str()),
+            Some("list" | "read")
+        ),
+        "desktop_clipboard" => args
+            .get("text")
+            .is_some_and(|v| !v.is_null()),
+        _ => true,
+    }
+}
+
+fn region_contained_in(inner: ScreenRegion, outer: ScreenRegion) -> bool {
+    let inner_r = inner.x.saturating_add(inner.width);
+    let inner_b = inner.y.saturating_add(inner.height);
+    let outer_r = outer.x.saturating_add(outer.width);
+    let outer_b = outer.y.saturating_add(outer.height);
+    inner.x >= outer.x && inner.y >= outer.y && inner_r <= outer_r && inner_b <= outer_b
+}
+
 fn extract_mcp_coop_opts(
     args: &Value,
     desktop_width: u32,
     desktop_height: u32,
+    harness_grant: Option<&HarnessMcpGrantInfo>,
 ) -> Result<McpCoopCallOpts, String> {
     let expected_input_epoch = match args.get("expectedInputEpoch") {
         None | Some(Value::Null) => None,
@@ -703,10 +837,34 @@ fn extract_mcp_coop_opts(
         },
     };
     let cursor_tag = match args.get("agentLabel") {
-        None | Some(Value::Null) => None,
+        None | Some(Value::Null) => harness_grant.map(|g| LeaseCursorTag {
+            run_id: g.run_id.clone(),
+            agent_label: g.agent_label.clone(),
+            agent_color: g.agent_color.clone(),
+        }),
         Some(Value::String(s)) => {
             let clean = sanitize_agent_label(s);
-            if clean.is_empty() {
+            if let Some(g) = harness_grant {
+                // Depth-1 children are strictly locked to their assigned identity; depth-0 leads
+                // always bind ownership to `g.run_id` so leases & claims auto-release cleanly and
+                // peer identities can never be spoofed.
+                if g.parent_run_id.is_some()
+                    || clean.is_empty()
+                    || clean.eq_ignore_ascii_case(&g.agent_label)
+                {
+                    Some(LeaseCursorTag {
+                        run_id: g.run_id.clone(),
+                        agent_label: g.agent_label.clone(),
+                        agent_color: g.agent_color.clone(),
+                    })
+                } else {
+                    Some(LeaseCursorTag {
+                        run_id: g.run_id.clone(),
+                        agent_label: clean,
+                        agent_color: g.agent_color.clone(),
+                    })
+                }
+            } else if clean.is_empty() {
                 None
             } else {
                 let color = agent_color_for_label(&clean).to_string();
@@ -719,7 +877,7 @@ fn extract_mcp_coop_opts(
         }
         Some(_) => return Err("\"agentLabel\" must be a string.".into()),
     };
-    let workspace_region = match parse_region_obj_named(args.get("workspaceRegion"), "workspaceRegion")? {
+    let caller_region = match parse_region_obj_named(args.get("workspaceRegion"), "workspaceRegion")? {
         Some(r) => Some(
             normalize_region(
                 PartialRegion {
@@ -735,11 +893,226 @@ fn extract_mcp_coop_opts(
         ),
         None => None,
     };
+    // If this run carries an assigned `workspace_region` on its grant, enforce it server-side so
+    // a harnessed co-agent can never widen or bypass its assigned bounds.
+    let workspace_region = match (harness_grant.and_then(|g| g.workspace_region), caller_region) {
+        (Some(assigned), Some(requested)) => {
+            if !region_contained_in(requested, assigned) {
+                return Err(format!(
+                    "Requested workspaceRegion ({}x{} at {},{}) exceeds assigned co-agent workspace ({}x{} at {},{}).",
+                    requested.width,
+                    requested.height,
+                    requested.x,
+                    requested.y,
+                    assigned.width,
+                    assigned.height,
+                    assigned.x,
+                    assigned.y
+                ));
+            }
+            Some(requested)
+        }
+        (Some(assigned), None) => Some(assigned),
+        (None, requested) => requested,
+    };
     Ok(McpCoopCallOpts {
         expected_input_epoch,
         cursor_tag,
         workspace_region,
     })
+}
+
+fn parse_spawn_co_agent_specs(
+    args: &Value,
+    desktop_width: u32,
+    desktop_height: u32,
+) -> Result<(Vec<SpawnCoAgentSpec>, usize), String> {
+    let Some(arr) = args.get("agents").and_then(|v| v.as_array()) else {
+        return Err("\"agents\" must be a non-empty array of co-agent specifications.".into());
+    };
+    if arr.is_empty() {
+        return Err("\"agents\" must contain at least 1 co-agent specification.".into());
+    }
+    let max_children = (MAX_AGENTS_PER_SESSION_HARD_CAP as usize).saturating_sub(1);
+    let extra_truncated = arr.len().saturating_sub(max_children);
+    let mut specs = Vec::new();
+    for (idx, item) in arr.iter().take(max_children).enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(format!("agents[{idx}] must be an object with a \"goal\" string."));
+        };
+        let raw_goal = match obj.get("goal") {
+            Some(Value::String(s)) => s.trim(),
+            _ => {
+                return Err(format!(
+                    "agents[{idx}].goal must be a non-empty string."
+                ));
+            }
+        };
+        if raw_goal.is_empty() {
+            return Err(format!("agents[{idx}].goal cannot be empty."));
+        }
+        let goal: String = raw_goal.chars().take(2_000).collect();
+
+        let label = match obj.get("label") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let clean = sanitize_agent_label(s);
+                (!clean.is_empty()).then_some(clean)
+            }
+            Some(_) => return Err(format!("agents[{idx}].label must be a string.")),
+        };
+
+        let workspace_region = match parse_region_obj_named(
+            obj.get("workspaceRegion")
+                .or_else(|| obj.get("workspace_region")),
+            &format!("agents[{idx}].workspaceRegion"),
+        )? {
+            Some(r) => Some(
+                normalize_region(
+                    PartialRegion {
+                        x: r.x as f64,
+                        y: r.y as f64,
+                        width: r.width as f64,
+                        height: r.height as f64,
+                    },
+                    desktop_width,
+                    desktop_height,
+                )
+                .map_err(|e| format!("Invalid agents[{idx}].workspaceRegion: {e}"))?,
+            ),
+            None => None,
+        };
+
+        let workspace_region_name = match obj
+            .get("workspaceRegionName")
+            .or_else(|| obj.get("workspace_region_name"))
+        {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.chars().take(64).collect())
+            }
+            Some(_) => {
+                return Err(format!(
+                    "agents[{idx}].workspaceRegionName must be a string."
+                ));
+            }
+        };
+
+        let target_window = if let Some(tw_val) = obj
+            .get("targetWindow")
+            .or_else(|| obj.get("target_window"))
+            .filter(|v| !v.is_null())
+        {
+            let Some(w) = tw_val.as_object() else {
+                return Err(format!(
+                    "agents[{idx}].targetWindow must be an object {{ hwnd, title?, processName? }}."
+                ));
+            };
+            let Some(hwnd) = w.get("hwnd").and_then(json_strict_u64).filter(|&h| h > 0) else {
+                return Err(format!(
+                    "agents[{idx}].targetWindow.hwnd must be a positive integer."
+                ));
+            };
+            let title = w
+                .get("title")
+                .or_else(|| w.get("titleContains"))
+                .or_else(|| w.get("title_contains"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(120).collect());
+            let process_name = w
+                .get("processName")
+                .or_else(|| w.get("process_name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(64).collect());
+            Some(
+                AgentWindowTarget {
+                    hwnd,
+                    title,
+                    process_name,
+                }
+                .sanitized(),
+            )
+        } else if let Some(hwnd_val) = obj
+            .get("targetWindowHwnd")
+            .or_else(|| obj.get("target_window_hwnd"))
+            .filter(|v| !v.is_null())
+        {
+            let Some(hwnd) = json_strict_u64(hwnd_val).filter(|&h| h > 0) else {
+                return Err(format!(
+                    "agents[{idx}].targetWindowHwnd must be a positive integer."
+                ));
+            };
+            Some(
+                AgentWindowTarget {
+                    hwnd,
+                    title: None,
+                    process_name: None,
+                }
+                .sanitized(),
+            )
+        } else {
+            None
+        };
+
+        let max_steps = match obj.get("maxSteps").or_else(|| obj.get("max_steps")) {
+            None | Some(Value::Null) => None,
+            Some(v) => match json_strict_u64(v).filter(|&n| (1..=50).contains(&n)) {
+                Some(n) => Some(n as u32),
+                None => {
+                    return Err(format!(
+                        "agents[{idx}].maxSteps must be an integer between 1 and 50."
+                    ));
+                }
+            },
+        };
+
+        specs.push(SpawnCoAgentSpec {
+            label,
+            goal,
+            workspace_region,
+            workspace_region_name,
+            target_window,
+            max_steps,
+        });
+    }
+    Ok((specs, extra_truncated))
+}
+
+fn sanitize_secret_mcp_args_summary(args: &Value) -> String {
+    let mut cloned = args.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        for key in ["text", "content", "message", "target", "goal", "agents"] {
+            if obj.contains_key(key) {
+                obj.insert(key.to_string(), Value::String("••••".to_string()));
+            }
+        }
+        if let Some(steps) = obj.get_mut("steps").and_then(|v| v.as_array_mut()) {
+            for step in steps {
+                for sub_key in ["args", "arguments"] {
+                    if let Some(sub) = step.get_mut(sub_key).and_then(|v| v.as_object_mut()) {
+                        for k in ["text", "content", "message"] {
+                            if sub.contains_key(k) {
+                                sub.insert(k.to_string(), Value::String("••••".to_string()));
+                            }
+                        }
+                    }
+                }
+                if let Some(step_obj) = step.as_object_mut() {
+                    for k in ["text", "content", "message"] {
+                        if step_obj.contains_key(k) {
+                            step_obj.insert(k.to_string(), Value::String("••••".to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    args_summary(&cloned)
 }
 
 fn args_summary(args: &Value) -> String {
@@ -757,23 +1130,182 @@ pub async fn execute_mcp_tool(
     header_session: Option<&str>,
     query_session: Option<&str>,
 ) -> Value {
+    execute_mcp_tool_with_grant(name, args, header_session, query_session, None).await
+}
+
+pub async fn execute_mcp_tool_with_grant(
+    name: &str,
+    args: &Value,
+    header_session: Option<&str>,
+    query_session: Option<&str>,
+    harness_grant: Option<&HarnessMcpGrantInfo>,
+) -> Value {
+    // Enforce server-side Ask-mode read-only policy for harnessed runs.
+    if let Some(grant) = harness_grant
+        && grant.autonomy_mode == AutonomyMode::Ask
+        && is_ask_mode_blocked_mcp_call(name, args)
+    {
+        return mcp_err("Ask mode is read-only — mutating desktop actions are disabled.");
+    }
+
+    // Enforce session pinning for per-run Local Harness grants so a harnessed CLI cannot pivot
+    // to another desktop session.
+    let effective_query_session = if let Some(grant) = harness_grant {
+        let explicit_arg = args
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let explicit_hdr = header_session.map(str::trim).filter(|s| !s.is_empty());
+        let explicit_q = query_session.map(str::trim).filter(|s| !s.is_empty());
+        for requested in [explicit_arg, explicit_hdr, explicit_q].into_iter().flatten() {
+            if requested != grant.session_id {
+                return mcp_err(
+                    "Agent MCP grant is bound to its owning session and cannot target another session.",
+                );
+            }
+        }
+        Some(grant.session_id.as_str())
+    } else {
+        query_session
+    };
+
     // Multi-host orchestration tools run BEFORE `resolve_session` so cold-start orchestrators
     // can discover saved hosts, list sessions, and launch targets with zero open sessions.
+    // Session-pinned Local Harness grants are strictly barred from enumerating or opening other
+    // hosts and only see their own session in `desktop_list_sessions`.
     match name {
-        "desktop_list_hosts" => return execute_desktop_list_hosts(args),
-        "desktop_list_sessions" => return execute_desktop_list_sessions(args),
-        "desktop_connect_host" => return execute_desktop_connect_host(args).await,
+        "desktop_list_hosts" => {
+            if harness_grant.is_some() {
+                return mcp_err(
+                    "desktop_list_hosts is disabled for session-pinned Local Harness agent grants.",
+                );
+            }
+            return execute_desktop_list_hosts(args);
+        }
+        "desktop_list_sessions" => {
+            return execute_desktop_list_sessions(args, harness_grant);
+        }
+        "desktop_connect_host" => {
+            if harness_grant.is_some() {
+                return mcp_err(
+                    "desktop_connect_host is disabled for session-pinned Local Harness agent grants.",
+                );
+            }
+            return execute_desktop_connect_host(args).await;
+        }
         _ => {}
     }
 
-    let session = match resolve_session(args, header_session, query_session) {
+    let session = match resolve_session(args, header_session, effective_query_session) {
         Ok(s) => s,
         Err(e) => return mcp_err(e),
     };
 
-    let summary = args_summary(args);
+    let is_secret_grant = harness_grant.is_some_and(|g| g.has_secret_goal);
+    let force_confirm_approval =
+        harness_grant.is_some_and(|g| g.autonomy_mode == AutonomyMode::Confirm);
+    let target_window_hwnd =
+        harness_grant.and_then(|g| g.target_window.as_ref().map(|tw| tw.hwnd));
+    let grant_cursor_tag = harness_grant.map(|g| LeaseCursorTag {
+        run_id: g.run_id.clone(),
+        agent_label: g.agent_label.clone(),
+        agent_color: g.agent_color.clone(),
+    });
+    let summary = if is_secret_grant {
+        sanitize_secret_mcp_args_summary(args)
+    } else {
+        args_summary(args)
+    };
 
     match name {
+        "desktop_spawn_agents" => {
+            let Some(grant) = harness_grant else {
+                let msg = "desktop_spawn_agents is only available to a lead Local Harness run launched by VersyxDesk (not external MCP clients).".to_string();
+                session.record_mcp_error(name, "Spawn co-agents (unauthorized)", &summary, &msg);
+                return mcp_err(msg);
+            };
+            // Fail fast BEFORE parsing args or invoking `track_mcp_call` so secret parameters
+            // never leak into previews/activities and blocked callers never trigger approval prompts.
+            if grant.parent_run_id.is_some() {
+                let msg = "Co-agents cannot recursively spawn sub-agents (max delegation depth is 1).".to_string();
+                session.record_mcp_error(name, "Spawn co-agents (depth limit)", &summary, &msg);
+                return mcp_err(msg);
+            }
+            if grant.has_secret_goal {
+                let msg = "Multi-agent delegation is disabled on runs with secret parameters to prevent secret disclosure.".to_string();
+                session.record_mcp_error(name, "Spawn co-agents (secret blocked)", &summary, &msg);
+                return mcp_err(msg);
+            }
+            if grant.autonomy_mode == AutonomyMode::Ask {
+                let msg = "Ask mode is read-only — spawning co-agents is disabled.".to_string();
+                session.record_mcp_error(name, "Spawn co-agents (ask mode)", &summary, &msg);
+                return mcp_err(msg);
+            }
+            if !grant.can_spawn_agents {
+                let msg = "Multi-agent delegation is disabled when maxAgentsPerSession is set to 1.".to_string();
+                session.record_mcp_error(name, "Spawn co-agents (disabled)", &summary, &msg);
+                return mcp_err(msg);
+            }
+            let (dw, dh) = session.dimensions();
+            let (specs, extra_truncated) = match parse_spawn_co_agent_specs(args, dw, dh) {
+                Ok(s) => s,
+                Err(e) => {
+                    session.record_mcp_error(name, "Spawn co-agents (invalid args)", &summary, &e);
+                    return mcp_err(e);
+                }
+            };
+            let preview_action = DesktopAction::SpawnAgents {
+                agents: specs.clone(),
+            };
+            let label = format_action_label(&preview_action);
+            let grant_owned = grant.clone();
+            // When the parent harness run is in `Confirm` mode, `spawn_co_agents_from_harness_mcp`
+            // already gates execution via the unified Co-Pilot approval inbox — avoid double-prompting.
+            // In `Autonomous` mode, mark mutating so `McpApprovalMode::ConfirmAll` still gates it.
+            let require_mcp_gate = grant.autonomy_mode != AutonomyMode::Confirm;
+            let res = session
+                .track_mcp_call_with_coop_policy(
+                    name,
+                    &label,
+                    &summary,
+                    Some(&preview_action),
+                    require_mcp_gate,
+                    false,
+                    grant_cursor_tag.as_ref(),
+                    move |_| async move {
+                        let outcome = AGENT_RUNNER
+                            .spawn_co_agents_from_harness_mcp(&grant_owned, specs, extra_truncated)
+                            .await
+                            .map_err(ActionExecError::Other)?;
+                        let spawned_json: Vec<Value> = outcome
+                            .spawned
+                            .iter()
+                            .map(|c| {
+                                json!({
+                                    "runId": c.run_id,
+                                    "label": c.agent_label,
+                                    "color": c.agent_color,
+                                    "status": c.status,
+                                    "autonomyMode": c.autonomy_mode,
+                                    "workspaceRegion": c.workspace_region,
+                                    "targetWindow": c.target_window,
+                                })
+                            })
+                            .collect();
+                        Ok(mcp_ok(vec![mcp_text(json!({
+                            "ok": true,
+                            "spawnedCount": spawned_json.len(),
+                            "spawned": spawned_json,
+                            "skipped": outcome.skipped,
+                            "remainingSlots": outcome.remaining_slots,
+                            "maxAgentsPerSession": outcome.max_agents_per_session,
+                        }))]))
+                    },
+                )
+                .await;
+            res.unwrap_or_else(mcp_exec_err)
+        }
         "desktop_list_windows" => {
             let res = session
                 .track_mcp_call(name, "List remote windows", &summary, None, false, || async {
@@ -809,7 +1341,16 @@ pub async fn execute_mcp_tool(
                     return mcp_err(msg);
                 }
             };
-            let coop_opts = match extract_mcp_coop_opts(args, dw, dh) {
+            if let Some(assigned_hwnd) = target_window_hwnd
+                && hwnd != assigned_hwnd
+            {
+                let msg = format!(
+                    "Co-agent is pinned to target window hwnd {assigned_hwnd} and cannot focus another window (hwnd {hwnd})."
+                );
+                session.record_mcp_error(name, "Focus window (window pinned)", &summary, &msg);
+                return mcp_err(msg);
+            }
+            let coop_opts = match extract_mcp_coop_opts(args, dw, dh, harness_grant) {
                 Ok(o) => o,
                 Err(e) => {
                     session.record_mcp_error(name, "Focus window (invalid args)", &summary, &e);
@@ -833,12 +1374,13 @@ pub async fn execute_mcp_tool(
             let session_exec = session.clone();
             let cursor_tag_ref = coop_opts.cursor_tag.clone();
             let res = session
-                .track_mcp_call_with_coop(
+                .track_mcp_call_with_coop_policy(
                     name,
                     &label,
                     &summary,
                     Some(&preview_action),
                     true,
+                    force_confirm_approval,
                     cursor_tag_ref.as_ref(),
                     move |_| async move {
                         let (win, new_epoch) = session_exec
@@ -878,14 +1420,50 @@ pub async fn execute_mcp_tool(
                 session.record_mcp_error(name, "Coop board (invalid args)", &summary, &msg);
                 return mcp_err(msg);
             }
-            let author_label = match args.get("agentLabel") {
-                None | Some(Value::Null) => "MCP".to_string(),
+            if let Some(grant) = harness_grant
+                && grant.has_secret_goal
+                && action != "read"
+            {
+                let msg = "Writing to the Shared Coordination Board is disabled on runs with secret parameters to prevent secret disclosure.".to_string();
+                session.record_mcp_error(name, "Coop board (secret blocked)", &summary, &msg);
+                return mcp_err(msg);
+            }
+            let (owner_id, author_label, author_color) = match args.get("agentLabel") {
+                None | Some(Value::Null) => {
+                    if let Some(g) = harness_grant {
+                        (
+                            g.run_id.clone(),
+                            g.agent_label.clone(),
+                            g.agent_color.clone(),
+                        )
+                    } else {
+                        let lbl = "MCP".to_string();
+                        let col = agent_color_for_label(&lbl).to_string();
+                        (format!("mcp:{lbl}"), lbl, col)
+                    }
+                }
                 Some(Value::String(s)) => {
                     let clean = sanitize_agent_label(s);
-                    if clean.is_empty() {
-                        "MCP".to_string()
+                    if let Some(g) = harness_grant {
+                        if g.parent_run_id.is_some()
+                            || clean.is_empty()
+                            || clean.eq_ignore_ascii_case(&g.agent_label)
+                        {
+                            (
+                                g.run_id.clone(),
+                                g.agent_label.clone(),
+                                g.agent_color.clone(),
+                            )
+                        } else {
+                            (g.run_id.clone(), clean, g.agent_color.clone())
+                        }
+                    } else if clean.is_empty() {
+                        let lbl = "MCP".to_string();
+                        let col = agent_color_for_label(&lbl).to_string();
+                        (format!("mcp:{lbl}"), lbl, col)
                     } else {
-                        clean
+                        let col = agent_color_for_label(&clean).to_string();
+                        (format!("mcp:{clean}"), clean, col)
                     }
                 }
                 Some(_) => {
@@ -918,8 +1496,6 @@ pub async fn execute_mcp_tool(
                     return mcp_err(e);
                 }
             };
-            let author_color = agent_color_for_label(&author_label).to_string();
-            let owner_id = format!("mcp:{author_label}");
             let target = match args.get("target") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) => Some(s.clone()),
@@ -983,11 +1559,28 @@ pub async fn execute_mcp_tool(
                         _ => {}
                     }
                     let snap = session_exec.coop().full_snapshot();
+                    let active_agents: Vec<Value> = AGENT_RUNNER
+                        .list_active_runs_for_session(&session_exec.id)
+                        .into_iter()
+                        .map(|r| {
+                            json!({
+                                "runId": r.run_id,
+                                "label": r.agent_label,
+                                "color": r.agent_color,
+                                "status": r.status,
+                                "parentRunId": r.parent_run_id,
+                                "stepCount": r.steps.len(),
+                                "workspaceRegion": r.workspace_region,
+                                "targetWindow": r.target_window,
+                            })
+                        })
+                        .collect();
                     Ok(mcp_ok(vec![mcp_text(json!({
                         "ok": true,
                         "action": action_owned,
                         "board": snap.board,
                         "lease": snap.lease,
+                        "activeAgents": active_agents,
                         "inputEpoch": snap.input_epoch,
                         "frameSeq": session_exec.latest_frame_seq(),
                     }))]))
@@ -1280,8 +1873,12 @@ pub async fn execute_mcp_tool(
             let cp_max_width = json_finite_u32(args.get("checkpointMaxWidth")).map(|n| n.clamp(64, 4096));
 
             let (dw, dh) = session.dimensions();
-            let safe_seq_summary = sanitize_sequence_args_summary(args, &summary);
-            let coop_opts = match extract_mcp_coop_opts(args, dw, dh) {
+            let safe_seq_summary = if is_secret_grant {
+                summary.clone()
+            } else {
+                sanitize_sequence_args_summary(args, &summary)
+            };
+            let coop_opts = match extract_mcp_coop_opts(args, dw, dh, harness_grant) {
                 Ok(o) => o,
                 Err(e) => {
                     session.record_mcp_error(
@@ -1318,7 +1915,7 @@ pub async fn execute_mcp_tool(
                     cursor_tag_ref.as_ref(),
                     move |_| async move {
                         let seq = session_exec
-                            .execute_action_sequence_with_coop(
+                            .execute_action_sequence_with_coop_policy(
                                 steps,
                                 ActionSource::Mcp,
                                 pause_before_submit,
@@ -1328,9 +1925,12 @@ pub async fn execute_mcp_tool(
                                 cp_region_name.as_deref(),
                                 cp_max_width,
                                 true,
+                                force_confirm_approval,
+                                is_secret_grant,
                                 coop_opts.expected_input_epoch,
                                 coop_opts.cursor_tag,
                                 coop_opts.workspace_region,
+                                target_window_hwnd,
                             )
                             .await?;
 
@@ -1366,13 +1966,15 @@ pub async fn execute_mcp_tool(
                 .and_then(|v| v.as_str())
                 .unwrap_or("list");
             let res = session
-                .track_mcp_call(
+                .track_mcp_call_with_coop_policy(
                     name,
                     &format!("Regions: {action}"),
                     &summary,
                     None,
                     action != "list",
-                    || async {
+                    force_confirm_approval,
+                    grant_cursor_tag.as_ref(),
+                    |_| async {
                     match action {
                         "list" => {
                             let regions = CONFIG_STORE
@@ -1388,12 +1990,16 @@ pub async fn execute_mcp_tool(
                                 .unwrap_or("")
                                 .trim()
                                 .to_string();
-                            let num = |k: &str| -> Result<u32, String> {
+                            let num = |k: &str| -> Result<u32, ActionExecError> {
                                 args.get(k)
                                     .and_then(|v| v.as_f64())
                                     .filter(|f| f.is_finite() && *f >= 0.0)
                                     .map(|f| f.round() as u32)
-                                    .ok_or_else(|| format!("regions save requires numeric {k}"))
+                                    .ok_or_else(|| {
+                                        ActionExecError::Other(format!(
+                                            "regions save requires numeric {k}"
+                                        ))
+                                    })
                             };
                             let saved = SavedRegion {
                                 name: reg_name.clone(),
@@ -1406,8 +2012,9 @@ pub async fn execute_mcp_tool(
                                 width: num("width")?,
                                 height: num("height")?,
                             };
-                            let regions =
-                                CONFIG_STORE.upsert_host_region(&session.host.id, saved)?;
+                            let regions = CONFIG_STORE
+                                .upsert_host_region(&session.host.id, saved)
+                                .map_err(ActionExecError::Other)?;
                             Ok(mcp_ok(vec![mcp_text(json!({
                                 "saved": reg_name,
                                 "regions": regions,
@@ -1420,18 +2027,21 @@ pub async fn execute_mcp_tool(
                                 .unwrap_or("")
                                 .trim()
                                 .to_string();
-                            let regions =
-                                CONFIG_STORE.delete_host_region(&session.host.id, &reg_name)?;
+                            let regions = CONFIG_STORE
+                                .delete_host_region(&session.host.id, &reg_name)
+                                .map_err(ActionExecError::Other)?;
                             Ok(mcp_ok(vec![mcp_text(json!({
                                 "deleted": reg_name,
                                 "regions": regions,
                             }))]))
                         }
-                        other => Err(format!("Unsupported desktop_regions action \"{other}\"")),
+                        other => Err(ActionExecError::Other(format!(
+                            "Unsupported desktop_regions action \"{other}\""
+                        ))),
                     }
                 })
                 .await;
-            res.unwrap_or_else(mcp_err)
+            res.unwrap_or_else(mcp_exec_err)
         }
 
         "desktop_files" => {
@@ -1440,7 +2050,15 @@ pub async fn execute_mcp_tool(
                 .and_then(|v| v.as_str())
                 .unwrap_or("list");
             let res = session
-                .track_mcp_call(name, &format!("Files: {action}"), &summary, None, action == "write", || async {
+                .track_mcp_call_with_coop_policy(
+                    name,
+                    &format!("Files: {action}"),
+                    &summary,
+                    None,
+                    action == "write",
+                    force_confirm_approval,
+                    grant_cursor_tag.as_ref(),
+                    |_| async {
                     match action {
                         "list" => {
                             let files = session.list_transferred_files();
@@ -1454,7 +2072,11 @@ pub async fn execute_mcp_tool(
                             let filename = args
                                 .get("filename")
                                 .and_then(|v| v.as_str())
-                                .ok_or_else(|| "desktop_files write requires filename".to_string())?;
+                                .ok_or_else(|| {
+                                    ActionExecError::Other(
+                                        "desktop_files write requires filename".to_string(),
+                                    )
+                                })?;
                             let content = args
                                 .get("content")
                                 .and_then(|v| v.as_str())
@@ -1466,30 +2088,47 @@ pub async fn execute_mcp_tool(
                             let bytes = if enc == "base64" {
                                 STANDARD
                                     .decode(content)
-                                    .map_err(|e| format!("Invalid base64 content: {e}"))?
+                                    .map_err(|e| {
+                                        ActionExecError::Other(format!(
+                                            "Invalid base64 content: {e}"
+                                        ))
+                                    })?
                             } else {
                                 content.as_bytes().to_vec()
                             };
-                            let info = session.save_transferred_file_async(filename, bytes).await?;
+                            let info = session
+                                .save_transferred_file_async(filename, bytes)
+                                .await
+                                .map_err(ActionExecError::Other)?;
                             Ok(mcp_ok(vec![mcp_text(json!({ "file": info }))]))
                         }
                         "read" => {
                             let filename = args
                                 .get("filename")
                                 .and_then(|v| v.as_str())
-                                .ok_or_else(|| "desktop_files read requires filename".to_string())?;
+                                .ok_or_else(|| {
+                                    ActionExecError::Other(
+                                        "desktop_files read requires filename".to_string(),
+                                    )
+                                })?;
                             let path = session
                                 .get_transferred_file_path(filename)
-                                .ok_or_else(|| format!("File not found or invalid path: {filename}"))?;
-                            let meta = tokio::fs::metadata(&path)
-                                .await
-                                .map_err(|e| format!("Failed reading file metadata: {e}"))?;
+                                .ok_or_else(|| {
+                                    ActionExecError::Other(format!(
+                                        "File not found or invalid path: {filename}"
+                                    ))
+                                })?;
+                            let meta = tokio::fs::metadata(&path).await.map_err(|e| {
+                                ActionExecError::Other(format!("Failed reading file metadata: {e}"))
+                            })?;
                             if meta.len() > 25 * 1024 * 1024 {
-                                return Err("File exceeds maximum transfer read size of 25 MB.".into());
+                                return Err(ActionExecError::Other(
+                                    "File exceeds maximum transfer read size of 25 MB.".into(),
+                                ));
                             }
-                            let bytes = tokio::fs::read(&path)
-                                .await
-                                .map_err(|e| format!("Failed reading file: {e}"))?;
+                            let bytes = tokio::fs::read(&path).await.map_err(|e| {
+                                ActionExecError::Other(format!("Failed reading file: {e}"))
+                            })?;
                             let requested_enc = args
                                 .get("encoding")
                                 .and_then(|v| v.as_str())
@@ -1509,16 +2148,18 @@ pub async fn execute_mcp_tool(
                                 "content": body,
                             }))]))
                         }
-                        other => Err(format!("Unsupported desktop_files action \"{other}\"")),
+                        other => Err(ActionExecError::Other(format!(
+                            "Unsupported desktop_files action \"{other}\""
+                        ))),
                     }
                 })
                 .await;
-            res.unwrap_or_else(mcp_err)
+            res.unwrap_or_else(mcp_exec_err)
         }
 
         "desktop_click_element" | "desktop_type_element" => {
             let (dw, dh) = session.dimensions();
-            let coop_opts = match extract_mcp_coop_opts(args, dw, dh) {
+            let coop_opts = match extract_mcp_coop_opts(args, dw, dh, harness_grant) {
                 Ok(o) => o,
                 Err(e) => {
                     let safe_err_summary = if name == "desktop_type_element" {
@@ -1567,18 +2208,14 @@ pub async fn execute_mcp_tool(
             {
                 Ok(p) => p,
                 Err(e) => {
-                    let is_pwd_err = session.is_action_password_sensitive_for_session(&raw_action);
-                    let safe_err_summary = if is_pwd_err || name == "desktop_type_element" {
+                    let redact_err =
+                        is_secret_grant || session.is_action_password_sensitive_for_session(&raw_action);
+                    let safe_err_summary = if redact_err || name == "desktop_type_element" {
                         sanitize_type_element_args_summary(args, &summary)
                     } else {
                         summary.clone()
                     };
-                    let err_act = if is_pwd_err {
-                        redact_action_text_payload(&raw_action)
-                    } else {
-                        raw_action.clone()
-                    };
-                    let err_label = format_action_label(&err_act);
+                    let err_label = format_action_label_redacted(&raw_action, redact_err);
                     session.record_mcp_error(name, &err_label, &safe_err_summary, &e);
                     return mcp_err(e);
                 }
@@ -1587,45 +2224,55 @@ pub async fn execute_mcp_tool(
                 && let Some(bounds_err) =
                     check_action_workspace_bounds(&prepared.action, ws_region)
             {
-                let safe_err_summary = if is_action_password_sensitive(&prepared.action) {
+                let redact_bounds =
+                    is_secret_grant || is_action_password_sensitive(&prepared.action);
+                let safe_err_summary = if redact_bounds {
                     sanitize_type_element_args_summary(args, &summary)
                 } else {
                     summary.clone()
                 };
-                session.record_mcp_error(name, &format_action_label(&prepared.action), &safe_err_summary, &bounds_err);
+                let bounds_label = format_action_label_redacted(&prepared.action, redact_bounds);
+                session.record_mcp_error(name, &bounds_label, &safe_err_summary, &bounds_err);
                 return mcp_err(bounds_err);
             }
             let is_pwd_preview = is_action_password_sensitive(&prepared.action);
-            let safe_summary = if is_pwd_preview {
+            let redact_text = is_secret_grant || is_pwd_preview;
+            let safe_summary = if redact_text {
                 sanitize_type_element_args_summary(args, &summary)
             } else {
                 summary.clone()
             };
-            let label = format_action_label(&prepared.action);
-            let action_ref = prepared.action.clone();
+            let label = format_action_label_redacted(&prepared.action, redact_text);
+            let action_ref = if redact_text {
+                redact_action_text_payload(&prepared.action)
+            } else {
+                prepared.action.clone()
+            };
             let session_exec = session.clone();
             let expected_epoch = coop_opts.expected_input_epoch;
             let cursor_tag = coop_opts.cursor_tag;
             let cursor_tag_ref = cursor_tag.clone();
             let ws_region = coop_opts.workspace_region;
             let res = session
-                .track_mcp_call_with_coop(
+                .track_mcp_call_with_coop_policy(
                     name,
                     &label,
                     &safe_summary,
                     Some(&action_ref),
                     true,
+                    force_confirm_approval,
                     cursor_tag_ref.as_ref(),
                     move |waited_for_approval| async move {
                         let (msg, resolved, new_epoch) = session_exec
-                            .execute_prepared_semantic_action_with_coop(
+                            .execute_prepared_semantic_action_with_coop_and_window(
                                 prepared,
                                 ActionSource::Mcp,
-                                is_pwd_preview,
+                                redact_text,
                                 waited_for_approval,
                                 expected_epoch,
                                 cursor_tag,
                                 ws_region,
+                                target_window_hwnd,
                             )
                             .await?;
                         Ok(mcp_ok(vec![mcp_text(json!({
@@ -1644,7 +2291,7 @@ pub async fn execute_mcp_tool(
         "desktop_clipboard" => {
             if let Some(txt) = args.get("text").and_then(|v| v.as_str()) {
                 let (dw, dh) = session.dimensions();
-                let coop_opts = match extract_mcp_coop_opts(args, dw, dh) {
+                let coop_opts = match extract_mcp_coop_opts(args, dw, dh, harness_grant) {
                     Ok(o) => o,
                     Err(e) => {
                         session.record_mcp_error(
@@ -1671,36 +2318,46 @@ pub async fn execute_mcp_tool(
                 let action = DesktopAction::ClipboardSet {
                     text: txt.to_string(),
                 };
-                let label = format_action_label(&action);
-                let action_ref = action.clone();
+                let label = format_action_label_redacted(&action, is_secret_grant);
+                let action_ref = if is_secret_grant {
+                    redact_action_text_payload(&action)
+                } else {
+                    action.clone()
+                };
                 let session_exec = session.clone();
                 let cursor_tag_ref = coop_opts.cursor_tag.clone();
                 let res = session
-                    .track_mcp_call_with_coop(
+                    .track_mcp_call_with_coop_policy(
                         name,
                         &label,
                         &summary,
                         Some(&action_ref),
                         true,
+                        force_confirm_approval,
                         cursor_tag_ref.as_ref(),
                         move |_| async move {
                             let (_, _, new_epoch) = session_exec
-                                .execute_prepared_semantic_action_with_coop(
+                                .execute_prepared_semantic_action_with_coop_and_window(
                                     PreparedSemanticAction {
                                         action,
                                         target: None,
                                     },
                                     ActionSource::Mcp,
-                                    false,
+                                    is_secret_grant,
                                     false,
                                     coop_opts.expected_input_epoch,
                                     coop_opts.cursor_tag,
+                                    None,
                                     None,
                                 )
                                 .await?;
                             Ok(mcp_ok(vec![mcp_text(json!({
                                 "ok": true,
-                                "clipboardText": session_exec.clipboard_text(),
+                                "clipboardText": if is_secret_grant {
+                                    "••••".to_string()
+                                } else {
+                                    session_exec.clipboard_text()
+                                },
                                 "inputEpoch": new_epoch,
                                 "frameSeq": session_exec.latest_frame_seq(),
                             }))]))
@@ -1727,7 +2384,7 @@ pub async fn execute_mcp_tool(
                 Ok(a) => a,
                 Err(e) => return mcp_err(e),
             };
-            let coop_opts = match extract_mcp_coop_opts(args, dw, dh) {
+            let coop_opts = match extract_mcp_coop_opts(args, dw, dh, harness_grant) {
                 Ok(o) => o,
                 Err(e) => {
                     session.record_mcp_error(
@@ -1742,7 +2399,12 @@ pub async fn execute_mcp_tool(
             if let Some(ws_region) = coop_opts.workspace_region
                 && let Some(bounds_err) = check_action_workspace_bounds(&action, ws_region)
             {
-                session.record_mcp_error(name, &format_action_label(&action), &summary, &bounds_err);
+                session.record_mcp_error(
+                    name,
+                    &format_action_label_redacted(&action, is_secret_grant),
+                    &summary,
+                    &bounds_err,
+                );
                 return mcp_err(bounds_err);
             }
             if let Some(expected) = coop_opts.expected_input_epoch {
@@ -1750,38 +2412,47 @@ pub async fn execute_mcp_tool(
                 if cur != expected {
                     session.record_mcp_error(
                         name,
-                        &format!("{} (stale epoch {expected} != {cur})", format_action_label(&action)),
+                        &format!(
+                            "{} (stale epoch {expected} != {cur})",
+                            format_action_label_redacted(&action, is_secret_grant)
+                        ),
                         &summary,
                         "Stale frame: desktop state changed since expectedInputEpoch.",
                     );
                     return mcp_stale_err(expected, cur, session.latest_frame_seq());
                 }
             }
-            let label = format_action_label(&action);
-            let action_ref = action.clone();
+            let label = format_action_label_redacted(&action, is_secret_grant);
+            let action_ref = if is_secret_grant {
+                redact_action_text_payload(&action)
+            } else {
+                action.clone()
+            };
             let session_exec = session.clone();
             let cursor_tag_ref = coop_opts.cursor_tag.clone();
             let res = session
-                .track_mcp_call_with_coop(
+                .track_mcp_call_with_coop_policy(
                     name,
                     &label,
                     &summary,
                     Some(&action_ref),
                     true,
+                    force_confirm_approval,
                     cursor_tag_ref.as_ref(),
                     move |_| async move {
                         let (msg, _, new_epoch) = session_exec
-                            .execute_prepared_semantic_action_with_coop(
+                            .execute_prepared_semantic_action_with_coop_and_window(
                                 PreparedSemanticAction {
                                     action,
                                     target: None,
                                 },
                                 ActionSource::Mcp,
-                                false,
+                                is_secret_grant,
                                 false,
                                 coop_opts.expected_input_epoch,
                                 coop_opts.cursor_tag,
                                 coop_opts.workspace_region,
+                                target_window_hwnd,
                             )
                             .await?;
                         Ok(mcp_ok(vec![mcp_text(json!({
@@ -2060,6 +2731,17 @@ pub async fn handle_mcp_json_rpc_with_context(
     query_session: Option<&str>,
     mcp_session_id: Option<&str>,
 ) -> Option<Value> {
+    handle_mcp_json_rpc_with_harness_grant(req, header_session, query_session, mcp_session_id, None)
+        .await
+}
+
+pub async fn handle_mcp_json_rpc_with_harness_grant(
+    req: &Value,
+    header_session: Option<&str>,
+    query_session: Option<&str>,
+    mcp_session_id: Option<&str>,
+    harness_grant: Option<&HarnessMcpGrantInfo>,
+) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -2105,15 +2787,21 @@ pub async fn handle_mcp_json_rpc_with_context(
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "tools": mcp_tool_definitions(),
+                    "tools": mcp_tool_definitions_for_grant(harness_grant),
                 }
             })
         }
         "tools/call" => {
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let tool_result =
-                execute_mcp_tool(tool_name, &tool_args, header_session, query_session).await;
+            let tool_result = execute_mcp_tool_with_grant(
+                tool_name,
+                &tool_args,
+                header_session,
+                query_session,
+                harness_grant,
+            )
+            .await;
             json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2121,7 +2809,7 @@ pub async fn handle_mcp_json_rpc_with_context(
             })
         }
         "prompts/list" => {
-            let prompts = build_mcp_prompts_list();
+            let prompts = build_mcp_prompts_list_for_grant(harness_grant);
             json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2130,13 +2818,13 @@ pub async fn handle_mcp_json_rpc_with_context(
                 }
             })
         }
-        "prompts/get" => handle_mcp_prompts_get(&req_id, &params),
+        "prompts/get" => handle_mcp_prompts_get(&req_id, &params, harness_grant),
         "resources/list" => {
             json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "resources": build_mcp_resources_list(),
+                    "resources": build_mcp_resources_list_for_grant(harness_grant),
                 }
             })
         }
@@ -2149,10 +2837,12 @@ pub async fn handle_mcp_json_rpc_with_context(
                 }
             })
         }
-        "resources/read" => handle_mcp_resources_read(&req_id, &params).await,
-        "resources/subscribe" => handle_mcp_resources_subscribe(&req_id, &params, mcp_session_id),
+        "resources/read" => handle_mcp_resources_read(&req_id, &params, harness_grant).await,
+        "resources/subscribe" => {
+            handle_mcp_resources_subscribe(&req_id, &params, mcp_session_id, harness_grant)
+        }
         "resources/unsubscribe" => {
-            handle_mcp_resources_unsubscribe(&req_id, &params, mcp_session_id)
+            handle_mcp_resources_unsubscribe(&req_id, &params, mcp_session_id, harness_grant)
         }
         other => {
             json!({
@@ -2188,16 +2878,34 @@ fn format_mcp_playbook_description(
     }
 }
 
-fn build_mcp_prompts_list() -> Vec<Value> {
-    let hosts_by_id: std::collections::HashMap<String, String> = crate::store::config::CONFIG_STORE
-        .list_public_hosts()
-        .into_iter()
-        .map(|h| (h.id, h.name))
-        .collect();
+pub fn build_mcp_prompts_list_for_grant(grant: Option<&HarnessMcpGrantInfo>) -> Vec<Value> {
+    let pinned_host_id: Option<Option<String>> = grant.map(|g| {
+        SESSION_MANAGER
+            .get_session(&g.session_id)
+            .map(|s| s.host.id.clone())
+    });
+
+    let hosts_by_id: std::collections::HashMap<String, String> =
+        crate::store::config::CONFIG_STORE
+            .list_public_hosts()
+            .into_iter()
+            .filter(|h| match &pinned_host_id {
+                None => true,
+                Some(Some(hid)) => h.id == *hid,
+                Some(None) => false,
+            })
+            .map(|h| (h.id, h.name))
+            .collect();
 
     crate::store::config::CONFIG_STORE
         .list_playbooks(None)
         .into_iter()
+        .filter(|pb| match (&pinned_host_id, pb.host_id.as_deref()) {
+            (None, _) => true,
+            (Some(_), None) => true,
+            (Some(Some(hid)), Some(pb_hid)) => pb_hid == hid.as_str(),
+            (Some(None), Some(_)) => false,
+        })
         .map(|pb| {
             let desc = format_mcp_playbook_description(&pb, &hosts_by_id);
             let arguments: Vec<Value> = pb
@@ -2227,7 +2935,11 @@ fn build_mcp_prompts_list() -> Vec<Value> {
         .collect()
 }
 
-fn handle_mcp_prompts_get(req_id: &Value, params: &Value) -> Value {
+fn handle_mcp_prompts_get(
+    req_id: &Value,
+    params: &Value,
+    harness_grant: Option<&HarnessMcpGrantInfo>,
+) -> Value {
     let Some(name) = params
         .get("name")
         .and_then(|v| v.as_str())
@@ -2254,6 +2966,23 @@ fn handle_mcp_prompts_get(req_id: &Value, params: &Value) -> Value {
             }
         });
     };
+    if let Some(grant) = harness_grant
+        && let Some(ref pb_hid) = playbook.host_id
+    {
+        let allowed = SESSION_MANAGER
+            .get_session(&grant.session_id)
+            .is_some_and(|s| s.host.id == *pb_hid);
+        if !allowed {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32602,
+                    "message": format!("Unknown prompt/playbook: {name}"),
+                }
+            });
+        }
+    }
 
     let mut supplied = std::collections::HashMap::new();
     if let Some(args_val) = params.get("arguments")
@@ -2365,11 +3094,15 @@ fn build_sanitized_hosts_payload(protocol_filter: Option<HostProtocol>) -> Value
     })
 }
 
-fn build_sessions_payload(host_id_filter: Option<&str>) -> Value {
+fn build_sessions_payload(
+    host_id_filter: Option<&str>,
+    pinned_session_id: Option<&str>,
+) -> Value {
     let active_sid = SESSION_MANAGER.active_session_id();
     let sessions: Vec<Value> = SESSION_MANAGER
         .list_sessions()
         .into_iter()
+        .filter(|s| pinned_session_id.is_none_or(|ps| s.id == ps))
         .filter(|s| host_id_filter.is_none_or(|hid| s.host_id == hid))
         .map(|s| {
             let is_active = active_sid.as_deref() == Some(s.id.as_str());
@@ -2381,10 +3114,15 @@ fn build_sessions_payload(host_id_filter: Option<&str>) -> Value {
         })
         .collect();
 
+    let visible_active_sid = match pinned_session_id {
+        Some(ps) => active_sid.filter(|a| a == ps),
+        None => active_sid,
+    };
+
     json!({
         "sessions": sessions,
         "count": sessions.len(),
-        "activeSessionId": active_sid,
+        "activeSessionId": visible_active_sid,
         "maxConcurrentSessions": MAX_CONCURRENT_SESSIONS,
     })
 }
@@ -2448,7 +3186,10 @@ fn execute_desktop_list_hosts(args: &Value) -> Value {
     ))])
 }
 
-fn execute_desktop_list_sessions(args: &Value) -> Value {
+fn execute_desktop_list_sessions(
+    args: &Value,
+    harness_grant: Option<&HarnessMcpGrantInfo>,
+) -> Value {
     let host_filter = match args.get("hostId") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
@@ -2461,7 +3202,10 @@ fn execute_desktop_list_sessions(args: &Value) -> Value {
         }
         Some(_) => return mcp_err("\"hostId\" must be a string."),
     };
-    mcp_ok(vec![mcp_text(build_sessions_payload(host_filter))])
+    mcp_ok(vec![mcp_text(build_sessions_payload(
+        host_filter,
+        harness_grant.map(|g| g.session_id.as_str()),
+    ))])
 }
 
 async fn execute_desktop_connect_host(args: &Value) -> Value {
@@ -2643,23 +3387,29 @@ async fn execute_desktop_connect_host(args: &Value) -> Value {
     }))])
 }
 
-fn build_mcp_resources_list() -> Vec<Value> {
-    let mut resources = vec![
-        json!({
+fn build_mcp_resources_list_for_grant(grant: Option<&HarnessMcpGrantInfo>) -> Vec<Value> {
+    let mut resources = Vec::new();
+    if grant.is_none() {
+        resources.push(json!({
             "uri": "versyxdesk://hosts",
             "name": "Saved Windows Hosts",
             "description": "Sanitized list of saved VersyxDesk hosts (zero secrets) and active session bindings.",
             "mimeType": "application/json",
-        }),
-        json!({
+        }));
+        resources.push(json!({
             "uri": "versyxdesk://sessions",
             "name": "Active Desktop Sessions",
             "description": "Live VersyxDesk remote desktop sessions across all connected hosts.",
             "mimeType": "application/json",
-        }),
-    ];
+        }));
+    }
 
     for sess in SESSION_MANAGER.list_sessions() {
+        if let Some(g) = grant
+            && sess.id != g.session_id
+        {
+            continue;
+        }
         let sid = &sess.id;
         let label = &sess.host_name;
         resources.push(json!({
@@ -2689,6 +3439,22 @@ fn build_mcp_resources_list() -> Vec<Value> {
     }
 
     resources
+}
+
+fn is_resource_allowed_for_grant(
+    uri: &VersyxResourceUri,
+    grant: Option<&HarnessMcpGrantInfo>,
+) -> bool {
+    let Some(g) = grant else {
+        return true;
+    };
+    match uri {
+        VersyxResourceUri::Hosts | VersyxResourceUri::Sessions => false,
+        VersyxResourceUri::SessionInfo(sid)
+        | VersyxResourceUri::SessionActions(sid)
+        | VersyxResourceUri::SessionScreenshot(sid)
+        | VersyxResourceUri::SessionClipboard(sid) => sid == &g.session_id,
+    }
 }
 
 fn build_mcp_resource_templates_list() -> Vec<Value> {
@@ -2733,7 +3499,11 @@ fn mcp_resource_not_found(req_id: &Value, uri: &str, message: impl Into<String>)
     })
 }
 
-async fn handle_mcp_resources_read(req_id: &Value, params: &Value) -> Value {
+async fn handle_mcp_resources_read(
+    req_id: &Value,
+    params: &Value,
+    harness_grant: Option<&HarnessMcpGrantInfo>,
+) -> Value {
     let Some(uri_raw) = params
         .get("uri")
         .and_then(|v| v.as_str())
@@ -2755,6 +3525,13 @@ async fn handle_mcp_resources_read(req_id: &Value, params: &Value) -> Value {
         Err(err) => return mcp_resource_not_found(req_id, uri_raw, err),
     };
     let canonical = parsed.canonical_uri();
+    if !is_resource_allowed_for_grant(&parsed, harness_grant) {
+        return mcp_resource_not_found(
+            req_id,
+            &canonical,
+            "Agent MCP grant is bound to its owning session and cannot access external resources.",
+        );
+    }
 
     match parsed {
         VersyxResourceUri::Hosts => {
@@ -2773,7 +3550,7 @@ async fn handle_mcp_resources_read(req_id: &Value, params: &Value) -> Value {
             })
         }
         VersyxResourceUri::Sessions => {
-            let payload = build_sessions_payload(None);
+            let payload = build_sessions_payload(None, None);
             let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
             json!({
                 "jsonrpc": "2.0",
@@ -2892,6 +3669,7 @@ fn handle_mcp_resources_subscribe(
     req_id: &Value,
     params: &Value,
     mcp_session_id: Option<&str>,
+    harness_grant: Option<&HarnessMcpGrantInfo>,
 ) -> Value {
     let Some(mcp_sid) = mcp_session_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return json!({
@@ -2923,7 +3701,18 @@ fn handle_mcp_resources_subscribe(
         Err(err) => return mcp_resource_not_found(req_id, uri_raw, err),
     };
     let canonical = parsed.canonical_uri();
-    match MCP_SSE_REGISTRY.subscribe(mcp_sid, parsed) {
+    if !is_resource_allowed_for_grant(&parsed, harness_grant) {
+        return mcp_resource_not_found(
+            req_id,
+            &canonical,
+            "Agent MCP grant is bound to its owning session and cannot access external resources.",
+        );
+    }
+    match MCP_SSE_REGISTRY.subscribe_for_owner(
+        mcp_sid,
+        parsed,
+        harness_grant.map(|g| g.run_id.as_str()),
+    ) {
         Ok(()) => json!({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -2945,6 +3734,7 @@ fn handle_mcp_resources_unsubscribe(
     req_id: &Value,
     params: &Value,
     mcp_session_id: Option<&str>,
+    harness_grant: Option<&HarnessMcpGrantInfo>,
 ) -> Value {
     let Some(mcp_sid) = mcp_session_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return json!({
@@ -2976,7 +3766,11 @@ fn handle_mcp_resources_unsubscribe(
         Err(err) => return mcp_resource_not_found(req_id, uri_raw, err),
     };
     let canonical = parsed.canonical_uri();
-    match MCP_SSE_REGISTRY.unsubscribe(mcp_sid, &canonical) {
+    match MCP_SSE_REGISTRY.unsubscribe_for_owner(
+        mcp_sid,
+        &canonical,
+        harness_grant.map(|g| g.run_id.as_str()),
+    ) {
         Ok(()) => json!({
             "jsonrpc": "2.0",
             "id": req_id,

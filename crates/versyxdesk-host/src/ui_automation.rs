@@ -1,23 +1,28 @@
 use crate::desktop_switch::{InputDesktopTracker, is_input_desktop_secure, is_running_as_system};
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
+use versyxdesk_core::desktop::coop::sanitize_single_line_text;
+use versyxdesk_core::desktop::native_proto::{
+    MAX_REMOTE_WINDOWS, WindowControlAction, WindowControlRequestPayload,
+    WindowControlResponsePayload,
+};
 use versyxdesk_core::desktop::ui_tree::{
     MAX_NATIVE_UI_RESPONSE_BYTES, MAX_UI_META_CHARS, MAX_UI_NAME_CHARS, MAX_UI_VALUE_CHARS,
     UiElementNode, UiInspectScope, UiRect, UiTreeRequestPayload, UiTreeResponsePayload,
     is_point_promotable_role, is_sensitive_password_hint, sanitize_ui_text,
 };
-use versyxdesk_core::types::{MonitorInfo, ScreenRegion};
+use versyxdesk_core::types::{MonitorInfo, RemoteWindowInfo, ScreenRegion};
 
 /// Bounded internal traversal deadline so a hung or unresponsive Win32 application can never
 /// stall the dedicated `versyxdesk-host-uia` COM worker thread.
 const UIA_TRAVERSAL_BUDGET: Duration = Duration::from_millis(1_500);
 /// Hard cap on total COM elements visited or queued per request even if many are skipped.
 const MAX_VISITED_COM_ELEMENTS: usize = 1_500;
-/// Bounded command queue depth for the dedicated UIA OS thread.
-const UIA_QUEUE_CAPACITY: usize = 4;
+/// Bounded command queue depth for the dedicated UIA + Window Control OS thread.
+const UIA_QUEUE_CAPACITY: usize = 8;
 
 struct UiQueryJob {
     req: UiTreeRequestPayload,
@@ -25,26 +30,41 @@ struct UiQueryJob {
     reply: oneshot::Sender<UiTreeResponsePayload>,
 }
 
+type WindowPreExecCheck = Arc<dyn Fn() -> Option<&'static str> + Send + Sync>;
+
+struct WindowControlJob {
+    req: WindowControlRequestPayload,
+    monitor: MonitorInfo,
+    pre_exec_check: Option<WindowPreExecCheck>,
+    reply: oneshot::Sender<WindowControlResponsePayload>,
+}
+
+enum UiaWorkerJob {
+    Inspect(UiQueryJob),
+    WindowControl(WindowControlJob),
+}
+
 /// Cloneable handle to the single dedicated `"versyxdesk-host-uia"` OS thread.
 ///
 /// Design invariants:
 /// - **Zero idle CPU / 0 wakeups/sec:** blocks on `std::sync::mpsc::Receiver::recv()` until an
-///   authenticated client explicitly sends `0x29 UiTreeRequest`.
+///   authenticated client explicitly sends `0x29 UiTreeRequest` or `0x35 WindowControlRequest`.
 /// - **Dedicated COM MTA thread:** initializes `COINIT_MULTITHREADED` once on this OS thread so
 ///   `IUIAutomation` never deadlocks with GPUI's STA thread and `SetThreadDesktop` is NEVER
 ///   called on Tokio's reusable `spawn_blocking` pool.
 /// - **Secure Desktop (`Winlogon`) hygiene:** in `SYSTEM` service mode, follows `Default <-> Winlogon`
 ///   via `InputDesktopTracker` so UAC/Lock Screen buttons & dialog titles are inspectable while
 ///   unconditionally suppressing `value` on ALL `edit`/`document`/`custom`/`combobox` controls on
-///   `Winlogon` (and on ALL password/PIN controls on every desktop).
+///   `Winlogon` (and on ALL password/PIN controls on every desktop). Top-level Window Control
+///   (`0x35` List/Focus) fails closed with zero disclosure on `Winlogon`.
 #[derive(Clone)]
 pub struct UiAutomationHandle {
-    tx: std_mpsc::SyncSender<UiQueryJob>,
+    tx: std_mpsc::SyncSender<UiaWorkerJob>,
 }
 
 impl UiAutomationHandle {
     pub fn spawn() -> Self {
-        let (tx, rx) = std_mpsc::sync_channel::<UiQueryJob>(UIA_QUEUE_CAPACITY);
+        let (tx, rx) = std_mpsc::sync_channel::<UiaWorkerJob>(UIA_QUEUE_CAPACITY);
         let spawn_res = std::thread::Builder::new()
             .name("versyxdesk-host-uia".into())
             .spawn(move || run_uia_worker_thread(rx));
@@ -64,11 +84,11 @@ impl UiAutomationHandle {
         let req_id = req.request_id;
         let monitor_index = monitor.index;
         let (reply_tx, reply_rx) = oneshot::channel();
-        let job = UiQueryJob {
+        let job = UiaWorkerJob::Inspect(UiQueryJob {
             req,
             monitor,
             reply: reply_tx,
-        };
+        });
         match self.tx.try_send(job) {
             Ok(()) => {}
             Err(std_mpsc::TrySendError::Full(_)) => {
@@ -108,6 +128,89 @@ impl UiAutomationHandle {
             ),
         }
     }
+
+    pub async fn window_control(
+        &self,
+        req: WindowControlRequestPayload,
+        monitor: MonitorInfo,
+        pre_exec_check: Option<WindowPreExecCheck>,
+        timeout: Duration,
+    ) -> WindowControlResponsePayload {
+        let req_id = req.request_id;
+        let validated = match req.validated() {
+            Ok(v) => v,
+            Err(err) => return window_error_response(req_id, err),
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let job = UiaWorkerJob::WindowControl(WindowControlJob {
+            req: validated,
+            monitor,
+            pre_exec_check,
+            reply: reply_tx,
+        });
+        match self.tx.try_send(job) {
+            Ok(()) => {}
+            Err(std_mpsc::TrySendError::Full(_)) => {
+                return window_error_response(
+                    req_id,
+                    "Host window control queue is busy; try again shortly.",
+                );
+            }
+            Err(std_mpsc::TrySendError::Disconnected(_)) => {
+                return window_error_response(req_id, "Host window control worker is unavailable.");
+            }
+        }
+        match tokio::time::timeout(timeout, reply_rx).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(_)) => window_error_response(
+                req_id,
+                "Host window control worker closed before returning a result.",
+            ),
+            Err(_) => window_error_response(
+                req_id,
+                format!(
+                    "Host window control request timed out after {} ms.",
+                    timeout.as_millis()
+                ),
+            ),
+        }
+    }
+}
+
+fn window_error_response(request_id: u64, message: impl Into<String>) -> WindowControlResponsePayload {
+    WindowControlResponsePayload {
+        request_id,
+        ok: false,
+        windows: Vec::new(),
+        focused_hwnd: None,
+        error: Some(message.into()),
+    }
+    .sanitized()
+}
+
+pub(crate) fn is_blocked_window_process(process_name: Option<&str>) -> bool {
+    let Some(name) = process_name else {
+        return false;
+    };
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "winlogon.exe"
+            | "logonui.exe"
+            | "consent.exe"
+            | "csrss.exe"
+            | "credentialuibroker.exe"
+            | "lockapp.exe"
+    )
+}
+
+pub(crate) fn is_ignored_shell_window_title(title: &str) -> bool {
+    matches!(
+        title.trim(),
+        "" | "Program Manager"
+            | "Windows Input Experience"
+            | "Default IME"
+            | "MSCTFIME UI"
+    )
 }
 
 fn error_response(
@@ -314,7 +417,7 @@ pub(crate) fn control_type_id_to_role(control_type_id: i32) -> &'static str {
 }
 
 #[cfg(target_os = "windows")]
-fn run_uia_worker_thread(rx: std_mpsc::Receiver<UiQueryJob>) {
+fn run_uia_worker_thread(rx: std_mpsc::Receiver<UiaWorkerJob>) {
     use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -338,7 +441,51 @@ fn run_uia_worker_thread(rx: std_mpsc::Receiver<UiQueryJob>) {
     let mut tracker = InputDesktopTracker::new();
     let mut cached_uia: Option<IUIAutomation> = None;
 
-    while let Ok(job) = rx.recv() {
+    while let Ok(worker_job) = rx.recv() {
+        match worker_job {
+            UiaWorkerJob::WindowControl(job) => {
+                if job.reply.is_closed() {
+                    continue;
+                }
+                let req_id = job.req.request_id;
+                let sync_res = match tracker.sync_to_input_desktop() {
+                    Ok(changed) => {
+                        if changed {
+                            cached_uia = None;
+                        }
+                        Ok(())
+                    }
+                    Err(_) => {
+                        cached_uia = None;
+                        tracker.sync_to_input_desktop().map(|_| ())
+                    }
+                };
+                let on_secure = sync_res.is_err()
+                    || tracker.is_secure_desktop()
+                    || !tracker.current_desktop_name().eq_ignore_ascii_case("Default")
+                    || is_input_desktop_secure();
+                if on_secure {
+                    let _ = job.reply.send(window_error_response(
+                        req_id,
+                        "Window listing and focus are blocked on the Windows Secure Desktop (UAC / Lock Screen).",
+                    ));
+                    continue;
+                }
+                // Re-check live host/token policy immediately before executing (eliminates TOCTOU
+                // while a Focus job waited behind a UiTreeRequest in the worker queue).
+                if let Some(ref check) = job.pre_exec_check
+                    && let Some(blocked_reason) = check()
+                {
+                    let _ = job.reply.send(window_error_response(req_id, blocked_reason));
+                    continue;
+                }
+                let resp = execute_window_control(&job.req, &job.monitor);
+                if !job.reply.is_closed() {
+                    let _ = job.reply.send(resp.sanitized());
+                }
+                continue;
+            }
+            UiaWorkerJob::Inspect(job) => {
         if job.reply.is_closed() {
             continue;
         }
@@ -460,6 +607,379 @@ fn run_uia_worker_thread(rx: std_mpsc::Receiver<UiQueryJob>) {
         }
         resp.elapsed_ms = started.elapsed().as_millis() as u64;
         let _ = job.reply.send(fit_response_to_wire_limit(resp.sanitized()));
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+type DwmGetWindowAttributeFn = unsafe extern "system" fn(
+    hwnd: windows::Win32::Foundation::HWND,
+    dwattribute: u32,
+    pvattribute: *mut std::ffi::c_void,
+    cbattribute: u32,
+) -> windows::core::HRESULT;
+
+#[cfg(target_os = "windows")]
+fn load_dwm_get_window_attribute() -> Option<DwmGetWindowAttributeFn> {
+    use std::sync::OnceLock;
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    use windows::core::{PCSTR, w};
+
+    static FN_PTR: OnceLock<Option<DwmGetWindowAttributeFn>> = OnceLock::new();
+    *FN_PTR.get_or_init(|| unsafe {
+        // Strictly restrict search to System32 to prevent DLL search-order hijacking (especially
+        // critical when VersyxDesk-Host runs as NT AUTHORITY\SYSTEM).
+        let module = LoadLibraryExW(w!("dwmapi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let proc = GetProcAddress(module, PCSTR(c"DwmGetWindowAttribute".as_ptr().cast()))?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            DwmGetWindowAttributeFn,
+        >(proc))
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn is_window_cloaked(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    const DWMWA_CLOAKED: u32 = 14;
+    let Some(dwm_fn) = load_dwm_get_window_attribute() else {
+        return false;
+    };
+    let mut cloaked: u32 = 0;
+    let hr = unsafe {
+        dwm_fn(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    hr.is_ok() && cloaked != 0
+}
+
+#[cfg(target_os = "windows")]
+fn get_window_bounds_rect(
+    hwnd: windows::Win32::Foundation::HWND,
+    minimized: bool,
+) -> Option<windows::Win32::Foundation::RECT> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowPlacement, GetWindowRect, WINDOWPLACEMENT,
+    };
+    const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+
+    if minimized {
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
+            return Some(wp.rcNormalPosition);
+        }
+    }
+    if let Some(dwm_fn) = load_dwm_get_window_attribute() {
+        let mut rect = RECT::default();
+        let hr = unsafe {
+            dwm_fn(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut rect as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+        };
+        if hr.is_ok() && rect.right > rect.left && rect.bottom > rect.top {
+            return Some(rect);
+        }
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+        Some(rect)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_window_title_sanitized(hwnd: windows::Win32::Foundation::HWND) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    let raw = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+    sanitize_single_line_text(&raw, 120)
+}
+
+#[cfg(target_os = "windows")]
+fn rect_to_monitor_region(
+    rect: windows::Win32::Foundation::RECT,
+    monitor: &MonitorInfo,
+    allow_non_overlapping: bool,
+) -> Option<ScreenRegion> {
+    let mon_right = monitor.x.saturating_add(monitor.width as i32);
+    let mon_bottom = monitor.y.saturating_add(monitor.height as i32);
+    let overlaps = rect.right > monitor.x
+        && rect.left < mon_right
+        && rect.bottom > monitor.y
+        && rect.top < mon_bottom;
+    if !overlaps && !allow_non_overlapping {
+        return None;
+    }
+    let clamped_left = rect.left.max(monitor.x).min(mon_right.saturating_sub(1));
+    let clamped_top = rect.top.max(monitor.y).min(mon_bottom.saturating_sub(1));
+    let clamped_right = rect.right.min(mon_right).max(clamped_left.saturating_add(1));
+    let clamped_bottom = rect
+        .bottom
+        .min(mon_bottom)
+        .max(clamped_top.saturating_add(1));
+    Some(ScreenRegion {
+        x: clamped_left.saturating_sub(monitor.x).max(0) as u32,
+        y: clamped_top.saturating_sub(monitor.y).max(0) as u32,
+        width: clamped_right.saturating_sub(clamped_left).max(1) as u32,
+        height: clamped_bottom.saturating_sub(clamped_top).max(1) as u32,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn describe_window(
+    hwnd: windows::Win32::Foundation::HWND,
+    fg_hwnd: windows::Win32::Foundation::HWND,
+    monitor: &MonitorInfo,
+    allow_non_overlapping: bool,
+) -> Option<RemoteWindowInfo> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsIconic};
+
+    let title = read_window_title_sanitized(hwnd);
+    if title.is_empty() || is_ignored_shell_window_title(&title) {
+        return None;
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    let process_name = query_process_basename(pid);
+    if is_blocked_window_process(process_name.as_deref()) {
+        return None;
+    }
+    let minimized = unsafe { IsIconic(hwnd).as_bool() };
+    let rect = get_window_bounds_rect(hwnd, minimized)?;
+    if !minimized
+        && (rect.right.saturating_sub(rect.left) < 32 || rect.bottom.saturating_sub(rect.top) < 24)
+    {
+        return None;
+    }
+    // Do NOT force `allow_non_overlapping` solely because `minimized == true` — a minimized
+    // window whose `rcNormalPosition` lies on another monitor should not collapse to a 1px sliver.
+    let region = rect_to_monitor_region(rect, monitor, allow_non_overlapping)?;
+    Some(RemoteWindowInfo {
+        hwnd: hwnd.0 as usize as u64,
+        title,
+        process_name,
+        rect: region,
+        focused: !minimized && hwnd == fg_hwnd,
+        minimized,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn is_eligible_app_window_style(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, IsWindowVisible, WS_EX_APPWINDOW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+    if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        return false;
+    }
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    if (ex_style & WS_EX_NOACTIVATE.0) != 0 {
+        return false;
+    }
+    let has_app_window = (ex_style & WS_EX_APPWINDOW.0) != 0;
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && !has_app_window {
+        return false;
+    }
+    if !has_app_window
+        && unsafe { GetWindow(hwnd, GW_OWNER) }
+            .map(|o| !o.0.is_null())
+            .unwrap_or(false)
+    {
+        return false;
+    }
+    if is_window_cloaked(hwnd) {
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+fn execute_window_control(
+    req: &WindowControlRequestPayload,
+    monitor: &MonitorInfo,
+) -> WindowControlResponsePayload {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId,
+        HWND_TOP, IsIconic, IsWindow, SW_RESTORE, SW_SHOW, SWP_ASYNCWINDOWPOS, SWP_NOMOVE,
+        SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
+    };
+    use windows::core::BOOL;
+
+    match req.action {
+        WindowControlAction::List => {
+            struct EnumCtx<'a> {
+                fg_hwnd: HWND,
+                monitor: &'a MonitorInfo,
+                windows: Vec<RemoteWindowInfo>,
+            }
+            unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx<'_>) };
+                if ctx.windows.len() >= MAX_REMOTE_WINDOWS {
+                    return BOOL(0);
+                }
+                if !is_eligible_app_window_style(hwnd) {
+                    return BOOL(1);
+                }
+                if let Some(info) = describe_window(hwnd, ctx.fg_hwnd, ctx.monitor, false) {
+                    ctx.windows.push(info);
+                }
+                BOOL(1)
+            }
+
+            let fg_hwnd = unsafe { GetForegroundWindow() };
+            let mut ctx = EnumCtx {
+                fg_hwnd,
+                monitor,
+                windows: Vec::new(),
+            };
+            unsafe {
+                let _ = EnumWindows(Some(enum_cb), LPARAM((&mut ctx as *mut EnumCtx<'_>) as isize));
+            }
+            let focused_hwnd = ctx
+                .windows
+                .iter()
+                .find(|w| w.focused)
+                .map(|w| w.hwnd);
+            WindowControlResponsePayload {
+                request_id: req.request_id,
+                ok: true,
+                windows: ctx.windows,
+                focused_hwnd,
+                error: None,
+            }
+        }
+        WindowControlAction::Focus { hwnd } => {
+            let Ok(hwnd_usize) = usize::try_from(hwnd) else {
+                return window_error_response(req.request_id, "Invalid window handle range.");
+            };
+            if hwnd_usize == 0 {
+                return window_error_response(req.request_id, "Invalid window handle (0).");
+            }
+            let target = HWND(hwnd_usize as *mut std::ffi::c_void);
+            if !unsafe { IsWindow(Some(target)).as_bool() } {
+                return window_error_response(
+                    req.request_id,
+                    format!("Target window (hwnd {hwnd}) no longer exists."),
+                );
+            }
+            if unsafe { GetAncestor(target, GA_ROOT) } != target {
+                return window_error_response(
+                    req.request_id,
+                    "Only top-level application windows may be focused.",
+                );
+            }
+            if !is_eligible_app_window_style(target) {
+                return window_error_response(
+                    req.request_id,
+                    "Target window is hidden, cloaked, or not an eligible top-level application window.",
+                );
+            }
+            let title = read_window_title_sanitized(target);
+            if title.is_empty() || is_ignored_shell_window_title(&title) {
+                return window_error_response(
+                    req.request_id,
+                    "Target shell/untitled window cannot be focused.",
+                );
+            }
+            let mut pid: u32 = 0;
+            unsafe {
+                let _ = GetWindowThreadProcessId(target, Some(&mut pid));
+            }
+            if pid == 0 || pid == std::process::id() {
+                return window_error_response(
+                    req.request_id,
+                    "Focusing VersyxDesk-Host internal windows is blocked.",
+                );
+            }
+            let proc_name = query_process_basename(pid);
+            // Fail closed on inaccessible (e.g. PPL/elevated security) processes as well as
+            // explicitly blocked Winlogon/LogonUI/consent processes.
+            if proc_name.is_none() || is_blocked_window_process(proc_name.as_deref()) {
+                return window_error_response(
+                    req.request_id,
+                    "Focusing protected or inaccessible Windows security processes is blocked.",
+                );
+            }
+            if unsafe { IsIconic(target).as_bool() } {
+                let _ = unsafe { ShowWindowAsync(target, SW_RESTORE) };
+                // Bounded brief wait so asynchronous SW_RESTORE settles before SetForegroundWindow.
+                let restore_deadline = Instant::now() + Duration::from_millis(160);
+                while unsafe { IsIconic(target).as_bool() } && Instant::now() < restore_deadline {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+            // Use asynchronous Z-order promotion (`SWP_ASYNCWINDOWPOS`) instead of synchronous
+            // `BringWindowToTop` so a hung/unresponsive target window can never freeze this thread.
+            let _ = unsafe {
+                SetWindowPos(
+                    target,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+                )
+            };
+            let mut fg_ok = unsafe { SetForegroundWindow(target).as_bool() };
+            if !fg_ok && unsafe { GetForegroundWindow() } != target {
+                let _ = unsafe { ShowWindowAsync(target, SW_SHOW) };
+                fg_ok = unsafe { SetForegroundWindow(target).as_bool() };
+            }
+            let fg_now = unsafe { GetForegroundWindow() };
+            let still_iconic = unsafe { IsIconic(target).as_bool() };
+            if still_iconic || (fg_now != target && !fg_ok) {
+                return window_error_response(
+                    req.request_id,
+                    "Windows refused to bring the target window to the foreground (foreground lock or elevated UIPI window).",
+                );
+            }
+            let info = describe_window(target, target, monitor, true).unwrap_or(RemoteWindowInfo {
+                hwnd,
+                title,
+                process_name: proc_name,
+                rect: ScreenRegion {
+                    x: 0,
+                    y: 0,
+                    width: monitor.width.max(1),
+                    height: monitor.height.max(1),
+                },
+                focused: true,
+                minimized: false,
+            });
+            WindowControlResponsePayload {
+                request_id: req.request_id,
+                ok: true,
+                windows: vec![info],
+                focused_hwnd: Some(hwnd),
+                error: None,
+            }
+        }
     }
 }
 
@@ -1021,17 +1541,30 @@ where
 }
 
 #[cfg(not(target_os = "windows"))]
-fn run_uia_worker_thread(rx: std_mpsc::Receiver<UiQueryJob>) {
-    while let Ok(job) = rx.recv() {
-        if job.reply.is_closed() {
-            continue;
+fn run_uia_worker_thread(rx: std_mpsc::Receiver<UiaWorkerJob>) {
+    while let Ok(worker_job) = rx.recv() {
+        match worker_job {
+            UiaWorkerJob::Inspect(job) => {
+                if job.reply.is_closed() {
+                    continue;
+                }
+                let _ = job.reply.send(error_response(
+                    job.req.request_id,
+                    job.monitor.index,
+                    None,
+                    "Native Windows UI Automation is only supported on Windows hosts.",
+                ));
+            }
+            UiaWorkerJob::WindowControl(job) => {
+                if job.reply.is_closed() {
+                    continue;
+                }
+                let _ = job.reply.send(window_error_response(
+                    job.req.request_id,
+                    "Native Windows Window Control is only supported on Windows hosts.",
+                ));
+            }
         }
-        let _ = job.reply.send(error_response(
-            job.req.request_id,
-            job.monitor.index,
-            None,
-            "Native Windows UI Automation is only supported on Windows hosts.",
-        ));
     }
 }
 
@@ -1291,12 +1824,89 @@ mod tests {
                     point_y: None,
                     region: None,
                 },
-                mon,
+                mon.clone(),
                 Duration::from_secs(3),
             )
             .await;
         assert_eq!(bad_pt.request_id, 2);
         assert!(!bad_pt.ok);
         assert!(bad_pt.error.as_deref().unwrap_or("").contains("pointX"));
+
+        // 3. Window Control policy helpers + live Windows list + zero-hwnd focus rejection
+        assert!(is_blocked_window_process(Some("winlogon.exe")));
+        assert!(is_blocked_window_process(Some("LogonUI.exe")));
+        assert!(is_blocked_window_process(Some("consent.exe")));
+        assert!(!is_blocked_window_process(Some("notepad.exe")));
+        assert!(is_ignored_shell_window_title("Program Manager"));
+        assert!(!is_ignored_shell_window_title("Settings"));
+
+        let list_resp = handle
+            .window_control(
+                WindowControlRequestPayload {
+                    request_id: 10,
+                    action: WindowControlAction::List,
+                },
+                mon.clone(),
+                None,
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(list_resp.request_id, 10);
+        assert!(list_resp.ok, "Live window list failed: {:?}", list_resp.error);
+        assert!(list_resp.windows.len() <= MAX_REMOTE_WINDOWS);
+        for w in &list_resp.windows {
+            assert!(w.hwnd != 0);
+            assert!(!is_blocked_window_process(w.process_name.as_deref()));
+        }
+
+        let bad_focus = handle
+            .window_control(
+                WindowControlRequestPayload {
+                    request_id: 11,
+                    action: WindowControlAction::Focus { hwnd: 0 },
+                },
+                mon,
+                None,
+                Duration::from_secs(3),
+            )
+            .await;
+        assert!(!bad_focus.ok);
+
+        // 4. Negative multi-monitor coordinate clamping & other-monitor rejection (W4/W7)
+        let left_mon = sample_monitor(-1920, -100);
+        let on_left = rect_to_monitor_region(
+            windows::Win32::Foundation::RECT {
+                left: -1820,
+                top: -50,
+                right: -1020,
+                bottom: 550,
+            },
+            &left_mon,
+            false,
+        )
+        .expect("window on negative-left monitor");
+        assert_eq!(
+            on_left,
+            ScreenRegion {
+                x: 100,
+                y: 50,
+                width: 800,
+                height: 600,
+            }
+        );
+        // Window wholly on Monitor 0 (0..1920) must NOT collapse to a 1px sliver on Monitor -1920..0
+        assert!(
+            rect_to_monitor_region(
+                windows::Win32::Foundation::RECT {
+                    left: 100,
+                    top: 100,
+                    right: 900,
+                    bottom: 700,
+                },
+                &left_mon,
+                false,
+            )
+            .is_none()
+        );
     }
 }

@@ -1,16 +1,22 @@
 pub mod sse;
 
+use crate::desktop::coop::{
+    LeaseCursorTag, PRE_OBSERVE_LEASE_WAIT_MS, agent_color_for_label,
+    check_action_workspace_bounds, sanitize_agent_label,
+};
 use crate::desktop::session_manager::{
-    DesktopSession, MAX_CONCURRENT_SESSIONS, SESSION_MANAGER, format_action_label,
-    is_action_password_sensitive, redact_action_text_payload,
+    ActionExecError, DesktopSession, MAX_CONCURRENT_SESSIONS, PreparedSemanticAction,
+    SESSION_MANAGER, format_action_label, is_action_password_sensitive, redact_action_text_payload,
 };
 use crate::desktop::ui_tree::{MAX_UI_DEPTH, MAX_UI_NODES};
+use crate::desktop::visual_diff::{PartialRegion, normalize_region};
 use crate::mcp::sse::{MCP_SSE_REGISTRY, VersyxResourceUri, parse_versyx_resource_uri};
 use crate::store::config::{CONFIG_STORE, ConfigStore};
 use crate::types::{
-    ActionSequenceStepInput, ActionSource, CapturedScreenshot, DesktopAction, HostProtocol,
-    MouseButton, NewlineMode, OcrFallbackMode, SavedRegion, ScreenRegion, ScreenshotScope,
-    TypeMethod, UiInspectOptions, UiInspectScope, VisualWaitMode, VisualWaitOptions,
+    ActionSequenceStepInput, ActionSource, CapturedScreenshot, CoopBoardKind, DesktopAction,
+    HostProtocol, MouseButton, NewlineMode, OcrFallbackMode, SavedRegion, ScreenRegion,
+    ScreenshotScope, TypeMethod, UiInspectOptions, UiInspectScope, VisualWaitMode,
+    VisualWaitOptions,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -19,7 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub fn mcp_tool_definitions() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "desktop_list_hosts",
             "description": "List all saved Windows hosts configured in VersyxDesk (sanitized — never exposes passwords, access tokens, or credentials) along with active session IDs bound to each host and sandbox availability. Works from a cold start with zero open sessions.",
@@ -416,10 +422,129 @@ pub fn mcp_tool_definitions() -> Value {
                 }
             }
         }
-    ])
+    ]);
+    if let Some(arr) = tools.as_array_mut() {
+        arr.extend([
+            json!({
+                "name": "desktop_list_windows",
+                "description": "Read-only: list visible top-level application windows (hwnd, title, processName, bounding rect, focused/minimized flags) on Windows Sandbox or Versyx Native v0.1.24+ hosts, along with current inputEpoch and frameSeq.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sessionId": { "type": "string" }
+                    }
+                }
+            }),
+            json!({
+                "name": "desktop_focus_window",
+                "description": "Restore and bring a specific top-level window (by hwnd from desktop_list_windows) to the foreground inside the session's FIFO input lease. Subject to MCP Co-Pilot approval and host allow_input permissions.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sessionId": { "type": "string" },
+                        "hwnd": { "type": "integer", "minimum": 1, "description": "Non-zero top-level window handle returned by desktop_list_windows." },
+                        "expectedInputEpoch": { "type": "integer", "minimum": 0, "description": "Optional inputEpoch freshness guard." },
+                        "agentLabel": { "type": "string", "description": "Optional subagent label for live lease/board attribution." }
+                    },
+                    "required": ["hwnd"]
+                }
+            }),
+            json!({
+                "name": "desktop_coop_board",
+                "description": "Read or update this session's ephemeral Shared Coordination Board (notes, target claims, and redacted recent peer actions) so concurrent subagents avoid duplicate work or collisions.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sessionId": { "type": "string" },
+                        "action": { "type": "string", "enum": ["read", "post", "claim", "done"], "description": "Default: \"read\". Use \"post\" with text, \"claim\" with target, or \"done\" with target to release a claim." },
+                        "agentLabel": { "type": "string", "description": "Subagent identity label (used for note attribution and claim ownership)." },
+                        "target": { "type": "string", "description": "Short target key (max 80 chars; required for \"claim\" and \"done\")." },
+                        "text": { "type": "string", "description": "Single-line note text (max 240 chars; required for \"post\", optional for \"claim\"/\"done\")." },
+                        "region": {
+                            "type": "object",
+                            "description": "Optional pixel bounds { x, y, width, height } associated with a claim.",
+                            "properties": {
+                                "x": { "type": "number" },
+                                "y": { "type": "number" },
+                                "width": { "type": "number" },
+                                "height": { "type": "number" }
+                            }
+                        }
+                    }
+                }
+            }),
+        ]);
+    }
+
+    // Attach optional cooperative freshness & subagent identity properties onto all mutating tools.
+    const COOP_MUTATING_TOOLS: &[&str] = &[
+        "desktop_click",
+        "desktop_double_click",
+        "desktop_right_click",
+        "desktop_drag",
+        "desktop_scroll",
+        "desktop_type",
+        "desktop_paste",
+        "desktop_press_key",
+        "desktop_hotkey",
+        "desktop_clipboard",
+        "desktop_click_element",
+        "desktop_type_element",
+        "desktop_action_sequence",
+    ];
+    if let Some(arr) = tools.as_array_mut() {
+        for tool in arr {
+            let is_mut = tool
+                .get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| COOP_MUTATING_TOOLS.contains(&n));
+            if is_mut
+                && let Some(props) = tool
+                    .get_mut("inputSchema")
+                    .and_then(|s| s.get_mut("properties"))
+                    .and_then(|p| p.as_object_mut())
+            {
+                props.insert(
+                    "expectedInputEpoch".into(),
+                    json!({
+                        "type": "number",
+                        "description": "Optional inputEpoch from your last desktop_screenshot; if another agent or human mutated the desktop since then, fails cleanly with staleFrame: true instead of acting on stale coordinates."
+                    }),
+                );
+                props.insert(
+                    "agentLabel".into(),
+                    json!({
+                        "type": "string",
+                        "description": "Optional subagent label (shown in live cursor reticles and lease telemetry when multiple MCP subagents collaborate)."
+                    }),
+                );
+                props.insert(
+                    "workspaceRegion".into(),
+                    json!({
+                        "type": "object",
+                        "description": "Optional pixel bounds { x, y, width, height } scoping this subagent's spatial pointer actions.",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "width": { "type": "number" },
+                            "height": { "type": "number" }
+                        }
+                    }),
+                );
+            }
+        }
+    }
+    tools
 }
 
 fn parse_region_obj(v: Option<&Value>) -> Result<Option<ScreenRegion>, String> {
+    parse_region_obj_named(v, "region")
+}
+
+fn parse_region_obj_named(
+    v: Option<&Value>,
+    field_name: &str,
+) -> Result<Option<ScreenRegion>, String> {
     let Some(val) = v else {
         return Ok(None);
     };
@@ -428,13 +553,13 @@ fn parse_region_obj(v: Option<&Value>) -> Result<Option<ScreenRegion>, String> {
     }
     let obj = val
         .as_object()
-        .ok_or_else(|| "\"region\" must be an object { x, y, width, height }".to_string())?;
+        .ok_or_else(|| format!("\"{field_name}\" must be an object {{ x, y, width, height }}"))?;
     let get_u32 = |k: &str| -> Result<u32, String> {
         let num = obj
             .get(k)
             .and_then(|v| v.as_f64())
             .filter(|f| f.is_finite() && *f >= 0.0)
-            .ok_or_else(|| format!("region.{k} must be a non-negative finite number"))?;
+            .ok_or_else(|| format!("{field_name}.{k} must be a non-negative finite number"))?;
         Ok(num.round() as u32)
     };
     Ok(Some(ScreenRegion {
@@ -443,6 +568,18 @@ fn parse_region_obj(v: Option<&Value>) -> Result<Option<ScreenRegion>, String> {
         width: get_u32("width")?,
         height: get_u32("height")?,
     }))
+}
+
+fn json_strict_u64(v: &Value) -> Option<u64> {
+    if let Some(u) = v.as_u64() {
+        return Some(u);
+    }
+    let f = v.as_f64()?;
+    if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (u64::MAX as f64) {
+        Some(f as u64)
+    } else {
+        None
+    }
 }
 
 fn json_finite_u64(v: Option<&Value>) -> Option<u64> {
@@ -515,6 +652,96 @@ fn mcp_err(msg: impl Into<String>) -> Value {
     })
 }
 
+fn mcp_stale_err(expected_epoch: u64, current_epoch: u64, current_frame_seq: u64) -> Value {
+    let payload = json!({
+        "ok": false,
+        "staleFrame": true,
+        "expectedInputEpoch": expected_epoch,
+        "currentInputEpoch": current_epoch,
+        "currentFrameSeq": current_frame_seq,
+        "error": format!(
+            "Desktop state changed since expectedInputEpoch ({expected_epoch} -> {current_epoch}). Call desktop_screenshot or desktop_inspect_ui to observe the latest frame before retrying."
+        ),
+    });
+    json!({
+        "content": [mcp_text(payload)],
+        "isError": true,
+    })
+}
+
+fn mcp_exec_err(err: ActionExecError) -> Value {
+    match err {
+        ActionExecError::StaleFrame {
+            expected_epoch,
+            current_epoch,
+            current_frame_seq,
+        } => mcp_stale_err(expected_epoch, current_epoch, current_frame_seq),
+        ActionExecError::Other(msg) => mcp_err(msg),
+    }
+}
+
+struct McpCoopCallOpts {
+    expected_input_epoch: Option<u64>,
+    cursor_tag: Option<LeaseCursorTag>,
+    workspace_region: Option<ScreenRegion>,
+}
+
+fn extract_mcp_coop_opts(
+    args: &Value,
+    desktop_width: u32,
+    desktop_height: u32,
+) -> Result<McpCoopCallOpts, String> {
+    let expected_input_epoch = match args.get("expectedInputEpoch") {
+        None | Some(Value::Null) => None,
+        Some(v) => match json_strict_u64(v) {
+            Some(ep) => Some(ep),
+            None => {
+                return Err(
+                    "\"expectedInputEpoch\" must be a non-negative integer.".into(),
+                );
+            }
+        },
+    };
+    let cursor_tag = match args.get("agentLabel") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let clean = sanitize_agent_label(s);
+            if clean.is_empty() {
+                None
+            } else {
+                let color = agent_color_for_label(&clean).to_string();
+                Some(LeaseCursorTag {
+                    run_id: format!("mcp:{clean}"),
+                    agent_label: clean,
+                    agent_color: color,
+                })
+            }
+        }
+        Some(_) => return Err("\"agentLabel\" must be a string.".into()),
+    };
+    let workspace_region = match parse_region_obj_named(args.get("workspaceRegion"), "workspaceRegion")? {
+        Some(r) => Some(
+            normalize_region(
+                PartialRegion {
+                    x: r.x as f64,
+                    y: r.y as f64,
+                    width: r.width as f64,
+                    height: r.height as f64,
+                },
+                desktop_width,
+                desktop_height,
+            )
+            .map_err(|e| format!("Invalid workspaceRegion: {e}"))?,
+        ),
+        None => None,
+    };
+    Ok(McpCoopCallOpts {
+        expected_input_epoch,
+        cursor_tag,
+        workspace_region,
+    })
+}
+
 fn args_summary(args: &Value) -> String {
     let raw = serde_json::to_string(args).unwrap_or_default();
     if raw.chars().count() <= 140 {
@@ -547,6 +774,228 @@ pub async fn execute_mcp_tool(
     let summary = args_summary(args);
 
     match name {
+        "desktop_list_windows" => {
+            let res = session
+                .track_mcp_call(name, "List remote windows", &summary, None, false, || async {
+                    session
+                        .coop()
+                        .wait_for_idle_before_observe(
+                            None,
+                            Duration::from_millis(PRE_OBSERVE_LEASE_WAIT_MS),
+                        )
+                        .await;
+                    let input_epoch = session.input_epoch();
+                    let frame_seq = session.latest_frame_seq();
+                    let windows = session.list_remote_windows().await?;
+                    let supported = session.get_info().window_control_supported;
+                    Ok(mcp_ok(vec![mcp_text(json!({
+                        "windows": windows,
+                        "windowControlSupported": supported,
+                        "inputEpoch": input_epoch,
+                        "frameSeq": frame_seq,
+                    }))]))
+                })
+                .await;
+            res.unwrap_or_else(mcp_err)
+        }
+
+        "desktop_focus_window" => {
+            let (dw, dh) = session.dimensions();
+            let hwnd = match args.get("hwnd").and_then(json_strict_u64) {
+                Some(h) if h > 0 => h,
+                _ => {
+                    let msg = "\"hwnd\" must be a positive integer from desktop_list_windows.".to_string();
+                    session.record_mcp_error(name, "Focus window (invalid args)", &summary, &msg);
+                    return mcp_err(msg);
+                }
+            };
+            let coop_opts = match extract_mcp_coop_opts(args, dw, dh) {
+                Ok(o) => o,
+                Err(e) => {
+                    session.record_mcp_error(name, "Focus window (invalid args)", &summary, &e);
+                    return mcp_err(e);
+                }
+            };
+            if let Some(expected) = coop_opts.expected_input_epoch {
+                let cur = session.input_epoch();
+                if cur != expected {
+                    session.record_mcp_error(
+                        name,
+                        &format!("Focus window #{hwnd} (stale epoch {expected} != {cur})"),
+                        &summary,
+                        "Stale frame: desktop state changed since expectedInputEpoch.",
+                    );
+                    return mcp_stale_err(expected, cur, session.latest_frame_seq());
+                }
+            }
+            let preview_action = DesktopAction::FocusWindow { hwnd, title: None };
+            let label = format_action_label(&preview_action);
+            let session_exec = session.clone();
+            let cursor_tag_ref = coop_opts.cursor_tag.clone();
+            let res = session
+                .track_mcp_call_with_coop(
+                    name,
+                    &label,
+                    &summary,
+                    Some(&preview_action),
+                    true,
+                    cursor_tag_ref.as_ref(),
+                    move |_| async move {
+                        let (win, new_epoch) = session_exec
+                            .focus_remote_window_with_coop(
+                                hwnd,
+                                ActionSource::Mcp,
+                                coop_opts.expected_input_epoch,
+                                coop_opts.cursor_tag,
+                            )
+                            .await?;
+                        Ok(mcp_ok(vec![mcp_text(json!({
+                            "ok": true,
+                            "window": win,
+                            "inputEpoch": new_epoch,
+                            "frameSeq": session_exec.latest_frame_seq(),
+                        }))]))
+                    },
+                )
+                .await;
+            res.unwrap_or_else(mcp_exec_err)
+        }
+
+        "desktop_coop_board" => {
+            let action = match args.get("action") {
+                None | Some(Value::Null) => "read",
+                Some(Value::String(s)) => s.as_str(),
+                Some(_) => {
+                    let msg = "\"action\" must be one of \"read\", \"post\", \"claim\", or \"done\".".to_string();
+                    session.record_mcp_error(name, "Coop board (invalid args)", &summary, &msg);
+                    return mcp_err(msg);
+                }
+            };
+            if !matches!(action, "read" | "post" | "claim" | "done") {
+                let msg = format!(
+                    "Unsupported desktop_coop_board action \"{action}\" (expected read, post, claim, or done)."
+                );
+                session.record_mcp_error(name, "Coop board (invalid args)", &summary, &msg);
+                return mcp_err(msg);
+            }
+            let author_label = match args.get("agentLabel") {
+                None | Some(Value::Null) => "MCP".to_string(),
+                Some(Value::String(s)) => {
+                    let clean = sanitize_agent_label(s);
+                    if clean.is_empty() {
+                        "MCP".to_string()
+                    } else {
+                        clean
+                    }
+                }
+                Some(_) => {
+                    let msg = "\"agentLabel\" must be a string.".to_string();
+                    session.record_mcp_error(name, "Coop board (invalid args)", &summary, &msg);
+                    return mcp_err(msg);
+                }
+            };
+            let (dw, dh) = session.dimensions();
+            let claim_region = match parse_region_obj_named(args.get("region"), "region") {
+                Ok(Some(r)) => match normalize_region(
+                    PartialRegion {
+                        x: r.x as f64,
+                        y: r.y as f64,
+                        width: r.width as f64,
+                        height: r.height as f64,
+                    },
+                    dw,
+                    dh,
+                ) {
+                    Ok(norm) => Some(norm),
+                    Err(e) => {
+                        session.record_mcp_error(name, "Coop board (invalid region)", &summary, &e);
+                        return mcp_err(e);
+                    }
+                },
+                Ok(None) => None,
+                Err(e) => {
+                    session.record_mcp_error(name, "Coop board (invalid region)", &summary, &e);
+                    return mcp_err(e);
+                }
+            };
+            let author_color = agent_color_for_label(&author_label).to_string();
+            let owner_id = format!("mcp:{author_label}");
+            let target = match args.get("target") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    let msg = "\"target\" must be a string.".to_string();
+                    session.record_mcp_error(name, "Coop board (invalid args)", &summary, &msg);
+                    return mcp_err(msg);
+                }
+            };
+            let text = match args.get("text").or_else(|| args.get("message")) {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    let msg = "\"text\" must be a string.".to_string();
+                    session.record_mcp_error(name, "Coop board (invalid args)", &summary, &msg);
+                    return mcp_err(msg);
+                }
+            };
+            let label = format!("Coop board: {action}");
+            let session_exec = session.clone();
+            let action_owned = action.to_string();
+            let res = session
+                .track_mcp_call(name, &label, &summary, None, false, move || async move {
+                    match action_owned.as_str() {
+                        "read" => {}
+                        "post" => {
+                            let body = text.as_deref().unwrap_or("");
+                            session_exec.coop().post_board_note(
+                                Some(&owner_id),
+                                &author_label,
+                                &author_color,
+                                CoopBoardKind::Note,
+                                target.as_deref(),
+                                body,
+                            )?;
+                            session_exec.broadcast_coop_board_update();
+                        }
+                        "claim" => {
+                            let tgt = target.as_deref().unwrap_or("");
+                            session_exec.coop().claim_board_target(
+                                &owner_id,
+                                &author_label,
+                                &author_color,
+                                tgt,
+                                claim_region,
+                                text.as_deref(),
+                            )?;
+                            session_exec.broadcast_coop_board_update();
+                        }
+                        "done" => {
+                            let tgt = target.as_deref().unwrap_or("");
+                            session_exec.coop().complete_board_claim(
+                                Some(&owner_id),
+                                &author_label,
+                                &author_color,
+                                tgt,
+                                text.as_deref(),
+                            )?;
+                            session_exec.broadcast_coop_board_update();
+                        }
+                        _ => {}
+                    }
+                    let snap = session_exec.coop().full_snapshot();
+                    Ok(mcp_ok(vec![mcp_text(json!({
+                        "ok": true,
+                        "action": action_owned,
+                        "board": snap.board,
+                        "lease": snap.lease,
+                        "inputEpoch": snap.input_epoch,
+                        "frameSeq": session_exec.latest_frame_seq(),
+                    }))]))
+                })
+                .await;
+            res.unwrap_or_else(mcp_err)
+        }
+
         "desktop_info" => {
             let res = session
                 .track_mcp_call(name, "Inspect session info", &summary, None, false, || async {
@@ -562,6 +1011,8 @@ pub async fn execute_mcp_tool(
                     let recent_tail: Vec<_> = recent.into_iter().rev().take(10).collect();
                     Ok(mcp_ok(vec![mcp_text(json!({
                         "session": info,
+                        "inputEpoch": session.input_epoch(),
+                        "frameSeq": session.latest_frame_seq(),
                         "savedRegions": host_regions,
                         "guardrails": host.as_ref().map(|h| &h.guardrails),
                         "recentActions": recent_tail,
@@ -583,8 +1034,17 @@ pub async fn execute_mcp_tool(
 
             let res = session
                 .track_mcp_call(name, "Capture desktop screenshot", &summary, None, false, || async {
-                    let shot = session
-                        .capture_screenshot(
+                    // Wait briefly for any in-flight leased mutation + frame settle so cooperating
+                    // MCP subagents never snapshot a half-drawn stroke or mid-typing frame.
+                    session
+                        .coop()
+                        .wait_for_idle_before_observe(
+                            None,
+                            Duration::from_millis(PRE_OBSERVE_LEASE_WAIT_MS),
+                        )
+                        .await;
+                    let (shot, frame, input_epoch) = session
+                        .capture_screenshot_with_frame(
                             with_grid,
                             max_width,
                             region,
@@ -600,6 +1060,8 @@ pub async fn execute_mcp_tool(
                         "imageHeight": shot.image_height,
                         "region": shot.region,
                         "withGrid": with_grid,
+                        "inputEpoch": input_epoch,
+                        "frameSeq": frame.seq,
                     });
                     Ok(mcp_ok(vec![mcp_text(meta), mcp_image(&shot)]))
                 })
@@ -678,9 +1140,22 @@ pub async fn execute_mcp_tool(
             let label = format!("Inspect UI ({})", scope.as_str());
             let res = session
                 .track_mcp_call(name, &label, &summary, None, false, || async {
+                    session
+                        .coop()
+                        .wait_for_idle_before_observe(
+                            None,
+                            Duration::from_millis(PRE_OBSERVE_LEASE_WAIT_MS),
+                        )
+                        .await;
+                    let input_epoch = session.input_epoch();
+                    let frame_seq = session.latest_frame_seq();
                     let result = session.inspect_ui(opts).await?;
-                    let val = serde_json::to_value(&result)
+                    let mut val = serde_json::to_value(&result)
                         .map_err(|e| format!("Failed to serialize UI inspection result: {e}"))?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("inputEpoch".into(), json!(input_epoch));
+                        obj.insert("frameSeq".into(), json!(frame_seq));
+                    }
                     Ok(mcp_ok(vec![mcp_text(val)]))
                 })
                 .await;
@@ -739,6 +1214,8 @@ pub async fn execute_mcp_tool(
                         "region": result.region,
                         "desktopWidth": result.desktop_width,
                         "desktopHeight": result.desktop_height,
+                        "inputEpoch": result.input_epoch,
+                        "frameSeq": result.frame_seq,
                     });
                     Ok(mcp_ok(vec![mcp_text(meta), mcp_image(&result.screenshot)]))
                 })
@@ -802,17 +1279,46 @@ pub async fn execute_mcp_tool(
                 .map(String::from);
             let cp_max_width = json_finite_u32(args.get("checkpointMaxWidth")).map(|n| n.clamp(64, 4096));
 
+            let (dw, dh) = session.dimensions();
             let safe_seq_summary = sanitize_sequence_args_summary(args, &summary);
+            let coop_opts = match extract_mcp_coop_opts(args, dw, dh) {
+                Ok(o) => o,
+                Err(e) => {
+                    session.record_mcp_error(
+                        name,
+                        &format!("{name} (invalid args)"),
+                        &safe_seq_summary,
+                        &e,
+                    );
+                    return mcp_err(e);
+                }
+            };
+            if let Some(expected) = coop_opts.expected_input_epoch {
+                let cur = session.input_epoch();
+                if cur != expected {
+                    session.record_mcp_error(
+                        name,
+                        &format!("Action sequence (stale epoch {expected} != {cur})"),
+                        &safe_seq_summary,
+                        "Stale frame: desktop state changed since expectedInputEpoch.",
+                    );
+                    return mcp_stale_err(expected, cur, session.latest_frame_seq());
+                }
+            }
+
+            let session_exec = session.clone();
+            let cursor_tag_ref = coop_opts.cursor_tag.clone();
             let res = session
-                .track_mcp_call(
+                .track_mcp_call_with_coop(
                     name,
                     &format!("Action sequence ({} steps)", steps.len()),
                     &safe_seq_summary,
                     None,
                     false, // per-step Co-Pilot gating happens inside execute_action_sequence!
-                    || async {
-                        let seq = session
-                            .execute_action_sequence(
+                    cursor_tag_ref.as_ref(),
+                    move |_| async move {
+                        let seq = session_exec
+                            .execute_action_sequence_with_coop(
                                 steps,
                                 ActionSource::Mcp,
                                 pause_before_submit,
@@ -822,6 +1328,9 @@ pub async fn execute_mcp_tool(
                                 cp_region_name.as_deref(),
                                 cp_max_width,
                                 true,
+                                coop_opts.expected_input_epoch,
+                                coop_opts.cursor_tag,
+                                coop_opts.workspace_region,
                             )
                             .await?;
 
@@ -833,6 +1342,8 @@ pub async fn execute_mcp_tool(
                             "totalSteps": seq.total_steps,
                             "steps": seq.steps,
                             "checkpointError": seq.checkpoint_error,
+                            "inputEpoch": seq.checkpoint_input_epoch,
+                            "frameSeq": seq.checkpoint_frame_seq,
                         });
                         let mut blocks = vec![mcp_text(meta)];
                         if let Some(ref shot) = seq.checkpoint {
@@ -846,7 +1357,7 @@ pub async fn execute_mcp_tool(
                     },
                 )
                 .await;
-            res.unwrap_or_else(mcp_err)
+            res.unwrap_or_else(mcp_exec_err)
         }
 
         "desktop_regions" => {
@@ -1007,6 +1518,35 @@ pub async fn execute_mcp_tool(
 
         "desktop_click_element" | "desktop_type_element" => {
             let (dw, dh) = session.dimensions();
+            let coop_opts = match extract_mcp_coop_opts(args, dw, dh) {
+                Ok(o) => o,
+                Err(e) => {
+                    let safe_err_summary = if name == "desktop_type_element" {
+                        sanitize_type_element_args_summary(args, &summary)
+                    } else {
+                        summary.clone()
+                    };
+                    session.record_mcp_error(name, &format!("{name} (invalid args)"), &safe_err_summary, &e);
+                    return mcp_err(e);
+                }
+            };
+            if let Some(expected) = coop_opts.expected_input_epoch {
+                let cur = session.input_epoch();
+                if cur != expected {
+                    let safe_err_summary = if name == "desktop_type_element" {
+                        sanitize_type_element_args_summary(args, &summary)
+                    } else {
+                        summary.clone()
+                    };
+                    session.record_mcp_error(
+                        name,
+                        &format!("{name} (stale epoch {expected} != {cur})"),
+                        &safe_err_summary,
+                        "Stale frame: desktop state changed since expectedInputEpoch.",
+                    );
+                    return mcp_stale_err(expected, cur, session.latest_frame_seq());
+                }
+            }
             let raw_action = match map_mutating_mcp_action(name, args, dw, dh) {
                 Ok(a) => a,
                 Err(e) => {
@@ -1043,6 +1583,18 @@ pub async fn execute_mcp_tool(
                     return mcp_err(e);
                 }
             };
+            if let Some(ws_region) = coop_opts.workspace_region
+                && let Some(bounds_err) =
+                    check_action_workspace_bounds(&prepared.action, ws_region)
+            {
+                let safe_err_summary = if is_action_password_sensitive(&prepared.action) {
+                    sanitize_type_element_args_summary(args, &summary)
+                } else {
+                    summary.clone()
+                };
+                session.record_mcp_error(name, &format_action_label(&prepared.action), &safe_err_summary, &bounds_err);
+                return mcp_err(bounds_err);
+            }
             let is_pwd_preview = is_action_password_sensitive(&prepared.action);
             let safe_summary = if is_pwd_preview {
                 sanitize_type_element_args_summary(args, &summary)
@@ -1052,50 +1604,110 @@ pub async fn execute_mcp_tool(
             let label = format_action_label(&prepared.action);
             let action_ref = prepared.action.clone();
             let session_exec = session.clone();
+            let expected_epoch = coop_opts.expected_input_epoch;
+            let cursor_tag = coop_opts.cursor_tag;
+            let cursor_tag_ref = cursor_tag.clone();
+            let ws_region = coop_opts.workspace_region;
             let res = session
-                .track_mcp_call_with_approval(
+                .track_mcp_call_with_coop(
                     name,
                     &label,
                     &safe_summary,
                     Some(&action_ref),
                     true,
+                    cursor_tag_ref.as_ref(),
                     move |waited_for_approval| async move {
-                        let (msg, resolved) = session_exec
-                            .execute_prepared_semantic_action(
+                        let (msg, resolved, new_epoch) = session_exec
+                            .execute_prepared_semantic_action_with_coop(
                                 prepared,
                                 ActionSource::Mcp,
                                 is_pwd_preview,
                                 waited_for_approval,
+                                expected_epoch,
+                                cursor_tag,
+                                ws_region,
                             )
                             .await?;
                         Ok(mcp_ok(vec![mcp_text(json!({
                             "ok": true,
                             "action": msg,
                             "resolved": resolved,
+                            "inputEpoch": new_epoch,
+                            "frameSeq": session_exec.latest_frame_seq(),
                         }))]))
                     },
                 )
                 .await;
-            res.unwrap_or_else(mcp_err)
+            res.unwrap_or_else(mcp_exec_err)
         }
 
         "desktop_clipboard" => {
             if let Some(txt) = args.get("text").and_then(|v| v.as_str()) {
+                let (dw, dh) = session.dimensions();
+                let coop_opts = match extract_mcp_coop_opts(args, dw, dh) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        session.record_mcp_error(
+                            name,
+                            &format!("{name} (invalid args)"),
+                            &summary,
+                            &e,
+                        );
+                        return mcp_err(e);
+                    }
+                };
+                if let Some(expected) = coop_opts.expected_input_epoch {
+                    let cur = session.input_epoch();
+                    if cur != expected {
+                        session.record_mcp_error(
+                            name,
+                            &format!("Set clipboard (stale epoch {expected} != {cur})"),
+                            &summary,
+                            "Stale frame: desktop state changed since expectedInputEpoch.",
+                        );
+                        return mcp_stale_err(expected, cur, session.latest_frame_seq());
+                    }
+                }
                 let action = DesktopAction::ClipboardSet {
                     text: txt.to_string(),
                 };
                 let label = format_action_label(&action);
                 let action_ref = action.clone();
+                let session_exec = session.clone();
+                let cursor_tag_ref = coop_opts.cursor_tag.clone();
                 let res = session
-                    .track_mcp_call(name, &label, &summary, Some(&action_ref), true, || async {
-                        session.execute_action(action, ActionSource::Mcp).await?;
-                        Ok(mcp_ok(vec![mcp_text(json!({
-                            "ok": true,
-                            "clipboardText": session.clipboard_text(),
-                        }))]))
-                    })
+                    .track_mcp_call_with_coop(
+                        name,
+                        &label,
+                        &summary,
+                        Some(&action_ref),
+                        true,
+                        cursor_tag_ref.as_ref(),
+                        move |_| async move {
+                            let (_, _, new_epoch) = session_exec
+                                .execute_prepared_semantic_action_with_coop(
+                                    PreparedSemanticAction {
+                                        action,
+                                        target: None,
+                                    },
+                                    ActionSource::Mcp,
+                                    false,
+                                    false,
+                                    coop_opts.expected_input_epoch,
+                                    coop_opts.cursor_tag,
+                                    None,
+                                )
+                                .await?;
+                            Ok(mcp_ok(vec![mcp_text(json!({
+                                "ok": true,
+                                "clipboardText": session_exec.clipboard_text(),
+                                "inputEpoch": new_epoch,
+                                "frameSeq": session_exec.latest_frame_seq(),
+                            }))]))
+                        },
+                    )
                     .await;
-                res.unwrap_or_else(mcp_err)
+                res.unwrap_or_else(mcp_exec_err)
             } else {
                 let res = session
                     .track_mcp_call(name, "Read clipboard", &summary, None, false, || async {
@@ -1115,18 +1727,73 @@ pub async fn execute_mcp_tool(
                 Ok(a) => a,
                 Err(e) => return mcp_err(e),
             };
+            let coop_opts = match extract_mcp_coop_opts(args, dw, dh) {
+                Ok(o) => o,
+                Err(e) => {
+                    session.record_mcp_error(
+                        name,
+                        &format!("{name} (invalid args)"),
+                        &summary,
+                        &e,
+                    );
+                    return mcp_err(e);
+                }
+            };
+            if let Some(ws_region) = coop_opts.workspace_region
+                && let Some(bounds_err) = check_action_workspace_bounds(&action, ws_region)
+            {
+                session.record_mcp_error(name, &format_action_label(&action), &summary, &bounds_err);
+                return mcp_err(bounds_err);
+            }
+            if let Some(expected) = coop_opts.expected_input_epoch {
+                let cur = session.input_epoch();
+                if cur != expected {
+                    session.record_mcp_error(
+                        name,
+                        &format!("{} (stale epoch {expected} != {cur})", format_action_label(&action)),
+                        &summary,
+                        "Stale frame: desktop state changed since expectedInputEpoch.",
+                    );
+                    return mcp_stale_err(expected, cur, session.latest_frame_seq());
+                }
+            }
             let label = format_action_label(&action);
             let action_ref = action.clone();
+            let session_exec = session.clone();
+            let cursor_tag_ref = coop_opts.cursor_tag.clone();
             let res = session
-                .track_mcp_call(name, &label, &summary, Some(&action_ref), true, || async {
-                    let msg = session.execute_action(action, ActionSource::Mcp).await?;
-                    Ok(mcp_ok(vec![mcp_text(json!({
-                        "ok": true,
-                        "action": msg,
-                    }))]))
-                })
+                .track_mcp_call_with_coop(
+                    name,
+                    &label,
+                    &summary,
+                    Some(&action_ref),
+                    true,
+                    cursor_tag_ref.as_ref(),
+                    move |_| async move {
+                        let (msg, _, new_epoch) = session_exec
+                            .execute_prepared_semantic_action_with_coop(
+                                PreparedSemanticAction {
+                                    action,
+                                    target: None,
+                                },
+                                ActionSource::Mcp,
+                                false,
+                                false,
+                                coop_opts.expected_input_epoch,
+                                coop_opts.cursor_tag,
+                                coop_opts.workspace_region,
+                            )
+                            .await?;
+                        Ok(mcp_ok(vec![mcp_text(json!({
+                            "ok": true,
+                            "action": msg,
+                            "inputEpoch": new_epoch,
+                            "frameSeq": session_exec.latest_frame_seq(),
+                        }))]))
+                    },
+                )
                 .await;
-            res.unwrap_or_else(mcp_err)
+            res.unwrap_or_else(mcp_exec_err)
         }
     }
 }

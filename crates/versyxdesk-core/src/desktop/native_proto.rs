@@ -2,7 +2,7 @@ use crate::desktop::ui_tree::{
     MAX_NATIVE_UI_REQUEST_BYTES, MAX_NATIVE_UI_RESPONSE_BYTES, UiTreeRequestPayload,
     UiTreeResponsePayload,
 };
-use crate::types::MonitorInfo;
+use crate::types::{MonitorInfo, RemoteWindowInfo, ScreenRegion};
 use hmac::{Hmac, Mac};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ColorType, ImageEncoder};
@@ -79,6 +79,12 @@ pub const MAX_VIDEO_CODEC_CONFIG_BYTES: usize = 256;
 pub const MAX_VIDEO_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum JSON bytes permitted in a single `0x45 VideoCodecStatus` packet.
 pub const MAX_VIDEO_CODEC_STATUS_BYTES: usize = 512;
+/// Maximum JSON bytes permitted in a single `0x35 WindowControlRequest` packet.
+pub const MAX_WINDOW_CONTROL_REQUEST_BYTES: usize = 256;
+/// Maximum JSON bytes permitted in a single `0x46 WindowControlResponse` packet.
+pub const MAX_WINDOW_CONTROL_RESPONSE_BYTES: usize = 16 * 1024;
+/// Maximum top-level remote windows returned in a single `0x46 WindowControlResponse`.
+pub const MAX_REMOTE_WINDOWS: usize = 32;
 /// Minimum Adaptive Bitrate target in kbps (1.5 Mbps).
 pub const VIDEO_MIN_BITRATE_KBPS: u32 = 1_500;
 /// Default Auto bitrate ceiling in kbps (15 Mbps).
@@ -163,6 +169,7 @@ const TAG_POWER_ACTION_REQUEST: u8 = 0x31;
 const TAG_DISPLAY_MODE_REQUEST: u8 = 0x32;
 const TAG_PRIVACY_CURTAIN_REQUEST: u8 = 0x33;
 const TAG_VIDEO_CODEC_CONFIG: u8 = 0x34;
+const TAG_WINDOW_CONTROL_REQUEST: u8 = 0x35;
 // Placed at 0x40..=0x5F (skipping 0x20..=0x3F client->host range) so host->client tags never collide.
 const TAG_POWER_ACTION_RESULT: u8 = 0x40;
 const TAG_AUTH_PENDING: u8 = 0x41;
@@ -170,6 +177,7 @@ const TAG_DISPLAY_MODE_RESPONSE: u8 = 0x42;
 const TAG_PRIVACY_CURTAIN_STATUS: u8 = 0x43;
 const TAG_VIDEO_FRAME: u8 = 0x44;
 const TAG_VIDEO_CODEC_STATUS: u8 = 0x45;
+const TAG_WINDOW_CONTROL_RESPONSE: u8 = 0x46;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -1300,6 +1308,96 @@ pub struct AuthResultPayload {
     pub clipboard_allowed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files_allowed: Option<bool>,
+    /// Post-auth native top-level Window Control capability (`0x35`/`0x46`, defaults to false on `<= v0.1.23` hosts).
+    #[serde(default)]
+    pub window_control_supported: bool,
+}
+
+/// Client-to-host Window Control action (`0x35 WindowControlRequest`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum WindowControlAction {
+    List,
+    Focus { hwnd: u64 },
+}
+
+/// Client-to-host Window Control request payload (`0x35`, max 256 B JSON).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowControlRequestPayload {
+    pub request_id: u64,
+    #[serde(flatten)]
+    pub action: WindowControlAction,
+}
+
+impl WindowControlRequestPayload {
+    pub fn validated(self) -> Result<Self, String> {
+        if let WindowControlAction::Focus { hwnd } = self.action
+            && hwnd == 0
+        {
+            return Err("WindowControlRequest Focus requires a non-zero hwnd.".into());
+        }
+        Ok(self)
+    }
+}
+
+/// Host-to-client Window Control response payload (`0x46`, max 16 KiB JSON, max 32 windows).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowControlResponsePayload {
+    pub request_id: u64,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<RemoteWindowInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_hwnd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl WindowControlResponsePayload {
+    pub fn sanitized(mut self) -> Self {
+        self.windows.retain(|w| w.hwnd != 0);
+        self.windows.truncate(MAX_REMOTE_WINDOWS);
+        for w in &mut self.windows {
+            w.title = crate::desktop::coop::sanitize_single_line_text(&w.title, 120);
+            w.process_name = w
+                .process_name
+                .as_deref()
+                .map(|s| crate::desktop::coop::sanitize_single_line_text(s, 64))
+                .filter(|s| !s.is_empty());
+            w.rect = ScreenRegion {
+                x: w.rect.x.min(MAX_NATIVE_FB_WIDTH),
+                y: w.rect.y.min(MAX_NATIVE_FB_HEIGHT),
+                width: w.rect.width.min(MAX_NATIVE_FB_WIDTH),
+                height: w.rect.height.min(MAX_NATIVE_FB_HEIGHT),
+            };
+        }
+        if self.focused_hwnd == Some(0) {
+            self.focused_hwnd = None;
+        }
+        self.error = self
+            .error
+            .as_deref()
+            .map(|s| crate::desktop::coop::sanitize_single_line_text(s, 300))
+            .filter(|s| !s.is_empty());
+        // Fit strictly within MAX_WINDOW_CONTROL_RESPONSE_BYTES so multi-byte CJK/emoji window
+        // titles can never cause writer_task to drop the session.
+        while serde_json::to_vec(&self)
+            .map(|b| b.len() > MAX_WINDOW_CONTROL_RESPONSE_BYTES)
+            .unwrap_or(true)
+        {
+            match self.windows.pop() {
+                Some(popped) => {
+                    if self.focused_hwnd == Some(popped.hwnd) {
+                        self.focused_hwnd = None;
+                    }
+                }
+                None => break,
+            }
+        }
+        self
+    }
 }
 
 /// Client-to-host simultaneous multi-monitor subscription list (`0x2B`).
@@ -2115,6 +2213,7 @@ pub enum NativeMessage {
     PrivacyCurtainStatus(PrivacyCurtainStatusPayload),
     VideoFrame(NativeVideoFrame),
     VideoCodecStatus(VideoCodecStatusPayload),
+    WindowControlResponse(WindowControlResponsePayload),
     MouseEvent {
         x: i32,
         y: i32,
@@ -2155,6 +2254,7 @@ pub enum NativeMessage {
     DisplayModeRequest(DisplayModeRequestPayload),
     PrivacyCurtainRequest(PrivacyCurtainRequestPayload),
     VideoCodecConfig(VideoCodecConfigPayload),
+    WindowControlRequest(WindowControlRequestPayload),
 }
 
 /// Computes raw 32-byte SHA-256 digest of a DER-encoded TLS certificate for channel binding.
@@ -2969,6 +3069,22 @@ pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), Strin
             }
             Ok((TAG_VIDEO_CODEC_STATUS, bytes))
         }
+        NativeMessage::WindowControlRequest(p) => {
+            let clean = p.clone().validated()?;
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_WINDOW_CONTROL_REQUEST_BYTES {
+                return Err("WindowControlRequest exceeds 256 B limit".into());
+            }
+            Ok((TAG_WINDOW_CONTROL_REQUEST, bytes))
+        }
+        NativeMessage::WindowControlResponse(p) => {
+            let clean = p.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_WINDOW_CONTROL_RESPONSE_BYTES {
+                return Err("WindowControlResponse exceeds 16 KiB limit".into());
+            }
+            Ok((TAG_WINDOW_CONTROL_RESPONSE, bytes))
+        }
         NativeMessage::VideoFrame(vf) => {
             if vf.codec == ActiveVideoCodec::Tiles {
                 return Err("VideoFrame must specify H264 or HEVC codec".into());
@@ -3633,6 +3749,28 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
             let payload: DisplayModeResponsePayload = serde_json::from_slice(data)
                 .map_err(|e| format!("Invalid DisplayModeResponse: {e}"))?;
             Ok(NativeMessage::DisplayModeResponse(payload.sanitized()))
+        }
+        TAG_WINDOW_CONTROL_REQUEST => {
+            if data.len() > MAX_WINDOW_CONTROL_REQUEST_BYTES {
+                return Err("WindowControlRequest exceeds 256 B limit".into());
+            }
+            let payload: WindowControlRequestPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid WindowControlRequest: {e}"))?;
+            Ok(NativeMessage::WindowControlRequest(payload.validated()?))
+        }
+        TAG_WINDOW_CONTROL_RESPONSE => {
+            if data.len() > MAX_WINDOW_CONTROL_RESPONSE_BYTES {
+                return Err("WindowControlResponse exceeds 16 KiB limit".into());
+            }
+            let payload: WindowControlResponsePayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid WindowControlResponse: {e}"))?;
+            if payload.windows.len() > MAX_REMOTE_WINDOWS {
+                return Err(format!(
+                    "WindowControlResponse window count {} exceeds max {MAX_REMOTE_WINDOWS}",
+                    payload.windows.len()
+                ));
+            }
+            Ok(NativeMessage::WindowControlResponse(payload.sanitized()))
         }
         TAG_AUTH_PENDING => {
             if data.len() > MAX_AUTH_PENDING_BYTES {

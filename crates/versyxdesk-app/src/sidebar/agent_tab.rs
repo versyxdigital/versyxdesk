@@ -1,17 +1,19 @@
 use crate::assets::VersyxIcon;
 use crate::markdown::{MarkdownVariant, render_copy_response_button, render_markdown};
 use crate::state::{
-    PlaybookEditorKind, PlaybookRecordingState, PlaybookScopeFilter, RecorderUiMode,
-    VersyxDeskWorkbench,
+    CoAgentScopeDraft, PlaybookEditorKind, PlaybookRecordingState, PlaybookScopeFilter,
+    RecorderUiMode, VersyxDeskWorkbench,
 };
 use crate::theme::{self, SidebarTab};
 use versyxdesk_core::agent::runner::AGENT_RUNNER;
+use versyxdesk_core::desktop::coop::sanitize_single_line_text;
 use versyxdesk_core::fleet::MAX_FLEET_TARGETS;
 use versyxdesk_core::recorder::RecordedStepKind;
 use versyxdesk_core::types::{
-    AgentRunState, AgentRunStatus, AgentStepRecord, AgentStepStatus, AutonomyMode, DesktopAction,
-    FleetDispatchRun, FleetDispatchStatus, FleetTargetState, McpActivityStatus, McpApprovalMode,
-    PendingApprovalKind, Playbook, PlaybookKind, ProviderId, SessionInfo,
+    AgentRunState, AgentRunStatus, AgentStepRecord, AgentStepStatus, AutonomyMode, CoopBoardKind,
+    DesktopAction, FleetDispatchRun, FleetDispatchStatus, FleetTargetState, McpActivityStatus,
+    McpApprovalMode, PendingApprovalKind, Playbook, PlaybookKind, ProviderId, SessionInfo,
+    SessionLeaseSnapshot,
 };
 use gpui::{
     Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
@@ -87,16 +89,24 @@ pub fn render_agent_tab(
         .map(|i| i.mcp_approval_mode)
         .unwrap_or(McpApprovalMode::Auto);
 
-    let is_running = wb
-        .active_run
-        .as_ref()
-        .is_some_and(|r| r.status.is_live());
-
     let active_sid = active_info.map(|i| i.id.as_str());
+    let session_live_runs: Vec<&AgentRunState> = match active_sid {
+        Some(sid) => wb
+            .active_runs
+            .iter()
+            .filter(|r| r.session_id == sid && r.status.is_live())
+            .collect(),
+        None => Vec::new(),
+    };
+    let live_count = session_live_runs.len();
+    let max_agents = wb.max_agents_per_session() as usize;
+    let at_agent_cap = live_count >= max_agents;
+    let is_running = live_count > 0;
+
     let total_active_runs = wb.active_runs.iter().filter(|r| r.status.is_live()).count();
     let show_scope_toggle = active_sid.is_some()
         && (wb.agent_runs_scope_all
-            || total_active_runs > 1
+            || total_active_runs > live_count
             || (total_active_runs > 0 && !is_running)
             || wb.sessions.len() > 1
             || wb
@@ -104,7 +114,9 @@ pub fn render_agent_tab(
                 .iter()
                 .any(|r| active_sid.is_some_and(|sid| r.session_id != sid)));
 
-    // Borrow runs directly without deep-cloning step histories on every render
+    // Borrow runs directly without deep-cloning step histories on every render.
+    // When a specific agent pill is selected in the Roster Bar, pin it first so its transcript
+    // and approval controls jump straight to the top of the session feed.
     let mut all_runs: Vec<&AgentRunState> = Vec::new();
     let mut seen_run_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
     if wb.agent_runs_scope_all || active_sid.is_none() {
@@ -119,10 +131,19 @@ pub fn render_agent_tab(
             }
         }
     } else if let Some(sid) = active_sid {
-        if let Some(ref ar) = wb.active_run
-            && seen_run_ids.insert(ar.run_id.as_str())
+        if let Some(sel_id) = wb.selected_agent_run_id.as_deref()
+            && let Some(sel_run) = wb
+                .active_runs
+                .iter()
+                .find(|r| r.session_id == sid && r.run_id == sel_id)
+            && seen_run_ids.insert(sel_run.run_id.as_str())
         {
-            all_runs.push(ar);
+            all_runs.push(sel_run);
+        }
+        for r in &wb.active_runs {
+            if r.session_id == sid && seen_run_ids.insert(r.run_id.as_str()) {
+                all_runs.push(r);
+            }
         }
         for r in &wb.run_history {
             if r.session_id == sid && seen_run_ids.insert(r.run_id.as_str()) {
@@ -132,6 +153,15 @@ pub fn render_agent_tab(
     }
 
     let has_session = active_info.is_some();
+    let show_roster_bar = has_session && (live_count > 0 || max_agents > 1);
+    let coop_snap = wb.session_coop_snapshot.as_ref();
+    let board_has_content = coop_snap.is_some_and(|c| {
+        !c.board.claims.is_empty()
+            || !c.board.notes.is_empty()
+            || !c.board.recent_peer_actions.is_empty()
+    });
+    let show_coop_board =
+        has_session && (live_count >= 2 || board_has_content || wb.coop_board_expanded == Some(true));
 
     div()
         .size_full()
@@ -288,6 +318,16 @@ pub fn render_agent_tab(
                                     ]),
                             ),
                     )
+                })
+                // Compact Session Agent Roster Bar (shown when >1 max agents or live agent exists)
+                .when(show_roster_bar, |col| {
+                    col.child(render_session_roster_bar(
+                        wb,
+                        &session_live_runs,
+                        max_agents,
+                        coop_snap.map(|c| &c.lease),
+                        cx,
+                    ))
                 }),
         )
         // ---------------- MIDDLE SCROLLABLE FEED (explicit Flex wrapper!) ----------------
@@ -315,10 +355,31 @@ pub fn render_agent_tab(
                                 .flex()
                                 .flex_col()
                                 .gap(px(12.))
+                                // Inline Add Co-Agent Composer (strictly mounted once here)
+                                .when(has_session && wb.co_agent_composer_open, |col| {
+                                    col.child(render_co_agent_composer(
+                                        wb,
+                                        active_info.expect("has_session"),
+                                        live_count,
+                                        max_agents,
+                                        window,
+                                        cx,
+                                    ))
+                                })
                                 // Unified Cross-Session Pending Approvals Queue (Mission Control renders this
                                 // inline on the main canvas when `active_info.is_none()`, avoiding duplicate rendering)
                                 .when(has_session && !wb.all_pending_approvals.is_empty(), |col| {
                                     col.child(render_unified_approvals_card(wb, "sb", cx))
+                                })
+                                // Collapsible Shared Coordination Board (Claims, Peer Notes, Redacted Actions, Steer Team)
+                                .when(show_coop_board, |col| {
+                                    col.child(render_coop_board_card(
+                                        wb,
+                                        coop_snap,
+                                        live_count,
+                                        board_has_content,
+                                        cx,
+                                    ))
                                 })
                                 // Live MCP Activity Stream (collapsible; pending approvals always remain visible)
                                 .when(!wb.mcp_activities.is_empty(), |col| {
@@ -439,6 +500,15 @@ pub fn render_agent_tab(
                                                     };
                                                     let aid_ok = rec.id.clone();
                                                     let aid_no = rec.id.clone();
+                                                    let rec_agent_lbl = rec
+                                                        .agent_label
+                                                        .as_deref()
+                                                        .map(|s| sanitize_single_line_text(s, 24))
+                                                        .filter(|s| !s.is_empty());
+                                                    let rec_agent_dot = theme::agent_color_hsla(
+                                                        rec.agent_color.as_deref(),
+                                                        0xff,
+                                                    );
                                                     div()
                                                         .rounded(px(theme::RADIUS_SM))
                                                         .bg(theme::bg_input())
@@ -478,6 +548,47 @@ pub fn render_agent_tab(
                                                                                 ),
                                                                             )
                                                                         })
+                                                                        .when_some(
+                                                                            rec_agent_lbl,
+                                                                            |row, lbl| {
+                                                                                row.child(
+                                                                                    div()
+                                                                                        .flex_none()
+                                                                                        .max_w(px(
+                                                                                            92.,
+                                                                                        ))
+                                                                                        .px(px(4.))
+                                                                                        .py(px(0.5))
+                                                                                        .rounded(
+                                                                                            px(theme::RADIUS_XS),
+                                                                                        )
+                                                                                        .bg(theme::bg_elevated())
+                                                                                        .border_1()
+                                                                                        .border_color(
+                                                                                            theme::border_subtle(),
+                                                                                        )
+                                                                                        .flex()
+                                                                                        .items_center()
+                                                                                        .gap(px(3.5))
+                                                                                        .child(
+                                                                                            div()
+                                                                                                .flex_none()
+                                                                                                .size(px(4.5))
+                                                                                                .rounded_full()
+                                                                                                .bg(rec_agent_dot),
+                                                                                        )
+                                                                                        .child(
+                                                                                            div()
+                                                                                                .min_w_0()
+                                                                                                .truncate()
+                                                                                                .font_family(theme::MONO_FONT)
+                                                                                                .text_size(px(9.5))
+                                                                                                .text_color(theme::text_primary())
+                                                                                                .child(lbl),
+                                                                                        ),
+                                                                                )
+                                                                            },
+                                                                        )
                                                                         .child(
                                                                             div()
                                                                                 .flex_1()
@@ -993,7 +1104,7 @@ pub fn render_agent_tab(
                                         .child(Icon::new(IconName::Plus).size(px(11.)))
                                         .child("Playbook"),
                                 )
-                                .child(if is_running {
+                                .child(if at_agent_cap && is_running {
                                     div()
                                         .id("ag-stop-btn")
                                         .flex_none()
@@ -1016,7 +1127,11 @@ pub fn render_agent_tab(
                                                 this.stop_agent_run_for_session(&sid, false, cx);
                                             }
                                         }))
-                                        .child("■  Stop Agent")
+                                        .child(if live_count > 1 {
+                                            "■  Stop All"
+                                        } else {
+                                            "■  Stop Agent"
+                                        })
                                         .into_any_element()
                                 } else {
                                     div()
@@ -1063,7 +1178,11 @@ pub fn render_agent_tab(
                                             }
                                             this.start_agent_run(window, cx);
                                         }))
-                                        .child("▶  Run Agent")
+                                        .child(if is_running {
+                                            "▶  Add Agent"
+                                        } else {
+                                            "▶  Run Agent"
+                                        })
                                         .into_any_element()
                                 }),
                         ),
@@ -1221,16 +1340,36 @@ fn render_run_card(
         .strip_prefix("harness:")
         .unwrap_or(&run.model)
         .to_string();
-    let meta_line = match &total_duration {
-        Some(dur) => format!("{model_short} · {step_count_label} · {dur}"),
-        None => format!("{model_short} · {step_count_label}"),
+    let stale_suffix = if run.stale_retries > 0 {
+        format!(" · {} retried", run.stale_retries)
+    } else {
+        String::new()
     };
+    let meta_line = match &total_duration {
+        Some(dur) => format!("{model_short} · {step_count_label} · {dur}{stale_suffix}"),
+        None => format!("{model_short} · {step_count_label}{stale_suffix}"),
+    };
+    let is_selected_run = wb.selected_agent_run_id.as_deref() == Some(run.run_id.as_str())
+        && is_live_run;
+    let agent_badge_label = run
+        .agent_label
+        .as_deref()
+        .map(|s| sanitize_single_line_text(s, 32))
+        .filter(|s| !s.is_empty());
+    let agent_dot_col = theme::agent_color_hsla(run.agent_color.as_deref(), 0xff);
+    let card_border_col = if is_selected_run {
+        theme::agent_color_hsla(run.agent_color.as_deref(), 0xb0)
+    } else {
+        theme::border_hairline()
+    };
+    let scope_badge = describe_run_scope_badge(run);
+    let is_sub_agent = run.parent_run_id.is_some();
 
     div()
         .rounded(px(theme::RADIUS_MD))
         .bg(theme::bg_card())
         .border_1()
-        .border_color(theme::border_hairline())
+        .border_color(card_border_col)
         .p(px(12.))
         .flex()
         .flex_col()
@@ -1388,8 +1527,70 @@ fn render_run_card(
                         .w_full()
                         .min_w_0()
                         .flex()
+                        .flex_wrap()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(5.))
+                        .when_some(agent_badge_label, |row, lbl| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.))
+                                    .py(px(0.5))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::bg_input())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .size(px(5.))
+                                            .rounded_full()
+                                            .bg(agent_dot_col),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(9.5))
+                                            .text_color(theme::text_primary())
+                                            .child(lbl),
+                                    ),
+                            )
+                        })
+                        .when(is_sub_agent, |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(4.))
+                                    .py(px(0.5))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::bg_pill())
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(9.))
+                                    .text_color(theme::text_muted())
+                                    .child("CO-AGENT"),
+                            )
+                        })
+                        .when_some(scope_badge, |row, sc| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .max_w(px(150.))
+                                    .truncate()
+                                    .px(px(5.))
+                                    .py(px(0.5))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::bg_input())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(9.5))
+                                    .text_color(theme::text_secondary())
+                                    .child(sc),
+                            )
+                        })
                         .when(show_host_badge, |row| {
                             row.child(
                                 div()
@@ -1659,6 +1860,7 @@ fn render_step_box(
     let (status_icon, status_color) = match step.status {
         AgentStepStatus::Completed => (IconName::CircleCheck, theme::signal_live_text()),
         AgentStepStatus::AwaitingApproval => (IconName::TriangleAlert, theme::amber_300()),
+        AgentStepStatus::StaleRetried => (IconName::RefreshCw, theme::amber_300()),
         AgentStepStatus::Error | AgentStepStatus::Denied => (IconName::CircleX, theme::rose_300()),
         AgentStepStatus::Thinking | AgentStepStatus::Executing => {
             (IconName::LoaderCircle, theme::signal_live())
@@ -4003,12 +4205,26 @@ pub fn render_unified_approvals_card(
                         PendingApprovalKind::McpCall => "MCP",
                     };
                     let host_name = item.host_name.clone();
-                    let summary = item.action_summary.clone();
+                    let summary = sanitize_single_line_text(&item.action_summary, 200);
+                    let item_agent_label = item
+                        .agent_label
+                        .as_deref()
+                        .map(|s| sanitize_single_line_text(s, 32))
+                        .filter(|s| !s.is_empty());
+                    let item_agent_dot =
+                        theme::agent_color_hsla(item.agent_color.as_deref(), 0xff);
                     let sid_jump = item.session_id.clone();
+                    let run_id_jump = (item.kind == PendingApprovalKind::AgentStep)
+                        .then(|| item.run_id.clone())
+                        .flatten();
                     let item_approve = item.clone();
                     let item_deny = item.clone();
                     let is_active_sess =
                         wb.active_session_id.as_deref() == Some(item.session_id.as_str());
+                    let can_focus_agent = is_active_sess
+                        && run_id_jump.as_deref().is_some_and(|rid| {
+                            wb.selected_agent_run_id.as_deref() != Some(rid)
+                        });
 
                     div()
                         .w_full()
@@ -4048,6 +4264,38 @@ pub fn render_unified_approvals_card(
                                                 .text_color(theme::amber_200())
                                                 .child(kind_badge),
                                         )
+                                        .when_some(item_agent_label, |row, lbl| {
+                                            row.child(
+                                                div()
+                                                    .flex_none()
+                                                    .max_w(px(120.))
+                                                    .px(px(4.5))
+                                                    .py(px(0.5))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::bg_elevated())
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .size(px(5.))
+                                                            .rounded_full()
+                                                            .bg(item_agent_dot),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .font_family(theme::MONO_FONT)
+                                                            .text_size(px(9.5))
+                                                            .text_color(theme::text_primary())
+                                                            .child(lbl),
+                                                    ),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .flex_1()
@@ -4059,7 +4307,8 @@ pub fn render_unified_approvals_card(
                                                 .child(host_name),
                                         ),
                                 )
-                                .when(!is_active_sess, |row| {
+                                .when(!is_active_sess || can_focus_agent, |row| {
+                                    let btn_lbl = if is_active_sess { "Focus" } else { "Jump" };
                                     row.child(
                                         div()
                                             .id(("ua-jump", key))
@@ -4076,9 +4325,19 @@ pub fn render_unified_approvals_card(
                                                     .text_color(theme::text_white())
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.jump_to_session(&sid_jump, true, window, cx);
+                                                if !is_active_sess {
+                                                    this.jump_to_session(
+                                                        &sid_jump, true, window, cx,
+                                                    );
+                                                }
+                                                if this.active_session_id.as_deref()
+                                                    == Some(sid_jump.as_str())
+                                                    && let Some(ref rid) = run_id_jump
+                                                {
+                                                    this.select_agent_run(Some(rid.clone()), cx);
+                                                }
                                             }))
-                                            .child("Jump"),
+                                            .child(btn_lbl),
                                     )
                                 }),
                         )
@@ -4844,6 +5103,1090 @@ pub fn render_fleet_dispatch_panel(
         }))
 }
 
+/// Formats the concise live status badge for a running agent pill inside the Session Roster Bar.
+pub fn format_roster_agent_status(
+    run: &AgentRunState,
+    lease: Option<&SessionLeaseSnapshot>,
+) -> String {
+    if run.status == AgentRunStatus::AwaitingApproval {
+        return "APPROVAL".to_string();
+    }
+    if run.status == AgentRunStatus::Paused {
+        return "PAUSED".to_string();
+    }
+    if let Some(l) = lease {
+        if l.active
+            .as_ref()
+            .is_some_and(|a| a.holder_id == run.run_id)
+        {
+            return "LEASE".to_string();
+        }
+        if let Some(pos) = l.waiters.iter().position(|w| w.holder_id == run.run_id) {
+            return format!("WAIT #{}", pos + 1);
+        }
+    }
+    "THINKING".to_string()
+}
+
+/// Formats a compact sanitized scope tag for region- or window-scoped agent runs.
+pub fn describe_run_scope_badge(run: &AgentRunState) -> Option<String> {
+    if let Some(ref rn) = run.workspace_region_name {
+        let clean = sanitize_single_line_text(rn, 32);
+        if !clean.is_empty() {
+            return Some(format!("Region: {clean}"));
+        }
+    }
+    if let Some(reg) = run.workspace_region {
+        return Some(format!("{}×{} @ {},{}", reg.width, reg.height, reg.x, reg.y));
+    }
+    if let Some(ref tw) = run.target_window {
+        let win_lbl = tw
+            .title
+            .as_deref()
+            .map(|s| sanitize_single_line_text(s, 32))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("HWND 0x{:X}", tw.hwnd));
+        return Some(format!("Win: {win_lbl}"));
+    }
+    None
+}
+
+fn render_session_roster_bar(
+    wb: &VersyxDeskWorkbench,
+    session_live_runs: &[&AgentRunState],
+    max_agents: usize,
+    lease: Option<&SessionLeaseSnapshot>,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement + use<> {
+    let live_count = session_live_runs.len();
+    let at_cap = live_count >= max_agents;
+    let composer_open = wb.co_agent_composer_open;
+    let active_sid = wb.active_session_id.clone();
+
+    let pills: Vec<_> = session_live_runs
+        .iter()
+        .map(|run| {
+            let run_id = run.run_id.clone();
+            let run_id_sel = run.run_id.clone();
+            let run_id_stop = run.run_id.clone();
+            let key = stable_hash_id(&run.run_id);
+            let is_selected = wb.selected_agent_run_id.as_deref() == Some(run.run_id.as_str());
+            let label = run
+                .agent_label
+                .as_deref()
+                .map(|s| sanitize_single_line_text(s, 24))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Agent".to_string());
+            let status = format_roster_agent_status(run, lease);
+            let dot_col = theme::agent_color_hsla(run.agent_color.as_deref(), 0xff);
+            let border_col = if is_selected {
+                theme::agent_color_hsla(run.agent_color.as_deref(), 0xcc)
+            } else if status == "APPROVAL" {
+                theme::amber_border()
+            } else if status == "LEASE" {
+                theme::signal_live_border()
+            } else {
+                theme::border_subtle()
+            };
+            let status_col = if status == "APPROVAL" {
+                theme::amber_300()
+            } else if status == "LEASE" {
+                theme::signal_live_text()
+            } else {
+                theme::text_dim()
+            };
+
+            div()
+                .id(("roster-pill", key))
+                .max_w(px(210.))
+                .px(px(6.))
+                .py(px(2.5))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(if is_selected {
+                    theme::bg_selected()
+                } else {
+                    theme::bg_input()
+                })
+                .border_1()
+                .border_color(border_col)
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::bg_pill_hover()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next = if this.selected_agent_run_id.as_deref() == Some(run_id_sel.as_str())
+                    {
+                        None
+                    } else {
+                        Some(run_id_sel.clone())
+                    };
+                    this.select_agent_run(next, cx);
+                }))
+                .child(div().flex_none().size(px(5.5)).rounded_full().bg(dot_col))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(theme::TEXT_2XS))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_primary())
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(9.5))
+                        .text_color(status_col)
+                        .child(format!("[{status}]")),
+                )
+                .child(
+                    div()
+                        .id(("roster-stop", stable_hash_id(&format!("stop:{run_id}"))))
+                        .flex_none()
+                        .size(px(15.))
+                        .rounded(px(theme::RADIUS_XS))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(theme::text_dim())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::rose_bg()).text_color(theme::rose_200()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.stop_agent_run_by_id(&run_id_stop, cx);
+                        }))
+                        .child(Icon::new(IconName::Close).size(px(9.5))),
+                )
+        })
+        .collect();
+
+    div()
+        .w_full()
+        .border_t_1()
+        .border_color(theme::border_subtle())
+        .px(px(12.))
+        .py(px(6.))
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if live_count > 0 {
+                                    theme::text_primary()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .child(format!("TEAM {live_count} / {max_agents}")),
+                        )
+                        .when_some(
+                            lease
+                                .and_then(|l| l.active.as_ref())
+                                .filter(|_| live_count >= 2),
+                            |row, holder| {
+                                let dot = theme::agent_color_hsla(
+                                    Some(holder.agent_color.as_str()),
+                                    0xff,
+                                );
+                                let clean = sanitize_single_line_text(&holder.agent_label, 18);
+                                let lbl = if clean.is_empty() {
+                                    "Agent".to_string()
+                                } else {
+                                    clean
+                                };
+                                row.child(
+                                    div()
+                                        .min_w_0()
+                                        .max_w(px(130.))
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .bg(theme::signal_live_bg())
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(4.5))
+                                                .rounded_full()
+                                                .bg(dot),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(9.5))
+                                                .text_color(theme::signal_live_text())
+                                                .child(format!("{lbl} LEASE")),
+                                        ),
+                                )
+                            },
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .when(live_count >= 1, |row| {
+                            let sid_stop = active_sid.clone();
+                            row.child(
+                                div()
+                                    .id("roster-stop-all")
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(theme::rose_bg())
+                                    .text_size(px(10.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::rose_200())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(rgba(0xef444438)).text_color(theme::text_white())
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(ref sid) = sid_stop {
+                                            this.stop_agent_run_for_session(sid, false, cx);
+                                        }
+                                    }))
+                                    .child(if live_count > 1 { "Stop All" } else { "Stop" }),
+                            )
+                        })
+                        .when(max_agents > 1, |row| {
+                            row.child(
+                                div()
+                                    .id("roster-add-coagent")
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(if composer_open {
+                                        theme::bg_selected()
+                                    } else if at_cap {
+                                        theme::bg_input()
+                                    } else {
+                                        theme::bg_pill()
+                                    })
+                                    .border_1()
+                                    .border_color(if composer_open {
+                                        theme::border_strong()
+                                    } else {
+                                        theme::border_subtle()
+                                    })
+                                    .text_size(px(10.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if at_cap {
+                                        theme::text_dim()
+                                    } else if composer_open {
+                                        theme::text_white()
+                                    } else {
+                                        theme::text_primary()
+                                    })
+                                    .when(!at_cap || composer_open, |b| {
+                                        b.cursor_pointer().hover(|s| {
+                                            s.bg(theme::bg_pill_hover())
+                                                .text_color(theme::text_white())
+                                        })
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.co_agent_composer_open {
+                                            this.close_co_agent_composer(cx);
+                                        } else if !at_cap {
+                                            this.open_co_agent_composer(window, cx);
+                                        }
+                                    }))
+                                    .child(if composer_open {
+                                        "Close"
+                                    } else {
+                                        "+ Co-Agent"
+                                    }),
+                            )
+                        }),
+                ),
+        )
+        .when(!pills.is_empty(), |col| {
+            col.child(div().w_full().flex().flex_wrap().gap(px(4.)).children(pills))
+        })
+}
+
+fn render_co_agent_composer(
+    wb: &VersyxDeskWorkbench,
+    info: &SessionInfo,
+    live_count: usize,
+    max_agents: usize,
+    window: &mut Window,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement + use<> {
+    let at_cap = live_count >= max_agents;
+    let is_full = matches!(wb.co_agent_scope, CoAgentScopeDraft::FullDesktop);
+    let win_supported = info.window_control_supported;
+
+    let region_chips: Vec<_> = wb
+        .active_host_regions
+        .iter()
+        .enumerate()
+        .map(|(ix, reg)| {
+            let selected = matches!(
+                &wb.co_agent_scope,
+                CoAgentScopeDraft::SavedRegion(n) if n.eq_ignore_ascii_case(&reg.name)
+            );
+            let rname = reg.name.clone();
+            let display = sanitize_single_line_text(&reg.name, 26);
+            div()
+                .id(("co-scope-reg", ix))
+                .px(px(6.))
+                .py(px(2.5))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(if selected {
+                    theme::sky_bg()
+                } else {
+                    theme::bg_input()
+                })
+                .border_1()
+                .border_color(if selected {
+                    theme::sky_border()
+                } else {
+                    theme::border_subtle()
+                })
+                .text_size(px(10.5))
+                .text_color(if selected {
+                    theme::sky_200()
+                } else {
+                    theme::text_secondary()
+                })
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::bg_pill_hover()).text_color(theme::text_white()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.co_agent_scope = CoAgentScopeDraft::SavedRegion(rname.clone());
+                    cx.notify();
+                }))
+                .child(format!("Region: {display}"))
+        })
+        .collect();
+
+    let window_chips: Vec<_> = wb
+        .session_windows_cache
+        .iter()
+        .take(10)
+        .enumerate()
+        .map(|(ix, win)| {
+            let selected = matches!(
+                &wb.co_agent_scope,
+                CoAgentScopeDraft::Window { hwnd, .. } if *hwnd == win.hwnd
+            );
+            let title_clean = sanitize_single_line_text(&win.title, 28);
+            let label = match win
+                .process_name
+                .as_deref()
+                .map(|p| sanitize_single_line_text(p, 18))
+                .filter(|p| !p.is_empty())
+            {
+                Some(proc_name) if !title_clean.is_empty() => format!("{title_clean} ({proc_name})"),
+                Some(proc_name) => proc_name,
+                None if !title_clean.is_empty() => title_clean.clone(),
+                None => format!("HWND 0x{:X}", win.hwnd),
+            };
+            let hwnd = win.hwnd;
+            let title_owned = win.title.clone();
+            let proc_owned = win.process_name.clone();
+
+            div()
+                .id(("co-scope-win", ix))
+                .max_w(px(220.))
+                .px(px(6.))
+                .py(px(2.5))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(if selected {
+                    theme::signal_live_bg()
+                } else {
+                    theme::bg_input()
+                })
+                .border_1()
+                .border_color(if selected {
+                    theme::signal_live_border()
+                } else {
+                    theme::border_subtle()
+                })
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::bg_pill_hover()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.co_agent_scope = CoAgentScopeDraft::Window {
+                        hwnd,
+                        title: title_owned.clone(),
+                        process_name: proc_owned.clone(),
+                    };
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(10.5))
+                        .text_color(if selected {
+                            theme::signal_live_text()
+                        } else if win.minimized {
+                            theme::text_dim()
+                        } else {
+                            theme::text_secondary()
+                        })
+                        .child(if win.minimized {
+                            format!("[min] {label}")
+                        } else {
+                            label
+                        }),
+                )
+        })
+        .collect();
+
+    div()
+        .w_full()
+        .rounded(px(theme::RADIUS_MD))
+        .bg(theme::bg_elevated())
+        .border_1()
+        .border_color(theme::border_strong())
+        .p(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(theme::TEXT_2XS))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text_white())
+                        .child(format!("SPAWN CO-AGENT ({live_count}/{max_agents})")),
+                )
+                .child(
+                    div()
+                        .id("co-close-btn")
+                        .size(px(20.))
+                        .rounded(px(theme::RADIUS_XS))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(theme::text_dim())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_pill_hover()).text_color(theme::text_white()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_co_agent_composer(cx);
+                        }))
+                        .child(Icon::new(IconName::Close).size(px(11.))),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(10.))
+                        .text_color(theme::text_muted())
+                        .child("NAME / ROLE (OPTIONAL)"),
+                )
+                .child(theme::styled_compact_input(
+                    &wb.agent_coop_inputs.co_agent_label,
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(10.))
+                                .text_color(theme::text_muted())
+                                .child("WORKSPACE SCOPE"),
+                        )
+                        .when(win_supported, |row| {
+                            row.child(
+                                div()
+                                    .id("co-refresh-wins")
+                                    .px(px(6.))
+                                    .py(px(1.5))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::bg_pill())
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(9.5))
+                                    .text_color(theme::text_secondary())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_session_windows_async(cx);
+                                    }))
+                                    .child(if wb.session_windows_loading {
+                                        "Scanning…"
+                                    } else {
+                                        "Refresh Windows"
+                                    }),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .id("co-scope-full")
+                                .px(px(7.))
+                                .py(px(2.5))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(if is_full {
+                                    theme::bg_selected()
+                                } else {
+                                    theme::bg_input()
+                                })
+                                .border_1()
+                                .border_color(if is_full {
+                                    theme::border_strong()
+                                } else {
+                                    theme::border_subtle()
+                                })
+                                .text_size(px(10.5))
+                                .text_color(if is_full {
+                                    theme::text_white()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.co_agent_scope = CoAgentScopeDraft::FullDesktop;
+                                    cx.notify();
+                                }))
+                                .child("Full Desktop"),
+                        )
+                        .children(region_chips),
+                )
+                .when(win_supported && !window_chips.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.))
+                            .children(window_chips),
+                    )
+                })
+                .when_some(
+                    win_supported
+                        .then_some(wb.session_windows_error.as_deref())
+                        .flatten(),
+                    |col, err| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(theme::rose_300())
+                                .child(sanitize_single_line_text(err, 160)),
+                        )
+                    },
+                )
+                .when(!win_supported, |col| {
+                    col.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(theme::text_dim())
+                            .child(
+                                "Live window targeting requires Versyx Native v0.1.24+ or Windows Sandbox.",
+                            ),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(10.))
+                        .text_color(theme::text_muted())
+                        .child("SUBTASK GOAL"),
+                )
+                .child(theme::styled_textarea(
+                    &wb.agent_coop_inputs.co_agent_goal,
+                    64.,
+                    window,
+                    cx,
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(theme::text_dim())
+                        .child("Ctrl+Enter to spawn"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .id("co-cancel-btn")
+                                .px(px(8.))
+                                .py(px(3.5))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::bg_pill())
+                                .text_size(px(theme::TEXT_XS))
+                                .text_color(theme::text_secondary())
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_co_agent_composer(cx);
+                                }))
+                                .child("Cancel"),
+                        )
+                        .child(
+                            div()
+                                .id("co-spawn-submit")
+                                .px(px(10.))
+                                .py(px(3.5))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(if at_cap {
+                                    theme::bg_pill()
+                                } else {
+                                    theme::signal_live_bg()
+                                })
+                                .border_1()
+                                .border_color(if at_cap {
+                                    theme::border_subtle()
+                                } else {
+                                    theme::signal_live_border()
+                                })
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(if at_cap {
+                                    theme::text_dim()
+                                } else {
+                                    theme::signal_live_text()
+                                })
+                                .when(!at_cap, |b| {
+                                    b.cursor_pointer().hover(|s| s.bg(rgba(0x22c55e33)))
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if !at_cap {
+                                        this.submit_co_agent_spawn(window, cx);
+                                    }
+                                }))
+                                .child("▶ Spawn Co-Agent"),
+                        ),
+                ),
+        )
+}
+
+fn render_coop_board_card(
+    wb: &VersyxDeskWorkbench,
+    coop_snap: Option<&versyxdesk_core::types::SessionCoopSnapshot>,
+    live_count: usize,
+    board_has_content: bool,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement + use<> {
+    let expanded = wb
+        .coop_board_expanded
+        .unwrap_or(live_count >= 2 || board_has_content);
+    let claims = coop_snap
+        .map(|c| c.board.claims.as_slice())
+        .unwrap_or(&[]);
+    let notes = coop_snap
+        .map(|c| c.board.notes.as_slice())
+        .unwrap_or(&[]);
+    let peer_actions = coop_snap
+        .map(|c| c.board.recent_peer_actions.as_slice())
+        .unwrap_or(&[]);
+
+    let summary_txt = format!("{} claims · {} notes", claims.len(), notes.len());
+
+    let claim_pills: Vec<_> = claims
+        .iter()
+        .map(|cl| {
+            let dot = theme::agent_color_hsla(Some(cl.agent_color.as_str()), 0xff);
+            let author = sanitize_single_line_text(&cl.agent_label, 20);
+            let target = sanitize_single_line_text(&cl.target_key, 28);
+            div()
+                .max_w(px(220.))
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(theme::RADIUS_XS))
+                .bg(theme::bg_input())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(div().flex_none().size(px(5.)).rounded_full().bg(dot))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(10.))
+                        .text_color(theme::text_primary())
+                        .child(format!("{author} → {target}")),
+                )
+        })
+        .collect();
+
+    let note_rows: Vec<_> = notes
+        .iter()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|entry| {
+            let dot = theme::agent_color_hsla(Some(entry.author_color.as_str()), 0xff);
+            let author = sanitize_single_line_text(&entry.author_label, 20);
+            let msg = sanitize_single_line_text(&entry.message, 200);
+            let (kind_tag, kind_col) = match entry.kind {
+                CoopBoardKind::Operator => ("OPERATOR", theme::amber_200()),
+                CoopBoardKind::Claim => ("CLAIM", theme::sky_200()),
+                CoopBoardKind::Done => ("DONE", theme::signal_live_text()),
+                CoopBoardKind::Note => ("NOTE", theme::text_muted()),
+            };
+            let target_str = entry
+                .target
+                .as_deref()
+                .map(|t| sanitize_single_line_text(t, 28))
+                .filter(|t| !t.is_empty());
+
+            div()
+                .w_full()
+                .px(px(7.))
+                .py(px(4.5))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(theme::bg_input())
+                .border_1()
+                .border_color(if entry.kind == CoopBoardKind::Operator {
+                    theme::amber_border()
+                } else {
+                    theme::border_subtle()
+                })
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(div().flex_none().size(px(5.)).rounded_full().bg(dot))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::text_primary())
+                                        .child(author),
+                                )
+                                .when_some(target_str, |row, tgt| {
+                                    row.child(
+                                        div()
+                                            .flex_none()
+                                            .max_w(px(110.))
+                                            .truncate()
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(9.5))
+                                            .text_color(theme::text_dim())
+                                            .child(format!("[{tgt}]")),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(9.))
+                                .text_color(kind_col)
+                                .child(kind_tag),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(theme::TEXT_XS))
+                        .text_color(theme::text_secondary())
+                        .child(msg),
+                )
+        })
+        .collect();
+
+    let action_rows: Vec<_> = peer_actions
+        .iter()
+        .rev()
+        .take(5)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|line| {
+            let clean = sanitize_single_line_text(line, 160);
+            div()
+                .w_full()
+                .truncate()
+                .font_family(theme::MONO_FONT)
+                .text_size(px(10.))
+                .text_color(theme::text_dim())
+                .child(format!("· {clean}"))
+        })
+        .collect();
+
+    div()
+        .w_full()
+        .rounded(px(theme::RADIUS_MD))
+        .bg(theme::bg_card())
+        .border_1()
+        .border_color(theme::border_hairline())
+        .p(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(7.))
+        .child(
+            div()
+                .id("coop-board-toggle")
+                .w_full()
+                .rounded(px(theme::RADIUS_SM))
+                .px(px(2.))
+                .py(px(1.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::bg_white_03()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.coop_board_expanded = Some(!expanded);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            Icon::new(if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .size(px(12.))
+                            .text_color(theme::text_dim()),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_muted())
+                                .child("SHARED COORDINATION BOARD"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(theme::text_dim())
+                                .child(summary_txt),
+                        )
+                        .when(board_has_content, |row| {
+                            row.child(
+                                div()
+                                    .id("coop-board-clear")
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .text_size(px(10.))
+                                    .text_color(theme::text_muted())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.clear_coop_board(window, cx);
+                                    }))
+                                    .child("Clear"),
+                            )
+                        }),
+                ),
+        )
+        .when(expanded, |card| {
+            card.when(!claim_pills.is_empty(), |c| {
+                c.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(9.5))
+                                .text_color(theme::text_dim())
+                                .child("ACTIVE CLAIMS"),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.))
+                                .children(claim_pills),
+                        ),
+                )
+            })
+            .when(!note_rows.is_empty(), |c| {
+                c.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .children(note_rows),
+                )
+            })
+            .when(!action_rows.is_empty(), |c| {
+                c.child(
+                    div()
+                        .w_full()
+                        .pt(px(2.))
+                        .border_t_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(9.5))
+                                .text_color(theme::text_dim())
+                                .child("RECENT PEER ACTIONS"),
+                        )
+                        .children(action_rows),
+                )
+            })
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(theme::styled_compact_input(
+                                &wb.agent_coop_inputs.coop_board_note,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("coop-board-send")
+                            .flex_none()
+                            .h(px(30.))
+                            .px(px(9.))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(theme::btn_elevated_bg())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(theme::TEXT_XS))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::text_white())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::btn_elevated_hover()))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_coop_board_note(window, cx);
+                            }))
+                            .child("Steer"),
+                    ),
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4995,5 +6338,111 @@ mod tests {
                 .map(|p| p.id.as_str())
                 .collect();
         assert_eq!(all, vec!["pb-host-a", "pb-host-b", "pb-global"]);
+    }
+
+    #[test]
+    fn formats_roster_agent_status_and_scope_badges() {
+        use versyxdesk_core::types::{
+            ActiveInputLease, AgentWindowTarget, LeaseWaiterInfo, ScreenRegion,
+        };
+
+        let mut run = AgentRunState {
+            run_id: "run-1".into(),
+            session_id: "sess-1".into(),
+            goal: "Paint".into(),
+            provider: ProviderId::Anthropic,
+            model: "claude".into(),
+            autonomy_mode: AutonomyMode::Autonomous,
+            status: AgentRunStatus::Running,
+            started_at: "2026-12-24T00:00:00Z".into(),
+            ended_at: None,
+            max_steps: 20,
+            steps: vec![],
+            pending_approval_step_id: None,
+            final_summary: None,
+            error: None,
+            parent_run_id: None,
+            agent_label: Some("Agent 1".into()),
+            agent_color: Some("#22c55e".into()),
+            workspace_region: None,
+            workspace_region_name: None,
+            target_window: None,
+            stale_retries: 0,
+        };
+
+        assert_eq!(format_roster_agent_status(&run, None), "THINKING");
+        assert_eq!(describe_run_scope_badge(&run), None);
+
+        let lease_holding = SessionLeaseSnapshot {
+            input_epoch: 3,
+            active: Some(ActiveInputLease {
+                holder_id: "run-1".into(),
+                agent_label: "Agent 1".into(),
+                agent_color: "#22c55e".into(),
+                action_summary: "Click".into(),
+                acquired_at_ms: 0,
+            }),
+            waiters: vec![],
+        };
+        assert_eq!(format_roster_agent_status(&run, Some(&lease_holding)), "LEASE");
+
+        let lease_waiting = SessionLeaseSnapshot {
+            input_epoch: 3,
+            active: Some(ActiveInputLease {
+                holder_id: "run-0".into(),
+                agent_label: "Agent 0".into(),
+                agent_color: "#38bdf8".into(),
+                action_summary: "Type".into(),
+                acquired_at_ms: 0,
+            }),
+            waiters: vec![
+                LeaseWaiterInfo {
+                    holder_id: "run-other".into(),
+                    agent_label: "Agent 2".into(),
+                    agent_color: "#f59e0b".into(),
+                    action_summary: "Drag".into(),
+                },
+                LeaseWaiterInfo {
+                    holder_id: "run-1".into(),
+                    agent_label: "Agent 1".into(),
+                    agent_color: "#22c55e".into(),
+                    action_summary: "Click".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            format_roster_agent_status(&run, Some(&lease_waiting)),
+            "WAIT #2"
+        );
+
+        run.status = AgentRunStatus::AwaitingApproval;
+        assert_eq!(
+            format_roster_agent_status(&run, Some(&lease_holding)),
+            "APPROVAL"
+        );
+
+        run.workspace_region = Some(ScreenRegion {
+            x: 10,
+            y: 20,
+            width: 300,
+            height: 200,
+        });
+        assert_eq!(
+            describe_run_scope_badge(&run).as_deref(),
+            Some("300×200 @ 10,20")
+        );
+        run.workspace_region_name = Some("left_pane".into());
+        assert_eq!(
+            describe_run_scope_badge(&run).as_deref(),
+            Some("Region: left_pane")
+        );
+        run.workspace_region = None;
+        run.workspace_region_name = None;
+        run.target_window = Some(AgentWindowTarget {
+            hwnd: 0x2A,
+            title: Some("Notepad".into()),
+            process_name: Some("notepad.exe".into()),
+        });
+        assert_eq!(describe_run_scope_badge(&run).as_deref(), Some("Win: Notepad"));
     }
 }

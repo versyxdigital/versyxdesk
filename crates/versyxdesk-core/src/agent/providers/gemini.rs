@@ -1,7 +1,7 @@
 use crate::agent::providers::anthropic::DiscoveredModel;
 use crate::agent::tools::{
-    ProviderTurnResult, StepTurnContext, build_desktop_system_prompt, build_turn_user_text,
-    parse_json_action_from_text, to_gemini_tools_for, tool_call_to_desktop_action,
+    ProviderTurnResult, StepTurnContext, build_desktop_system_prompt_for_ctx, build_turn_user_text,
+    parse_json_action_from_text, to_gemini_tools_for_ctx, tool_call_to_desktop_action,
 };
 use crate::agent::validate_outbound_provider_url;
 use crate::store::config::CONFIG_STORE;
@@ -206,12 +206,7 @@ pub async fn fetch_gemini_models_with_config(
 }
 
 pub fn build_gemini_generate_payload(ctx: &StepTurnContext, cfg: &GeminiProviderConfig) -> Value {
-    let system_prompt = build_desktop_system_prompt(
-        ctx.desktop_width,
-        ctx.desktop_height,
-        ctx.grid_overlay_enabled,
-        ctx.ask_only,
-    );
+    let system_prompt = build_desktop_system_prompt_for_ctx(ctx);
     let user_text = build_turn_user_text(ctx);
 
     let thinking_budget = cfg
@@ -258,7 +253,7 @@ pub fn build_gemini_generate_payload(ctx: &StepTurnContext, cfg: &GeminiProvider
         ],
         "tools": [
             {
-                "functionDeclarations": to_gemini_tools_for(ctx.ui_automation_enabled)
+                "functionDeclarations": to_gemini_tools_for_ctx(ctx)
             }
         ],
         "toolConfig": {
@@ -454,6 +449,7 @@ mod tests {
             ui_context: Some("[n1] button \"Save\" @(640,360)".into()),
             history: vec![],
             ask_only: false,
+            ..Default::default()
         }
     }
 

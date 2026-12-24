@@ -1211,6 +1211,7 @@ fn fire_watcher_trigger(
                             autonomy_mode,
                             max_steps,
                             grid_overlay: None,
+                            ..Default::default()
                         })
                         .err()
                 }

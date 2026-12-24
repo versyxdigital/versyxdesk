@@ -25,6 +25,9 @@ use versyxdesk_core::agent::providers::openai_sub::{self, DeviceCodeResponse, OA
 use versyxdesk_core::agent::runner::{
     AGENT_RUNNER, StartAgentRunInput, list_all_pending_approvals,
 };
+use versyxdesk_core::desktop::coop::{
+    MAX_AGENTS_PER_SESSION_HARD_CAP, sanitize_agent_label,
+};
 use versyxdesk_core::desktop::direct_rdp::keysym_to_rdp_scancode;
 use versyxdesk_core::desktop::discovery::{
     DiscoveredHost, discover_nearby_hosts, parse_pairing_uri,
@@ -76,14 +79,16 @@ use versyxdesk_core::store::vault::{
     check_windows_hello_availability, validate_new_passphrase, verify_windows_hello,
 };
 use versyxdesk_core::types::{
-    ActionSequenceStepInput, ActionSource, AgentRunState, AgentRunStatus, AutonomyMode,
-    ControlMode, DesktopAction, DvrExportFormat, DvrExportOptions, FileTransferProgressInfo,
-    FileTransferState, FleetDispatchRun, FleetDispatchStatus, HarnessMode, HarnessPreset,
-    HostGuardrails, HostProtocol, HostPublicConfig, KeyboardGrabEscapeChord, McpActivityRecord,
-    MonitorInfo, MouseButton as CoreMouseButton, NewlineMode, OcrFallbackMode, OcrMatchMode,
-    OpenAISubMode, PendingApprovalItem, PendingApprovalKind, Playbook, PlaybookKind, PlaybookParam,
-    ProtectedZone, ProviderId, RdpSecurity, RecordedAction, RegionWatcherAlert, RegionWatcherInfo,
-    RegionWatcherTrigger, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion, SessionInfo, SessionStreamEvent, SshAuthMethod, SshTunnelConfig,
+    ActionSequenceStepInput, ActionSource, AgentRunState, AgentRunStatus, AgentWindowTarget,
+    AutonomyMode, ControlMode, CoopBoardKind, DesktopAction, DvrExportFormat, DvrExportOptions,
+    FileTransferProgressInfo, FileTransferState, FleetDispatchRun, FleetDispatchStatus,
+    HarnessMode, HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig,
+    KeyboardGrabEscapeChord, McpActivityRecord, MonitorInfo, MouseButton as CoreMouseButton,
+    NewlineMode, OcrFallbackMode, OcrMatchMode, OpenAISubMode, PendingApprovalItem,
+    PendingApprovalKind, Playbook, PlaybookKind, PlaybookParam, ProtectedZone, ProviderId,
+    RdpSecurity, RecordedAction, RegionWatcherAlert, RegionWatcherInfo, RegionWatcherTrigger,
+    RemoteWindowInfo, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion,
+    SessionCoopSnapshot, SessionInfo, SessionStreamEvent, SshAuthMethod, SshTunnelConfig,
     TimelineFrame, TransferredFileInfo, TypeMethod, UiInspectOptions, UiInspectScope,
     VaultLockMode, VaultPublicStatus, WindowsHelloAvailability,
 };
@@ -494,6 +499,8 @@ pub enum PhysicalKeyId {
     Named(String),
 }
 
+pub const MAX_AGENT_CURSORS: usize = 16;
+
 #[derive(Debug, Clone)]
 pub struct CursorOverlay {
     pub x: i32,
@@ -502,7 +509,78 @@ pub struct CursorOverlay {
     pub label: String,
     pub from_x: Option<i32>,
     pub from_y: Option<i32>,
+    pub run_id: Option<String>,
+    pub agent_label: Option<String>,
+    pub agent_color: Option<String>,
     pub expires_at: Instant,
+}
+
+/// Deterministic map key for simultaneous multi-agent viewport cursor reticles.
+pub fn cursor_overlay_key(run_id: Option<&str>, agent_label: Option<&str>) -> String {
+    if let Some(rid) = run_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return rid.to_string();
+    }
+    if let Some(lbl) = agent_label
+        .map(sanitize_agent_label)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("mcp:{lbl}");
+    }
+    "default".to_string()
+}
+
+/// Inserts/updates an agent cursor overlay while preserving the bounded `MAX_AGENT_CURSORS` cap
+/// (evicting the oldest expiring entry if full).
+pub fn upsert_cursor_overlay(
+    cursors: &mut HashMap<String, CursorOverlay>,
+    overlay: CursorOverlay,
+) {
+    let key = cursor_overlay_key(overlay.run_id.as_deref(), overlay.agent_label.as_deref());
+    if !cursors.contains_key(&key)
+        && cursors.len() >= MAX_AGENT_CURSORS
+        && let Some(oldest_key) = cursors
+            .iter()
+            .min_by_key(|(_, c)| c.expires_at)
+            .map(|(k, _)| k.clone())
+    {
+        cursors.remove(&oldest_key);
+    }
+    cursors.insert(key, overlay);
+}
+
+/// Prunes expired multi-agent cursor overlays, returning `true` if any entry was removed.
+pub fn prune_expired_cursors(
+    cursors: &mut HashMap<String, CursorOverlay>,
+    now: Instant,
+) -> bool {
+    let before = cursors.len();
+    cursors.retain(|_, c| now < c.expires_at);
+    cursors.len() != before
+}
+
+/// Picks the preferred live run for `session_id` (respecting `selected_run_id` when live on that
+/// session, else preferring a run awaiting approval, else the first live run on that session).
+pub fn pick_active_run_for_session<'a>(
+    active_runs: &'a [AgentRunState],
+    session_id: &str,
+    selected_run_id: Option<&str>,
+) -> Option<&'a AgentRunState> {
+    if let Some(sel) = selected_run_id
+        && let Some(found) = active_runs
+            .iter()
+            .find(|r| r.session_id == session_id && r.run_id == sel && r.status.is_live())
+    {
+        return Some(found);
+    }
+    active_runs
+        .iter()
+        .find(|r| r.session_id == session_id && r.status == AgentRunStatus::AwaitingApproval)
+        .or_else(|| {
+            active_runs
+                .iter()
+                .find(|r| r.session_id == session_id && r.status.is_live())
+        })
+        .or_else(|| active_runs.iter().find(|r| r.session_id == session_id))
 }
 
 #[derive(Debug, Clone)]
@@ -931,6 +1009,26 @@ pub struct PlaybookEditorInputs {
     pub name: Entity<InputState>,
     pub description: Entity<InputState>,
     pub body: Entity<TextareaState>,
+}
+
+/// Dedicated GPUI input entities for Multi-Agent Co-Agent composer and Shared Coordination Board,
+/// strictly mounted only inside `sidebar/agent_tab.rs` (zero duplicate `Entity<InputState>` mounts).
+pub struct AgentCoopInputs {
+    pub co_agent_label: Entity<InputState>,
+    pub co_agent_goal: Entity<TextareaState>,
+    pub coop_board_note: Entity<InputState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CoAgentScopeDraft {
+    #[default]
+    FullDesktop,
+    SavedRegion(String),
+    Window {
+        hwnd: u64,
+        title: String,
+        process_name: Option<String>,
+    },
 }
 
 pub struct PlaybookEditorParamDraft {
@@ -1373,9 +1471,23 @@ pub struct VersyxDeskWorkbench {
     pub resize_h_input: Entity<InputState>,
 
     // Overlays & copy badges
-    pub agent_cursor: Option<CursorOverlay>,
+    pub agent_cursors: HashMap<String, CursorOverlay>,
     pub hud_toast: Option<HudToast>,
     pub copied_badge: Option<(String, Instant)>,
+
+    // Multi-agent collaboration & Shared Coordination Board UI state
+    pub selected_agent_run_id: Option<String>,
+    pub session_coop_snapshot: Option<SessionCoopSnapshot>,
+    pub session_windows_cache: Vec<RemoteWindowInfo>,
+    pub session_windows_loading: bool,
+    pub session_windows_fetched: bool,
+    pub session_windows_error: Option<String>,
+    session_windows_req_gen: u64,
+    pub co_agent_composer_open: bool,
+    pub co_agent_scope: CoAgentScopeDraft,
+    pub coop_board_expanded: Option<bool>,
+    pending_clear_coop_inputs: bool,
+    pub agent_coop_inputs: AgentCoopInputs,
 
     // Agent tab state
     pub agent_goal_input: Entity<TextareaState>,
@@ -1497,6 +1609,7 @@ pub struct VersyxDeskWorkbench {
     last_seen_approvals_rev: u64,
     last_seen_fleet_rev: u64,
     last_seen_watchers_rev: u64,
+    last_seen_coop_rev: u64,
     active_host_cache_id: Option<String>,
     last_rendered_countdown_secs: Option<u64>,
 
@@ -1758,6 +1871,11 @@ impl VersyxDeskWorkbench {
         let resize_w_input = single_input("Width", "1280", false, window, cx);
         let resize_h_input = single_input("Height", "720", false, window, cx);
         let agent_goal_input = multi_input("Describe a task for the agent…", 2, window, cx);
+        let agent_coop_inputs = AgentCoopInputs {
+            co_agent_label: single_input("Optional name (e.g. Form Filler, Painter)", "", false, window, cx),
+            co_agent_goal: multi_input("Describe subtask for this co-agent…", 2, window, cx),
+            coop_board_note: single_input("Steer team (broadcast note to active agents)…", "", false, window, cx),
+        };
         let playbook_editor_inputs = PlaybookEditorInputs {
             name: single_input("Playbook name (e.g. Deploy & verify)", "", false, window, cx),
             description: single_input("Short summary (optional)", "", false, window, cx),
@@ -2125,9 +2243,21 @@ impl VersyxDeskWorkbench {
             clipboard_input,
             resize_w_input,
             resize_h_input,
-            agent_cursor: None,
+            agent_cursors: HashMap::new(),
             hud_toast: None,
             copied_badge: None,
+            selected_agent_run_id: None,
+            session_coop_snapshot: None,
+            session_windows_cache: Vec::new(),
+            session_windows_loading: false,
+            session_windows_fetched: false,
+            session_windows_error: None,
+            session_windows_req_gen: 0,
+            co_agent_composer_open: false,
+            co_agent_scope: CoAgentScopeDraft::FullDesktop,
+            coop_board_expanded: None,
+            pending_clear_coop_inputs: false,
+            agent_coop_inputs,
             agent_goal_input,
             agent_autonomy_mode: cfg.agent.autonomy_mode,
             agent_max_steps: cfg.agent.max_steps,
@@ -2232,6 +2362,7 @@ impl VersyxDeskWorkbench {
             last_seen_approvals_rev: SESSION_MANAGER.approvals_revision(),
             last_seen_fleet_rev: FLEET_DISPATCHER.revision(),
             last_seen_watchers_rev: REGION_WATCHER_MANAGER.revision(),
+            last_seen_coop_rev: 0,
             active_host_cache_id: None,
             last_rendered_countdown_secs: None,
             event_rx: None,
@@ -2413,7 +2544,19 @@ impl VersyxDeskWorkbench {
                 && (evt.keystroke.modifiers.control || evt.keystroke.modifiers.secondary(cx))
                 && !evt.keystroke.modifiers.alt
                 && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
-                    if !this.agent_goal_input.read(cx).focus_handle(cx).is_focused(window) {
+                    let goal_focused = this
+                        .agent_goal_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window);
+                    let co_goal_focused = this.co_agent_composer_open
+                        && this
+                            .agent_coop_inputs
+                            .co_agent_goal
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window);
+                    if !goal_focused && !co_goal_focused {
                         return false;
                     }
                     if this.has_blocking_modal_or_popover() {
@@ -2421,7 +2564,11 @@ impl VersyxDeskWorkbench {
                         // a hidden prompt nor inserts a stray newline into the background input.
                         return true;
                     }
-                    this.submit_agent_goal_shortcut(window, cx);
+                    if co_goal_focused {
+                        this.submit_co_agent_spawn(window, cx);
+                    } else {
+                        this.submit_agent_goal_shortcut(window, cx);
+                    }
                     true
                 })
                 && handled
@@ -2438,6 +2585,35 @@ impl VersyxDeskWorkbench {
             |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { secondary: true, .. } = ev {
                     this.submit_agent_goal_shortcut(window, cx);
+                }
+            },
+        )
+        .detach();
+
+        // Fallback Ctrl+Enter for Add Co-Agent composer; Enter posts an operator Steer Team note
+        // strictly when the Shared Coordination Board is mounted and expanded.
+        cx.subscribe_in(
+            &wb.agent_coop_inputs.co_agent_goal,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { secondary: true, .. } = ev
+                    && this.co_agent_composer_open
+                    && !this.has_blocking_modal_or_popover()
+                {
+                    this.submit_co_agent_spawn(window, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &wb.agent_coop_inputs.coop_board_note,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { secondary: false, .. } = ev
+                    && this.is_coop_board_visible()
+                    && !this.has_blocking_modal_or_popover()
+                {
+                    this.submit_coop_board_note(window, cx);
                 }
             },
         )
@@ -4061,7 +4237,7 @@ impl VersyxDeskWorkbench {
                 .fleet_runs
                 .iter()
                 .any(|f| f.status == FleetDispatchStatus::Running)
-            || self.agent_cursor.is_some()
+            || !self.agent_cursors.is_empty()
             || self.hud_toast.is_some()
             || self.copied_badge.is_some()
             || self.pending_delete_host.is_some()
@@ -4115,6 +4291,7 @@ impl VersyxDeskWorkbench {
                             || a.telemetry_supported != b.telemetry_supported
                             || a.ui_automation_supported != b.ui_automation_supported
                             || a.ui_automation_allowed != b.ui_automation_allowed
+                            || a.window_control_supported != b.window_control_supported
                             || a.remote_update_supported != b.remote_update_supported
                             || a.remote_update_allowed != b.remote_update_allowed
                             || a.host_install_mode != b.host_install_mode
@@ -4205,6 +4382,17 @@ impl VersyxDeskWorkbench {
                     self.sanitized_config.agent.ui_automation_for_agent = store_uia;
                     changed = true;
                 }
+                if cfg_changed {
+                    let store_max_agents = CONFIG_STORE
+                        .get_config()
+                        .agent
+                        .max_agents_per_session
+                        .clamp(1, MAX_AGENTS_PER_SESSION_HARD_CAP);
+                    if store_max_agents != self.sanitized_config.agent.max_agents_per_session {
+                        self.sanitized_config.agent.max_agents_per_session = store_max_agents;
+                        changed = true;
+                    }
+                }
                 if self.refresh_playbooks_cache() {
                     changed = true;
                 }
@@ -4248,6 +4436,7 @@ impl VersyxDeskWorkbench {
         let mut need_recorded_refresh = rx_lagged;
         let mut need_run_refresh = rx_lagged;
         let mut need_history_refresh = rx_lagged;
+        let mut need_coop_refresh = rx_lagged;
         let mut saw_session_update = rx_lagged;
         if rx_lagged
             && let Some(ref s) = self.active_session
@@ -4265,21 +4454,30 @@ impl VersyxDeskWorkbench {
                     label,
                     from_x,
                     from_y,
+                    run_id,
+                    agent_label,
+                    agent_color,
                     ..
                 } => {
                     // The native GPUI workbench renders `GhostActionPreview` directly from
                     // `AwaitingApproval` state; ignore transient `"preview"` cursors so Reject /
                     // Deny never flashes a stale green approval reticle.
                     if action != "preview" {
-                        self.agent_cursor = Some(CursorOverlay {
-                            x,
-                            y,
-                            action,
-                            label: label.unwrap_or_default(),
-                            from_x,
-                            from_y,
-                            expires_at: Instant::now() + Duration::from_millis(2400),
-                        });
+                        upsert_cursor_overlay(
+                            &mut self.agent_cursors,
+                            CursorOverlay {
+                                x,
+                                y,
+                                action,
+                                label: label.unwrap_or_default(),
+                                from_x,
+                                from_y,
+                                run_id,
+                                agent_label,
+                                agent_color,
+                                expires_at: Instant::now() + Duration::from_millis(3000),
+                            },
+                        );
                     }
                 }
                 SessionStreamEvent::AgentHud { text, kind, .. } => {
@@ -4296,7 +4494,10 @@ impl VersyxDeskWorkbench {
                 }
                 SessionStreamEvent::AgentRunUpdate { run } => {
                     let is_awaiting = run.status == AgentRunStatus::AwaitingApproval;
-                    if self.active_session_id.as_deref() == Some(run.session_id.as_str()) {
+                    if self.active_session_id.as_deref() == Some(run.session_id.as_str())
+                        && (self.selected_agent_run_id.is_none()
+                            || self.selected_agent_run_id.as_deref() == Some(run.run_id.as_str()))
+                    {
                         self.active_run = Some(run);
                     }
                     need_run_refresh = true;
@@ -4307,6 +4508,10 @@ impl VersyxDeskWorkbench {
                 }
                 SessionStreamEvent::AgentStepUpdate { .. } => {
                     need_run_refresh = true;
+                }
+                SessionStreamEvent::AgentLeaseUpdate { .. }
+                | SessionStreamEvent::CoopBoardUpdate { .. } => {
+                    need_coop_refresh = true;
                 }
                 SessionStreamEvent::McpActivity { .. } => {
                     need_mcp_refresh = true;
@@ -4600,11 +4805,14 @@ impl VersyxDeskWorkbench {
                 need_history_refresh = true;
                 changed = true;
             }
+            self.reconcile_selected_agent_run();
             let next_active_run = self.active_session_id.as_deref().and_then(|sid| {
-                self.active_runs
-                    .iter()
-                    .find(|r| r.session_id == sid)
-                    .cloned()
+                pick_active_run_for_session(
+                    &self.active_runs,
+                    sid,
+                    self.selected_agent_run_id.as_deref(),
+                )
+                .cloned()
             });
             if next_active_run != self.active_run {
                 self.active_run = next_active_run;
@@ -4638,6 +4846,15 @@ impl VersyxDeskWorkbench {
             }
         }
         if let Some(ref s) = self.active_session {
+            let cur_coop_rev = s.coop().revision();
+            if need_coop_refresh
+                || cur_coop_rev != self.last_seen_coop_rev
+                || self.session_coop_snapshot.is_none()
+            {
+                self.last_seen_coop_rev = cur_coop_rev;
+                self.session_coop_snapshot = Some(s.coop().full_snapshot());
+                changed = true;
+            }
             if need_mcp_refresh {
                 self.mcp_activities = s.mcp_activities();
             }
@@ -4655,6 +4872,19 @@ impl VersyxDeskWorkbench {
             if need_recorded_refresh {
                 self.recorded_actions = s.recorded_actions();
             }
+            // Populate remote window bounds lazily when a window-scoped agent is running on
+            // this session so viewport window workspace outlines render automatically.
+            let has_window_scoped_live = self.active_runs.iter().any(|r| {
+                r.session_id == s.id && r.status.is_live() && r.target_window.is_some()
+            });
+            if has_window_scoped_live
+                && !self.session_windows_fetched
+                && !self.session_windows_loading
+                && self.session_windows_error.is_none()
+                && s.get_info().window_control_supported
+            {
+                self.refresh_session_windows_async(cx);
+            }
         }
         if (need_mcp_refresh || need_run_refresh) && self.refresh_active_host_cache() {
             changed = true;
@@ -4667,10 +4897,7 @@ impl VersyxDeskWorkbench {
         }
 
         let now = Instant::now();
-        if let Some(ref c) = self.agent_cursor
-            && now >= c.expires_at
-        {
-            self.agent_cursor = None;
+        if prune_expired_cursors(&mut self.agent_cursors, now) {
             changed = true;
         }
         if let Some(ref h) = self.hud_toast
@@ -5160,13 +5387,16 @@ impl VersyxDeskWorkbench {
         self.agent_ui_automation = self.sanitized_config.agent.ui_automation_for_agent;
         self.last_seen_agent_rev = AGENT_RUNNER.revision();
         self.active_runs = AGENT_RUNNER.list_active_runs();
-        self.active_run = self.active_session_id.as_deref().and_then(|sid| {
-            self.active_runs
-                .iter()
-                .find(|r| r.session_id == sid)
-                .cloned()
-        });
         self.run_history = AGENT_RUNNER.get_run_history();
+        self.reconcile_selected_agent_run();
+        self.active_run = self.active_session_id.as_deref().and_then(|sid| {
+            pick_active_run_for_session(
+                &self.active_runs,
+                sid,
+                self.selected_agent_run_id.as_deref(),
+            )
+            .cloned()
+        });
         self.last_seen_approvals_rev = SESSION_MANAGER.approvals_revision();
         self.all_pending_approvals = list_all_pending_approvals();
         self.last_seen_fleet_rev = FLEET_DISPATCHER.revision();
@@ -5175,11 +5405,16 @@ impl VersyxDeskWorkbench {
         self.refresh_active_host_cache();
         self.refresh_playbooks_cache();
         if let Some(ref s) = self.active_session {
+            self.last_seen_coop_rev = s.coop().revision();
+            self.session_coop_snapshot = Some(s.coop().full_snapshot());
             self.mcp_activities = s.mcp_activities();
             self.timeline_frames = s.timeline_frames();
             self.recorded_actions = s.recorded_actions();
             self.active_transfers = s.list_transfers();
             self.refresh_transferred_files_async(cx);
+        } else {
+            self.last_seen_coop_rev = 0;
+            self.session_coop_snapshot = None;
         }
         cx.notify();
     }
@@ -5293,7 +5528,8 @@ impl VersyxDeskWorkbench {
         self.hover_coords = None;
         self.hover_coords_view
             .update(cx, |hv, cx| hv.set_coords(None, cx));
-        self.agent_cursor = None;
+        self.clear_session_coop_ui_state();
+        self.clear_session_coop_inputs(window, cx);
         self.viewport_draw = None;
         self.hovered_overlay = None;
         self.suppressed_keyups.clear();
@@ -5402,6 +5638,16 @@ impl VersyxDeskWorkbench {
             .is_some_and(|(s, _)| s == sid)
         {
             self.privacy_curtain_in_flight = None;
+        }
+        if self.active_session_id.as_deref() == Some(sid) {
+            self.session_windows_req_gen = self.session_windows_req_gen.wrapping_add(1);
+            self.session_windows_cache.clear();
+            self.session_windows_loading = false;
+            self.session_windows_fetched = false;
+            self.session_windows_error = None;
+            if matches!(self.co_agent_scope, CoAgentScopeDraft::Window { .. }) {
+                self.co_agent_scope = CoAgentScopeDraft::FullDesktop;
+            }
         }
     }
 
@@ -5694,7 +5940,8 @@ impl VersyxDeskWorkbench {
         self.hover_coords = None;
         self.hover_coords_view
             .update(cx, |hv, cx| hv.set_coords(None, cx));
-        self.agent_cursor = None;
+        self.clear_session_coop_ui_state();
+        self.clear_session_coop_inputs(window, cx);
         self.viewport_draw = None;
         self.hovered_overlay = None;
         self.suppressed_keyups.clear();
@@ -5968,15 +6215,27 @@ impl VersyxDeskWorkbench {
             self.suppressed_keyups.insert("escape".to_string());
             return true;
         }
-        if let Some(ref run) = self.active_run
-            && run.status.is_live()
-        {
-            let sid = run.session_id.clone();
-            AGENT_RUNNER.stop_run_for_session(&sid);
-            self.suppressed_keyups.insert("escape".to_string());
-            self.show_toast("Agent stopped — human takeover", "warning", cx);
-            self.refresh_all_snapshots(cx);
-            return true;
+        if let Some(sid) = self.active_session_id.clone() {
+            let live_count = self
+                .active_runs
+                .iter()
+                .filter(|r| r.session_id == sid && r.status.is_live())
+                .count();
+            if live_count > 0 {
+                AGENT_RUNNER.stop_run_for_session(&sid);
+                self.suppressed_keyups.insert("escape".to_string());
+                self.show_toast(
+                    if live_count > 1 {
+                        format!("Stopped {live_count} agents — human takeover")
+                    } else {
+                        "Agent stopped — human takeover".to_string()
+                    },
+                    "warning",
+                    cx,
+                );
+                self.refresh_all_snapshots(cx);
+                return true;
+            }
         }
         if self.fleet_drawer.is_some()
             && (self.active_session.is_none() || !self.viewport_focus.is_focused(window))
@@ -5993,6 +6252,15 @@ impl VersyxDeskWorkbench {
             && self.sidebar_tab == SidebarTab::Agent
             && !self.viewport_focus.is_focused(window)
         {
+            if self.co_agent_composer_open {
+                self.co_agent_composer_open = false;
+                self.suppressed_keyups.insert("escape".to_string());
+                if self.active_session.is_some() {
+                    self.focus_viewport(window, cx);
+                }
+                cx.notify();
+                return true;
+            }
             if self.playbook_runner.take().is_some() {
                 self.suppressed_keyups.insert("escape".to_string());
                 if self.active_session.is_some() {
@@ -8366,8 +8634,10 @@ impl VersyxDeskWorkbench {
             autonomy_mode: Some(mode),
             max_steps: Some(eff_max_steps),
             grid_overlay: Some(self.agent_grid_overlay),
+            ..Default::default()
         }) {
             Ok(run) => {
+                self.selected_agent_run_id = Some(run.run_id.clone());
                 self.active_run = Some(run);
                 self.active_runs = AGENT_RUNNER.list_active_runs();
                 if let Some(window) = clear_input {
@@ -8380,6 +8650,345 @@ impl VersyxDeskWorkbench {
         }
     }
 
+    fn clear_session_coop_ui_state(&mut self) {
+        self.agent_cursors.clear();
+        self.selected_agent_run_id = None;
+        self.session_coop_snapshot = None;
+        self.last_seen_coop_rev = 0;
+        self.session_windows_req_gen = self.session_windows_req_gen.wrapping_add(1);
+        self.session_windows_cache.clear();
+        self.session_windows_loading = false;
+        self.session_windows_fetched = false;
+        self.session_windows_error = None;
+        self.co_agent_composer_open = false;
+        self.co_agent_scope = CoAgentScopeDraft::FullDesktop;
+        self.coop_board_expanded = None;
+    }
+
+    fn clear_session_coop_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_clear_coop_inputs = false;
+        self.agent_coop_inputs
+            .co_agent_label
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.agent_coop_inputs
+            .co_agent_goal
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.agent_coop_inputs
+            .coop_board_note
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+    }
+
+    /// Returns `true` when the Shared Coordination Board card is currently mounted and expanded
+    /// in the Agent sidebar (prevents hidden `coop_board_note` focus from submitting on Enter).
+    pub fn is_coop_board_visible(&self) -> bool {
+        if self.active_session.is_none()
+            || !self.show_sidebar
+            || self.sidebar_tab != SidebarTab::Agent
+        {
+            return false;
+        }
+        let live_count = self.active_session_live_runs().len();
+        let board_has_content = self.session_coop_snapshot.as_ref().is_some_and(|c| {
+            !c.board.claims.is_empty()
+                || !c.board.notes.is_empty()
+                || !c.board.recent_peer_actions.is_empty()
+        });
+        let shown = live_count >= 2 || board_has_content || self.coop_board_expanded == Some(true);
+        let expanded = self
+            .coop_board_expanded
+            .unwrap_or(live_count >= 2 || board_has_content);
+        shown && expanded
+    }
+
+    fn reconcile_selected_agent_run(&mut self) {
+        let Some(sid) = self.active_session_id.as_deref() else {
+            self.selected_agent_run_id = None;
+            return;
+        };
+        if let Some(ref sel) = self.selected_agent_run_id {
+            let live_on_session = self
+                .active_runs
+                .iter()
+                .any(|r| r.session_id == sid && &r.run_id == sel && r.status.is_live());
+            if !live_on_session {
+                self.selected_agent_run_id = None;
+            }
+        }
+    }
+
+    pub fn active_session_live_runs(&self) -> Vec<&AgentRunState> {
+        let Some(sid) = self.active_session_id.as_deref() else {
+            return Vec::new();
+        };
+        self.active_runs
+            .iter()
+            .filter(|r| r.session_id == sid && r.status.is_live())
+            .collect()
+    }
+
+    pub fn max_agents_per_session(&self) -> u32 {
+        self.sanitized_config
+            .agent
+            .max_agents_per_session
+            .clamp(1, MAX_AGENTS_PER_SESSION_HARD_CAP)
+    }
+
+    pub fn set_max_agents_per_session(&mut self, max_agents: u32, cx: &mut Context<Self>) {
+        let clamped = max_agents.clamp(1, MAX_AGENTS_PER_SESSION_HARD_CAP);
+        if self.sanitized_config.agent.max_agents_per_session == clamped {
+            return;
+        }
+        self.sanitized_config.agent = CONFIG_STORE.update_agent_defaults(json!({
+            "maxAgentsPerSession": clamped,
+        }));
+        self.last_seen_config_rev = CONFIG_STORE.config_revision();
+        if clamped == 1 {
+            self.co_agent_composer_open = false;
+        }
+        cx.notify();
+    }
+
+    pub fn select_agent_run(&mut self, run_id: Option<String>, cx: &mut Context<Self>) {
+        self.selected_agent_run_id = run_id;
+        self.active_run = self.active_session_id.as_deref().and_then(|sid| {
+            pick_active_run_for_session(
+                &self.active_runs,
+                sid,
+                self.selected_agent_run_id.as_deref(),
+            )
+            .cloned()
+        });
+        cx.notify();
+    }
+
+    pub fn refresh_session_windows_async(&mut self, cx: &mut Context<Self>) {
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        let sid = sess.id.clone();
+        self.session_windows_req_gen = self.session_windows_req_gen.wrapping_add(1);
+        let req_gen = self.session_windows_req_gen;
+        self.session_windows_loading = true;
+        self.session_windows_error = None;
+        let rt = self.tokio_rt.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { sess.list_remote_windows().await })
+                .await
+                .unwrap_or_else(|e| Err(format!("Window list task failed: {e}")));
+            let _ = this.update(cx, |this, cx| {
+                if this.session_windows_req_gen != req_gen
+                    || this.active_session_id.as_deref() != Some(sid.as_str())
+                {
+                    return;
+                }
+                this.session_windows_loading = false;
+                match res {
+                    Ok(wins) => {
+                        this.session_windows_cache = wins;
+                        this.session_windows_fetched = true;
+                        this.session_windows_error = None;
+                    }
+                    Err(err) => {
+                        this.session_windows_cache.clear();
+                        this.session_windows_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_co_agent_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ref sess) = self.active_session else {
+            self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        };
+        let live_count = self.active_session_live_runs().len();
+        let max_agents = self.max_agents_per_session() as usize;
+        if live_count >= max_agents {
+            self.show_toast(
+                format!(
+                    "Active session already at max concurrent agents ({live_count}/{max_agents}). Increase limit in Providers."
+                ),
+                "warning",
+                cx,
+            );
+            return;
+        }
+        self.co_agent_composer_open = true;
+        if sess.get_info().window_control_supported && !self.session_windows_loading {
+            self.refresh_session_windows_async(cx);
+        }
+        let focus_h = self.agent_coop_inputs.co_agent_goal.focus_handle(cx);
+        window.focus(&focus_h, cx);
+        cx.notify();
+    }
+
+    pub fn close_co_agent_composer(&mut self, cx: &mut Context<Self>) {
+        self.co_agent_composer_open = false;
+        cx.notify();
+    }
+
+    pub fn submit_co_agent_spawn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _tokio_guard = self.tokio_rt.enter();
+        let Some(sess_id) = self.active_session_id.clone() else {
+            self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        };
+        let goal = self
+            .agent_coop_inputs
+            .co_agent_goal
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if goal.is_empty() {
+            self.show_toast("Enter a subtask goal for the co-agent", "warning", cx);
+            return;
+        }
+        let raw_label = self
+            .agent_coop_inputs
+            .co_agent_label
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let agent_label = (!raw_label.is_empty()).then_some(raw_label);
+
+        let (workspace_region, workspace_region_name, target_window) = match &self.co_agent_scope {
+            CoAgentScopeDraft::FullDesktop => (None, None, None),
+            CoAgentScopeDraft::SavedRegion(name) => {
+                if let Some(reg) = self
+                    .active_host_regions
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name))
+                {
+                    // Pass `workspace_region: None` + `workspace_region_name: Some(name)` so
+                    // `AgentRunner::start_run` resolves live host coordinates AND preserves the
+                    // region name for Run Card badges & Viewport workspace labels.
+                    (None, Some(reg.name.clone()), None)
+                } else {
+                    self.co_agent_scope = CoAgentScopeDraft::FullDesktop;
+                    self.show_toast(
+                        "Selected saved region no longer exists on this host.",
+                        "warning",
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+            CoAgentScopeDraft::Window {
+                hwnd,
+                title,
+                process_name,
+            } => (
+                None,
+                None,
+                Some(AgentWindowTarget {
+                    hwnd: *hwnd,
+                    title: Some(title.clone()),
+                    process_name: process_name.clone(),
+                }),
+            ),
+        };
+
+        match AGENT_RUNNER.start_run(StartAgentRunInput {
+            session_id: sess_id,
+            goal,
+            display_goal: None,
+            provider: None,
+            autonomy_mode: Some(self.agent_autonomy_mode),
+            max_steps: Some(self.agent_max_steps),
+            grid_overlay: Some(self.agent_grid_overlay),
+            parent_run_id: None,
+            agent_label,
+            agent_color: None,
+            workspace_region,
+            workspace_region_name,
+            target_window,
+        }) {
+            Ok(run) => {
+                let lbl = run
+                    .agent_label
+                    .clone()
+                    .unwrap_or_else(|| "Co-Agent".to_string());
+                self.selected_agent_run_id = Some(run.run_id.clone());
+                self.co_agent_composer_open = false;
+                self.co_agent_scope = CoAgentScopeDraft::FullDesktop;
+                self.agent_coop_inputs
+                    .co_agent_label
+                    .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                self.agent_coop_inputs
+                    .co_agent_goal
+                    .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                self.show_toast(format!("Spawned {lbl}"), "info", cx);
+                self.refresh_all_snapshots(cx);
+            }
+            Err(err) => self.show_toast(err, "warning", cx),
+        }
+    }
+
+    pub fn submit_coop_board_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        let note = self
+            .agent_coop_inputs
+            .coop_board_note
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if note.is_empty() {
+            return;
+        }
+        match sess.coop().post_board_note(
+            None,
+            "Operator",
+            "#f2f2f2",
+            CoopBoardKind::Operator,
+            None,
+            &note,
+        ) {
+            Ok(_) => {
+                sess.broadcast_coop_board_update();
+                self.agent_coop_inputs
+                    .coop_board_note
+                    .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                self.last_seen_coop_rev = sess.coop().revision();
+                self.session_coop_snapshot = Some(sess.coop().full_snapshot());
+                cx.notify();
+            }
+            Err(err) => self.show_toast(err, "warning", cx),
+        }
+    }
+
+    pub fn clear_coop_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        sess.coop().clear_board();
+        sess.broadcast_coop_board_update();
+        self.last_seen_coop_rev = sess.coop().revision();
+        self.session_coop_snapshot = Some(sess.coop().full_snapshot());
+        if !self.is_coop_board_visible()
+            && self
+                .agent_coop_inputs
+                .coop_board_note
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            self.restore_viewport_focus_if_unblocked(window, cx);
+        }
+        cx.notify();
+    }
+
     pub fn stop_agent_run_for_session(
         &mut self,
         session_id: &str,
@@ -8387,14 +8996,36 @@ impl VersyxDeskWorkbench {
         cx: &mut Context<Self>,
     ) {
         let stopped = AGENT_RUNNER.stop_run_for_session(session_id);
-        if stopped.is_some() && show_takeover_toast {
-            self.show_toast("Agent stopped — human takeover", "warning", cx);
+        if !stopped.is_empty() && show_takeover_toast {
+            self.show_toast(
+                if stopped.len() > 1 {
+                    format!("Stopped {} agents — human takeover", stopped.len())
+                } else {
+                    "Agent stopped — human takeover".to_string()
+                },
+                "warning",
+                cx,
+            );
         }
         self.refresh_all_snapshots(cx);
     }
 
     pub fn stop_agent_run_by_id(&mut self, run_id: &str, cx: &mut Context<Self>) {
-        if AGENT_RUNNER.stop_run_by_id(run_id).is_some() {
+        let has_live_children = self
+            .active_runs
+            .iter()
+            .any(|r| r.parent_run_id.as_deref() == Some(run_id) && r.status.is_live());
+        if has_live_children {
+            let stopped = AGENT_RUNNER.stop_run_and_children_by_id(run_id);
+            if !stopped.is_empty() {
+                let kids = stopped.len().saturating_sub(1);
+                self.show_toast(
+                    format!("Stopped lead agent and {kids} co-agent(s)"),
+                    "warning",
+                    cx,
+                );
+            }
+        } else if AGENT_RUNNER.stop_run_by_id(run_id).is_some() {
             self.show_toast("Agent run stopped", "warning", cx);
         }
         self.refresh_all_snapshots(cx);
@@ -9318,10 +9949,18 @@ impl VersyxDeskWorkbench {
                 max_steps,
                 display_summary,
             } => {
-                let is_running = self.active_run.as_ref().is_some_and(|r| r.status.is_live());
-                if is_running {
+                let live_count = self.active_session_live_runs().len();
+                let max_agents = self.max_agents_per_session() as usize;
+                if live_count >= max_agents {
                     self.show_toast(
-                        "Stop the active agent run before launching another playbook.",
+                        if max_agents == 1 {
+                            "Stop the active agent run before launching another playbook."
+                                .to_string()
+                        } else {
+                            format!(
+                                "Session already at max concurrent agents ({live_count}/{max_agents}). Stop an agent before launching another playbook."
+                            )
+                        },
                         "warning",
                         cx,
                     );
@@ -9442,15 +10081,20 @@ impl VersyxDeskWorkbench {
         if self.has_blocking_modal_or_popover() {
             return;
         }
-        let is_running = self
-            .active_run
-            .as_ref()
-            .is_some_and(|r| r.status.is_live());
-        if is_running {
-            return;
-        }
         if self.active_session.is_none() {
             self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        }
+        let live_count = self.active_session_live_runs().len();
+        let max_agents = self.max_agents_per_session() as usize;
+        if live_count >= max_agents {
+            self.show_toast(
+                format!(
+                    "Session already at max concurrent agents ({live_count}/{max_agents})."
+                ),
+                "warning",
+                cx,
+            );
             return;
         }
         self.start_agent_run(window, cx);
@@ -13508,6 +14152,7 @@ impl VersyxDeskWorkbench {
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.backup_import_passphrase_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.clear_session_coop_inputs(window, cx);
         self.backup_import_preview = None;
         self.backup_import_path = None;
         self.backup_export_error = None;
@@ -13562,6 +14207,8 @@ impl VersyxDeskWorkbench {
                 self.active_host_regions.clear();
                 self.active_run = None;
                 self.active_runs.clear();
+                self.clear_session_coop_ui_state();
+                self.pending_clear_coop_inputs = true;
                 self.all_pending_approvals.clear();
                 self.fleet_runs = FLEET_DISPATCHER.list_dispatches();
                 self.all_watchers.clear();
@@ -13589,6 +14236,9 @@ impl VersyxDeskWorkbench {
         self.vault_unlock_busy = false;
         self.vault_unlock_error = None;
         self.last_user_activity = Instant::now();
+        if self.pending_clear_coop_inputs {
+            self.clear_session_coop_inputs(window, cx);
+        }
         self.hosts = CONFIG_STORE.list_public_hosts();
         self.sync_provider_inputs_from_config(window, cx);
         self.playbooks = CONFIG_STORE.list_playbooks(None);
@@ -14281,6 +14931,7 @@ impl VersyxDeskWorkbench {
                         this.sessions = SESSION_MANAGER.list_sessions();
                         this.active_run = None;
                         this.active_runs.clear();
+                        this.clear_session_coop_ui_state();
                         this.all_pending_approvals.clear();
                         this.fleet_runs = FLEET_DISPATCHER.list_dispatches();
                         this.playbook_recording = None;
@@ -14702,6 +15353,112 @@ mod cursor_tests {
         assert_eq!(
             arg,
             r#"/select,"C:\Users\demo\Downloads\VersyxDesk\my file.zip""#
+        );
+    }
+
+    #[test]
+    fn multi_agent_cursor_map_keys_caps_and_prunes_ttl() {
+        use super::{
+            CursorOverlay, MAX_AGENT_CURSORS, cursor_overlay_key, prune_expired_cursors,
+            upsert_cursor_overlay,
+        };
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+
+        assert_eq!(
+            cursor_overlay_key(Some("run-1"), Some("Agent 1")),
+            "run-1"
+        );
+        assert_eq!(
+            cursor_overlay_key(None, Some("Claude\u{202E} Sub")),
+            "mcp:Claude Sub"
+        );
+        assert_eq!(cursor_overlay_key(None, None), "default");
+
+        let mut map = HashMap::new();
+        let now = Instant::now();
+        for i in 0..(MAX_AGENT_CURSORS + 3) {
+            upsert_cursor_overlay(
+                &mut map,
+                CursorOverlay {
+                    x: i as i32 * 10,
+                    y: 20,
+                    action: "click".into(),
+                    label: format!("Click {i}"),
+                    from_x: None,
+                    from_y: None,
+                    run_id: Some(format!("run-{i}")),
+                    agent_label: Some(format!("Agent {}", i + 1)),
+                    agent_color: Some("#22c55e".into()),
+                    expires_at: now + Duration::from_secs((i as u64) + 1),
+                },
+            );
+        }
+        assert_eq!(map.len(), MAX_AGENT_CURSORS);
+        // Earliest 3 entries (run-0..run-2) must have been evicted
+        assert!(!map.contains_key("run-0"));
+        assert!(!map.contains_key("run-2"));
+        assert!(map.contains_key("run-3"));
+        assert!(map.contains_key(&format!("run-{}", MAX_AGENT_CURSORS + 2)));
+
+        // Pruning at now + 5s drops run-3 and run-4 (expires at +4s and +5s)
+        assert!(prune_expired_cursors(&mut map, now + Duration::from_secs(5)));
+        assert!(!map.contains_key("run-3"));
+        assert!(!map.contains_key("run-4"));
+        assert!(map.contains_key("run-5"));
+        assert!(!prune_expired_cursors(&mut map, now + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn pick_active_run_for_session_prefers_selected_then_awaiting_then_live() {
+        use super::pick_active_run_for_session;
+        use versyxdesk_core::types::{AgentRunState, AgentRunStatus, AutonomyMode, ProviderId};
+
+        let mk_run = |id: &str, sid: &str, status: AgentRunStatus| AgentRunState {
+            run_id: id.into(),
+            session_id: sid.into(),
+            goal: id.into(),
+            provider: ProviderId::Anthropic,
+            model: "claude".into(),
+            autonomy_mode: AutonomyMode::Confirm,
+            status,
+            started_at: "2026-12-24T00:00:00Z".into(),
+            ended_at: None,
+            max_steps: 20,
+            steps: vec![],
+            pending_approval_step_id: None,
+            final_summary: None,
+            error: None,
+            parent_run_id: None,
+            agent_label: Some(id.into()),
+            agent_color: Some("#22c55e".into()),
+            workspace_region: None,
+            workspace_region_name: None,
+            target_window: None,
+            stale_retries: 0,
+        };
+
+        let runs = vec![
+            mk_run("r-other", "sess-b", AgentRunStatus::AwaitingApproval),
+            mk_run("r-1", "sess-a", AgentRunStatus::Running),
+            mk_run("r-2", "sess-a", AgentRunStatus::AwaitingApproval),
+            mk_run("r-done", "sess-a", AgentRunStatus::Completed),
+        ];
+
+        // Selected live run wins
+        assert_eq!(
+            pick_active_run_for_session(&runs, "sess-a", Some("r-1")).map(|r| r.run_id.as_str()),
+            Some("r-1")
+        );
+        // Selected completed run falls back to awaiting approval on sess-a
+        assert_eq!(
+            pick_active_run_for_session(&runs, "sess-a", Some("r-done")).map(|r| r.run_id.as_str()),
+            Some("r-2")
+        );
+        // No selection prefers awaiting approval over running
+        assert_eq!(
+            pick_active_run_for_session(&runs, "sess-a", None).map(|r| r.run_id.as_str()),
+            Some("r-2")
         );
     }
 }

@@ -1,5 +1,10 @@
 use crate::desktop::clipboard_image::{sha256_hex, validate_clipboard_png_payload};
 use crate::desktop::audio::SessionAudioPacket;
+use crate::desktop::coop::{
+    AutoModeTracker, InputLeaseGuard, LeaseAcquireRequest, LeaseBroadcastFn, LeaseCursorTag,
+    POST_ACTION_FRAME_SETTLE_MS, SessionCoopState, check_action_workspace_bounds,
+    post_action_frame_settle,
+};
 use crate::desktop::direct_native::{
     AudioSinkSlot, CursorSinkSlot, DirectNativeEvent, DirectNativeHandle, FileTransferWireMessage,
     connect_direct_native_with_sinks,
@@ -10,8 +15,9 @@ use crate::desktop::native_proto::{
     FileTransferPhase, HeadlessDisplayStatus, HostInstallMode, HostUpdatePhase,
     HostUpdateRequestPayload, HostUpdateStatusPayload, MAX_CONCURRENT_FILE_TRANSFERS,
     NativeClipboardImage, PowerActionKind, PowerActionResultPayload, RemoteCursorShape,
-    cleanup_stale_part_files, is_disallowed_reparse_path, move_file_no_replace,
-    sanitize_native_filename, validate_dir_chain_no_disallowed_reparse,
+    WindowControlAction, WindowControlRequestPayload, cleanup_stale_part_files,
+    is_disallowed_reparse_path, move_file_no_replace, sanitize_native_filename,
+    validate_dir_chain_no_disallowed_reparse,
 };
 use crate::desktop::ocr::run_local_windows_ocr;
 use crate::desktop::direct_rdp::{
@@ -47,13 +53,12 @@ use crate::agent::tools::{classify_submit_action, parse_strict_sequence_action};
 use crate::types::{
     ActionSequenceResult, ActionSequenceStatus, ActionSequenceStepInput, ActionSequenceStepResult,
     ActionSource, ApprovalPendingStatus, CapturedScreenshot, ClipboardImageMeta, ControlMode,
-    DesktopAction,
-    FileTransferProgressInfo, FileTransferState, HostConfig, HostProtocol, McpActivityRecord,
-    McpActivityStatus, McpApprovalMode, MonitorInfo, MonitorPreset, MouseButton, NewlineMode,
-    ReconnectStatus, RecordedAction, RgbaFrame, ScreenRegion, SequenceStepStatus, SessionInfo,
-    SessionStreamEvent, SessionTelemetry, TimelineActionHighlight, TimelineFrame,
-    TransferredFileInfo, TypeMethod, VideoCodecStatusPayload, VisualWaitMode, VisualWaitOptions,
-    VisualWaitResult,
+    CoopBoardKind, DesktopAction, FileTransferProgressInfo, FileTransferState, HostConfig,
+    HostProtocol, McpActivityRecord, McpActivityStatus, McpApprovalMode, MonitorInfo,
+    MonitorPreset, MouseButton, NewlineMode, ReconnectStatus, RecordedAction, RemoteWindowInfo,
+    RgbaFrame, ScreenRegion, SequenceStepStatus, SessionInfo, SessionStreamEvent,
+    SessionTelemetry, TimelineActionHighlight, TimelineFrame, TransferredFileInfo, TypeMethod,
+    VideoCodecStatusPayload, VisualWaitMode, VisualWaitOptions, VisualWaitResult,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
@@ -507,15 +512,14 @@ pub struct DesktopSession {
     sandbox: Option<Arc<Mutex<SandboxDesktopSession>>>,
     /// Lock ordering invariant: never acquire `transport_handle` while holding `state`.
     /// Tagged with `conn_id` so stale close/cancel paths can never clobber a newer transport.
-    transport_handle: Mutex<Option<(u64, TransportHandle)>>,
+    transport_handle: Arc<Mutex<Option<(u64, TransportHandle)>>>,
+    /// Cooperative multi-agent input lease, epoch tracking, and human-preemption state.
+    coop: Arc<SessionCoopState>,
 
     pending_screenshots: PendingScreenshotMap,
     pending_mcp_approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     next_transfer_id: AtomicU64,
     transfer_cancels: Mutex<HashMap<u64, watch::Sender<bool>>>,
-    /// Serializes multi-step action sequences on this session so concurrent REST/UI triggers never
-    /// interleave clicks or keystrokes.
-    action_sequence_lock: tokio::sync::Mutex<()>,
 
     browser_stream_tx: Mutex<Option<(u64, mpsc::Sender<String>)>>,
     next_tunnel_id: AtomicU64,
@@ -577,6 +581,34 @@ struct CachedUiSnapshot {
 /// A pre-resolved semantic action paired with its exact [`ApprovedTargetIdentity`] so `Auto` mode
 /// executes in a single UIA/OCR pass while post-approval execution verifies the exact approved
 /// control fail-closed without polluting `ui_snapshots`.
+/// Structured error returned by freshness-checked desktop execution helpers so MCP & REST
+/// callers can distinguish stale-frame rejection (`staleFrame: true`) from general action errors.
+#[derive(Debug, Clone)]
+pub enum ActionExecError {
+    StaleFrame {
+        expected_epoch: u64,
+        current_epoch: u64,
+        current_frame_seq: u64,
+    },
+    Other(String),
+}
+
+impl std::fmt::Display for ActionExecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StaleFrame {
+                expected_epoch,
+                current_epoch,
+                ..
+            } => write!(
+                f,
+                "Desktop state changed since expectedInputEpoch ({expected_epoch} -> {current_epoch}). Call desktop_screenshot to re-ground before retrying."
+            ),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PreparedSemanticAction {
     pub action: DesktopAction,
@@ -611,6 +643,7 @@ struct SessionMutableState {
     pub telemetry: Option<SessionTelemetry>,
     pub ui_automation_supported: bool,
     pub ui_automation_allowed: bool,
+    pub window_control_supported: bool,
     pub remote_update_supported: bool,
     pub remote_update_allowed: bool,
     pub host_install_mode: Option<HostInstallMode>,
@@ -657,6 +690,7 @@ struct SessionMutableState {
     pub last_mouse_y: i32,
     pub last_timeline_capture_at: Option<Instant>,
     pub ui_snapshots: VecDeque<CachedUiSnapshot>,
+    pub auto_mode_tracker: AutoModeTracker,
 }
 
 impl DesktopSession {
@@ -725,6 +759,7 @@ impl DesktopSession {
                 telemetry: None,
                 ui_automation_supported: is_sandbox,
                 ui_automation_allowed: is_sandbox,
+                window_control_supported: is_sandbox,
                 remote_update_supported: false,
                 remote_update_allowed: false,
                 host_install_mode: None,
@@ -771,14 +806,15 @@ impl DesktopSession {
                 last_mouse_y: 0,
                 last_timeline_capture_at: None,
                 ui_snapshots: VecDeque::new(),
+                auto_mode_tracker: AutoModeTracker::default(),
             }),
             sandbox,
-            transport_handle: Mutex::new(None),
+            transport_handle: Arc::new(Mutex::new(None)),
+            coop: Arc::new(SessionCoopState::new()),
             pending_screenshots: Mutex::new(HashMap::new()),
             pending_mcp_approvals: Mutex::new(HashMap::new()),
             next_transfer_id: AtomicU64::new(1),
             transfer_cancels: Mutex::new(HashMap::new()),
-            action_sequence_lock: tokio::sync::Mutex::new(()),
             browser_stream_tx: Mutex::new(None),
             next_tunnel_id: AtomicU64::new(0),
             browser_attached_count: AtomicUsize::new(0),
@@ -828,6 +864,142 @@ impl DesktopSession {
 
     pub fn is_disposed(&self) -> bool {
         self.disposed.load(Ordering::Acquire)
+    }
+
+    pub fn coop(&self) -> &Arc<SessionCoopState> {
+        &self.coop
+    }
+
+    pub fn input_epoch(&self) -> u64 {
+        self.coop.input_epoch()
+    }
+
+    pub fn latest_frame_seq(&self) -> u64 {
+        self.frame_tx.borrow().seq
+    }
+
+    /// Runs the bounded post-action frame-settle barrier inside an acquired `input_lease` so the
+    /// next queued agent observes the newly rendered frame (`RgbaFrame.seq > pre_seq`). Returns
+    /// immediately (0 ms) when the session has no active framebuffer yet (`has_frame == false`).
+    pub async fn wait_for_post_action_frame_settle(
+        &self,
+        pre_seq: u64,
+        frame_rx: &mut watch::Receiver<Arc<RgbaFrame>>,
+        abort_rx: Option<watch::Receiver<bool>>,
+    ) -> u64 {
+        if !self.has_frame.load(Ordering::Acquire) {
+            return pre_seq;
+        }
+        post_action_frame_settle(
+            frame_rx,
+            pre_seq,
+            Duration::from_millis(POST_ACTION_FRAME_SETTLE_MS),
+            abort_rx,
+        )
+        .await
+    }
+
+    pub fn lease_broadcast_fn(&self) -> LeaseBroadcastFn {
+        let tx = self.event_tx.clone();
+        let session_id = self.id.clone();
+        Arc::new(move |lease| {
+            let _ = tx.send(SessionStreamEvent::AgentLeaseUpdate {
+                session_id: session_id.clone(),
+                lease,
+            });
+        })
+    }
+
+    /// Atomically enters ref-counted `ControlMode::Autonomous` under `self.state` (zero
+    /// cross-lock TOCTOU between reading `control_mode`, incrementing refcount, and switching).
+    pub fn enter_autonomous_control_mode(&self) {
+        let info_opt = {
+            let mut st = self.state.lock().unwrap();
+            let cur_mode = st.control_mode;
+            if st.auto_mode_tracker.acquire(cur_mode) {
+                st.control_mode = ControlMode::Autonomous;
+                self.control_mode_atomic
+                    .store(control_mode_to_u8(ControlMode::Autonomous), Ordering::Relaxed);
+                Some(self.build_session_info_locked(&st))
+            } else {
+                None
+            }
+        };
+        if let Some(info) = info_opt {
+            self.broadcast_event(SessionStreamEvent::SessionUpdate {
+                session: Box::new(info),
+            });
+        }
+    }
+
+    /// Atomically leaves ref-counted `ControlMode::Autonomous` under `self.state`, restoring the
+    /// operator's prior mode ONLY when the last autonomous run exits and the session is still in
+    /// `ControlMode::Autonomous`.
+    pub fn leave_autonomous_control_mode(&self) {
+        let info_opt = {
+            let mut st = self.state.lock().unwrap();
+            let cur_mode = st.control_mode;
+            if let Some(prev) = st.auto_mode_tracker.release(cur_mode) {
+                st.control_mode = prev;
+                self.control_mode_atomic
+                    .store(control_mode_to_u8(prev), Ordering::Relaxed);
+                Some(self.build_session_info_locked(&st))
+            } else {
+                None
+            }
+        };
+        if let Some(info) = info_opt {
+            self.broadcast_event(SessionStreamEvent::SessionUpdate {
+                session: Box::new(info),
+            });
+        }
+    }
+
+    const MODIFIER_KEYSYMS: [u32; 9] = [
+        keysym::SHIFT,
+        keysym::SHIFT_RIGHT,
+        keysym::CTRL,
+        keysym::CTRL_RIGHT,
+        keysym::ALT,
+        keysym::ALT_RIGHT,
+        keysym::ALT_GR,
+        keysym::WIN,
+        keysym::SUPER_RIGHT,
+    ];
+
+    /// Sends key-up events for all standard modifier keys (including AltGr) so an interrupted or
+    /// failed keyboard action never leaves modifiers stuck down for peers or the human operator.
+    pub fn release_modifier_keys_to_target(&self) {
+        for ks in Self::MODIFIER_KEYSYMS {
+            self.send_key_to_target(ks, false);
+        }
+    }
+
+    /// Returns a standalone `'static` modifier-release closure safe to install on
+    /// `InputLeaseGuard::set_modifier_cleanup(...)` without capturing `Arc<DesktopSession>`.
+    pub fn modifier_cleanup_fn(&self) -> impl FnOnce() + Send + 'static {
+        let sandbox = self.sandbox.clone();
+        let transport_handle = self.transport_handle.clone();
+        move || {
+            if let Some(ref sb) = sandbox {
+                if let Ok(mut guard) = sb.lock() {
+                    for ks in Self::MODIFIER_KEYSYMS {
+                        guard.receive_from_client(&encode_instruction_owned(
+                            "key",
+                            [ks.to_string(), "0".to_string()],
+                        ));
+                    }
+                }
+            } else if let Some((_, handle)) = transport_handle
+                .lock()
+                .ok()
+                .and_then(|th| th.clone())
+            {
+                for ks in Self::MODIFIER_KEYSYMS {
+                    handle.send_key(ks, false);
+                }
+            }
+        }
     }
 
     /// Returns `(connected, connecting, last_error)` atomically from session state.
@@ -965,6 +1137,7 @@ impl DesktopSession {
             telemetry: st.telemetry,
             ui_automation_supported: st.ui_automation_supported,
             ui_automation_allowed: st.ui_automation_allowed,
+            window_control_supported: st.window_control_supported,
             remote_update_supported: st.remote_update_supported,
             remote_update_allowed: st.remote_update_allowed,
             host_install_mode: st.host_install_mode,
@@ -1008,6 +1181,251 @@ impl DesktopSession {
     fn try_get_info(&self) -> Result<SessionInfo, ()> {
         let st = self.state.lock().map_err(|_| ())?;
         Ok(self.build_session_info_locked(&st))
+    }
+
+    pub fn broadcast_coop_board_update(&self) {
+        self.broadcast_event(SessionStreamEvent::CoopBoardUpdate {
+            session_id: self.id.clone(),
+            board: self.coop.board_snapshot(),
+        });
+    }
+
+    /// Lists visible top-level windows on this remote session (Windows Sandbox or Versyx Native
+    /// Host `v0.1.24+`). Returns an informative error on legacy hosts / RDP / VNC.
+    pub async fn list_remote_windows(&self) -> Result<Vec<RemoteWindowInfo>, String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is disposed.".into());
+        }
+        if let Some(ref sb) = self.sandbox {
+            let guard = sb.lock().unwrap_or_else(|e| e.into_inner());
+            return Ok(guard.list_windows());
+        }
+        let native_handle = {
+            let th = self.transport_handle.lock().unwrap();
+            match th.as_ref().map(|(_, h)| h) {
+                Some(TransportHandle::Native(h)) => Some(h.clone()),
+                _ => None,
+            }
+        };
+        let Some(handle) = native_handle else {
+            return Err(
+                "Remote window listing requires Windows Sandbox or a connected Versyx Native v0.1.24+ host."
+                    .into(),
+            );
+        };
+        let resp = handle
+            .request_window_control(
+                WindowControlRequestPayload {
+                    request_id: 0,
+                    action: WindowControlAction::List,
+                },
+                Duration::from_millis(3_500),
+            )
+            .await?;
+        if !resp.ok {
+            return Err(resp
+                .error
+                .unwrap_or_else(|| "Remote host rejected window listing request.".into()));
+        }
+        Ok(resp.windows)
+    }
+
+    /// Restores and brings a remote top-level window (`hwnd`) to the foreground. Callers MUST
+    /// already hold this session's Cooperative Input Lease (or be human-initiated).
+    pub async fn focus_remote_window_under_lease(
+        &self,
+        hwnd: u64,
+    ) -> Result<RemoteWindowInfo, String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is disposed.".into());
+        }
+        if hwnd == 0 {
+            return Err("Window focus requires a non-zero hwnd.".into());
+        }
+        let input_allowed = self.state.lock().unwrap().input_allowed;
+        if !input_allowed {
+            return Err("Focusing windows is not permitted for this read-only access token.".into());
+        }
+        if let Some(ref sb) = self.sandbox {
+            let mut guard = sb.lock().unwrap_or_else(|e| e.into_inner());
+            return guard.focus_window_by_hwnd(hwnd);
+        }
+        let native_handle = {
+            let th = self.transport_handle.lock().unwrap();
+            match th.as_ref().map(|(_, h)| h) {
+                Some(TransportHandle::Native(h)) => Some(h.clone()),
+                _ => None,
+            }
+        };
+        let Some(handle) = native_handle else {
+            return Err(
+                "Remote window focus requires Windows Sandbox or a connected Versyx Native v0.1.24+ host."
+                    .into(),
+            );
+        };
+        let resp = handle
+            .request_window_control(
+                WindowControlRequestPayload {
+                    request_id: 0,
+                    action: WindowControlAction::Focus { hwnd },
+                },
+                Duration::from_millis(3_500),
+            )
+            .await?;
+        if !resp.ok {
+            return Err(resp
+                .error
+                .unwrap_or_else(|| "Remote host rejected window focus request.".into()));
+        }
+        let (dw, dh) = self.dimensions();
+        let win = resp.windows.into_iter().next().unwrap_or(RemoteWindowInfo {
+            hwnd: resp.focused_hwnd.unwrap_or(hwnd),
+            title: format!("Window #{hwnd}"),
+            process_name: None,
+            rect: ScreenRegion {
+                x: 0,
+                y: 0,
+                width: dw.max(1),
+                height: dh.max(1),
+            },
+            focused: true,
+            minimized: false,
+        });
+        if !win.focused || win.minimized {
+            return Err(format!(
+                "Remote host did not bring target window \"{}\" (hwnd {}) to the foreground.",
+                win.title, win.hwnd
+            ));
+        }
+        Ok(win)
+    }
+
+    /// Cooperative freshness-checked wrapper for focusing a remote window (`desktop_focus_window`):
+    /// acquires FIFO `input_lease` (for non-human sources), atomically checks `expected_input_epoch`,
+    /// focuses `hwnd`, bumps `input_epoch`, records peer action on the coordination board, and
+    /// runs the bounded post-action frame-settle barrier inside the lease.
+    pub async fn focus_remote_window_with_coop(
+        &self,
+        hwnd: u64,
+        source: ActionSource,
+        expected_input_epoch: Option<u64>,
+        cursor_tag: Option<LeaseCursorTag>,
+    ) -> Result<(RemoteWindowInfo, u64), ActionExecError> {
+        if hwnd == 0 {
+            return Err(ActionExecError::Other(
+                "Window focus requires a non-zero hwnd.".into(),
+            ));
+        }
+        let lease_guard = if source != ActionSource::Human {
+            let summary = format!("Focus window #{hwnd}");
+            let req = if let Some(ref tag) = cursor_tag {
+                LeaseAcquireRequest::for_agent(
+                    &tag.run_id,
+                    &tag.agent_label,
+                    &tag.agent_color,
+                    summary,
+                )
+            } else {
+                let source_label = match source {
+                    ActionSource::Mcp => "MCP",
+                    ActionSource::Agent => "Agent",
+                    ActionSource::Api => "API",
+                    ActionSource::Human => "Human",
+                };
+                LeaseAcquireRequest::for_source(
+                    format!("src-{source_label}"),
+                    source_label,
+                    summary,
+                )
+            };
+            let g = self
+                .coop
+                .acquire_lease(req, None, Some(self.lease_broadcast_fn()))
+                .await
+                .map_err(ActionExecError::Other)?;
+            Some(g)
+        } else {
+            None
+        };
+
+        if let Some(expected) = expected_input_epoch {
+            let current_epoch = self.coop.input_epoch();
+            if current_epoch != expected {
+                drop(lease_guard);
+                return Err(ActionExecError::StaleFrame {
+                    expected_epoch: expected,
+                    current_epoch,
+                    current_frame_seq: self.latest_frame_seq(),
+                });
+            }
+        }
+
+        let mut settle_rx = self.subscribe_frames();
+        let pre_seq = settle_rx.borrow_and_update().seq;
+        let win = match self.focus_remote_window_under_lease(hwnd).await {
+            Ok(w) => w,
+            Err(e) => {
+                drop(lease_guard);
+                return Err(ActionExecError::Other(e));
+            }
+        };
+        let now_ms = Utc::now().timestamp_millis();
+        self.last_activity_ms.store(now_ms, Ordering::Relaxed);
+        let new_epoch = if source == ActionSource::Human {
+            self.coop.record_human_input();
+            self.coop.input_epoch()
+        } else {
+            self.coop.bump_input_epoch()
+        };
+        let focus_label = if win.title.is_empty() {
+            format!("Focus window #{}", win.hwnd)
+        } else {
+            format!("Focus window \"{}\"", win.title)
+        };
+        self.broadcast_event(SessionStreamEvent::AgentHud {
+            text: focus_label.clone(),
+            kind: "info".into(),
+            timestamp: now_ms,
+        });
+        let record = RecordedAction {
+            id: format!("act-{}", random_hex(4)),
+            timestamp: Utc::now().to_rfc3339(),
+            source,
+            action: DesktopAction::FocusWindow {
+                hwnd: win.hwnd,
+                title: (!win.title.is_empty()).then(|| win.title.clone()),
+            },
+            label: focus_label.clone(),
+        };
+        {
+            let mut st = self.state.lock().unwrap();
+            st.last_activity_at = record.timestamp.clone();
+            st.recorded_actions.push(record.clone());
+            if st.recorded_actions.len() > 500 {
+                let drain = st.recorded_actions.len() - 500;
+                st.recorded_actions.drain(0..drain);
+            }
+        }
+        self.broadcast_event(SessionStreamEvent::RecordedAction { record });
+        if source != ActionSource::Human {
+            let author = cursor_tag
+                .as_ref()
+                .map(|t| t.agent_label.as_str())
+                .unwrap_or(match source {
+                    ActionSource::Mcp => "MCP",
+                    ActionSource::Agent => "Agent",
+                    ActionSource::Api => "API",
+                    ActionSource::Human => "Human",
+                });
+            self.coop.record_peer_action(author, &focus_label, false);
+            self.broadcast_coop_board_update();
+        }
+        if lease_guard.is_some() {
+            self.wait_for_post_action_frame_settle(pre_seq, &mut settle_rx, None)
+                .await;
+        }
+        drop(lease_guard);
+        Ok((win, new_epoch))
     }
 
     pub fn get_info(&self) -> SessionInfo {
@@ -1179,6 +1597,7 @@ impl DesktopSession {
             st.telemetry = None;
             st.ui_automation_supported = false;
             st.ui_automation_allowed = false;
+            st.window_control_supported = false;
             st.remote_update_supported = false;
             st.remote_update_allowed = false;
             st.host_install_mode = None;
@@ -1260,6 +1679,7 @@ impl DesktopSession {
                 st.telemetry = None;
                 st.ui_automation_supported = false;
                 st.ui_automation_allowed = false;
+                st.window_control_supported = false;
                 st.remote_update_supported = false;
                 st.remote_update_allowed = false;
                 st.host_install_mode = None;
@@ -2008,6 +2428,7 @@ impl DesktopSession {
                         input_allowed,
                         clipboard_allowed,
                         files_allowed,
+                        window_control_supported,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
@@ -2041,6 +2462,7 @@ impl DesktopSession {
                                 st.ui_automation_supported = ui_automation_supported;
                                 st.ui_automation_allowed =
                                     ui_automation_supported && ui_automation_allowed;
+                                st.window_control_supported = window_control_supported;
                                 st.remote_update_supported = remote_update_supported;
                                 st.remote_update_allowed =
                                     remote_update_supported && remote_update_allowed;
@@ -2938,6 +3360,7 @@ impl DesktopSession {
         if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
             return;
         }
+        self.coop.record_human_mouse(mask);
         let (w, h) = self.dimensions();
         let max_x = w.clamp(1, i32::MAX as u32) as i32 - 1;
         let max_y = h.clamp(1, i32::MAX as u32) as i32 - 1;
@@ -2954,6 +3377,11 @@ impl DesktopSession {
         let mode = control_mode_from_u8(self.control_mode_atomic.load(Ordering::Relaxed));
         if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
             return;
+        }
+        if delta_y != 0 || delta_x != 0 {
+            self.coop.record_human_input();
+        } else {
+            self.coop.record_human_mouse(mask);
         }
         let (w, h) = self.dimensions();
         let max_x = w.clamp(1, i32::MAX as u32) as i32 - 1;
@@ -2986,6 +3414,7 @@ impl DesktopSession {
         if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
             return;
         }
+        self.coop.record_human_mouse(mask);
         let (multi_supported, active_idx, mon_dims) = {
             let st = self.state.lock().unwrap();
             let dims = st
@@ -3026,6 +3455,11 @@ impl DesktopSession {
         if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
             return;
         }
+        if delta_y != 0 || delta_x != 0 {
+            self.coop.record_human_input();
+        } else {
+            self.coop.record_human_mouse(mask);
+        }
         let (multi_supported, active_idx, mon_dims) = {
             let st = self.state.lock().unwrap();
             let dims = st
@@ -3065,6 +3499,7 @@ impl DesktopSession {
         if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
             return;
         }
+        self.coop.record_human_input();
         self.send_key_to_target(keysym_val, pressed);
     }
 
@@ -3236,6 +3671,7 @@ impl DesktopSession {
                                 instr.args.get(1).map(|s| s.parse::<i32>()),
                                 instr.args.get(2).map(|s| s.parse::<i32>()),
                             ) {
+                                sess.coop.record_human_mouse(m);
                                 sess.send_mouse_to_target(x, y, m);
                             }
                         }
@@ -3244,6 +3680,7 @@ impl DesktopSession {
                                 instr.args.first().map(|s| s.parse::<u32>()),
                                 instr.args.get(1).map(|s| s == "1"),
                             ) {
+                                sess.coop.record_human_input();
                                 sess.send_key_to_target(ks, p);
                             }
                         }
@@ -3389,12 +3826,30 @@ impl DesktopSession {
         region_name: Option<&str>,
         grid_step: Option<u32>,
     ) -> Result<CapturedScreenshot, String> {
+        self.capture_screenshot_with_frame(with_grid, max_width, region, region_name, grid_step)
+            .await
+            .map(|(shot, _, _)| shot)
+    }
+
+    /// Captures a PNG screenshot paired with the EXACT `Arc<RgbaFrame>` that was encoded and the
+    /// pre-capture `input_epoch` read immediately before snapshotting `frame_tx`, guaranteeing zero
+    /// mismatch between the LLM/MCP image, `frameSeq`, `inputEpoch`, and region pixel diffs.
+    pub async fn capture_screenshot_with_frame(
+        &self,
+        with_grid: bool,
+        max_width: Option<u32>,
+        region: Option<ScreenRegion>,
+        region_name: Option<&str>,
+        grid_step: Option<u32>,
+    ) -> Result<(CapturedScreenshot, Arc<RgbaFrame>, u64), String> {
         let resolved_region = self.resolve_region(region, region_name)?;
+        let input_epoch = self.coop.input_epoch();
         let frame = self.capture_raw_rgba().await?;
+        let frame_for_encode = frame.clone();
         let (dw, dh) = self.dimensions();
-        tokio::task::spawn_blocking(move || {
+        let shot = tokio::task::spawn_blocking(move || {
             render_screenshot_from_rgba(
-                &frame,
+                &frame_for_encode,
                 dw,
                 dh,
                 resolved_region,
@@ -3404,7 +3859,8 @@ impl DesktopSession {
             )
         })
         .await
-        .map_err(|e| format!("Screenshot encode task failed: {e}"))?
+        .map_err(|e| format!("Screenshot encode task failed: {e}"))??;
+        Ok((shot, frame, input_epoch))
     }
 
     /// Inspects the remote desktop's semantic UI tree (Win32 `IUIAutomation` on Versyx Native
@@ -4135,6 +4591,7 @@ impl DesktopSession {
 
         let started_at = Instant::now();
         let mut frame_rx = self.frame_tx.subscribe();
+        let mut latest_frame_epoch = self.coop.input_epoch();
         let mut latest_frame = self.capture_raw_rgba().await?;
         let mut last_seq = latest_frame.seq;
         // Mark current watch value as seen so `frame_rx.changed()` wakes on the next real frame.
@@ -4211,10 +4668,12 @@ impl DesktopSession {
                 watch_region = normalize_watch(dw, dh)?;
             }
 
-            latest_frame = frame_rx.borrow_and_update().clone();
+            let candidate_epoch = self.coop.input_epoch();
+            let candidate_frame = frame_rx.borrow_and_update().clone();
 
             // Short-circuit when the frame sequence number hasn't advanced and dimensions didn't change
-            if latest_frame.seq == last_seq && !dims_changed {
+            // (preserving `latest_frame_epoch` paired with the actual `latest_frame` snapshot).
+            if candidate_frame.seq == last_seq && !dims_changed {
                 if mode == VisualWaitMode::ChangeThenSettle
                     && changed
                     && stable_since.elapsed().as_millis() as u64 >= settle_ms
@@ -4225,6 +4684,8 @@ impl DesktopSession {
                 }
                 continue;
             }
+            latest_frame = candidate_frame;
+            latest_frame_epoch = candidate_epoch;
             last_seq = latest_frame.seq;
             last_diff_at = Instant::now();
 
@@ -4285,7 +4746,9 @@ impl DesktopSession {
         };
         let default_mw = if screenshot_region.is_some() { None } else { Some(1280) };
         let final_mw = opts.max_width.or(default_mw);
+        let final_input_epoch = latest_frame_epoch;
         let final_frame = latest_frame.clone();
+        let final_frame_seq = final_frame.seq;
         let screenshot = tokio::task::spawn_blocking(move || {
             render_screenshot_from_rgba(
                 &final_frame,
@@ -4314,6 +4777,8 @@ impl DesktopSession {
             region: watch_region,
             desktop_width: dw,
             desktop_height: dh,
+            input_epoch: final_input_epoch,
+            frame_seq: final_frame_seq,
             screenshot,
         })
     }
@@ -4372,6 +4837,48 @@ impl DesktopSession {
             use_mcp_approver,
             redact_text_telemetry,
             crate::playbooks::MAX_SINGLE_TURN_SEQUENCE_STEPS,
+            None,
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    /// Cooperative variant of `execute_action_sequence` supporting atomic `expected_input_epoch`
+    /// verification inside the acquired FIFO input lease, optional `workspace_region` enforcement
+    /// on every step, and custom subagent cursor/approval tagging.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_action_sequence_with_coop(
+        &self,
+        steps: Vec<ActionSequenceStepInput>,
+        source: ActionSource,
+        pause_before_submit: bool,
+        settle_ms: Option<u64>,
+        checkpoint_with_grid: bool,
+        checkpoint_region: Option<ScreenRegion>,
+        checkpoint_region_name: Option<&str>,
+        checkpoint_max_width: Option<u32>,
+        use_mcp_approver: bool,
+        expected_input_epoch: Option<u64>,
+        cursor_tag: Option<LeaseCursorTag>,
+        workspace_region: Option<ScreenRegion>,
+    ) -> Result<ActionSequenceResult, ActionExecError> {
+        self.execute_action_sequence_with_redaction_and_limit(
+            steps,
+            source,
+            pause_before_submit,
+            settle_ms,
+            checkpoint_with_grid,
+            checkpoint_region,
+            checkpoint_region_name,
+            checkpoint_max_width,
+            use_mcp_approver,
+            false,
+            crate::playbooks::MAX_SINGLE_TURN_SEQUENCE_STEPS,
+            expected_input_epoch,
+            cursor_tag,
+            workspace_region,
         )
         .await
     }
@@ -4400,8 +4907,12 @@ impl DesktopSession {
             use_mcp_approver,
             redact_text_telemetry,
             crate::playbooks::MAX_PLAYBOOK_STEPS,
+            None,
+            None,
+            None,
         )
         .await
+        .map_err(|e| e.to_string())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4418,32 +4929,41 @@ impl DesktopSession {
         use_mcp_approver: bool,
         redact_text_telemetry: bool,
         max_steps: usize,
-    ) -> Result<ActionSequenceResult, String> {
-        let _seq_guard = self.action_sequence_lock.lock().await;
+        expected_input_epoch: Option<u64>,
+        cursor_tag: Option<LeaseCursorTag>,
+        workspace_region: Option<ScreenRegion>,
+    ) -> Result<ActionSequenceResult, ActionExecError> {
         let max_steps = max_steps.clamp(1, crate::playbooks::MAX_PLAYBOOK_STEPS);
         if steps.is_empty() {
-            return Err("Action sequence requires at least 1 step.".into());
+            return Err(ActionExecError::Other(
+                "Action sequence requires at least 1 step.".into(),
+            ));
         }
         if steps.len() > max_steps {
-            return Err(format!(
+            return Err(ActionExecError::Other(format!(
                 "Action sequence supports at most {max_steps} steps per call."
-            ));
+            )));
         }
 
         let (dw, dh) = self.dimensions();
         let settle = settle_ms.unwrap_or(200).min(5_000);
-        let resolved_cp_region = self.resolve_region(checkpoint_region, checkpoint_region_name)?;
+        let resolved_cp_region = self
+            .resolve_region(checkpoint_region, checkpoint_region_name)
+            .map_err(ActionExecError::Other)?;
         let cp_region = match resolved_cp_region {
-            Some(r) => Some(normalize_region(
-                PartialRegion {
-                    x: r.x as f64,
-                    y: r.y as f64,
-                    width: r.width as f64,
-                    height: r.height as f64,
-                },
-                dw,
-                dh,
-            )?),
+            Some(r) => Some(
+                normalize_region(
+                    PartialRegion {
+                        x: r.x as f64,
+                        y: r.y as f64,
+                        width: r.width as f64,
+                        height: r.height as f64,
+                    },
+                    dw,
+                    dh,
+                )
+                .map_err(ActionExecError::Other)?,
+            ),
             None => None,
         };
 
@@ -4451,6 +4971,23 @@ impl DesktopSession {
         let mut completed_steps = 0usize;
         let mut paused_before_submit = false;
         let mut failed = false;
+
+        // Lazily acquire ONE continuous atomic Cooperative Input Lease across consecutive
+        // non-approval mutating steps (Playbook / API / MCP Auto / MCP ConfirmSubmit pre-submit),
+        // dropping it before any `request_mcp_human_approval(...)` wait so peers are never blocked
+        // while awaiting human confirmation, and arming modifier cleanup ONLY if a keyboard step
+        // actually runs.
+        let mut seq_lease_guard: Option<InputLeaseGuard> = None;
+        let mut seq_modifier_cleanup_armed = false;
+        let mut seq_expected_epoch = expected_input_epoch;
+        let mut seq_last_pre_action_seq: Option<u64> = None;
+        let mut seq_settle_rx = self.subscribe_frames();
+        let seq_source_label = match source {
+            ActionSource::Mcp => "MCP Sequence",
+            ActionSource::Agent => "Agent Sequence",
+            ActionSource::Api => "Playbook Sequence",
+            ActionSource::Human => "Human",
+        };
 
         let mark_remaining_skipped = |results: &mut Vec<ActionSequenceStepResult>, from_idx: usize, reason: &str, all_steps: &[ActionSequenceStepInput]| {
             for (j, s) in all_steps.iter().enumerate().skip(from_idx) {
@@ -4624,13 +5161,31 @@ impl DesktopSession {
                 action
             };
 
+            let step_needs_approval =
+                use_mcp_approver && self.needs_mcp_approval(Some(&action_to_run), true);
+            if step_needs_approval {
+                // Settle any prior non-approval visual step before releasing the sequence lease
+                // ahead of pre-approval UIA inspection and human approval waits.
+                if seq_lease_guard.is_some()
+                    && completed_steps > 0
+                    && let Some(pre_seq) = seq_last_pre_action_seq.take()
+                {
+                    self.wait_for_post_action_frame_settle(pre_seq, &mut seq_settle_rx, None)
+                        .await;
+                }
+                if seq_lease_guard.is_some() && expected_input_epoch.is_some() {
+                    seq_expected_epoch = Some(self.coop.input_epoch());
+                }
+                drop(seq_lease_guard.take());
+                seq_modifier_cleanup_armed = false;
+            }
+
             let mut prepared_semantic: Option<PreparedSemanticAction> = None;
-            let action_to_run = if use_mcp_approver
+            let action_to_run = if step_needs_approval
                 && matches!(
                     action_to_run,
                     DesktopAction::ClickElement { .. } | DesktopAction::TypeElement { .. }
                 )
-                && self.needs_mcp_approval(Some(&action_to_run), true)
             {
                 match self
                     .prepare_semantic_action_with_identity(action_to_run.clone())
@@ -4669,9 +5224,31 @@ impl DesktopSession {
 
             let step_redact = redact_text_telemetry
                 || self.is_action_password_sensitive_for_session(&action_to_run);
+            if let Some(ws_region) = workspace_region {
+                let clamped_check = action_to_run.clamp_to_desktop(dw, dh);
+                if let Some(bounds_err) = check_action_workspace_bounds(&clamped_check, ws_region) {
+                    failed = true;
+                    results.push(ActionSequenceStepResult {
+                        index: i,
+                        requested_action,
+                        status: SequenceStepStatus::Error,
+                        label: format_action_label_redacted(&action_to_run, step_redact),
+                        duration_ms: step_start.elapsed().as_millis() as u64,
+                        note: None,
+                        error: Some(bounds_err),
+                    });
+                    mark_remaining_skipped(
+                        &mut results,
+                        i + 1,
+                        &format!("Stopped after error at step {}", i + 1),
+                        &steps,
+                    );
+                    break;
+                }
+            }
             let mut tracked_mcp_act: Option<(McpActivityRecord, Instant)> = None;
             let mut approved_by_human = false;
-            if use_mcp_approver && self.needs_mcp_approval(Some(&action_to_run), true) {
+            if step_needs_approval {
                 let act_started = Instant::now();
                 let mcp_preview_act = if step_redact {
                     redact_action_text_payload(&action_to_run)
@@ -4698,9 +5275,15 @@ impl DesktopSession {
                     error: None,
                     action: Some(preview_action),
                     action_meta: Some(preview_meta),
+                    agent_label: cursor_tag.as_ref().map(|t| t.agent_label.clone()),
+                    agent_color: cursor_tag.as_ref().map(|t| t.agent_color.clone()),
                 };
                 let approved = self
-                    .request_mcp_human_approval(&mut act, Some(&mcp_preview_act))
+                    .request_mcp_human_approval(
+                        &mut act,
+                        Some(&mcp_preview_act),
+                        cursor_tag.as_ref(),
+                    )
                     .await;
                 if !approved {
                     act.status = McpActivityStatus::Denied;
@@ -4726,19 +5309,120 @@ impl DesktopSession {
                 tracked_mcp_act = Some((act, act_started));
             }
 
-            let exec_res = if let Some(prepared) = prepared_semantic.take() {
-                self.execute_prepared_semantic_action(
-                    prepared,
-                    source,
-                    step_redact,
-                    approved_by_human,
-                )
-                .await
-                .map(|(label, _)| label)
-            } else {
-                self.execute_action_with_redaction(action_to_run.clone(), source, step_redact)
+            if source != ActionSource::Human && is_mutating_desktop_action(&action_to_run) {
+                if seq_lease_guard.is_none() {
+                    let req = if let Some(ref tag) = cursor_tag {
+                        LeaseAcquireRequest::for_agent(
+                            &tag.run_id,
+                            &tag.agent_label,
+                            &tag.agent_color,
+                            format!("Action sequence ({} steps)", steps.len()),
+                        )
+                    } else {
+                        LeaseAcquireRequest::for_source(
+                            format!("seq-{seq_source_label}"),
+                            seq_source_label,
+                            format!("Action sequence ({} steps)", steps.len()),
+                        )
+                    };
+                    let g = match self
+                        .coop
+                        .acquire_lease(req, None, Some(self.lease_broadcast_fn()))
+                        .await
+                    {
+                        Ok(g) => g,
+                        Err(e) => {
+                            if let Some((mut act, act_started)) = tracked_mcp_act.take() {
+                                act.status = McpActivityStatus::Error;
+                                act.duration_ms = Some(act_started.elapsed().as_millis() as u64);
+                                act.error = Some(e.clone());
+                                self.upsert_mcp_activity(act);
+                            }
+                            return Err(ActionExecError::Other(e));
+                        }
+                    };
+                    seq_lease_guard = Some(g);
+                    seq_modifier_cleanup_armed = false;
+                }
+                if let Some(expected) = seq_expected_epoch.take() {
+                    let current_epoch = self.coop.input_epoch();
+                    if current_epoch != expected {
+                        drop(seq_lease_guard.take());
+                        let err = ActionExecError::StaleFrame {
+                            expected_epoch: expected,
+                            current_epoch,
+                            current_frame_seq: self.latest_frame_seq(),
+                        };
+                        if let Some((mut act, act_started)) = tracked_mcp_act.take() {
+                            act.status = McpActivityStatus::Error;
+                            act.duration_ms = Some(act_started.elapsed().as_millis() as u64);
+                            act.error = Some(err.to_string());
+                            self.upsert_mcp_activity(act);
+                        }
+                        return Err(err);
+                    }
+                }
+                if !seq_modifier_cleanup_armed
+                    && action_uses_keyboard(&action_to_run)
+                    && let Some(ref mut g) = seq_lease_guard
+                {
+                    g.set_modifier_cleanup(self.modifier_cleanup_fn());
+                    seq_modifier_cleanup_armed = true;
+                }
+            }
+
+            let prepared_to_exec = if let Some(prepared) = prepared_semantic.take() {
+                Ok(prepared)
+            } else if matches!(
+                action_to_run,
+                DesktopAction::ClickElement { .. } | DesktopAction::TypeElement { .. }
+            ) {
+                self.prepare_semantic_action_with_identity(action_to_run.clone())
                     .await
+            } else {
+                Ok(PreparedSemanticAction {
+                    action: action_to_run.clone(),
+                    target: None,
+                })
             };
+
+            let expects_visual = action_expects_visual_frame(&action_to_run);
+            let exec_res = match prepared_to_exec {
+                Ok(prepared) => self
+                    .execute_prepared_semantic_action_under_lease(
+                        prepared,
+                        source,
+                        step_redact,
+                        approved_by_human,
+                        cursor_tag.as_ref(),
+                        workspace_region,
+                        None,
+                        expects_visual.then_some(&mut seq_settle_rx),
+                    )
+                    .await
+                    .map(|(label, _, commit_pre_seq)| {
+                        if let Some(ps) = commit_pre_seq {
+                            seq_last_pre_action_seq = Some(ps);
+                        }
+                        label
+                    }),
+                Err(msg) => Err(msg),
+            };
+            if approved_by_human {
+                if exec_res.is_ok()
+                    && let Some(pre_seq) = seq_last_pre_action_seq.take()
+                {
+                    self.wait_for_post_action_frame_settle(pre_seq, &mut seq_settle_rx, None)
+                        .await;
+                }
+                if exec_res.is_ok() && expected_input_epoch.is_some() {
+                    seq_expected_epoch = Some(self.coop.input_epoch());
+                }
+                // Release immediately after an individually approved step so the next step can
+                // cleanly enter approval (or finish) without retaining the lease.
+                drop(seq_lease_guard.take());
+                seq_modifier_cleanup_armed = false;
+            }
 
             match exec_res {
                 Ok(label) => {
@@ -4803,6 +5487,15 @@ impl DesktopSession {
             }
         }
 
+        if seq_lease_guard.is_some()
+            && completed_steps > 0
+            && let Some(pre_seq) = seq_last_pre_action_seq.take()
+        {
+            self.wait_for_post_action_frame_settle(pre_seq, &mut seq_settle_rx, None)
+                .await;
+        }
+        drop(seq_lease_guard.take());
+
         if completed_steps > 0
             && settle > 0
             && !self.disposed.load(Ordering::Acquire)
@@ -4812,19 +5505,25 @@ impl DesktopSession {
         }
 
         let default_mw = if cp_region.is_some() { None } else { Some(1280) };
-        let (checkpoint, checkpoint_error) = match self
-            .capture_screenshot(
-                checkpoint_with_grid,
-                checkpoint_max_width.or(default_mw),
-                cp_region,
-                None,
-                None,
-            )
-            .await
-        {
-            Ok(shot) => (Some(shot), None),
-            Err(e) => (None, Some(e)),
-        };
+        let (checkpoint, checkpoint_error, checkpoint_input_epoch, checkpoint_frame_seq) =
+            match self
+                .capture_screenshot_with_frame(
+                    checkpoint_with_grid,
+                    checkpoint_max_width.or(default_mw),
+                    cp_region,
+                    None,
+                    None,
+                )
+                .await
+            {
+                Ok((shot, frame, ep)) => (Some(shot), None, ep, frame.seq),
+                Err(e) => (
+                    None,
+                    Some(e),
+                    self.coop.input_epoch(),
+                    self.latest_frame_seq(),
+                ),
+            };
 
         let status = if failed {
             ActionSequenceStatus::Error
@@ -4857,6 +5556,8 @@ impl DesktopSession {
             steps: results,
             checkpoint,
             checkpoint_error,
+            checkpoint_input_epoch,
+            checkpoint_frame_seq,
         })
     }
 
@@ -4903,6 +5604,10 @@ impl DesktopSession {
     /// is `false` (`Auto` / `Autonomous` modes), or performs fail-closed live verification against
     /// the exact approved control identity when `reverify_after_approval` is `true` (after human
     /// Co-Pilot / MCP approval) — never polluting `ui_snapshots` and never jumping to another control.
+    ///
+    /// Automatically acquires this session's fair FIFO Cooperative Input Lease for non-human
+    /// mutating actions (and releases stuck modifiers on drop). Callers that ALREADY hold
+    /// `self.coop().acquire_lease(...)` MUST call `execute_prepared_semantic_action_under_lease`.
     pub async fn execute_prepared_semantic_action(
         &self,
         prepared: PreparedSemanticAction,
@@ -4910,6 +5615,134 @@ impl DesktopSession {
         redact_text_telemetry: bool,
         reverify_after_approval: bool,
     ) -> Result<(String, Option<ResolvedUiTarget>), String> {
+        self.execute_prepared_semantic_action_with_coop(
+            prepared,
+            source,
+            redact_text_telemetry,
+            reverify_after_approval,
+            None,
+            None,
+            None,
+        )
+        .await
+        .map(|(lbl, target, _)| (lbl, target))
+        .map_err(|e| e.to_string())
+    }
+
+    /// Cooperative freshness-checked execution wrapper used by external MCP tools and standalone
+    /// automated actions: acquires the fair FIFO input lease, atomically checks
+    /// `expected_input_epoch` inside the lease (failing closed with `ActionExecError::StaleFrame`
+    /// without injecting input or synthetic modifier key-ups), enforces optional `workspace_region`
+    /// (including post-`reverify_after_approval` coordinates), executes with optional cursor
+    /// tagging, runs the bounded post-action frame-settle barrier inside the lease for visual
+    /// actions, and returns `(label, resolved_target, new_input_epoch)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_prepared_semantic_action_with_coop(
+        &self,
+        prepared: PreparedSemanticAction,
+        source: ActionSource,
+        redact_text_telemetry: bool,
+        reverify_after_approval: bool,
+        expected_input_epoch: Option<u64>,
+        cursor_tag: Option<LeaseCursorTag>,
+        workspace_region: Option<ScreenRegion>,
+    ) -> Result<(String, Option<ResolvedUiTarget>, u64), ActionExecError> {
+        let mutating = is_mutating_desktop_action(&prepared.action);
+        let expects_visual = action_expects_visual_frame(&prepared.action);
+        let uses_kbd = action_uses_keyboard(&prepared.action);
+        let mut lease_guard = if source != ActionSource::Human && mutating {
+            let summary = format_action_label_redacted(&prepared.action, redact_text_telemetry);
+            let req = if let Some(ref tag) = cursor_tag {
+                LeaseAcquireRequest::for_agent(
+                    &tag.run_id,
+                    &tag.agent_label,
+                    &tag.agent_color,
+                    summary,
+                )
+            } else {
+                let source_label = match source {
+                    ActionSource::Mcp => "MCP",
+                    ActionSource::Agent => "Agent",
+                    ActionSource::Api => "API",
+                    ActionSource::Human => "Human",
+                };
+                LeaseAcquireRequest::for_source(
+                    format!("src-{source_label}"),
+                    source_label,
+                    summary,
+                )
+            };
+            let guard = self
+                .coop
+                .acquire_lease(req, None, Some(self.lease_broadcast_fn()))
+                .await
+                .map_err(ActionExecError::Other)?;
+            Some(guard)
+        } else {
+            None
+        };
+
+        // Check `expected_input_epoch` BEFORE arming `modifier_cleanup_fn` so stale-rejected
+        // keyboard actions drop the lease cleanly without transmitting synthetic modifier key-ups.
+        if let Some(expected) = expected_input_epoch {
+            let current_epoch = self.coop.input_epoch();
+            if current_epoch != expected {
+                drop(lease_guard);
+                return Err(ActionExecError::StaleFrame {
+                    expected_epoch: expected,
+                    current_epoch,
+                    current_frame_seq: self.latest_frame_seq(),
+                });
+            }
+        }
+
+        if uses_kbd && let Some(ref mut g) = lease_guard {
+            g.set_modifier_cleanup(self.modifier_cleanup_fn());
+        }
+
+        let mut settle_rx = self.subscribe_frames();
+        let res = self
+            .execute_prepared_semantic_action_under_lease(
+                prepared,
+                source,
+                redact_text_telemetry,
+                reverify_after_approval,
+                cursor_tag.as_ref(),
+                workspace_region,
+                None,
+                (lease_guard.is_some() && expects_visual).then_some(&mut settle_rx),
+            )
+            .await
+            .map_err(ActionExecError::Other);
+        if let Ok((_, _, Some(commit_pre_seq))) = &res
+            && lease_guard.is_some()
+        {
+            self.wait_for_post_action_frame_settle(*commit_pre_seq, &mut settle_rx, None)
+                .await;
+        }
+        let new_epoch = self.coop.input_epoch();
+        drop(lease_guard);
+        res.map(|(lbl, target, _)| (lbl, target, new_epoch))
+    }
+
+    /// Inner execution core for callers that already hold the session's Cooperative Input Lease
+    /// (or for strictly human-initiated actions that preempt agent leases).
+    /// When `settle_rx` is `Some`, snapshots `commit_pre_seq` atomically from `settle_rx` right
+    /// AFTER `reverify_after_approval`, guardrails, and `workspace_region` checks (immediately
+    /// before dispatching wire input) so post-action frame settle never finishes prematurely on
+    /// pre-action frames.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_prepared_semantic_action_under_lease(
+        &self,
+        prepared: PreparedSemanticAction,
+        source: ActionSource,
+        redact_text_telemetry: bool,
+        reverify_after_approval: bool,
+        cursor_tag: Option<&LeaseCursorTag>,
+        workspace_region: Option<ScreenRegion>,
+        focus_window_hwnd: Option<u64>,
+        settle_rx: Option<&mut watch::Receiver<Arc<RgbaFrame>>>,
+    ) -> Result<(String, Option<ResolvedUiTarget>, Option<u64>), String> {
         let (mut action, mut resolved_target) = match prepared.target {
             Some(identity) => {
                 let skip_live_verify = identity.resolved.source == "coordinate_fallback"
@@ -5030,6 +5863,11 @@ impl DesktopSession {
         let label = format_action_label(&recorded_action);
 
         if source != ActionSource::Human {
+            if let Some(ws_region) = workspace_region
+                && let Some(bounds_err) = check_action_workspace_bounds(&action, ws_region)
+            {
+                return Err(bounds_err);
+            }
             let latest_host = CONFIG_STORE
                 .get_host(&self.host.id)
                 .unwrap_or_else(|| self.host.clone());
@@ -5043,6 +5881,30 @@ impl DesktopSession {
             }
         }
 
+        // For window-scoped runs, restore & focus the target window AFTER guardrails and
+        // `workspace_region` pass (so blocked actions never alter remote focus) and immediately
+        // bump `input_epoch` on focus success so peers never see stale foreground state even if
+        // the subsequent action errors out.
+        if let Some(target_hwnd) = focus_window_hwnd
+            && is_mutating_desktop_action(&action)
+            && !matches!(
+                action,
+                DesktopAction::ClipboardSet { .. } | DesktopAction::FocusWindow { .. }
+            )
+        {
+            self.focus_remote_window_under_lease(target_hwnd).await?;
+            if source == ActionSource::Human {
+                self.coop.record_human_input();
+            } else {
+                self.coop.bump_input_epoch();
+            }
+        }
+
+        // Snapshot frame seq atomically from `settle_rx` right before wire input starts (after
+        // `reverify_after_approval`, guardrails, `workspace_region`, and window focus) so
+        // post-action settle only waits for frames produced by this action.
+        let commit_pre_seq = settle_rx.map(|rx| rx.borrow_and_update().seq);
+
         match &action {
             DesktopAction::MoveMouse { x, y } => {
                 let cx = clamp_x(*x);
@@ -5052,7 +5914,7 @@ impl DesktopSession {
                     st.last_mouse_x = cx;
                     st.last_mouse_y = cy;
                 }
-                self.broadcast_cursor(cx, cy, "move", &label);
+                self.broadcast_cursor_tagged(cx, cy, "move", &label, cursor_tag);
                 self.send_mouse_to_target(cx, cy, 0);
             }
             DesktopAction::Click { x, y, button } => {
@@ -5068,11 +5930,12 @@ impl DesktopSession {
                     st.last_mouse_x = cx;
                     st.last_mouse_y = cy;
                 }
-                self.broadcast_cursor(
+                self.broadcast_cursor_tagged(
                     cx,
                     cy,
                     if mask == 4 { "right_click" } else { "click" },
                     &label,
+                    cursor_tag,
                 );
                 self.send_mouse_to_target(cx, cy, 0);
                 tokio::time::sleep(Duration::from_millis(30)).await;
@@ -5088,7 +5951,7 @@ impl DesktopSession {
                     st.last_mouse_x = cx;
                     st.last_mouse_y = cy;
                 }
-                self.broadcast_cursor(cx, cy, "double_click", &label);
+                self.broadcast_cursor_tagged(cx, cy, "double_click", &label, cursor_tag);
                 self.send_mouse_to_target(cx, cy, 0);
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 self.send_mouse_to_target(cx, cy, 1);
@@ -5107,7 +5970,7 @@ impl DesktopSession {
                     st.last_mouse_x = cx;
                     st.last_mouse_y = cy;
                 }
-                self.broadcast_cursor(cx, cy, "right_click", &label);
+                self.broadcast_cursor_tagged(cx, cy, "right_click", &label, cursor_tag);
                 self.send_mouse_to_target(cx, cy, 0);
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 self.send_mouse_to_target(cx, cy, 4);
@@ -5131,6 +5994,9 @@ impl DesktopSession {
                     label: Some(label.clone()),
                     from_x: Some(fx),
                     from_y: Some(fy),
+                    run_id: cursor_tag.map(|t| t.run_id.clone()),
+                    agent_label: cursor_tag.map(|t| t.agent_label.clone()),
+                    agent_color: cursor_tag.map(|t| t.agent_color.clone()),
                     timestamp: Utc::now().timestamp_millis(),
                 });
                 self.send_mouse_to_target(fx, fy, 0);
@@ -5152,7 +6018,7 @@ impl DesktopSession {
                 let cy = clamp_y(*y);
                 let raw_ticks = (delta_y.unsigned_abs() as f64 / 100.0).round() as u32;
                 let ticks = if raw_ticks == 0 { 3 } else { raw_ticks }.clamp(1, 10);
-                self.broadcast_cursor(cx, cy, "scroll", &label);
+                self.broadcast_cursor_tagged(cx, cy, "scroll", &label, cursor_tag);
                 let native_wheel_delta = if *delta_y < 0 {
                     (ticks as i16).saturating_mul(120)
                 } else {
@@ -5316,7 +6182,7 @@ impl DesktopSession {
                     st.last_mouse_y = cy;
                 }
                 if double_click.unwrap_or(false) {
-                    self.broadcast_cursor(cx, cy, "double_click", &label);
+                    self.broadcast_cursor_tagged(cx, cy, "double_click", &label, cursor_tag);
                     self.send_mouse_to_target(cx, cy, 0);
                     tokio::time::sleep(Duration::from_millis(25)).await;
                     self.send_mouse_to_target(cx, cy, 1);
@@ -5332,11 +6198,12 @@ impl DesktopSession {
                         Some(MouseButton::Middle) => 2,
                         _ => 1,
                     };
-                    self.broadcast_cursor(
+                    self.broadcast_cursor_tagged(
                         cx,
                         cy,
                         if mask == 4 { "right_click" } else { "click" },
                         &label,
+                        cursor_tag,
                     );
                     self.send_mouse_to_target(cx, cy, 0);
                     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -5366,7 +6233,7 @@ impl DesktopSession {
                     st.last_mouse_x = cx;
                     st.last_mouse_y = cy;
                 }
-                self.broadcast_cursor(cx, cy, "click", &label);
+                self.broadcast_cursor_tagged(cx, cy, "click", &label, cursor_tag);
                 self.send_mouse_to_target(cx, cy, 0);
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 self.send_mouse_to_target(cx, cy, 1);
@@ -5458,19 +6325,50 @@ impl DesktopSession {
                     }
                 }
             }
+            DesktopAction::FocusWindow { hwnd, .. } => {
+                let win = self.focus_remote_window_under_lease(*hwnd).await?;
+                self.broadcast_event(SessionStreamEvent::AgentHud {
+                    text: format!("Focus window: {}", win.title),
+                    kind: "info".into(),
+                    timestamp: Utc::now().timestamp_millis(),
+                });
+            }
             DesktopAction::Wait { ms } => {
                 let dur = (*ms).clamp(100, 10_000);
                 tokio::time::sleep(Duration::from_millis(dur)).await;
             }
             DesktopAction::Screenshot
             | DesktopAction::InspectUi { .. }
+            | DesktopAction::PostNote { .. }
+            | DesktopAction::SpawnAgents { .. }
             | DesktopAction::Finish { .. } => {}
+        }
+
+        if is_mutating_desktop_action(&action) {
+            if source == ActionSource::Human {
+                self.coop.record_human_input();
+            } else {
+                self.coop.bump_input_epoch();
+                let author = cursor_tag
+                    .map(|t| t.agent_label.as_str())
+                    .unwrap_or(match source {
+                        ActionSource::Mcp => "MCP",
+                        ActionSource::Agent => "Agent",
+                        ActionSource::Api => "API",
+                        ActionSource::Human => "Human",
+                    });
+                self.coop
+                    .record_peer_action(author, &label, effective_redact);
+                self.broadcast_coop_board_update();
+            }
         }
 
         if !matches!(
             action,
             DesktopAction::Screenshot
                 | DesktopAction::InspectUi { .. }
+                | DesktopAction::PostNote { .. }
+                | DesktopAction::SpawnAgents { .. }
                 | DesktopAction::Finish { .. }
         ) {
             let record = RecordedAction {
@@ -5507,7 +6405,7 @@ impl DesktopSession {
             }
         }
 
-        Ok((label, resolved_target))
+        Ok((label, resolved_target, commit_pre_seq))
     }
 
     // ==================== Live MCP Feed & Co-Pilot Approval Gate ====================
@@ -5567,6 +6465,8 @@ impl DesktopSession {
                 run_id: None,
                 label: format!("MCP · {}", a.tool),
                 action_summary: a.label.clone(),
+                agent_label: a.agent_label.clone(),
+                agent_color: a.agent_color.clone(),
                 timestamp: a.timestamp.clone(),
             })
             .collect()
@@ -5576,6 +6476,7 @@ impl DesktopSession {
         &self,
         activity: &mut McpActivityRecord,
         action: Option<&DesktopAction>,
+        cursor_tag: Option<&LeaseCursorTag>,
     ) -> bool {
         activity.status = McpActivityStatus::AwaitingApproval;
         self.upsert_mcp_activity(activity.clone());
@@ -5588,7 +6489,13 @@ impl DesktopSession {
                 | DesktopAction::MoveMouse { x, y }
                 | DesktopAction::Scroll { x, y, .. },
             ) => {
-                self.broadcast_cursor(*x, *y, "preview", &format!("Approve MCP: {}", activity.label));
+                self.broadcast_cursor_tagged(
+                    *x,
+                    *y,
+                    "preview",
+                    &format!("Approve MCP: {}", activity.label),
+                    cursor_tag,
+                );
             }
             Some(
                 DesktopAction::ClickElement {
@@ -5602,7 +6509,13 @@ impl DesktopSession {
                     ..
                 },
             ) => {
-                self.broadcast_cursor(*x, *y, "preview", &format!("Approve MCP: {}", activity.label));
+                self.broadcast_cursor_tagged(
+                    *x,
+                    *y,
+                    "preview",
+                    &format!("Approve MCP: {}", activity.label),
+                    cursor_tag,
+                );
             }
             Some(DesktopAction::Drag {
                 from_x,
@@ -5617,6 +6530,9 @@ impl DesktopSession {
                     label: Some(format!("Approve MCP: {}", activity.label)),
                     from_x: Some(*from_x),
                     from_y: Some(*from_y),
+                    run_id: cursor_tag.map(|t| t.run_id.clone()),
+                    agent_label: cursor_tag.map(|t| t.agent_label.clone()),
+                    agent_color: cursor_tag.map(|t| t.agent_color.clone()),
                     timestamp: Utc::now().timestamp_millis(),
                 });
             }
@@ -5671,6 +6587,8 @@ impl DesktopSession {
             error: Some(error.to_string()),
             action: None,
             action_meta: None,
+            agent_label: None,
+            agent_color: None,
         };
         self.upsert_mcp_activity(activity);
     }
@@ -5719,6 +6637,37 @@ impl DesktopSession {
         F: FnOnce(bool) -> Fut,
         Fut: std::future::Future<Output = Result<T, String>>,
     {
+        self.track_mcp_call_with_coop(
+            tool,
+            label,
+            args_summary,
+            action,
+            mutating,
+            None,
+            |waited| async move { run(waited).await.map_err(ActionExecError::Other) },
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    /// Cooperative MCP call tracker supporting `ActionExecError::StaleFrame` (always recorded as
+    /// `McpActivityStatus::Error`, never falsely marked `Completed`) and subagent `cursor_tag`
+    /// identity propagation onto approval previews and the Unified Approvals Queue.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn track_mcp_call_with_coop<T, F, Fut>(
+        &self,
+        tool: &str,
+        label: &str,
+        args_summary: &str,
+        action: Option<&DesktopAction>,
+        mutating: bool,
+        cursor_tag: Option<&LeaseCursorTag>,
+        run: F,
+    ) -> Result<T, ActionExecError>
+    where
+        F: FnOnce(bool) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ActionExecError>>,
+    {
         let started = Instant::now();
         let (preview_action, preview_meta) = match action {
             Some(act) => {
@@ -5738,18 +6687,22 @@ impl DesktopSession {
             error: None,
             action: preview_action,
             action_meta: preview_meta,
+            agent_label: cursor_tag.map(|t| t.agent_label.clone()),
+            agent_color: cursor_tag.map(|t| t.agent_color.clone()),
         };
 
         let mut waited_for_approval = false;
         if self.needs_mcp_approval(action, mutating) {
-            let approved = self.request_mcp_human_approval(&mut activity, action).await;
+            let approved = self
+                .request_mcp_human_approval(&mut activity, action, cursor_tag)
+                .await;
             if !approved {
                 activity.status = McpActivityStatus::Denied;
                 activity.duration_ms = Some(started.elapsed().as_millis() as u64);
                 let err = "Denied by human operator in VersyxDesk MCP Co-Pilot gate.".to_string();
                 activity.error = Some(err.clone());
                 self.upsert_mcp_activity(activity);
-                return Err(err);
+                return Err(ActionExecError::Other(err));
             }
             waited_for_approval = true;
             activity.status = McpActivityStatus::Running;
@@ -5766,7 +6719,7 @@ impl DesktopSession {
             Err(err) => {
                 activity.status = McpActivityStatus::Error;
                 activity.duration_ms = Some(started.elapsed().as_millis() as u64);
-                activity.error = Some(err.clone());
+                activity.error = Some(err.to_string());
                 self.upsert_mcp_activity(activity);
                 Err(err)
             }
@@ -7867,7 +8820,14 @@ impl DesktopSession {
         Ok(meta)
     }
 
-    fn broadcast_cursor(&self, x: i32, y: i32, action: &str, label: &str) {
+    fn broadcast_cursor_tagged(
+        &self,
+        x: i32,
+        y: i32,
+        action: &str,
+        label: &str,
+        tag: Option<&LeaseCursorTag>,
+    ) {
         self.broadcast_event(SessionStreamEvent::AgentCursor {
             x,
             y,
@@ -7875,6 +8835,9 @@ impl DesktopSession {
             label: Some(label.to_string()),
             from_x: None,
             from_y: None,
+            run_id: tag.map(|t| t.run_id.clone()),
+            agent_label: tag.map(|t| t.agent_label.clone()),
+            agent_color: tag.map(|t| t.agent_color.clone()),
             timestamp: Utc::now().timestamp_millis(),
         });
     }
@@ -7894,6 +8857,7 @@ impl DesktopSession {
         if let Ok(mut slot) = self.timeline_slot.lock() {
             *slot = None;
         }
+        self.coop.clear_board();
         if let Ok(mut pending) = self.pending_screenshots.lock() {
             for (_, tx) in pending.drain() {
                 let _ = tx.send(Err("Session disposed".into()));
@@ -7947,6 +8911,7 @@ impl DesktopSession {
             st.clipboard_image_meta = None;
             st.telemetry_supported = false;
             st.telemetry = None;
+            st.window_control_supported = false;
             st.cursor_shape_supported = false;
             st.multi_monitor_supported = false;
             st.file_transfer_v2_supported = false;
@@ -8159,6 +9124,38 @@ impl Drop for TunnelDropGuard {
     }
 }
 
+/// Returns `true` for desktop actions that mutate remote desktop pointer, keyboard, or clipboard
+/// state and therefore must acquire the per-session Cooperative Input Lease.
+pub fn is_mutating_desktop_action(action: &DesktopAction) -> bool {
+    !matches!(
+        action,
+        DesktopAction::Screenshot
+            | DesktopAction::InspectUi { .. }
+            | DesktopAction::PostNote { .. }
+            | DesktopAction::Finish { .. }
+            | DesktopAction::Wait { .. }
+            | DesktopAction::SpawnAgents { .. }
+    )
+}
+
+/// Returns `true` for mutating desktop actions expected to produce a visual framebuffer change
+/// (used to skip the 280 ms post-action frame-settle barrier on non-visual `ClipboardSet`).
+pub fn action_expects_visual_frame(action: &DesktopAction) -> bool {
+    is_mutating_desktop_action(action) && !matches!(action, DesktopAction::ClipboardSet { .. })
+}
+
+/// Returns `true` for desktop actions that inject keyboard or modifier key events (requiring
+/// automatic modifier release on lease drop).
+pub fn action_uses_keyboard(action: &DesktopAction) -> bool {
+    matches!(
+        action,
+        DesktopAction::TypeText { .. }
+            | DesktopAction::TypeElement { .. }
+            | DesktopAction::PressKey { .. }
+            | DesktopAction::Hotkey { .. }
+    )
+}
+
 /// Returns `true` when `action` targets a password/PIN field (either via live UIA `is_password`
 /// or defense-in-depth selector heuristics) so text payloads stay redacted across all surfaces.
 pub fn is_action_password_sensitive(action: &DesktopAction) -> bool {
@@ -8219,6 +9216,21 @@ pub fn redact_action_text_payload(action: &DesktopAction) -> DesktopAction {
         },
         DesktopAction::ClipboardSet { .. } => DesktopAction::ClipboardSet {
             text: "••••".to_string(),
+        },
+        DesktopAction::PostNote { kind, target, .. } => DesktopAction::PostNote {
+            kind: *kind,
+            target: target.as_ref().map(|_| "••••".to_string()),
+            message: "••••".to_string(),
+        },
+        DesktopAction::SpawnAgents { agents } => DesktopAction::SpawnAgents {
+            agents: agents
+                .iter()
+                .map(|spec| {
+                    let mut redacted = spec.clone();
+                    redacted.goal = "••••".to_string();
+                    redacted
+                })
+                .collect(),
         },
         other => other.clone(),
     }
@@ -8345,6 +9357,37 @@ pub fn format_action_label(action: &DesktopAction) -> String {
                 let ell = if preview.chars().count() > 28 { "…" } else { "" };
                 format!("{verb} \"{short}{ell}\" into {desc}{ent}")
             }
+        }
+        DesktopAction::FocusWindow { hwnd, title } => {
+            if let Some(t) = title.as_deref().filter(|s| !s.trim().is_empty()) {
+                format!("Focus window \"{t}\"")
+            } else {
+                format!("Focus window #{hwnd}")
+            }
+        }
+        DesktopAction::PostNote {
+            kind,
+            target,
+            message,
+        } => {
+            let verb = match kind {
+                CoopBoardKind::Claim => "Claim",
+                CoopBoardKind::Done => "Done",
+                CoopBoardKind::Operator => "Operator note",
+                CoopBoardKind::Note => "Board note",
+            };
+            if let Some(t) = target.as_deref().filter(|s| !s.trim().is_empty()) {
+                format!("{verb} ({t}): {}", message.chars().take(48).collect::<String>())
+            } else {
+                format!("{verb}: {}", message.chars().take(48).collect::<String>())
+            }
+        }
+        DesktopAction::SpawnAgents { agents } => {
+            let count = agents.len();
+            format!(
+                "Spawn {count} co-agent{}",
+                if count == 1 { "" } else { "s" }
+            )
         }
         DesktopAction::Finish { summary, .. } => {
             let short: String = summary.chars().take(60).collect();
@@ -8608,6 +9651,19 @@ impl SessionManager {
         }
         if had_any {
             self.bump_sessions_revision();
+        }
+    }
+
+    /// Wipes every open session's ephemeral Shared Coordination Board (called on Vault Lock even
+    /// when `disconnect_sessions_on_lock` is `false`).
+    pub fn clear_all_coop_boards(&self) {
+        let sessions: Vec<Arc<DesktopSession>> = {
+            let reg = self.registry.read().unwrap();
+            reg.sessions.values().cloned().collect()
+        };
+        for sess in sessions {
+            sess.coop().clear_board();
+            sess.broadcast_coop_board_update();
         }
     }
 }

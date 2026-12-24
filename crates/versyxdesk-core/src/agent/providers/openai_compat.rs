@@ -1,8 +1,8 @@
 use crate::agent::providers::anthropic::DiscoveredModel;
 use crate::agent::tools::{
-    ProviderTurnResult, StepTurnContext, build_desktop_system_prompt,
-    build_json_fallback_suffix_for, build_turn_user_text, parse_json_action_from_text,
-    to_openai_chat_tools_for, tool_call_to_desktop_action,
+    ProviderTurnResult, StepTurnContext, build_desktop_system_prompt_for_ctx,
+    build_json_fallback_suffix_for_ctx, build_turn_user_text, parse_json_action_from_text,
+    to_openai_chat_tools_for_ctx, tool_call_to_desktop_action,
 };
 use crate::agent::validate_outbound_provider_url;
 use crate::store::config::CONFIG_STORE;
@@ -347,15 +347,10 @@ pub fn build_openai_compat_chat_payload(
     cfg: &OpenAICompatProviderConfig,
     use_tools: bool,
 ) -> Value {
-    let mut system_prompt = build_desktop_system_prompt(
-        ctx.desktop_width,
-        ctx.desktop_height,
-        ctx.grid_overlay_enabled,
-        ctx.ask_only,
-    );
+    let mut system_prompt = build_desktop_system_prompt_for_ctx(ctx);
     if !use_tools {
         system_prompt.push_str("\n\n");
-        system_prompt.push_str(&build_json_fallback_suffix_for(ctx.ui_automation_enabled));
+        system_prompt.push_str(&build_json_fallback_suffix_for_ctx(ctx));
     }
     let user_text = build_turn_user_text(ctx);
 
@@ -388,7 +383,7 @@ pub fn build_openai_compat_chat_payload(
         payload["model"] = json!(cfg.model.trim());
     }
     if use_tools {
-        payload["tools"] = json!(to_openai_chat_tools_for(ctx.ui_automation_enabled));
+        payload["tools"] = json!(to_openai_chat_tools_for_ctx(ctx));
         payload["tool_choice"] = json!("auto");
     }
     payload
@@ -604,6 +599,7 @@ mod tests {
             ui_context: None,
             history: vec![],
             ask_only: false,
+            ..Default::default()
         }
     }
 

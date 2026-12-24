@@ -648,6 +648,7 @@ async fn run_single_fleet_target(
                 autonomy_mode: autonomy_override.or(autonomy_mode),
                 max_steps: max_steps_override.or(max_steps),
                 grid_overlay: None,
+                ..Default::default()
             });
             let run = match start_res {
                 Ok(r) => r,

@@ -531,9 +531,10 @@ pub fn check_windows_hello_availability() -> WindowsHelloAvailability {
         use windows::Security::Credentials::UI::{
             UserConsentVerifier, UserConsentVerifierAvailability,
         };
-        use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 
-        let ro_init = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+        if crate::ensure_winrt_mta().is_err() {
+            return WindowsHelloAvailability::Unsupported;
+        }
         let res = (|| -> Result<WindowsHelloAvailability, String> {
             let op = UserConsentVerifier::CheckAvailabilityAsync()
                 .map_err(|e| format!("CheckAvailabilityAsync failed: {e}"))?;
@@ -555,9 +556,6 @@ pub fn check_windows_hello_availability() -> WindowsHelloAvailability {
                 _ => WindowsHelloAvailability::Unsupported,
             })
         })();
-        if ro_init {
-            unsafe { RoUninitialize() };
-        }
         res.unwrap_or(WindowsHelloAvailability::Unsupported)
     }
 
@@ -577,64 +575,55 @@ pub fn verify_windows_hello(hwnd: Option<isize>, prompt: &str) -> Result<(), Str
             UserConsentVerificationResult, UserConsentVerifier,
         };
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::System::WinRT::{
-            IUserConsentVerifierInterop, RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
-        };
+        use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
         use windows::core::{HSTRING, factory};
 
+        crate::ensure_winrt_mta()?;
         let message = HSTRING::from(prompt);
-        let ro_init = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
 
-        let res = (|| -> Result<(), String> {
-            let op = if let Some(raw_hwnd) = hwnd
-                && raw_hwnd != 0
-            {
-                match factory::<UserConsentVerifier, IUserConsentVerifierInterop>() {
-                    Ok(interop) => unsafe {
-                        interop.RequestVerificationForWindowAsync(
-                            HWND(raw_hwnd as *mut c_void),
-                            &message,
-                        )
-                    }
-                    .or_else(|_| UserConsentVerifier::RequestVerificationAsync(&message)),
-                    Err(_) => UserConsentVerifier::RequestVerificationAsync(&message),
+        let op = if let Some(raw_hwnd) = hwnd
+            && raw_hwnd != 0
+        {
+            match factory::<UserConsentVerifier, IUserConsentVerifierInterop>() {
+                Ok(interop) => unsafe {
+                    interop.RequestVerificationForWindowAsync(
+                        HWND(raw_hwnd as *mut c_void),
+                        &message,
+                    )
                 }
-            } else {
-                UserConsentVerifier::RequestVerificationAsync(&message)
+                .or_else(|_| UserConsentVerifier::RequestVerificationAsync(&message)),
+                Err(_) => UserConsentVerifier::RequestVerificationAsync(&message),
             }
-            .map_err(|e| format!("Windows Hello prompt failed to launch: {e}"))?;
-
-            let outcome = op
-                .get()
-                .map_err(|e| format!("Windows Hello verification failed: {e}"))?;
-            match outcome {
-                UserConsentVerificationResult::Verified => Ok(()),
-                UserConsentVerificationResult::Canceled => {
-                    Err("Windows Hello verification was cancelled.".into())
-                }
-                UserConsentVerificationResult::RetriesExhausted => {
-                    Err("Too many failed Windows Hello attempts.".into())
-                }
-                UserConsentVerificationResult::DeviceNotPresent => {
-                    Err("No Windows Hello verification device is present.".into())
-                }
-                UserConsentVerificationResult::NotConfiguredForUser => {
-                    Err("Windows Hello is not configured for this Windows account.".into())
-                }
-                UserConsentVerificationResult::DisabledByPolicy => {
-                    Err("Windows Hello is disabled by system policy.".into())
-                }
-                UserConsentVerificationResult::DeviceBusy => {
-                    Err("Windows Hello device is busy. Try again.".into())
-                }
-                _ => Err("Windows Hello verification did not succeed.".into()),
-            }
-        })();
-
-        if ro_init {
-            unsafe { RoUninitialize() };
+        } else {
+            UserConsentVerifier::RequestVerificationAsync(&message)
         }
-        res
+        .map_err(|e| format!("Windows Hello prompt failed to launch: {e}"))?;
+
+        let outcome = op
+            .get()
+            .map_err(|e| format!("Windows Hello verification failed: {e}"))?;
+        match outcome {
+            UserConsentVerificationResult::Verified => Ok(()),
+            UserConsentVerificationResult::Canceled => {
+                Err("Windows Hello verification was cancelled.".into())
+            }
+            UserConsentVerificationResult::RetriesExhausted => {
+                Err("Too many failed Windows Hello attempts.".into())
+            }
+            UserConsentVerificationResult::DeviceNotPresent => {
+                Err("No Windows Hello verification device is present.".into())
+            }
+            UserConsentVerificationResult::NotConfiguredForUser => {
+                Err("Windows Hello is not configured for this Windows account.".into())
+            }
+            UserConsentVerificationResult::DisabledByPolicy => {
+                Err("Windows Hello is disabled by system policy.".into())
+            }
+            UserConsentVerificationResult::DeviceBusy => {
+                Err("Windows Hello device is busy. Try again.".into())
+            }
+            _ => Err("Windows Hello verification did not succeed.".into()),
+        }
     }
 
     #[cfg(not(target_os = "windows"))]

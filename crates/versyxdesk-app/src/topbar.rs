@@ -5323,6 +5323,7 @@ mod tests {
             telemetry: None,
             ui_automation_supported: false,
             ui_automation_allowed: false,
+            window_control_supported: false,
             remote_update_supported: false,
             remote_update_allowed: false,
             host_install_mode: None,

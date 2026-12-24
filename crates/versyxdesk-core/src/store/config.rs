@@ -643,6 +643,7 @@ fn default_config() -> AppConfig {
             grid_overlay_for_vision: true,
             screenshot_max_width: 1280,
             ui_automation_for_agent: true,
+            max_agents_per_session: crate::desktop::coop::DEFAULT_MAX_AGENTS_PER_SESSION,
         },
         providers: ProvidersConfig {
             anthropic: AnthropicProviderConfig {
@@ -1391,6 +1392,7 @@ impl ConfigStore {
             crate::desktop::watchers::REGION_WATCHER_MANAGER.clear_all();
             crate::fleet::FLEET_DISPATCHER.cancel_all();
             crate::agent::runner::AGENT_RUNNER.stop_all_runs();
+            crate::desktop::session_manager::SESSION_MANAGER.clear_all_coop_boards();
         }
         self.vault_lock_tx.send_replace(true);
         Ok(self.get_vault_status())
@@ -1815,7 +1817,10 @@ impl ConfigStore {
 
         let mut preferences_imported = false;
         if payload.include_preferences {
-            if let Some(defaults) = payload.agent_defaults {
+            if let Some(mut defaults) = payload.agent_defaults {
+                defaults.max_agents_per_session = defaults
+                    .max_agents_per_session
+                    .clamp(1, crate::desktop::coop::MAX_AGENTS_PER_SESSION_HARD_CAP);
                 cfg.agent = defaults;
                 preferences_imported = true;
             }
@@ -1946,6 +1951,10 @@ impl ConfigStore {
         if parsed.providers.local_harness.harness.is_mcp_only() {
             parsed.providers.local_harness.mode = HarnessMode::Mcp;
         }
+        parsed.agent.max_agents_per_session = parsed
+            .agent
+            .max_agents_per_session
+            .clamp(1, crate::desktop::coop::MAX_AGENTS_PER_SESSION_HARD_CAP);
         parsed.playbooks = sanitize_loaded_playbooks(parsed.playbooks, &parsed.hosts);
         parsed
     }
@@ -1969,9 +1978,13 @@ impl ConfigStore {
             }
         }
         if let Some(a) = val.get("agent")
-            && let Ok(agent) = serde_json::from_value(a.clone()) {
-                defaults.agent = agent;
-            }
+            && let Ok(mut agent) = serde_json::from_value::<AgentDefaultsConfig>(a.clone())
+        {
+            agent.max_agents_per_session = agent
+                .max_agents_per_session
+                .clamp(1, crate::desktop::coop::MAX_AGENTS_PER_SESSION_HARD_CAP);
+            defaults.agent = agent;
+        }
         if let Some(p) = val.get("providers") {
             if let Some(anth) = p.get("anthropic")
                 && let Ok(c) = serde_json::from_value(anth.clone()) {
@@ -2915,6 +2928,12 @@ impl ConfigStore {
         }
         if let Some(b) = patch.get("uiAutomationForAgent").and_then(|v| v.as_bool()) {
             cfg.agent.ui_automation_for_agent = b;
+        }
+        if let Some(n) = patch.get("maxAgentsPerSession").and_then(|v| v.as_u64()) {
+            cfg.agent.max_agents_per_session = n.clamp(
+                1,
+                u64::from(crate::desktop::coop::MAX_AGENTS_PER_SESSION_HARD_CAP),
+            ) as u32;
         }
         let out = cfg.agent.clone();
         self.save_locked(&cfg);

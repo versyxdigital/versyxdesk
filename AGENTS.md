@@ -25,7 +25,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
 │   └── release.yml                    # Main push: release builds, SHA256SUMS, GitHub Release
 ├── docs/
 │   ├── ARCHITECTURE.md                # 3-crate architecture, threading, storage, testing
-│   ├── AGENT-API.md                   # MCP server (22 tools, Prompts & Resources/SSE), REST API, WebSockets, AI providers
+│   ├── AGENT-API.md                   # MCP server (25 tools, Prompts & Resources/SSE), REST API, WebSockets, AI providers
 │   ├── NATIVE-PROTOCOL.md             # Versyx Native v2 TLS 1.3 + DXGI protocol & host agent
 │   ├── UI-GUIDE.md                    # Versyx monochrome design system & GPUI/Taffy cookbook
 │   ├── ROADMAP.md                     # Tracked feature & release roadmap (keep updated)
@@ -34,7 +34,8 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     ├── versyxdesk-core/               # Pure-Rust engine (zero GUI dependencies) + headless server
     │   ├── src/
     │   │   ├── bin/versyxdesk-server.rs # Headless REST/WS/MCP binary
-    │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/SHA-256), discovery (mDNS/Tailscale/URI),
+    │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/SHA-256), coop (multi-agent FIFO lease,
+    │   │   │                          # freshness barrier & Shared Board), discovery (mDNS/Tailscale/URI),
     │   │   │                          # native_proto, power (Wake-on-LAN MAC/Magic Packet), ssh_tunnel (russh/ring),
     │   │   │                          # ui_tree (UIA/redaction), ocr (WinRT Windows.Media.Ocr),
     │   │   │                          # video_codec (Win MF H.264/HEVC + BT.709 NV12),
@@ -47,7 +48,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   │   ├── fleet.rs               # Multi-host Fleet Playbook dispatcher (Prompt & ActionSequence fan-out, human-only)
     │   │   ├── playbooks.rs           # Reusable Prompt & ActionSequence workflows (up to 24 steps), {{param}} interpolation, built-ins
     │   │   ├── recorder.rs            # Pure-Rust Record-to-Playbook workflow recorder, UIA snap & password masking compiler
-    │   │   ├── mcp/                   # mod.rs (22 MCP tools, Prompts, Resources) + sse.rs (Streamable HTTP SSE registry)
+    │   │   ├── mcp/                   # mod.rs (25 MCP tools, Prompts, Resources) + sse.rs (Streamable HTTP SSE registry)
     │   │   ├── server/                # Axum HTTP/WS/SSE router (/api/*, /api/backup/*, /api/vault/*, /mcp) + security_guard_middleware
     │   │   ├── store/                 # config.rs (atomic JSON, masking, ACLs), vault.rs (DPAPI, Hello, Argon2id+XChaCha20),
     │   │   │                          # backup.rs (.vxdbackup encrypted export/preview/import)
@@ -143,8 +144,9 @@ These invariants were established from real bugs discovered during live Windows 
    - Never disclose host name, monitor list, resolutions, or MAC address in `ServerHello` or `0x41 AuthPending` prior to successful HMAC-SHA256 client authentication + Knock approval (`AuthResultPayload` carries post-auth metadata only when `ok == true`).
    - Enforce `MAX_PREAUTH_PACKET_BYTES` (8 KB) before auth, constant-time HMAC verification (`subtle::ConstantTimeEq`), per-IP rate limiting / lockout, post-HMAC Knock-to-Connect gating (denying pending knocks immediately on token rotation), and filename/junction/reparse-tag sanitization + SHA-256 integrity on all file transfers (max 25 MiB legacy single-shot, max 2 GiB chunked v2, zero path traversal or `SYSTEM` junction escape).
    - Keep destructive/host-physical capabilities strictly opt-in (default `false` in `host.json`) and strictly human-only (never exposed via MCP or autonomous AI): Remote Updates (`allow_remote_update`), Remote Power (`allow_power_actions`), Dynamic Display Resize (`allow_display_resize`, non-registry `ChangeDisplaySettingsExW` with `CDS_TEST` validation + 15s revert + disconnect auto-restore), Privacy Curtain (`allow_privacy_curtain`, fail-closed `WDA_EXCLUDEFROMCAPTURE` verified via `GetWindowDisplayAffinity` + unconditional `Ctrl+Alt+Del` & local `Ctrl+Alt+Esc` escape), and Attended Knock to Connect (`require_approval_to_connect`).
-10. **Windows Media Foundation COM drop-order & non-blocking async MFT invariants (`video_codec.rs` & `video_encode.rs`):**
+10. **Windows Media Foundation COM drop-order, non-blocking async MFT & WinRT `FactoryCache` MTA invariants (`video_codec.rs`, `video_encode.rs`, `ocr.rs`, `vault.rs`):**
     - In any struct owning COM/Media Foundation interfaces (`IMFTransform`, `ICodecAPI`, `IMFMediaEventGenerator`) alongside `MfRuntimeGuard` (`MFShutdown()` + `CoUninitialize()`), `_mf: MfRuntimeGuard` **MUST ALWAYS be the last declared field** so Rust drops COM interfaces *before* shutting down MF/COM (otherwise teardown triggers `STATUS_ACCESS_VIOLATION`).
+    - Never wrap `windows-rs` WinRT calls (`OcrEngine`, `SoftwareBitmap`, `DataWriter`, `UserConsentVerifier`) in scoped `CoInitializeEx(MTA)` + `CoUninitialize()` or `RoInitialize` + `RoUninitialize()`. `windows-core`'s `FactoryCache` leaks agile activation factories into process-global statics; uninitializing the last MTA thread tears down the apartment and turns cached factories into dangling pointers (`0xc0000005 STATUS_ACCESS_VIOLATION`). Always pin the process-wide MTA once via `ensure_winrt_mta()` (`CoIncrementMTAUsage()`).
     - Never call blocking `IMFMediaEventGenerator::GetEvent(0)` on async GPU MFTs; always track `METransformNeedInput` tokens (`pending_need_input`), drain `METransformHaveOutput` immediately while waiting with a bounded non-blocking timeout (80 ms), and never discard `METransformNeedInput` during output draining so NVIDIA/QSV/AMF async MFTs run hardware-accelerated without `MF_E_NOTACCEPTING` and stalled GPU drivers fall back cleanly (`HEVC HW → H.264 HW → H.264 SW → LZ4/JPEG Tiles`).
     - Keep `VideoDecodeWorker` on a dedicated lazy OS thread (zero threads in Tile mode or idle) and never drop encoded H.264/HEVC P-frames silently on full channels.
 11. **Local HTTP/MCP server security (`server/mod.rs`):**

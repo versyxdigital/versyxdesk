@@ -232,6 +232,7 @@ async fn run_playbook(
                 autonomy_mode: body.autonomy_mode.or(autonomy_mode),
                 max_steps: body.max_steps.or(max_steps),
                 grid_overlay: None,
+                ..Default::default()
             };
             match AGENT_RUNNER.start_run(input) {
                 Ok(run) => (

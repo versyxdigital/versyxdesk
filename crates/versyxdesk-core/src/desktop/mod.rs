@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod canvas;
 pub mod clipboard_image;
+pub mod coop;
 pub mod direct_native;
 pub mod direct_rdp;
 pub mod direct_vnc;

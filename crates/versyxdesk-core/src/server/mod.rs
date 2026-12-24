@@ -12,7 +12,10 @@ use crate::store::backup::{
     export_backup_bytes,
 };
 use crate::store::config::CONFIG_STORE;
-use crate::types::{AutonomyMode, PendingApprovalKind, ProviderId, SessionStreamEvent};
+use crate::types::{
+    AgentWindowTarget, AutonomyMode, PendingApprovalKind, ProviderId, ScreenRegion,
+    SessionStreamEvent,
+};
 use axum::extract::DefaultBodyLimit;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -91,7 +94,13 @@ pub fn build_router(web_dist: Option<&Path>) -> Router {
         .merge(playbooks::router())
         .merge(providers::router())
         .merge(sessions::router())
-        .route("/api/agent/run", get(get_agent_run).post(start_agent_run))
+        .route(
+            "/api/agent/run",
+            get(get_agent_run)
+                .post(start_agent_run)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route("/api/agent/runs", get(list_agent_runs))
         .route(
             "/api/agent/stop",
             post(stop_agent_run).layer(DefaultBodyLimit::max(4096)),
@@ -495,6 +504,32 @@ async fn get_agent_run(Query(q): Query<AgentRunQuery>) -> impl IntoResponse {
     }))
 }
 
+async fn list_agent_runs(Query(q): Query<AgentRunQuery>) -> impl IntoResponse {
+    let sid = q
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let max_per_session = CONFIG_STORE
+        .get_config()
+        .agent
+        .max_agents_per_session
+        .clamp(1, crate::desktop::coop::MAX_AGENTS_PER_SESSION_HARD_CAP);
+    let (active_runs, lease) = match sid {
+        Some(s) => (
+            AGENT_RUNNER.list_active_runs_for_session(s),
+            SESSION_MANAGER.get_session(s).map(|sess| sess.coop().snapshot()),
+        ),
+        None => (AGENT_RUNNER.list_active_runs(), None),
+    };
+    Json(json!({
+        "sessionId": sid,
+        "activeRuns": active_runs,
+        "maxAgentsPerSession": max_per_session,
+        "lease": lease,
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StartRunBody {
@@ -504,6 +539,11 @@ struct StartRunBody {
     autonomy_mode: Option<AutonomyMode>,
     max_steps: Option<u32>,
     grid_overlay: Option<bool>,
+    agent_label: Option<String>,
+    agent_color: Option<String>,
+    workspace_region: Option<ScreenRegion>,
+    workspace_region_name: Option<String>,
+    target_window: Option<AgentWindowTarget>,
 }
 
 async fn start_agent_run(Json(body): Json<StartRunBody>) -> impl IntoResponse {
@@ -528,6 +568,12 @@ async fn start_agent_run(Json(body): Json<StartRunBody>) -> impl IntoResponse {
         autonomy_mode: body.autonomy_mode,
         max_steps: body.max_steps,
         grid_overlay: body.grid_overlay,
+        parent_run_id: None,
+        agent_label: body.agent_label,
+        agent_color: body.agent_color,
+        workspace_region: body.workspace_region,
+        workspace_region_name: body.workspace_region_name,
+        target_window: body.target_window,
     }) {
         Ok(run) => (StatusCode::ACCEPTED, Json(json!({ "run": run }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
@@ -559,17 +605,24 @@ async fn stop_agent_run(
     if let Some(ref rid) = body.run_id
         && !rid.trim().is_empty()
     {
-        let stopped = AGENT_RUNNER.stop_run_by_id(rid.trim());
-        return Json(json!({ "ok": true, "run": stopped })).into_response();
+        let stopped = AGENT_RUNNER.stop_run_and_children_by_id(rid.trim());
+        let primary = stopped
+            .iter()
+            .find(|r| r.run_id == rid.trim())
+            .or_else(|| stopped.first())
+            .cloned();
+        return Json(json!({ "ok": true, "run": primary, "runs": stopped })).into_response();
     }
     if let Some(ref sid) = body.session_id
         && !sid.trim().is_empty()
     {
         let stopped = AGENT_RUNNER.stop_run_for_session(sid.trim());
-        return Json(json!({ "ok": true, "run": stopped })).into_response();
+        let primary = stopped.first().cloned();
+        return Json(json!({ "ok": true, "run": primary, "runs": stopped })).into_response();
     }
-    let stopped = AGENT_RUNNER.stop_run();
-    Json(json!({ "ok": true, "run": stopped })).into_response()
+    let stopped = AGENT_RUNNER.stop_active_session_runs();
+    let primary = stopped.first().cloned();
+    Json(json!({ "ok": true, "run": primary, "runs": stopped })).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -952,15 +1005,31 @@ async fn handle_events_ws(
                 return;
             }
     }
-    if let Some(run) = AGENT_RUNNER.get_active_run_for_session(&session.id)
-        && run.status.is_live()
-    {
+    for run in AGENT_RUNNER.list_active_runs_for_session(&session.id) {
         let evt = SessionStreamEvent::AgentRunUpdate { run };
         if let Ok(txt) = serde_json::to_string(&evt)
             && ws_tx.send(Message::Text(txt.into())).await.is_err()
         {
             return;
         }
+    }
+    let lease_evt = SessionStreamEvent::AgentLeaseUpdate {
+        session_id: session.id.clone(),
+        lease: session.coop().snapshot(),
+    };
+    if let Ok(txt) = serde_json::to_string(&lease_evt)
+        && ws_tx.send(Message::Text(txt.into())).await.is_err()
+    {
+        return;
+    }
+    let board_evt = SessionStreamEvent::CoopBoardUpdate {
+        session_id: session.id.clone(),
+        board: session.coop().board_snapshot(),
+    };
+    if let Ok(txt) = serde_json::to_string(&board_evt)
+        && ws_tx.send(Message::Text(txt.into())).await.is_err()
+    {
+        return;
     }
 
     let send_task = tokio::spawn(async move {
@@ -1058,7 +1127,11 @@ mod vault_gate_tests {
             "/api/approvals/resolve",
             "/api/watchers",
             "/api/sessions/sess-1/watchers",
+            "/api/sessions/sess-1/windows",
+            "/api/sessions/sess-1/coop",
+            "/api/sessions/sess-1/coop/notes",
             "/api/agent/run",
+            "/api/agent/runs",
             "/api/agent/stop",
             "/mcp",
             "/ws/events",

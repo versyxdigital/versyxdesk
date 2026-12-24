@@ -9,9 +9,9 @@ use crate::desktop::watchers::{
     CreateRegionWatcherInput, REGION_WATCHER_MANAGER, RegionWatcherError, WatcherToggleAction,
 };
 use crate::types::{
-    ActionSequenceStepInput, ActionSource, ControlMode, DesktopAction, DvrExportFormat,
-    DvrExportOptions, McpApprovalMode, MonitorPreset, OcrFallbackMode, RegionWatcherTrigger,
-    ScreenRegion, UiInspectOptions, UiInspectScope, VisualWaitOptions,
+    ActionSequenceStepInput, ActionSource, ControlMode, CoopBoardKind, DesktopAction,
+    DvrExportFormat, DvrExportOptions, McpApprovalMode, MonitorPreset, OcrFallbackMode,
+    RegionWatcherTrigger, ScreenRegion, UiInspectOptions, UiInspectScope, VisualWaitOptions,
 };
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query};
@@ -121,6 +121,15 @@ pub fn router() -> Router<()> {
         .route(
             "/api/sessions/{id}/watchers/{watcherId}/toggle",
             post(toggle_session_watcher).layer(DefaultBodyLimit::max(4096)),
+        )
+        // Human-only Multi-Agent Cooperative Window Listing & Shared Board endpoints
+        .route("/api/sessions/{id}/windows", get(list_session_windows))
+        .route("/api/sessions/{id}/coop", get(get_session_coop))
+        .route(
+            "/api/sessions/{id}/coop/notes",
+            post(post_session_coop_note)
+                .delete(clear_session_coop_notes)
+                .layer(DefaultBodyLimit::max(4096)),
         )
 }
 
@@ -1432,6 +1441,135 @@ async fn toggle_session_watcher(
         )
             .into_response(),
     }
+}
+
+async fn list_session_windows(Path(id): Path<String>) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        )
+            .into_response();
+    };
+    let supported = sess.get_info().window_control_supported;
+    match sess.list_remote_windows().await {
+        Ok(windows) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "windowControlSupported": supported,
+                "windows": windows,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": false,
+                "windowControlSupported": supported,
+                "windows": [],
+                "error": err,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_session_coop(Path(id): Path<String>) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        )
+            .into_response();
+    };
+    let snap = sess.coop().full_snapshot();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "inputEpoch": snap.input_epoch,
+            "revision": snap.revision,
+            "lease": snap.lease,
+            "board": snap.board,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PostCoopNoteBody {
+    text: String,
+    #[serde(default)]
+    author: Option<String>,
+}
+
+async fn post_session_coop_note(
+    Path(id): Path<String>,
+    body: Result<Json<PostCoopNoteBody>, JsonRejection>,
+) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        )
+            .into_response();
+    };
+    let body = match body {
+        Ok(Json(b)) => b,
+        Err(JsonRejection::BytesRejection(rej)) => return rej.into_response(),
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid coordination note body: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    let author = body.author.as_deref().unwrap_or("Operator");
+    match sess.coop().post_board_note(
+        None,
+        author,
+        "#38bdf8",
+        CoopBoardKind::Operator,
+        None,
+        &body.text,
+    ) {
+        Ok(note) => {
+            sess.broadcast_coop_board_update();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "note": note,
+                    "board": sess.coop().board_snapshot(),
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn clear_session_coop_notes(Path(id): Path<String>) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        )
+            .into_response();
+    };
+    sess.coop().clear_board();
+    sess.broadcast_coop_board_update();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "board": sess.coop().board_snapshot(),
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

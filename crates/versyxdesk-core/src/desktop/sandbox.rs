@@ -8,7 +8,7 @@ use crate::desktop::protocol::{
 use crate::desktop::ui_tree::{
     UiElementNode, UiInspectScope, UiRect, UiTreeRequestPayload, UiTreeResponsePayload,
 };
-use crate::types::RgbaFrame;
+use crate::types::{RemoteWindowInfo, RgbaFrame, ScreenRegion};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -35,6 +35,17 @@ impl AppId {
             AppId::Run => "run",
         }
     }
+
+    fn process_name(self) -> &'static str {
+        match self {
+            AppId::Notepad => "notepad.exe",
+            AppId::Powershell => "powershell.exe",
+            AppId::Calculator => "CalculatorApp.exe",
+            AppId::Explorer => "explorer.exe",
+            AppId::Settings => "SystemSettings.exe",
+            AppId::Run => "explorer.exe",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +68,7 @@ impl ExplorerFolder {
 #[derive(Debug, Clone)]
 struct DesktopWindow {
     id: String,
+    hwnd: u64,
     app: AppId,
     title: String,
     x: i32,
@@ -286,6 +298,62 @@ impl SandboxDesktopSession {
         (self.width, self.height)
     }
 
+    /// Lists all open Sandbox windows ordered front-to-back (synthetic monotonic HWNDs `1..N`).
+    pub fn list_windows(&self) -> Vec<RemoteWindowInfo> {
+        let mut sorted: Vec<&DesktopWindow> = self.windows.iter().collect();
+        sorted.sort_by(|a, b| {
+            a.minimized
+                .cmp(&b.minimized)
+                .then_with(|| b.z_index.cmp(&a.z_index))
+        });
+        sorted
+            .into_iter()
+            .map(|w| self.window_to_remote_info(w))
+            .collect()
+    }
+
+    /// Restores and focuses an open Sandbox window by its synthetic `hwnd`, re-rendering immediately
+    /// so `RgbaFrame.seq` advances for cooperative screenshot freshness barriers.
+    pub fn focus_window_by_hwnd(&mut self, hwnd: u64) -> Result<RemoteWindowInfo, String> {
+        if hwnd == 0 {
+            return Err("Invalid window handle (0).".into());
+        }
+        let Some(idx) = self.windows.iter().position(|w| w.hwnd == hwnd) else {
+            return Err(format!("Sandbox window (hwnd {hwnd}) not found."));
+        };
+        self.start_menu_open = false;
+        self.z_seq += 1;
+        self.windows[idx].minimized = false;
+        self.windows[idx].z_index = self.z_seq;
+        let id = self.windows[idx].id.clone();
+        self.focused_window_id = Some(id);
+        let info = self.window_to_remote_info(&self.windows[idx]);
+        self.flush_frame();
+        Ok(info)
+    }
+
+    fn window_to_remote_info(&self, w: &DesktopWindow) -> RemoteWindowInfo {
+        let max_x = self.width.saturating_sub(1);
+        let max_y = self.height.saturating_sub(1);
+        let x = (w.x.max(0) as u32).min(max_x);
+        let y = (w.y.max(0) as u32).min(max_y);
+        let width = (w.w.max(1) as u32).min(self.width.saturating_sub(x).max(1));
+        let height = (w.h.max(1) as u32).min(self.height.saturating_sub(y).max(1));
+        RemoteWindowInfo {
+            hwnd: w.hwnd,
+            title: w.title.clone(),
+            process_name: Some(w.app.process_name().to_string()),
+            rect: ScreenRegion {
+                x,
+                y,
+                width,
+                height,
+            },
+            focused: !w.minimized && self.focused_window_id.as_deref() == Some(w.id.as_str()),
+            minimized: w.minimized,
+        }
+    }
+
     pub fn set_wire_stream_enabled(&mut self, enabled: bool) {
         self.wire_stream_enabled = enabled;
     }
@@ -482,9 +550,11 @@ impl SandboxDesktopSession {
 
         self.win_seq += 1;
         self.z_seq += 1;
+        let hwnd = self.win_seq.saturating_sub(1).max(1);
         let id = format!("win-{}-{}", app.as_str(), self.win_seq);
         let win = DesktopWindow {
             id: id.clone(),
+            hwnd,
             app,
             title,
             x: x.min((self.width as i32 - w - 20).max(20)),

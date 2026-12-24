@@ -10,8 +10,8 @@ pub use crate::desktop::native_proto::{
     VideoCodecConfigPayload, VideoCodecMode, VideoCodecStatusPayload,
 };
 pub use crate::desktop::ui_tree::{
-    OcrFallbackMode, OcrLine, OcrWord, UiElementNode, UiInspectOptions, UiInspectResult,
-    UiInspectScope, UiRect,
+    OcrFallbackMode, OcrLine, OcrWord, ResolvedUiTarget, UiElementNode, UiElementSelector,
+    UiInspectOptions, UiInspectResult, UiInspectScope, UiRect, UiTextMatchMode,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1144,6 +1144,50 @@ pub enum DesktopAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ocr_fallback: Option<OcrFallbackMode>,
     },
+    #[serde(rename = "click_element", rename_all = "camelCase")]
+    ClickElement {
+        #[serde(flatten)]
+        target: UiElementSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<MouseButton>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        double_click: Option<bool>,
+        /// Populated after live semantic resolution for Ghost Preview, guardrails & DVR highlights.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_x: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_y: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_rect: Option<UiRect>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_label: Option<String>,
+    },
+    #[serde(rename = "type_element", rename_all = "camelCase")]
+    TypeElement {
+        #[serde(flatten)]
+        target: UiElementSelector,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clear_first: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submit: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        newline_mode: Option<NewlineMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        method: Option<TypeMethod>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore_clipboard: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_x: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_y: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_rect: Option<UiRect>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_is_password: Option<bool>,
+    },
     #[serde(rename = "finish", rename_all = "camelCase")]
     Finish {
         summary: String,
@@ -1210,6 +1254,60 @@ impl DesktopAction {
                 y: clamp_y(*y),
                 delta_y: *delta_y,
             },
+            DesktopAction::ClickElement {
+                target,
+                button,
+                double_click,
+                resolved_x,
+                resolved_y,
+                resolved_rect,
+                resolved_label,
+            } => {
+                let mut t = target.clone();
+                t.fallback_x = t.fallback_x.map(&clamp_x);
+                t.fallback_y = t.fallback_y.map(&clamp_y);
+                DesktopAction::ClickElement {
+                    target: t,
+                    button: *button,
+                    double_click: *double_click,
+                    resolved_x: resolved_x.map(&clamp_x),
+                    resolved_y: resolved_y.map(&clamp_y),
+                    resolved_rect: *resolved_rect,
+                    resolved_label: resolved_label.clone(),
+                }
+            }
+            DesktopAction::TypeElement {
+                target,
+                text,
+                clear_first,
+                submit,
+                newline_mode,
+                method,
+                restore_clipboard,
+                resolved_x,
+                resolved_y,
+                resolved_rect,
+                resolved_label,
+                resolved_is_password,
+            } => {
+                let mut t = target.clone();
+                t.fallback_x = t.fallback_x.map(&clamp_x);
+                t.fallback_y = t.fallback_y.map(&clamp_y);
+                DesktopAction::TypeElement {
+                    target: t,
+                    text: text.clone(),
+                    clear_first: *clear_first,
+                    submit: *submit,
+                    newline_mode: *newline_mode,
+                    method: *method,
+                    restore_clipboard: *restore_clipboard,
+                    resolved_x: resolved_x.map(&clamp_x),
+                    resolved_y: resolved_y.map(&clamp_y),
+                    resolved_rect: *resolved_rect,
+                    resolved_label: resolved_label.clone(),
+                    resolved_is_password: *resolved_is_password,
+                }
+            }
             other => other.clone(),
         }
     }
@@ -1222,7 +1320,8 @@ impl DesktopAction {
             will_submit: crate::agent::tools::classify_submit_action(self).is_some(),
             has_newline: matches!(
                 self,
-                DesktopAction::TypeText { text, .. } if text.contains('\n') || text.contains('\r')
+                DesktopAction::TypeText { text, .. } | DesktopAction::TypeElement { text, .. }
+                    if text.contains('\n') || text.contains('\r')
             ),
             hotkey_has_unrecognized_key: matches!(
                 self,
@@ -1291,6 +1390,64 @@ impl DesktopAction {
                     })
                     .collect();
                 DesktopAction::Hotkey { keys: bounded }
+            }
+            DesktopAction::ClickElement {
+                target,
+                button,
+                double_click,
+                resolved_x,
+                resolved_y,
+                resolved_rect,
+                resolved_label,
+            } => DesktopAction::ClickElement {
+                target: target.clone().sanitized(),
+                button: *button,
+                double_click: *double_click,
+                resolved_x: *resolved_x,
+                resolved_y: *resolved_y,
+                resolved_rect: resolved_rect.map(UiRect::sanitized),
+                resolved_label: resolved_label
+                    .as_deref()
+                    .map(|s| split_preview_text(s, 120).0),
+            },
+            DesktopAction::TypeElement {
+                target,
+                text,
+                clear_first,
+                submit,
+                newline_mode,
+                method,
+                restore_clipboard,
+                resolved_x,
+                resolved_y,
+                resolved_rect,
+                resolved_label,
+                resolved_is_password,
+            } => {
+                let is_pwd = resolved_is_password.unwrap_or(false)
+                    || crate::desktop::ui_tree::is_selector_password_sensitive(target, None);
+                let (head, omitted) = if is_pwd {
+                    ("••••".to_string(), None)
+                } else {
+                    split_preview_text(text, MAX_ACTION_PREVIEW_TEXT_CHARS)
+                };
+                meta.truncated_text_chars = omitted;
+                DesktopAction::TypeElement {
+                    target: target.clone().sanitized(),
+                    text: head,
+                    clear_first: *clear_first,
+                    submit: *submit,
+                    newline_mode: *newline_mode,
+                    method: *method,
+                    restore_clipboard: *restore_clipboard,
+                    resolved_x: *resolved_x,
+                    resolved_y: *resolved_y,
+                    resolved_rect: resolved_rect.map(UiRect::sanitized),
+                    resolved_label: resolved_label
+                        .as_deref()
+                        .map(|s| split_preview_text(s, 120).0),
+                    resolved_is_password: is_pwd.then_some(true).or(*resolved_is_password),
+                }
             }
             other => other.clone(),
         };

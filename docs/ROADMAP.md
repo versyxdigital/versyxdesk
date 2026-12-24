@@ -146,7 +146,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 - `[ ]` **Record-to-Playbook ("Show, Don't Prompt" Workflow Recorder)**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Record manual clicks, typing, and hotkeys on a live session directly into reusable deterministic `ActionSequence` Playbooks — automatically snapping clicks to semantic Windows UI Automation controls when available (with coordinate fallback) and allowing operators to mark fields as `{{param}}` or `secret: true`.
-- `[ ]` **Semantic UI-Targeted Actions (`desktop_click_element` & `desktop_type_element`)**
+- `[~]` **Semantic UI-Targeted Actions (`desktop_click_element` & `desktop_type_element`)** *(on `develop`)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
   - **Scope:** Add atomic semantic action tools for both the built-in AI Co-Pilot and external MCP clients that resolve target controls by UIA `nodeId` or `{ role, name }` right before clicking or typing — cutting vision-token usage, round-trips, and layout-shift misclicks while continuing to enforce Protected Zones and Ghost Action Previews.
 - `[ ]` **Concurrent Per-Session Agent Runs & Fleet Playbook Dispatch**

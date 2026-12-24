@@ -7,7 +7,7 @@ use tokio::sync::oneshot;
 use versyxdesk_core::desktop::ui_tree::{
     MAX_NATIVE_UI_RESPONSE_BYTES, MAX_UI_META_CHARS, MAX_UI_NAME_CHARS, MAX_UI_VALUE_CHARS,
     UiElementNode, UiInspectScope, UiRect, UiTreeRequestPayload, UiTreeResponsePayload,
-    is_sensitive_password_hint, sanitize_ui_text,
+    is_point_promotable_role, is_sensitive_password_hint, sanitize_ui_text,
 };
 use versyxdesk_core::types::{MonitorInfo, ScreenRegion};
 
@@ -183,6 +183,39 @@ pub(crate) fn normalize_rect_to_monitor(
     let w = right.saturating_sub(left).max(0) as u32;
     let h = bottom.saturating_sub(top).max(0) as u32;
     UiRect::from_xywh(rel_left, rel_top, w, h)
+}
+
+/// Refines a monitor-relative [`UiRect`]'s click center `(cx, cy)` using an optional virtual-screen
+/// clickable point returned by `IUIAutomationElement::GetClickablePoint`. Accepts the point only
+/// when it lies strictly inside both the control's bounding rectangle and active monitor bounds.
+pub(crate) fn refine_rect_clickable_point(
+    mut rect: UiRect,
+    clickable_screen: Option<(i32, i32)>,
+    monitor: &MonitorInfo,
+) -> UiRect {
+    if rect.is_empty() {
+        return rect;
+    }
+    let Some((sx, sy)) = clickable_screen else {
+        return rect;
+    };
+    let rx = sx.saturating_sub(monitor.x);
+    let ry = sy.saturating_sub(monitor.y);
+    let in_mon = rx >= 0
+        && ry >= 0
+        && (rx as u32) < monitor.width
+        && (ry as u32) < monitor.height;
+    let x_end = i64::from(rect.x).saturating_add(i64::from(rect.width));
+    let y_end = i64::from(rect.y).saturating_add(i64::from(rect.height));
+    let in_rect = i64::from(rx) >= i64::from(rect.x)
+        && i64::from(rx) < x_end
+        && i64::from(ry) >= i64::from(rect.y)
+        && i64::from(ry) < y_end;
+    if in_mon && in_rect {
+        rect.cx = rx;
+        rect.cy = ry;
+    }
+    rect
 }
 
 /// Extracts ONLY the sanitized executable filename (e.g. `"notepad.exe"`) from a full Win32 image
@@ -586,9 +619,20 @@ fn extract_node(
         .map(|b| b.as_bool())
         .unwrap_or(false);
 
-    let rect = unsafe { elem.CurrentBoundingRectangle() }
+    let base_rect = unsafe { elem.CurrentBoundingRectangle() }
         .map(|r| normalize_rect_to_monitor(r.left, r.top, r.right, r.bottom, monitor))
         .unwrap_or_default();
+    let clickable_pt =
+        if enabled && !offscreen && !base_rect.is_empty() && is_point_promotable_role(&role) {
+            let mut pt = windows::Win32::Foundation::POINT::default();
+            match unsafe { elem.GetClickablePoint(&mut pt) } {
+                Ok(got) if got.as_bool() => Some((pt.x, pt.y)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+    let rect = refine_rect_clickable_point(base_rect, clickable_pt, monitor);
 
     // Only query ValuePattern when NOT suppressed and only for value-bearing control roles.
     let value = if !suppress_value
@@ -786,17 +830,55 @@ where
 
     // Queue entries: `(element, parent_id, depth, is_target_root)`
     let mut queue: VecDeque<(IUIAutomationElement, Option<String>, u8, bool)> = VecDeque::new();
-    // For Point hit-test, include the immediate parent context (when not the desktop root) if budget permits.
-    if req.scope == UiInspectScope::Point
-        && max_nodes >= 2
-        && let Ok(parent) = unsafe { walker.GetParentElement(&root_elem) }
-    {
-        let is_desktop_root = unsafe { uia.GetRootElement() }
-            .ok()
-            .and_then(|dr| unsafe { uia.CompareElements(&parent, &dr) }.ok())
-            .map(|b| b.as_bool())
-            .unwrap_or(false);
-        if !is_desktop_root {
+    // For Point hit-test, promote the nearest interactive ancestor (up to 3 hops) when the hit
+    // lands on a decorative leaf (e.g. a TextBlock or Icon inside a WinUI/Electron Button), or
+    // otherwise include the immediate parent context if budget permits.
+    if req.scope == UiInspectScope::Point && max_nodes >= 2 {
+        let desktop_root = unsafe { uia.GetRootElement() }.ok();
+        let hit_role = unsafe { root_elem.CurrentControlType() }
+            .map(|c| control_type_id_to_role(c.0))
+            .unwrap_or("unknown");
+        let mut chosen_parent: Option<IUIAutomationElement> = None;
+        let mut immediate_parent: Option<IUIAutomationElement> = None;
+
+        if !is_point_promotable_role(hit_role) {
+            let mut cursor = root_elem.clone();
+            for hop in 0..3 {
+                let Ok(anc) = (unsafe { walker.GetParentElement(&cursor) }) else {
+                    break;
+                };
+                let is_root = desktop_root
+                    .as_ref()
+                    .and_then(|dr| unsafe { uia.CompareElements(&anc, dr) }.ok())
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                if is_root {
+                    break;
+                }
+                if hop == 0 {
+                    immediate_parent = Some(anc.clone());
+                }
+                let anc_role = unsafe { anc.CurrentControlType() }
+                    .map(|c| control_type_id_to_role(c.0))
+                    .unwrap_or("unknown");
+                if is_point_promotable_role(anc_role) {
+                    chosen_parent = Some(anc);
+                    break;
+                }
+                cursor = anc;
+            }
+        } else if let Ok(parent) = unsafe { walker.GetParentElement(&root_elem) } {
+            let is_root = desktop_root
+                .as_ref()
+                .and_then(|dr| unsafe { uia.CompareElements(&parent, dr) }.ok())
+                .map(|b| b.as_bool())
+                .unwrap_or(false);
+            if !is_root {
+                immediate_parent = Some(parent);
+            }
+        }
+
+        if let Some(parent) = chosen_parent.or(immediate_parent) {
             let parent_id = "n0".to_string();
             let pnode = extract_node(
                 uia,
@@ -996,6 +1078,31 @@ mod tests {
         let empty = normalize_rect_to_monitor(100, 100, 50, 80, &sample_monitor(0, 0));
         assert_eq!(empty.width, 0);
         assert_eq!(empty.height, 0);
+    }
+
+    #[test]
+    fn clickable_point_refinement_accepts_in_bounds_and_rejects_outside() {
+        let mon = sample_monitor(-1920, 0);
+        let base = normalize_rect_to_monitor(-1820, 100, -1620, 160, &mon);
+        assert_eq!((base.cx, base.cy), (200, 130));
+
+        // Valid clickable point inside control & monitor bounds overrides geometric center.
+        let refined = refine_rect_clickable_point(base, Some((-1790, 115)), &mon);
+        assert_eq!((refined.cx, refined.cy), (130, 115));
+
+        // Out-of-rect clickable point is ignored (keeps geometric center).
+        let outside_rect = refine_rect_clickable_point(base, Some((-1500, 115)), &mon);
+        assert_eq!((outside_rect.cx, outside_rect.cy), (200, 130));
+
+        // Out-of-monitor clickable point is ignored.
+        let outside_mon = refine_rect_clickable_point(base, Some((50, 115)), &mon);
+        assert_eq!((outside_mon.cx, outside_mon.cy), (200, 130));
+
+        assert!(is_point_promotable_role("button"));
+        assert!(is_point_promotable_role("edit"));
+        assert!(!is_point_promotable_role("document"));
+        assert!(!is_point_promotable_role("text"));
+        assert!(!is_point_promotable_role("image"));
     }
 
     #[test]

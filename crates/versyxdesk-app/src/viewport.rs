@@ -272,6 +272,16 @@ pub fn is_spatial_ghost_action(action: Option<&DesktopAction>) -> bool {
                 | DesktopAction::MoveMouse { .. }
                 | DesktopAction::Scroll { .. }
                 | DesktopAction::Drag { .. }
+                | DesktopAction::ClickElement {
+                    resolved_x: Some(_),
+                    resolved_y: Some(_),
+                    ..
+                }
+                | DesktopAction::TypeElement {
+                    resolved_x: Some(_),
+                    resolved_y: Some(_),
+                    ..
+                }
         )
     )
 }
@@ -291,23 +301,56 @@ fn evaluate_preview_guardrails(
             "Blocked by host guardrail: unrecognized key token in hotkey.".to_string(),
         );
     }
-    if meta.has_newline
-        && let DesktopAction::TypeText {
-            submit,
-            newline_mode,
-            method,
-            restore_clipboard,
-            ..
-        } = clamped_action
-    {
-        let newline_probe = DesktopAction::TypeText {
-            text: "\n".to_string(),
-            submit: *submit,
-            newline_mode: *newline_mode,
-            method: *method,
-            restore_clipboard: *restore_clipboard,
-        };
-        return check_action_guardrails(&newline_probe, Some(guardrails));
+    if meta.has_newline {
+        match clamped_action {
+            DesktopAction::TypeText {
+                submit,
+                newline_mode,
+                method,
+                restore_clipboard,
+                ..
+            } => {
+                let newline_probe = DesktopAction::TypeText {
+                    text: "\n".to_string(),
+                    submit: *submit,
+                    newline_mode: *newline_mode,
+                    method: *method,
+                    restore_clipboard: *restore_clipboard,
+                };
+                return check_action_guardrails(&newline_probe, Some(guardrails));
+            }
+            DesktopAction::TypeElement {
+                target,
+                clear_first,
+                submit,
+                newline_mode,
+                method,
+                restore_clipboard,
+                resolved_x,
+                resolved_y,
+                resolved_rect,
+                resolved_label,
+                resolved_is_password,
+                ..
+            } => {
+                let newline_probe = DesktopAction::TypeElement {
+                    target: target.clone(),
+                    text: "\n".to_string(),
+                    clear_first: *clear_first,
+                    submit: *submit,
+                    newline_mode: *newline_mode,
+                    method: *method,
+                    restore_clipboard: *restore_clipboard,
+                    resolved_x: *resolved_x,
+                    resolved_y: *resolved_y,
+                    resolved_rect: *resolved_rect,
+                    resolved_label: resolved_label.clone(),
+                    resolved_is_password: *resolved_is_password,
+                };
+                return check_action_guardrails(&newline_probe, Some(guardrails));
+            }
+            _ => {}
+        }
     }
     None
 }
@@ -828,6 +871,172 @@ fn render_ghost_spatial_overlay(
             layer = layer.child(positioned);
         }
 
+        Some(
+            DesktopAction::ClickElement {
+                target,
+                button,
+                double_click,
+                resolved_x: Some(x),
+                resolved_y: Some(y),
+                resolved_rect,
+                resolved_label,
+            },
+        ) => {
+            let rx = *x as f32;
+            let ry = *y as f32;
+            let is_double = double_click.unwrap_or(false);
+            let rect_opt = *resolved_rect;
+            let action_tag = if is_double {
+                "2× UI CLICK"
+            } else if *button == Some(CoreMouseButton::Right) {
+                "UI R-CLICK"
+            } else if *button == Some(CoreMouseButton::Middle) {
+                "UI M-CLICK"
+            } else {
+                "UI CLICK"
+            };
+            let elem_desc = resolved_label
+                .as_deref()
+                .map(sanitize_ghost_inline_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| sanitize_ghost_inline_text(&target.describe()));
+            let coord_text = format!("{elem_desc} ({x}, {y})");
+
+            layer = layer.child(
+                canvas(
+                    move |bounds, _, _| bounds,
+                    move |bounds, _, window, _cx| {
+                        let ox: f32 = bounds.origin.x.into();
+                        let oy: f32 = bounds.origin.y.into();
+                        let bw: f32 = bounds.size.width.into();
+                        let bh: f32 = bounds.size.height.into();
+                        let actual_sx = if bw > 1.0 { bw / rw } else { scale_x };
+                        let actual_sy = if bh > 1.0 { bh / rh } else { scale_y };
+                        if let Some(r) = rect_opt {
+                            paint_semantic_element_rect(
+                                window,
+                                r,
+                                ox,
+                                oy,
+                                bw,
+                                bh,
+                                actual_sx,
+                                actual_sy,
+                                fill_halo,
+                                stroke_col,
+                            );
+                        }
+                        let cx = (ox + rx * actual_sx).clamp(ox, ox + bw);
+                        let cy = (oy + ry * actual_sy).clamp(oy, oy + bh);
+                        paint_circle_fill(window, cx, cy, 16.0, 24, fill_halo);
+                        paint_circle_stroke(window, cx, cy, 16.0, 2.0, 28, stroke_col);
+                        if is_double {
+                            paint_circle_stroke(window, cx, cy, 10.0, 1.5, 20, badge_fg);
+                        }
+                        paint_ghost_crosshair(window, cx, cy, 10.0, 10.0, 1.5, stroke_col);
+                        paint_circle_fill(window, cx, cy, 2.5, 12, theme::text_white());
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+
+            layer = layer.child(render_spatial_semantic_badge(
+                action_tag,
+                coord_text,
+                source_tag,
+                (rx * scale_x).clamp(0.0, draw_w),
+                (ry * scale_y).clamp(0.0, draw_h),
+                draw_w,
+                draw_h,
+                is_blocked,
+                badge_bg,
+                badge_border,
+                badge_fg,
+                guardrail_msg,
+            ));
+        }
+
+        Some(
+            DesktopAction::TypeElement {
+                target,
+                clear_first,
+                method,
+                resolved_x: Some(x),
+                resolved_y: Some(y),
+                resolved_rect,
+                resolved_label,
+                ..
+            },
+        ) => {
+            let rx = *x as f32;
+            let ry = *y as f32;
+            let rect_opt = *resolved_rect;
+            let action_tag = if *method == Some(TypeMethod::Paste) {
+                "UI PASTE"
+            } else if clear_first.unwrap_or(false) {
+                "UI REPLACE"
+            } else {
+                "UI TYPE"
+            };
+            let elem_desc = resolved_label
+                .as_deref()
+                .map(sanitize_ghost_inline_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| sanitize_ghost_inline_text(&target.describe()));
+            let coord_text = format!("{elem_desc} ({x}, {y})");
+
+            layer = layer.child(
+                canvas(
+                    move |bounds, _, _| bounds,
+                    move |bounds, _, window, _cx| {
+                        let ox: f32 = bounds.origin.x.into();
+                        let oy: f32 = bounds.origin.y.into();
+                        let bw: f32 = bounds.size.width.into();
+                        let bh: f32 = bounds.size.height.into();
+                        let actual_sx = if bw > 1.0 { bw / rw } else { scale_x };
+                        let actual_sy = if bh > 1.0 { bh / rh } else { scale_y };
+                        if let Some(r) = rect_opt {
+                            paint_semantic_element_rect(
+                                window,
+                                r,
+                                ox,
+                                oy,
+                                bw,
+                                bh,
+                                actual_sx,
+                                actual_sy,
+                                fill_halo,
+                                stroke_col,
+                            );
+                        }
+                        let cx = (ox + rx * actual_sx).clamp(ox, ox + bw);
+                        let cy = (oy + ry * actual_sy).clamp(oy, oy + bh);
+                        paint_circle_fill(window, cx, cy, 14.0, 24, fill_halo);
+                        paint_circle_stroke(window, cx, cy, 14.0, 2.0, 28, stroke_col);
+                        paint_circle_fill(window, cx, cy, 2.5, 12, theme::text_white());
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+
+            layer = layer.child(render_spatial_semantic_badge(
+                action_tag,
+                coord_text,
+                source_tag,
+                (rx * scale_x).clamp(0.0, draw_w),
+                (ry * scale_y).clamp(0.0, draw_h),
+                draw_w,
+                draw_h,
+                is_blocked,
+                badge_bg,
+                badge_border,
+                badge_fg,
+                guardrail_msg,
+            ));
+        }
+
         Some(DesktopAction::Drag {
             from_x,
             from_y,
@@ -973,6 +1182,169 @@ fn render_ghost_spatial_overlay(
     Some(layer.into_any_element())
 }
 
+/// Computes clamped canvas-pixel bounds `(x, y, w, h)` for a resolved UIA control rectangle using
+/// `i64` arithmetic so `u32 > i32::MAX` never wraps negative and completely offscreen rects return
+/// `None` instead of painting bogus 2×2 artifacts outside the viewport edge.
+#[allow(clippy::too_many_arguments)]
+fn compute_clamped_semantic_rect_px(
+    r: versyxdesk_core::types::UiRect,
+    ox: f32,
+    oy: f32,
+    bw: f32,
+    bh: f32,
+    actual_sx: f32,
+    actual_sy: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    if r.is_empty() || bw <= 0.0 || bh <= 0.0 {
+        return None;
+    }
+    let rx1 = i64::from(r.x).saturating_add(i64::from(r.width)) as f32;
+    let ry1 = i64::from(r.y).saturating_add(i64::from(r.height)) as f32;
+    let bx0 = (ox + r.x as f32 * actual_sx).clamp(ox, ox + bw);
+    let by0 = (oy + r.y as f32 * actual_sy).clamp(oy, oy + bh);
+    let bx1 = (ox + rx1 * actual_sx).clamp(ox, ox + bw);
+    let by1 = (oy + ry1 * actual_sy).clamp(oy, oy + bh);
+    if bx1 <= bx0 || by1 <= by0 {
+        return None;
+    }
+    let rw_px = (bx1 - bx0).max(2.0).min((ox + bw - bx0).max(0.0));
+    let rh_px = (by1 - by0).max(2.0).min((oy + bh - by0).max(0.0));
+    if rw_px <= 0.0 || rh_px <= 0.0 {
+        return None;
+    }
+    Some((bx0, by0, rw_px, rh_px))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_semantic_element_rect(
+    window: &mut Window,
+    r: versyxdesk_core::types::UiRect,
+    ox: f32,
+    oy: f32,
+    bw: f32,
+    bh: f32,
+    actual_sx: f32,
+    actual_sy: f32,
+    fill_halo: gpui::Hsla,
+    stroke_col: gpui::Hsla,
+) {
+    if let Some((bx0, by0, rw_px, rh_px)) =
+        compute_clamped_semantic_rect_px(r, ox, oy, bw, bh, actual_sx, actual_sy)
+    {
+        window.paint_quad(fill(
+            Bounds::new(point(px(bx0), px(by0)), size(px(rw_px), px(rh_px))),
+            fill_halo,
+        ));
+        paint_rect_outline(window, bx0, by0, rw_px, rh_px, 2.0, stroke_col);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_spatial_semantic_badge(
+    action_tag: &'static str,
+    coord_text: String,
+    source_tag: &'static str,
+    cx_px: f32,
+    cy_px: f32,
+    draw_w: f32,
+    draw_h: f32,
+    is_blocked: bool,
+    badge_bg: gpui::Hsla,
+    badge_border: gpui::Hsla,
+    badge_fg: gpui::Hsla,
+    guardrail_msg: Option<String>,
+) -> AnyElement {
+    let badge_max_w = (draw_w - 16.0).clamp(140.0, 280.0);
+    let space_right = (draw_w - cx_px).max(0.0);
+    let flip_left = space_right < (badge_max_w + 32.0) && cx_px > space_right;
+    let top_px = if cy_px > (draw_h - 92.0).max(48.0) {
+        (cy_px - 48.0).clamp(6.0, (draw_h - 36.0).max(6.0))
+    } else {
+        (cy_px - 15.0).clamp(6.0, (draw_h - 36.0).max(6.0))
+    };
+    let badge = div()
+        .max_w(px(badge_max_w))
+        .px(px(8.))
+        .py(px(4.))
+        .rounded(px(theme::RADIUS_SM))
+        .bg(badge_bg)
+        .border_1()
+        .border_color(badge_border)
+        .shadow_md()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(4.))
+                        .py(px(0.5))
+                        .rounded(px(theme::RADIUS_XS))
+                        .bg(if is_blocked {
+                            theme::rose_bg()
+                        } else {
+                            theme::amber_bg()
+                        })
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(badge_fg)
+                        .child(action_tag),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(theme::TEXT_2XS))
+                        .text_color(theme::text_primary())
+                        .child(coord_text),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(10.))
+                        .text_color(theme::text_muted())
+                        .child(source_tag),
+                ),
+        )
+        .when_some(guardrail_msg, |col, msg| {
+            col.child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .font_family(theme::MONO_FONT)
+                    .text_size(px(10.))
+                    .text_color(theme::rose_300())
+                    .child(format!("⊘ {msg}")),
+            )
+        });
+    let max_inset = (draw_w - badge_max_w - 8.0).max(8.0);
+    if flip_left {
+        let right_px = (draw_w - cx_px + 24.0).clamp(8.0, max_inset);
+        div()
+            .absolute()
+            .right(px(right_px))
+            .top(px(top_px))
+            .child(badge)
+            .into_any_element()
+    } else {
+        let left_px = (cx_px + 24.0).clamp(8.0, max_inset);
+        div()
+            .absolute()
+            .left(px(left_px))
+            .top(px(top_px))
+            .child(badge)
+            .into_any_element()
+    }
+}
+
 /// Renders non-spatial Ghost Action Preview cards (`TypeText`, `Paste`, `PressKey`, `Hotkey`,
 /// `ClipboardSet`, `Wait`, or tool fallbacks) on the outer stage directly above the bottom-right
 /// approval banner so they never scroll off-screen in `Native` (1:1) mode or collide with top HUD
@@ -982,7 +1354,11 @@ fn render_ghost_non_spatial_card(
     stage_w: f32,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> Option<AnyElement> {
-    if is_spatial_ghost_action(preview.action.as_ref()) {
+    // `TypeElement` intentionally renders BOTH its spatial target control bounding box AND its
+    // text draft card so operators see *where* it clicks and *what* it types in a single glance.
+    if is_spatial_ghost_action(preview.action.as_ref())
+        && !matches!(preview.action, Some(DesktopAction::TypeElement { .. }))
+    {
         return None;
     }
 
@@ -1015,6 +1391,46 @@ fn render_ghost_non_spatial_card(
                 "TYPE"
             };
             let formatted = format_ghost_preview_text(text, truncated_chars);
+            let empty = formatted.is_empty();
+            (tag, Vec::new(), 0usize, (!empty).then_some(formatted), empty)
+        }
+        Some(DesktopAction::TypeElement {
+            text,
+            clear_first,
+            method,
+            resolved_label,
+            resolved_is_password,
+            target,
+            ..
+        }) => {
+            let tag = if *method == Some(TypeMethod::Paste) {
+                "UI PASTE"
+            } else if clear_first.unwrap_or(false) {
+                "UI REPLACE"
+            } else {
+                "UI TYPE"
+            };
+            let desc = resolved_label
+                .as_deref()
+                .map(sanitize_ghost_inline_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| sanitize_ghost_inline_text(&target.describe()));
+            let formatted = if resolved_is_password.unwrap_or(false) {
+                format!("{desc}: ••••")
+            } else {
+                let body = format_ghost_preview_text(text, truncated_chars);
+                if body.is_empty() {
+                    if desc.is_empty() {
+                        "(empty text)".to_string()
+                    } else {
+                        format!("{desc}: (empty text)")
+                    }
+                } else if desc.is_empty() {
+                    body
+                } else {
+                    format!("{desc}: {body}")
+                }
+            };
             let empty = formatted.is_empty();
             (tag, Vec::new(), 0usize, (!empty).then_some(formatted), empty)
         }
@@ -5308,5 +5724,148 @@ mod tests {
             keys: vec![],
         })));
         assert!(!is_spatial_ghost_action(None));
+
+        // Resolved semantic actions are spatial, enforce Protected Zones, and redact passwords
+        use versyxdesk_core::types::{
+            HostGuardrails, McpActivityRecord, McpActivityStatus, ProtectedZone,
+            UiElementSelector, UiRect,
+        };
+        let guardrails = HostGuardrails {
+            blocked_hotkeys: vec!["ctrl+a".into()],
+            protected_zones: vec![ProtectedZone {
+                name: "DangerBtn".into(),
+                x: 100,
+                y: 200,
+                width: 80,
+                height: 36,
+            }],
+        };
+        let click_el = DesktopAction::ClickElement {
+            target: UiElementSelector {
+                role: Some("button".into()),
+                name: Some("Delete".into()),
+                ..Default::default()
+            },
+            button: None,
+            double_click: None,
+            resolved_x: Some(140),
+            resolved_y: Some(218),
+            resolved_rect: Some(UiRect::from_xywh(100, 200, 80, 36)),
+            resolved_label: Some("[button] \"Delete\"".into()),
+        };
+        assert!(is_spatial_ghost_action(Some(&click_el)));
+        let (prep_click, meta_click) = click_el.prepare_for_preview();
+        let rec = McpActivityRecord {
+            id: "mcp-el".into(),
+            tool: "desktop_click_element".into(),
+            label: "Click [button] \"Delete\"".into(),
+            args_summary: "{}".into(),
+            status: McpActivityStatus::AwaitingApproval,
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            duration_ms: None,
+            error: None,
+            action: Some(prep_click),
+            action_meta: Some(meta_click),
+        };
+        let preview =
+            resolve_ghost_action_preview(None, Some(&rec), &guardrails, 1920, 1080).unwrap();
+        assert!(
+            preview
+                .guardrail_violation
+                .as_deref()
+                .is_some_and(|v| v.contains("DangerBtn"))
+        );
+
+        let pwd_type = DesktopAction::TypeElement {
+            target: UiElementSelector {
+                role: Some("edit".into()),
+                name: Some("Password".into()),
+                ..Default::default()
+            },
+            text: "top-secret-password".into(),
+            clear_first: Some(true),
+            submit: Some(true),
+            newline_mode: None,
+            method: None,
+            restore_clipboard: None,
+            resolved_x: Some(400),
+            resolved_y: Some(300),
+            resolved_rect: Some(UiRect::from_xywh(300, 280, 200, 40)),
+            resolved_label: Some("[edit] \"Password\"".into()),
+            resolved_is_password: Some(true),
+        };
+        let (prep_pwd, meta_pwd) = pwd_type.prepare_for_preview();
+        assert!(is_spatial_ghost_action(Some(&pwd_type)));
+        let unresolved_type = DesktopAction::TypeElement {
+            target: UiElementSelector {
+                role: Some("edit".into()),
+                name: Some("Search".into()),
+                ..Default::default()
+            },
+            text: "query".into(),
+            clear_first: None,
+            submit: None,
+            newline_mode: None,
+            method: None,
+            restore_clipboard: None,
+            resolved_x: None,
+            resolved_y: None,
+            resolved_rect: None,
+            resolved_label: None,
+            resolved_is_password: None,
+        };
+        assert!(!is_spatial_ghost_action(Some(&unresolved_type)));
+        assert!(meta_pwd.will_submit);
+        match &prep_pwd {
+            DesktopAction::TypeElement { text, .. } => assert_eq!(text, "••••"),
+            _ => panic!("expected TypeElement"),
+        }
+        let pwd_rec = McpActivityRecord {
+            id: "mcp-pwd".into(),
+            tool: "desktop_type_element".into(),
+            label: "Type \"••••\" into [edit] \"Password\" + Enter".into(),
+            args_summary: "{\"text\":\"••••\"}".into(),
+            status: McpActivityStatus::AwaitingApproval,
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            duration_ms: None,
+            error: None,
+            action: Some(prep_pwd),
+            action_meta: Some(meta_pwd),
+        };
+        let pwd_preview =
+            resolve_ghost_action_preview(None, Some(&pwd_rec), &guardrails, 1920, 1080).unwrap();
+        assert!(
+            pwd_preview
+                .guardrail_violation
+                .as_deref()
+                .is_some_and(|v| v.contains("ctrl+a")),
+            "TypeElement clearFirst must surface ctrl+a guardrail block in Ghost Preview"
+        );
+
+        // Offscreen and huge-width rects must never wrap negative or paint outside canvas bounds
+        let off_right = UiRect::from_xywh(2500, 100, 120, 40);
+        assert_eq!(
+            compute_clamped_semantic_rect_px(off_right, 0.0, 0.0, 960.0, 540.0, 0.5, 0.5),
+            None
+        );
+        let off_left = UiRect::from_xywh(-300, 100, 100, 40);
+        assert_eq!(
+            compute_clamped_semantic_rect_px(off_left, 0.0, 0.0, 960.0, 540.0, 0.5, 0.5),
+            None
+        );
+        let huge = UiRect {
+            x: 100,
+            y: 100,
+            width: u32::MAX,
+            height: u32::MAX,
+            cx: 100,
+            cy: 100,
+        };
+        let (hx, hy, hw, hh) =
+            compute_clamped_semantic_rect_px(huge, 10.0, 20.0, 960.0, 540.0, 0.5, 0.5).unwrap();
+        assert!((hx - 60.0).abs() < 0.01);
+        assert!((hy - 70.0).abs() < 0.01);
+        assert!(hx + hw <= 10.0 + 960.0 + 0.01);
+        assert!(hy + hh <= 20.0 + 540.0 + 0.01);
     }
 }

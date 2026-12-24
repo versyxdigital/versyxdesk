@@ -3,7 +3,7 @@
 This guide is for **AI agents** and **developers building agent integrations** that operate remote Windows desktops through a running **VersyxDesk** instance (`versyxdesk.exe` or headless `versyxdesk-server.exe`).
 
 By default, VersyxDesk serves its local control plane at **`http://127.0.0.1:4680`**:
-- **Streamable HTTP MCP server:** `http://127.0.0.1:4680/mcp` (JSON-RPC 2.0 over `POST`, discovery JSON / SSE resource notifications over `GET` with `Accept: text/event-stream`, session teardown over `DELETE`; server name `versyxdesk`, **20 tools**, **MCP Prompts** backed by Playbooks, and **MCP Resources** with live SSE subscriptions)
+- **Streamable HTTP MCP server:** `http://127.0.0.1:4680/mcp` (JSON-RPC 2.0 over `POST`, discovery JSON / SSE resource notifications over `GET` with `Accept: text/event-stream`, session teardown over `DELETE`; server name `versyxdesk`, **22 tools**, **MCP Prompts** backed by Playbooks, and **MCP Resources** with live SSE subscriptions)
 - **REST API:** `http://127.0.0.1:4680/api/*`
 - **WebSockets:** `ws://127.0.0.1:4680/ws/events` (telemetry, DVR, agent & MCP gate events) and `/ws/stream`
 
@@ -60,7 +60,7 @@ Follow this loop for fast, reliable, low-token remote desktop operation:
 
 1. **Cold-start multi-host orchestration:** With zero open sessions, call `desktop_list_hosts` to discover sanitized saved Windows hosts (and existing session bindings), `desktop_connect_host` (`hostId` or unique `hostName`) to connect or reuse a live session, and `desktop_list_sessions` to coordinate explicit `sessionId` targets across multiple PCs.
 2. **Orient first:** Call `desktop_info` (or read `versyxdesk://sessions/{sessionId}/info`) to check session dimensions, control mode (`human`/`copilot`/`autonomous`/`watch`), MCP approval mode, UI Automation availability (`uiAutomationSupported` / `uiAutomationAllowed`), and saved named regions.
-3. **Inspect semantic UI controls first (`desktop_inspect_ui`):** Call `desktop_inspect_ui` to retrieve the live Windows UI Automation tree (buttons, inputs, labels, menus, focus/checked/expanded states, and exact click centers `cx, cy`) — with automatic local offline Windows OCR fallback (`Windows.Media.Ocr`) for RDP, VNC, legacy hosts, and DirectX/WebGL/canvas apps. Password field values are always redacted.
+3. **Inspect & act semantically first (`desktop_inspect_ui`, `desktop_click_element`, `desktop_type_element`):** Call `desktop_inspect_ui` to retrieve the live Windows UI Automation tree (buttons, inputs, labels, menus, focus/checked/expanded states, `nodeId`, and exact click centers `cx, cy`) — with automatic local offline Windows OCR fallback (`Windows.Media.Ocr`) for RDP, VNC, legacy hosts, and DirectX/WebGL/canvas apps. Then target controls directly via `desktop_click_element` or `desktop_type_element` (resolving live right before input so layout shifts don't misclick). Password field values and typed password inputs are unconditionally redacted.
 4. **Capture with grid when needed:** Call `desktop_screenshot` with `withGrid: true` (default) to visually verify layout or inspect non-UIA graphics at native desktop pixel coordinates (`gridStep: 100`). Never guess click coordinates blindly.
 5. **Zoom in 1:1 on dense UI:** Pass `region: { x, y, width, height }` (or a saved `regionName`) without `maxWidth` to inspect crisp native-resolution text, tables, or small buttons. Save recurring UI areas with `desktop_regions` (`action: "save"`).
 6. **Prefer `desktop_paste` over typing for multi-line text:** `desktop_paste` writes directly via clipboard + `Ctrl+V` (with optional `restoreClipboard: true`) and preserves Unicode cleanly. When using `desktop_type`, note that `newlineMode` defaults to `"shift_enter"` so chat apps don't submit prematurely.
@@ -70,7 +70,7 @@ Follow this loop for fast, reliable, low-token remote desktop operation:
 
 ---
 
-## 3. Complete MCP Tool Reference (20 Tools)
+## 3. Complete MCP Tool Reference (22 Tools)
 
 Defined in `crates/versyxdesk-core/src/mcp/mod.rs` (with Streamable HTTP SSE & Resource Subscriptions in `crates/versyxdesk-core/src/mcp/sse.rs`). All coordinates are in **native remote desktop pixels** (`(0, 0)` = top-left).
 
@@ -89,6 +89,8 @@ Defined in `crates/versyxdesk-core/src/mcp/mod.rs` (with Streamable HTTP SSE & R
 | `desktop_info` | *(none)* | `sessionId`. Returns active session metadata (including post-auth `hostVersion`, audio stream status, `clipboardImageSupported`/`clipboardImage`, live `telemetry`, `uiAutomationSupported`/`uiAutomationAllowed`, `videoCodecSupported`/`videoCodec`, `displayResizeSupported`/`displayResizeAllowed`/`headlessDisplay`, `privacyCurtainSupported`/`privacyCurtainAllowed`/`privacyCurtainActive`, `approvalPending`, and `reconnect` status), dimensions, control mode, MCP approval mode, saved regions, and recent recorded actions. |
 | `desktop_screenshot` | *(none)* | `sessionId`, `withGrid` (default `true`), `gridStep` (`50..400`, default `100`), `maxWidth`, `region` (`{x,y,width,height}`), `regionName`. Returns PNG image content + metadata. |
 | `desktop_inspect_ui` | *(none)* | **Read-only** (bypasses Co-Pilot approval gates). `sessionId`, `scope` (`"foreground"` default \| `"desktop"` \| `"point"`), `maxDepth` (`1..12`, default `6`), `maxNodes` (`1..600`, default `250`), `includeOffscreen` (default `false`), `pointX`, `pointY`, `region`, `regionName`, `ocrFallback` (`"auto"` default \| `"always"` \| `"off"`), `ocrIncludeWords` (default `false`), `filterText`, `roles` (`string[]`). Returns semantic UI nodes with exact click centers `(cx, cy)` + optional local offline Windows OCR lines; password values are unconditionally redacted. |
+| `desktop_click_element` | At least one of `nodeId`, `role`, `name`, `automationId`, or (`fallbackX`+`fallbackY`) | Semantic UI click resolved live against Windows UI Automation (with optional local Windows OCR and explicit coordinate fallback) right before clicking. Optional: `sessionId`, `matchMode` (`"contains"` default \| `"exact"` \| `"starts_with"`), `index`, `scope` (`"foreground"` \| `"desktop"`), `region`, `regionName`, `ocrFallback` (`"auto"` \| `"always"` \| `"off"`), `button` (`"left"` \| `"right"` \| `"middle"`), `doubleClick` (bool), `fallbackX`, `fallbackY`. Enforces Protected Zones and renders Ghost Action Preview bounding boxes. |
+| `desktop_type_element` | `text` + semantic selector (same as `desktop_click_element`) | Semantic UI focus-and-type resolved live right before clicking and typing into an input control. Optional: `sessionId`, `clearFirst` (bool — `Ctrl+A` + `Backspace` before typing), `submit` (bool), `newlineMode` (`"shift_enter"` \| `"enter"`), `method` (`"keys"` \| `"paste"`), `restoreClipboard` (bool), plus all selector fields above. Unconditionally redacts password/PIN fields across HUD, preview, MCP feed, and DVR. |
 | `desktop_wait_for_change` | *(none)* | `sessionId`, `mode` (`"change"` \| `"change_then_settle"`), `region`, `regionName`, `timeoutMs`, `settleMs`, `pollIntervalMs`, `pixelDeltaThreshold`, `minChangedPixels`, `minChangePercent`, `ignoreCaret` (default `true`), `withGrid`, `screenshotScope` (`"region"` \| `"full"`), `maxWidth`. |
 | `desktop_action_sequence` | `steps` (1–8 items) | `sessionId`, `pauseBeforeSubmit` (default `true`), `settleMs`, `checkpointWithGrid`, `checkpointRegion`, `checkpointRegionName`, `checkpointMaxWidth`. Stops immediately on error or guardrail block and returns a final checkpoint PNG. |
 | `desktop_regions` | `action` (`list` \| `save` \| `delete`) | `sessionId`, `name`, `description`, `x`, `y`, `width`, `height`. Persisted per host in `config.json`. |
@@ -171,7 +173,7 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `GET` / `POST` | `/api/agent/run` | Get active run + history, or start an agent run (`{ sessionId, goal, provider, autonomyMode, maxSteps, gridOverlay }`) |
 | `POST` | `/api/agent/stop` | Immediately cancel the active agent run |
 | `POST` | `/api/agent/approve` | Approve or deny a pending Co-Pilot agent step |
-| `GET` / `POST` / `DELETE` | `/mcp` | MCP discovery JSON (`GET`), Streamable HTTP SSE resource notifications (`GET` with `Accept: text/event-stream` + `Mcp-Session-Id`), JSON-RPC 2.0 (`POST` — 20 tools, Prompts & Resources), and SSE session teardown (`DELETE`) |
+| `GET` / `POST` / `DELETE` | `/mcp` | MCP discovery JSON (`GET`), Streamable HTTP SSE resource notifications (`GET` with `Accept: text/event-stream` + `Mcp-Session-Id`), JSON-RPC 2.0 (`POST` — 22 tools, Prompts & Resources), and SSE session teardown (`DELETE`) |
 | `GET` (WS) | `/ws/events` | Real-time JSON event stream (`session_update`, `telemetry_update`, `host_update_status`, `clipboard_update` / `clipboard_image_update` with `fromRemote`, AI cursor reticle, DVR frames, MCP gate requests, agent step updates) |
 | `GET` (WS) | `/ws/stream` | Binary/protocol session stream endpoint |
 

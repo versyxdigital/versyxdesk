@@ -1,7 +1,10 @@
 use crate::agent::providers::{anthropic, harness, ollama, openai_sub};
 use crate::agent::tools::{HistoryEntry, ProviderTurnResult, StepTurnContext};
 use crate::desktop::framebuffer::encode_rgba_as_jpeg_thumbnail;
-use crate::desktop::session_manager::{DesktopSession, SESSION_MANAGER, format_action_label};
+use crate::desktop::session_manager::{
+    DesktopSession, PreparedSemanticAction, SESSION_MANAGER, format_action_label,
+    is_action_password_sensitive, redact_action_text_payload,
+};
 use crate::desktop::ui_tree::format_ui_tree_for_agent;
 use crate::store::config::CONFIG_STORE;
 use crate::types::{
@@ -550,8 +553,13 @@ impl AgentRunner {
                 break;
             };
 
-            step.action = Some(action.clone());
-            let action_label = format_action_label(&action);
+            let safe_initial_action = if session.is_action_password_sensitive_for_session(&action) {
+                redact_action_text_payload(&action)
+            } else {
+                action.clone()
+            };
+            step.action = Some(safe_initial_action.clone());
+            let action_label = format_action_label(&safe_initial_action);
             step.action_summary = Some(action_label.clone());
 
             if let DesktopAction::Finish { summary, success } = action {
@@ -660,6 +668,31 @@ impl AgentRunner {
                 continue;
             }
 
+            if !ui_automation_for_agent
+                && matches!(
+                    action,
+                    DesktopAction::ClickElement { .. } | DesktopAction::TypeElement { .. }
+                )
+            {
+                let msg = "Semantic UI actions (click_element / type_element) are disabled for this run (UI Off). Use screenshot coordinates with click / type_text instead.".to_string();
+                step.status = AgentStepStatus::Error;
+                step.error = Some(msg.clone());
+                step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                self.sync_step(&session, &mut run, step);
+                history.push(HistoryEntry {
+                    step_number: step_num,
+                    action_summary: action_label,
+                    thought: turn.thought,
+                    result: format!("error: {msg}"),
+                });
+                if step_num == max_steps {
+                    run.status = AgentRunStatus::Completed;
+                    run.final_summary = Some(format!("Reached max steps ({max_steps})."));
+                    break;
+                }
+                continue;
+            }
+
             if run.autonomy_mode == AutonomyMode::Ask {
                 step.status = AgentStepStatus::Completed;
                 step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
@@ -671,6 +704,52 @@ impl AgentRunner {
                     .or_else(|| Some(format!("Suggested action: {action_label}")));
                 break;
             }
+
+            let mut prepared_semantic: Option<PreparedSemanticAction> = None;
+            let mut action = action;
+            if matches!(
+                action,
+                DesktopAction::ClickElement { .. } | DesktopAction::TypeElement { .. }
+            ) {
+                match session
+                    .prepare_semantic_action_with_identity(action.clone())
+                    .await
+                {
+                    Ok(prepared) => {
+                        action = prepared.action.clone();
+                        let safe_step_action = if is_action_password_sensitive(&action) {
+                            redact_action_text_payload(&action)
+                        } else {
+                            action.clone()
+                        };
+                        step.action = Some(safe_step_action.clone());
+                        step.action_summary = Some(format_action_label(&safe_step_action));
+                        prepared_semantic = Some(prepared);
+                    }
+                    Err(err) => {
+                        step.status = AgentStepStatus::Error;
+                        step.error = Some(err.clone());
+                        step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                        self.sync_step(&session, &mut run, step);
+                        history.push(HistoryEntry {
+                            step_number: step_num,
+                            action_summary: action_label,
+                            thought: turn.thought,
+                            result: format!("error: {err}"),
+                        });
+                        if step_num == max_steps {
+                            run.status = AgentRunStatus::Completed;
+                            run.final_summary = Some(format!("Reached max steps ({max_steps})."));
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let action_label = step
+                .action_summary
+                .clone()
+                .unwrap_or_else(|| format_action_label(&action));
 
             if run.autonomy_mode == AutonomyMode::Confirm {
                 step.status = AgentStepStatus::AwaitingApproval;
@@ -685,6 +764,26 @@ impl AgentRunner {
                     | DesktopAction::RightClick { x, y }
                     | DesktopAction::MoveMouse { x, y }
                     | DesktopAction::Scroll { x, y, .. } => {
+                        session.broadcast_event(SessionStreamEvent::AgentCursor {
+                            x: *x,
+                            y: *y,
+                            action: "preview".into(),
+                            label: Some(format!("Approve: {action_label}")),
+                            from_x: None,
+                            from_y: None,
+                            timestamp: Utc::now().timestamp_millis(),
+                        });
+                    }
+                    DesktopAction::ClickElement {
+                        resolved_x: Some(x),
+                        resolved_y: Some(y),
+                        ..
+                    }
+                    | DesktopAction::TypeElement {
+                        resolved_x: Some(x),
+                        resolved_y: Some(y),
+                        ..
+                    } => {
                         session.broadcast_event(SessionStreamEvent::AgentCursor {
                             x: *x,
                             y: *y,
@@ -764,8 +863,24 @@ impl AgentRunner {
             step.status = AgentStepStatus::Executing;
             self.sync_step(&session, &mut run, step.clone());
 
-            match session.execute_action(action, ActionSource::Agent).await {
+            let exec_res = if let Some(prepared) = prepared_semantic.take() {
+                let is_pwd = is_action_password_sensitive(&prepared.action);
+                session
+                    .execute_prepared_semantic_action(
+                        prepared,
+                        ActionSource::Agent,
+                        is_pwd,
+                        run.autonomy_mode == AutonomyMode::Confirm,
+                    )
+                    .await
+                    .map(|(lbl, _)| lbl)
+            } else {
+                session.execute_action(action, ActionSource::Agent).await
+            };
+
+            match exec_res {
                 Ok(lbl) => {
+                    step.action_summary = Some(lbl.clone());
                     step.status = AgentStepStatus::Completed;
                     step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
                     self.sync_step(&session, &mut run, step);

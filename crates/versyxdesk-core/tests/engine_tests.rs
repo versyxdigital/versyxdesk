@@ -21,7 +21,11 @@ use versyxdesk_core::types::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::LazyLock;
 use std::time::Duration;
+
+static GLOBAL_AGENT_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 #[test]
 fn protocol_unicode_and_multichunk() {
@@ -595,7 +599,7 @@ async fn live_http_and_mcp_20_tools_end_to_end() {
         .unwrap();
     let sess_id = created["session"]["id"].as_str().unwrap().to_string();
 
-    // 3. MCP discovery + initialize + tools/list verifying all 20 tools
+    // 3. MCP discovery + initialize + tools/list verifying all 22 tools
     let mcp_info: Value = client
         .get(format!("{base}/mcp"))
         .send()
@@ -604,7 +608,7 @@ async fn live_http_and_mcp_20_tools_end_to_end() {
         .json()
         .await
         .unwrap();
-    assert_eq!(mcp_info["tools"], 20);
+    assert_eq!(mcp_info["tools"], 22);
 
     let init_resp: Value = client
         .post(format!("{base}/mcp?sessionId={sess_id}"))
@@ -627,12 +631,14 @@ async fn live_http_and_mcp_20_tools_end_to_end() {
         .await
         .unwrap();
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 20);
+    assert_eq!(tools.len(), 22);
     for expected in [
         "desktop_list_hosts",
         "desktop_list_sessions",
         "desktop_connect_host",
         "desktop_inspect_ui",
+        "desktop_click_element",
+        "desktop_type_element",
     ] {
         assert!(
             tools.iter().any(|t| t["name"].as_str() == Some(expected)),
@@ -7624,6 +7630,7 @@ async fn milestone3_sandbox_mcp_and_rest_ui_inspection() {
     );
 
     // 6. PUT /api/providers/agent-defaults persists uiAutomationForAgent (restore afterward)
+    let _agent_lock = GLOBAL_AGENT_TEST_LOCK.lock().await;
     let orig_uia_agent = CONFIG_STORE.get_config().agent.ui_automation_for_agent;
     let put_resp: Value = client
         .put(format!("{base}/api/providers/agent-defaults"))
@@ -12678,6 +12685,7 @@ async fn test_mcp_prompts_list_get_and_rest_playbooks_crud_and_run() {
     );
 
     // 5c. Prompt playbook with secret param masks AgentRunState.goal on run response AND /api/health
+    let _agent_lock = GLOBAL_AGENT_TEST_LOCK.lock().await;
     let _ = AGENT_RUNNER.stop_run();
     let run_prompt_resp = client
         .post(format!("{base}/api/playbooks/{custom_id}/run"))
@@ -14692,7 +14700,7 @@ async fn test_m7_p3_mcp_sse_subscriptions_and_lifecycle() {
         mcp_sid: None,
     };
 
-    // 1. Plain GET /mcp still returns JSON info with tools=20 and resources.subscribe=true
+    // 1. Plain GET /mcp still returns JSON info with tools=22 and resources.subscribe=true
     let info: Value = client
         .get(format!("{base}/mcp"))
         .send()
@@ -14701,7 +14709,7 @@ async fn test_m7_p3_mcp_sse_subscriptions_and_lifecycle() {
         .json()
         .await
         .unwrap();
-    assert_eq!(info["tools"], 20);
+    assert_eq!(info["tools"], 22);
     assert_eq!(info["resources"]["subscribe"], true);
 
     // 2. GET /mcp SSE rejects missing Mcp-Session-Id (400), unknown ID (404), and cross-site Origin (403)
@@ -15694,14 +15702,14 @@ async fn test_m8_p3_probe_local_mcp_engine_succeeds_against_live_router() {
         .await
         .expect("probe live IPv4 server");
     assert_eq!(probe.version, versyxdesk_core::core_version());
-    assert_eq!(probe.tools, 20);
+    assert_eq!(probe.tools, 22);
     assert!(probe.sse_enabled);
 
     // Wildcard 0.0.0.0 also probes loopback cleanly
     let probe_wild = probe_local_mcp_engine("0.0.0.0", port)
         .await
         .expect("probe wildcard server");
-    assert_eq!(probe_wild.tools, 20);
+    assert_eq!(probe_wild.tools, 22);
     task.abort();
 
     // 2. Live IPv6 loopback [::1] router succeeds (if IPv6 loopback is enabled on host)
@@ -15713,7 +15721,7 @@ async fn test_m8_p3_probe_local_mcp_engine_succeeds_against_live_router() {
         let probe_v6 = probe_local_mcp_engine("::1", v6_port)
             .await
             .expect("probe live IPv6 server");
-        assert_eq!(probe_v6.tools, 20);
+        assert_eq!(probe_v6.tools, 22);
         assert!(probe_v6.sse_enabled);
         v6_task.abort();
     }
@@ -19253,6 +19261,1002 @@ async fn m10_p4_ssh_bastion_end_to_end_native_tls_pin_and_secret_sealing() {
     native_task.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn m11_p1_semantic_click_and_type_element_sandbox_mcp_guardrails_and_ghost_preview() {
+    use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
+    use versyxdesk_core::mcp::handle_mcp_json_rpc;
+    use versyxdesk_core::store::config::{CONFIG_STORE, SANDBOX_HOST_ID};
+    use versyxdesk_core::types::{
+        ActionSequenceStepInput, ActionSource, DesktopAction, McpActivityStatus,
+        McpApprovalMode, ProtectedZone, UiElementSelector, UiInspectOptions, UiInspectScope,
+    };
+
+    let sess = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, Some(1280), Some(720))
+        .expect("create sandbox session");
+    let sid = sess.id.clone();
+
+    // Ensure clean guardrails for the test
+    let prev_guardrails = CONFIG_STORE
+        .get_host(SANDBOX_HOST_ID)
+        .and_then(|h| h.guardrails)
+        .unwrap_or_default();
+    CONFIG_STORE
+        .update_host_guardrails(
+            SANDBOX_HOST_ID,
+            Some(vec!["win+l".into()]),
+            Some(vec![]),
+        )
+        .unwrap();
+
+    // 1. Open Notepad via semantic desktop_click_element targeting the Sandbox Notepad desktop icon or Win+R
+    let _ = sess
+        .execute_action(
+            DesktopAction::Hotkey {
+                keys: vec!["win".into(), "r".into()],
+            },
+            ActionSource::Api,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let _ = sess
+        .execute_action(
+            DesktopAction::TypeText {
+                text: "notepad".into(),
+                submit: Some(true),
+                newline_mode: None,
+                method: None,
+                restore_clipboard: None,
+            },
+            ActionSource::Api,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    // 2. Inspect UI tree and verify nodeId is populated for Notepad controls
+    let ui = sess
+        .inspect_ui(UiInspectOptions {
+            scope: UiInspectScope::Foreground,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let edit_node = ui
+        .nodes
+        .iter()
+        .find(|n| n.role == "edit" && n.automation_id.as_deref() == Some("NotepadEditor"))
+        .expect("NotepadEditor edit node must exist in Sandbox UIA");
+    let clear_btn = ui
+        .nodes
+        .iter()
+        .find(|n| n.role == "button" && n.name == "Clear")
+        .expect("Notepad Clear button must exist in Sandbox UIA");
+
+    // 3. Call MCP `desktop_type_element` by `nodeId` to type into Notepad
+    let type_resp = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_type_element",
+                "arguments": {
+                    "sessionId": sid,
+                    "nodeId": edit_node.id,
+                    "clearFirst": true,
+                    "text": "Semantic UIA Hello"
+                }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        type_resp["result"]["isError"],
+        json!(false),
+        "desktop_type_element failed: {type_resp}"
+    );
+    let type_body: Value =
+        serde_json::from_str(type_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(type_body["ok"], json!(true));
+    assert_eq!(type_body["resolved"]["source"], json!("sandbox"));
+    assert_eq!(
+        type_body["resolved"]["automationId"],
+        json!("NotepadEditor")
+    );
+
+    // Confirm Notepad actually cleared old text and received ONLY the new text (`clearFirst: true`)
+    let ui_after_type = sess
+        .inspect_ui(UiInspectOptions {
+            scope: UiInspectScope::Foreground,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let edit_after = ui_after_type
+        .nodes
+        .iter()
+        .find(|n| n.automation_id.as_deref() == Some("NotepadEditor"))
+        .unwrap();
+    assert_eq!(
+        edit_after.value.as_deref(),
+        Some("Semantic UIA Hello"),
+        "clearFirst: true must Ctrl+A + Backspace wipe existing Notepad text before typing"
+    );
+
+    // 3b. Snapshot non-pollution (B1): 4 consecutive semantic calls using nodeIds from `ui_after_type`
+    //     MUST NOT pollute or evict the caller's cached snapshot from the 3-slot ring.
+    let snap_edit_id = edit_after.id.clone();
+    let snap_clear_id = ui_after_type
+        .nodes
+        .iter()
+        .find(|n| n.role == "button" && n.name == "Clear")
+        .unwrap()
+        .id
+        .clone();
+    for round in 0..4 {
+        let r = handle_mcp_json_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 110 + round,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_type_element",
+                    "arguments": {
+                        "sessionId": sid,
+                        "nodeId": snap_edit_id,
+                        "clearFirst": true,
+                        "text": format!("Round {round}")
+                    }
+                }
+            }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            r["result"]["isError"],
+            json!(false),
+            "round {round} failed because cached snapshot was evicted: {r}"
+        );
+    }
+    let click_cached_clear = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 115,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_click_element",
+                "arguments": {
+                    "sessionId": sid,
+                    "nodeId": snap_clear_id
+                }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        click_cached_clear["result"]["isError"],
+        json!(false),
+        "original cached Clear nodeId must still resolve after 4 semantic actions: {click_cached_clear}"
+    );
+
+    // 4. Call MCP `desktop_click_element` by `{ role, name }` on "Clear" button
+    let click_resp = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_click_element",
+                "arguments": {
+                    "sessionId": sid,
+                    "role": "button",
+                    "name": "Clear"
+                }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        click_resp["result"]["isError"],
+        json!(false),
+        "desktop_click_element failed: {click_resp}"
+    );
+
+    // 5. Unknown/stale nodeId must fail closed AND record an Error entry in the Live MCP Feed (W6)
+    let bad_node_resp = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_click_element",
+                "arguments": {
+                    "sessionId": sid,
+                    "nodeId": "n99999"
+                }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_node_resp["result"]["isError"], json!(true));
+    assert!(
+        sess.mcp_activities().iter().any(|a| {
+            a.tool == "desktop_click_element"
+                && a.status == McpActivityStatus::Error
+                && a.error.as_deref().unwrap_or("").contains("n99999")
+        }),
+        "failed MCP semantic resolution must be visible in Live MCP Feed"
+    );
+
+    // 6. ActionSequence supports `type_element` + `pauseBeforeSubmit: true` (submit:true and pasted newline)
+    let seq = sess
+        .execute_action_sequence(
+            vec![ActionSequenceStepInput {
+                action: "type_element".into(),
+                tool: None,
+                args: Some(
+                    [
+                        ("automationId".to_string(), json!("NotepadEditor")),
+                        ("clearFirst".to_string(), json!(true)),
+                        ("text".to_string(), json!("Draft Before Submit")),
+                        ("submit".to_string(), json!(true)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+                arguments: None,
+                delay_after_ms: Some(40),
+                extra: Default::default(),
+            }],
+            ActionSource::Api,
+            true,
+            Some(50),
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(seq.status, ActionSequenceStatus::PausedBeforeSubmit);
+    assert!(seq.paused_before_submit);
+    assert_eq!(seq.steps[0].status, SequenceStepStatus::PausedBeforeSubmit);
+
+    let seq_paste_nl = sess
+        .execute_action_sequence(
+            vec![ActionSequenceStepInput {
+                action: "type_element".into(),
+                tool: None,
+                args: Some(
+                    [
+                        ("automationId".to_string(), json!("NotepadEditor")),
+                        ("text".to_string(), json!("line1\nline2")),
+                        ("method".to_string(), json!("paste")),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+                arguments: None,
+                delay_after_ms: None,
+                extra: Default::default(),
+            }],
+            ActionSource::Api,
+            true,
+            Some(20),
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(seq_paste_nl.status, ActionSequenceStatus::PausedBeforeSubmit);
+    assert_eq!(seq_paste_nl.completed_steps, 0);
+
+    // 7. Protected Zone covering Clear button blocks `desktop_click_element`
+    CONFIG_STORE
+        .update_host_guardrails(
+            SANDBOX_HOST_ID,
+            Some(vec!["win+l".into()]),
+            Some(vec![ProtectedZone {
+                name: "NoClearZone".into(),
+                x: clear_btn.rect.x.saturating_sub(4),
+                y: clear_btn.rect.y.saturating_sub(4),
+                width: clear_btn.rect.width + 8,
+                height: clear_btn.rect.height + 8,
+            }]),
+        )
+        .unwrap();
+
+    let blocked_resp = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_click_element",
+                "arguments": {
+                    "sessionId": sid,
+                    "role": "button",
+                    "name": "Clear"
+                }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(blocked_resp["result"]["isError"], json!(true));
+    let blocked_txt = blocked_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        blocked_txt.contains("NoClearZone"),
+        "expected ProtectedZone guardrail block, got: {blocked_txt}"
+    );
+
+    // 8. MCP ConfirmAll mode populates resolved bounding box & coordinates BEFORE approval
+    CONFIG_STORE
+        .update_host_guardrails(
+            SANDBOX_HOST_ID,
+            Some(vec!["win+l".into()]),
+            Some(vec![]),
+        )
+        .unwrap();
+    sess.set_mcp_approval_mode(McpApprovalMode::ConfirmAll);
+
+    let sid_clone = sid.clone();
+    let mcp_fut = tokio::spawn(async move {
+        handle_mcp_json_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 105,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_click_element",
+                    "arguments": {
+                        "sessionId": sid_clone,
+                        "role": "button",
+                        "name": "Save"
+                    }
+                }
+            }),
+            None,
+            None,
+        )
+        .await
+    });
+
+    // Wait for pending activity with resolved preview geometry
+    let mut pending_id = None;
+    for _ in 0..40 {
+        if let Some(rec) = sess
+            .mcp_activities()
+            .into_iter()
+            .find(|a| a.tool == "desktop_click_element" && a.status == McpActivityStatus::AwaitingApproval)
+        {
+            match rec.action {
+                Some(DesktopAction::ClickElement {
+                    resolved_x: Some(rx),
+                    resolved_y: Some(ry),
+                    resolved_rect: Some(rect),
+                    ..
+                }) => {
+                    assert!(rx > 0 && ry > 0 && !rect.is_empty());
+                    pending_id = Some(rec.id);
+                    break;
+                }
+                other => panic!("expected resolved ClickElement preview, got {other:?}"),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let aid = pending_id.expect("MCP ConfirmAll must enter AwaitingApproval with resolved preview");
+    assert!(sess.resolve_mcp_approval(&aid, false));
+    let denied = mcp_fut.await.unwrap().unwrap();
+    assert_eq!(denied["result"]["isError"], json!(true));
+
+    // 9. Password-field TypeElement redaction across MCP, ActionSequence, RecordedAction, HUD, and Error feed (B2 + W6)
+    let secret_pw = "UltraSecretPass!9876";
+    let mut ev_rx = sess.subscribe_events();
+
+    // 9a. Failing password TypeElement records Error in MCP feed without leaking plaintext
+    let failed_pwd = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 120,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_type_element",
+                "arguments": {
+                    "sessionId": sid,
+                    "role": "edit",
+                    "name": "Missing Password",
+                    "text": secret_pw
+                }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(failed_pwd["result"]["isError"], json!(true));
+
+    // 9b. Approved MCP ActionSequence with password-hinted TypeElement (ConfirmAll) never leaks plaintext
+    let sid_seq = sid.clone();
+    let ex = edit_after.rect.cx;
+    let ey = edit_after.rect.cy;
+    let seq_fut = tokio::spawn(async move {
+        handle_mcp_json_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 121,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_action_sequence",
+                    "arguments": {
+                        "sessionId": sid_seq,
+                        "pauseBeforeSubmit": false,
+                        "steps": [{
+                            "action": "type_element",
+                            "args": {
+                                "role": "edit",
+                                "name": "Master Password",
+                                "fallbackX": ex,
+                                "fallbackY": ey,
+                                "text": secret_pw
+                            }
+                        }]
+                    }
+                }
+            }),
+            None,
+            None,
+        )
+        .await
+    });
+    let mut seq_pending_id = None;
+    for _ in 0..50 {
+        if let Some(rec) = sess
+            .mcp_activities()
+            .into_iter()
+            .find(|a| a.tool == "desktop_action_sequence" && a.status == McpActivityStatus::AwaitingApproval)
+        {
+            assert!(
+                !rec.args_summary.contains(secret_pw) && !rec.label.contains(secret_pw),
+                "password leaked into pending MCP sequence activity: {rec:?}"
+            );
+            seq_pending_id = Some(rec.id);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let spid = seq_pending_id.expect("sequence password TypeElement must enter AwaitingApproval");
+    assert!(sess.resolve_mcp_approval(&spid, true));
+    let seq_ok_resp = seq_fut.await.unwrap().unwrap();
+    assert_eq!(seq_ok_resp["result"]["isError"], json!(false));
+
+    // Assert zero plaintext password across ALL MCP activities, recorded actions, and HUD events
+    for act in sess.mcp_activities() {
+        let dumped = serde_json::to_string(&act).unwrap();
+        assert!(
+            !dumped.contains(secret_pw),
+            "password leaked in McpActivityRecord: {dumped}"
+        );
+    }
+    for rec in sess.recorded_actions() {
+        let dumped = serde_json::to_string(&rec).unwrap();
+        assert!(
+            !dumped.contains(secret_pw),
+            "password leaked in RecordedAction: {dumped}"
+        );
+    }
+    while let Ok(ev) = ev_rx.try_recv() {
+        let dumped = serde_json::to_string(&ev).unwrap();
+        assert!(
+            !dumped.contains(secret_pw),
+            "password leaked in SessionStreamEvent: {dumped}"
+        );
+    }
+
+    // 10. Post-approval TOCTOU fail-closed verification (B1):
+    //     Prepare Save click on Notepad, switch foreground window to Calculator, then execute with
+    //     `reverify_after_approval = true` -> MUST fail closed and NOT click Calculator!
+    sess.set_mcp_approval_mode(McpApprovalMode::Auto);
+    let prepared_save = sess
+        .prepare_semantic_action_with_identity(DesktopAction::ClickElement {
+            target: UiElementSelector {
+                role: Some("button".into()),
+                name: Some("Save".into()),
+                ..Default::default()
+            },
+            button: None,
+            double_click: None,
+            resolved_x: None,
+            resolved_y: None,
+            resolved_rect: None,
+            resolved_label: None,
+        })
+        .await
+        .unwrap();
+
+    // Switch foreground window to Calculator
+    let _ = sess
+        .execute_action(
+            DesktopAction::Hotkey {
+                keys: vec!["win".into(), "r".into()],
+            },
+            ActionSource::Api,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let _ = sess
+        .execute_action(
+            DesktopAction::TypeText {
+                text: "calc".into(),
+                submit: Some(true),
+                newline_mode: None,
+                method: None,
+                restore_clipboard: None,
+            },
+            ActionSource::Api,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let toctou_err = sess
+        .execute_prepared_semantic_action(prepared_save, ActionSource::Mcp, false, true)
+        .await
+        .unwrap_err();
+    assert!(
+        toctou_err.contains("foreground application changed")
+            || toctou_err.contains("no longer present"),
+        "expected fail-closed TOCTOU error after window switch, got: {toctou_err}"
+    );
+
+    // 11. Targeted Auto OCR fallback on non-sparse UIA window (W1)
+    {
+        use versyxdesk_core::desktop::ocr::run_local_windows_ocr;
+        use versyxdesk_core::types::OcrFallbackMode;
+        let frame = sess.capture_raw_rgba().await.unwrap();
+        if let Ok(ocr_probe) = run_local_windows_ocr(&frame, None, false)
+            && let Some(sample_line) = ocr_probe
+                .lines
+                .iter()
+                .find(|l| l.text.trim().len() >= 4 && !l.text.contains("Clear") && !l.text.contains("Save"))
+        {
+            let target_word = sample_line.text.trim().to_string();
+            let auto_ocr = sess
+                .resolve_semantic_target(&UiElementSelector {
+                    name: Some(target_word),
+                    ocr_fallback: Some(OcrFallbackMode::Auto),
+                    ..Default::default()
+                })
+                .await;
+            if let Ok(resolved) = auto_ocr {
+                assert!(
+                    resolved.source == "ocr" || resolved.source == "sandbox",
+                    "unexpected resolution source: {}",
+                    resolved.source
+                );
+            }
+        }
+    }
+
+    // Also verify coordinate fallback resolves cleanly when semantic control doesn't exist
+    let fb_target = sess
+        .resolve_semantic_target(&UiElementSelector {
+            role: Some("button".into()),
+            name: Some("NonExistentControl".into()),
+            fallback_x: Some(120),
+            fallback_y: Some(140),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(fb_target.source, "coordinate_fallback");
+    assert_eq!((fb_target.x, fb_target.y), (120, 140));
+
+    // 12. AgentRunner Confirm password redaction (B2) & UI-Off enforcement (W4) via local mock Ollama server
+    {
+        let _agent_lock = GLOBAL_AGENT_TEST_LOCK.lock().await;
+        use axum::{Router, routing::post};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use versyxdesk_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
+        use versyxdesk_core::types::{AgentRunStatus, AgentStepStatus, AutonomyMode, ProviderId};
+
+        let turn_counter = Arc::new(AtomicUsize::new(0));
+        let tc = turn_counter.clone();
+        let mock_secret = "RunnerSecretPass!42";
+        let mock_app = Router::new()
+            .route(
+                "/api/show",
+                post(|_body: String| async {
+                    axum::Json(json!({
+                        "capabilities": ["vision", "tools"],
+                        "details": { "family": "qwen3", "parameter_size": "7B" }
+                    }))
+                }),
+            )
+            .route(
+                "/api/chat",
+                post(move |_body: String| {
+                    let tc = tc.clone();
+                    async move {
+                        let n = tc.fetch_add(1, Ordering::SeqCst);
+                        let resp = match n {
+                            // Turn 0 (Confirm mode): propose password-hinted type_element with fallback coords
+                            0 => json!({
+                                "model": "mock-vision",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Typing password",
+                                    "tool_calls": [{
+                                        "function": {
+                                            "name": "type_element",
+                                            "arguments": {
+                                                "role": "edit",
+                                                "name": "Vault Password",
+                                                "fallbackX": 300,
+                                                "fallbackY": 300,
+                                                "text": mock_secret
+                                            }
+                                        }
+                                    }]
+                                }
+                            }),
+                            // Turn 1 (UI-Off test): propose click_element while UI Off
+                            1 => json!({
+                                "model": "mock-vision",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Clicking semantic element",
+                                    "tool_calls": [{
+                                        "function": {
+                                            "name": "click_element",
+                                            "arguments": {
+                                                "role": "button",
+                                                "name": "Equals"
+                                            }
+                                        }
+                                    }]
+                                }
+                            }),
+                            _ => json!({
+                                "model": "mock-vision",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Done",
+                                    "tool_calls": [{
+                                        "function": {
+                                            "name": "finish",
+                                            "arguments": { "summary": "Finished", "success": true }
+                                        }
+                                    }]
+                                }
+                            }),
+                        };
+                        axum::Json(resp)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let mock_srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let orig_cfg = CONFIG_STORE.get_config();
+        let orig_ollama = orig_cfg.providers.ollama.clone();
+        let orig_uia = orig_cfg.agent.ui_automation_for_agent;
+        CONFIG_STORE
+            .update_provider_config(
+                ProviderId::Ollama,
+                json!({
+                    "baseUrl": format!("http://{}", mock_addr),
+                    "model": "mock-vision"
+                }),
+            )
+            .unwrap();
+        CONFIG_STORE.set_ui_automation_for_agent(true);
+
+        let _ = AGENT_RUNNER.stop_run();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        // 12a. Confirm mode redacts password BEFORE approval and never leaks it on AgentRunState
+        let run1 = AGENT_RUNNER
+            .start_run(StartAgentRunInput {
+                session_id: sid.clone(),
+                goal: "Enter password".into(),
+                display_goal: None,
+                provider: Some(ProviderId::Ollama),
+                autonomy_mode: Some(AutonomyMode::Confirm),
+                max_steps: Some(1),
+                grid_overlay: Some(false),
+            })
+            .unwrap();
+        let mut awaited_step_id = None;
+        for _ in 0..120 {
+            if let Some(cur) = AGENT_RUNNER.get_active_run() {
+                let dumped = serde_json::to_string(&cur).unwrap();
+                assert!(
+                    !dumped.contains(mock_secret),
+                    "password leaked in AgentRunState: {dumped}"
+                );
+                if cur.run_id == run1.run_id
+                    && cur.status == AgentRunStatus::AwaitingApproval
+                    && let Some(step_id) = cur.pending_approval_step_id
+                {
+                    awaited_step_id = Some(step_id);
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let step_id = awaited_step_id.unwrap_or_else(|| {
+            panic!(
+                "Confirm run must enter AwaitingApproval; active={:?}, hist={:?}",
+                AGENT_RUNNER.get_active_run(),
+                AGENT_RUNNER.get_run_history().first()
+            )
+        });
+        assert!(AGENT_RUNNER.resolve_approval(&step_id, true));
+        let mut run1_hist = None;
+        for _ in 0..120 {
+            if let Some(found) = AGENT_RUNNER
+                .get_run_history()
+                .into_iter()
+                .find(|r| r.run_id == run1.run_id)
+            {
+                run1_hist = Some(found);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let finished_run1 =
+            run1_hist.expect("Confirm run must finish and be recorded in AgentRunner history");
+        let hist_dump = serde_json::to_string(&finished_run1).unwrap();
+        assert!(
+            !hist_dump.contains(mock_secret),
+            "password leaked in AgentRunner history: {hist_dump}"
+        );
+
+        // 12b. UI-Off mode rejects ClickElement cleanly without invoking UIA (W4)
+        CONFIG_STORE.set_ui_automation_for_agent(false);
+        let run2 = AGENT_RUNNER
+            .start_run(StartAgentRunInput {
+                session_id: sid.clone(),
+                goal: "Click Equals".into(),
+                display_goal: None,
+                provider: Some(ProviderId::Ollama),
+                autonomy_mode: Some(AutonomyMode::Autonomous),
+                max_steps: Some(2),
+                grid_overlay: Some(false),
+            })
+            .unwrap();
+        let mut run2_hist = None;
+        for _ in 0..120 {
+            if let Some(found) = AGENT_RUNNER
+                .get_run_history()
+                .into_iter()
+                .find(|r| r.run_id == run2.run_id)
+            {
+                run2_hist = Some(found);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let latest_hist =
+            run2_hist.expect("UI-Off run must finish and be recorded in AgentRunner history");
+        assert!(
+            latest_hist.steps.iter().any(|s| {
+                s.status == AgentStepStatus::Error
+                    && s.error.as_deref().unwrap_or("").contains("UI Off")
+            }),
+            "UI-Off mode must reject click_element cleanly: {:?}",
+            latest_hist.steps
+        );
+
+        CONFIG_STORE.set_ui_automation_for_agent(orig_uia);
+        let _ = CONFIG_STORE.update_provider_config(
+            ProviderId::Ollama,
+            json!({
+                "baseUrl": orig_ollama.base_url,
+                "model": orig_ollama.model
+            }),
+        );
+        mock_srv.abort();
+    }
+
+    // Restore original guardrails and clean up session
+    let _ = CONFIG_STORE.update_host_guardrails(
+        SANDBOX_HOST_ID,
+        Some(prev_guardrails.blocked_hotkeys),
+        Some(prev_guardrails.protected_zones),
+    );
+    SESSION_MANAGER.delete_session(&sid);
+}
+
+#[test]
+fn m11_p1_type_element_guardrails_hotkeys_subset_and_protected_zones() {
+    use versyxdesk_core::types::UiElementSelector;
+
+    let base_type = DesktopAction::TypeElement {
+        target: UiElementSelector {
+            role: Some("edit".into()),
+            name: Some("Command".into()),
+            fallback_x: Some(150),
+            fallback_y: Some(150),
+            ..Default::default()
+        },
+        text: "hello".into(),
+        clear_first: Some(true),
+        submit: Some(false),
+        newline_mode: None,
+        method: None,
+        restore_clipboard: None,
+        resolved_x: None,
+        resolved_y: None,
+        resolved_rect: None,
+        resolved_label: None,
+        resolved_is_password: None,
+    };
+
+    // clearFirst blocked by ctrl+a, backspace, and subset modifier "ctrl"
+    let gr_ctrl_a = HostGuardrails {
+        blocked_hotkeys: vec!["ctrl+a".into()],
+        protected_zones: vec![],
+    };
+    assert!(
+        check_action_guardrails(&base_type, Some(&gr_ctrl_a))
+            .unwrap()
+            .contains("ctrl+a")
+    );
+    let gr_bs = HostGuardrails {
+        blocked_hotkeys: vec!["backspace".into()],
+        protected_zones: vec![],
+    };
+    assert!(
+        check_action_guardrails(&base_type, Some(&gr_bs))
+            .unwrap()
+            .contains("backspace")
+    );
+    let gr_ctrl_subset = HostGuardrails {
+        blocked_hotkeys: vec!["ctrl".into()],
+        protected_zones: vec![],
+    };
+    assert!(
+        check_action_guardrails(&base_type, Some(&gr_ctrl_subset))
+            .unwrap()
+            .contains("ctrl")
+    );
+
+    // Paste blocked by ctrl+v and pasted newline blocked by "enter" (W5!)
+    let paste_nl = DesktopAction::TypeElement {
+        target: UiElementSelector::default(),
+        text: "echo hi\nwhoami".into(),
+        clear_first: Some(false),
+        submit: Some(false),
+        newline_mode: None,
+        method: Some(TypeMethod::Paste),
+        restore_clipboard: None,
+        resolved_x: Some(400),
+        resolved_y: Some(400),
+        resolved_rect: None,
+        resolved_label: None,
+        resolved_is_password: None,
+    };
+    let gr_ctrl_v = HostGuardrails {
+        blocked_hotkeys: vec!["ctrl+v".into()],
+        protected_zones: vec![],
+    };
+    assert!(
+        check_action_guardrails(&paste_nl, Some(&gr_ctrl_v))
+            .unwrap()
+            .contains("ctrl+v")
+    );
+    let gr_enter = HostGuardrails {
+        blocked_hotkeys: vec!["enter".into()],
+        protected_zones: vec![],
+    };
+    assert!(
+        check_action_guardrails(&paste_nl, Some(&gr_enter))
+            .unwrap()
+            .contains("enter"),
+        "pasted newline must be blocked when enter is blocked"
+    );
+
+    // Multiline keys blocked by shift+enter (default) and enter (when newlineMode=enter)
+    let keys_nl = DesktopAction::TypeElement {
+        target: UiElementSelector::default(),
+        text: "line1\nline2".into(),
+        clear_first: Some(false),
+        submit: Some(false),
+        newline_mode: Some(NewlineMode::ShiftEnter),
+        method: Some(TypeMethod::Keys),
+        restore_clipboard: None,
+        resolved_x: Some(400),
+        resolved_y: Some(400),
+        resolved_rect: None,
+        resolved_label: None,
+        resolved_is_password: None,
+    };
+    let gr_shift_enter = HostGuardrails {
+        blocked_hotkeys: vec!["shift+enter".into()],
+        protected_zones: vec![],
+    };
+    assert!(
+        check_action_guardrails(&keys_nl, Some(&gr_shift_enter))
+            .unwrap()
+            .contains("shift+enter")
+    );
+
+    // ProtectedZone blocks TypeElement on BOTH unresolved fallback coords AND resolved coords
+    let gr_zone = HostGuardrails {
+        blocked_hotkeys: vec![],
+        protected_zones: vec![ProtectedZone {
+            name: "LockedInput".into(),
+            x: 100,
+            y: 100,
+            width: 100,
+            height: 100,
+        }],
+    };
+    assert!(
+        check_action_guardrails(&base_type, Some(&gr_zone))
+            .unwrap()
+            .contains("LockedInput"),
+        "unresolved fallback_x/y inside protected zone must be blocked"
+    );
+    let resolved_in_zone = DesktopAction::TypeElement {
+        target: UiElementSelector {
+            fallback_x: Some(500),
+            fallback_y: Some(500),
+            ..Default::default()
+        },
+        text: "hello".into(),
+        clear_first: Some(false),
+        submit: Some(false),
+        newline_mode: None,
+        method: None,
+        restore_clipboard: None,
+        resolved_x: Some(120),
+        resolved_y: Some(120),
+        resolved_rect: None,
+        resolved_label: None,
+        resolved_is_password: None,
+    };
+    assert!(
+        check_action_guardrails(&resolved_in_zone, Some(&gr_zone))
+            .unwrap()
+            .contains("LockedInput"),
+        "resolved_x/y inside protected zone must be blocked"
+    );
+}
+
 
 
 

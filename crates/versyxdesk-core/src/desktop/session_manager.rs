@@ -31,9 +31,12 @@ use crate::desktop::keysyms::{hotkey_to_key_events, keysym, resolve_keysym, text
 use crate::desktop::protocol::{InstructionParser, encode_image_stream, encode_instruction_owned};
 use crate::desktop::sandbox::{SandboxDesktopSession, SandboxEvent};
 use crate::desktop::ui_tree::{
-    DEFAULT_UI_MAX_DEPTH, DEFAULT_UI_MAX_NODES, MAX_UI_DEPTH, MAX_UI_NODES, OcrFallbackMode,
+    ApprovedTargetIdentity, CachedUiNodeContext, DEFAULT_UI_MAX_DEPTH, DEFAULT_UI_MAX_NODES,
+    MAX_UI_DEPTH, MAX_UI_NODES, OcrFallbackMode, ResolvedUiTarget, UiElementSelector,
     UiInspectOptions, UiInspectResult, UiInspectScope, UiTreeRequestPayload, filter_ocr_lines,
-    filter_ui_nodes, is_sparse_ui_tree,
+    filter_ui_nodes, is_selector_password_sensitive, is_sparse_ui_tree,
+    match_ui_element_from_result, rebind_cached_node_in_result, selector_allows_ocr_fallback,
+    verify_approved_target_in_result,
 };
 use crate::desktop::visual_diff::{
     FrameDiffOptions, PartialRegion, compare_frame_samples, extract_region_sample_from_rgba,
@@ -56,7 +59,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -407,6 +410,39 @@ fn extract_action_highlight(action: &DesktopAction) -> Option<TimelineActionHigh
             from_x: None,
             from_y: None,
         }),
+        DesktopAction::ClickElement {
+            button,
+            double_click,
+            resolved_x: Some(x),
+            resolved_y: Some(y),
+            ..
+        } => {
+            let kind = if double_click.unwrap_or(false) {
+                "double_click"
+            } else if *button == Some(MouseButton::Right) {
+                "right_click"
+            } else {
+                "click"
+            };
+            Some(TimelineActionHighlight {
+                kind: kind.to_string(),
+                x: *x,
+                y: *y,
+                from_x: None,
+                from_y: None,
+            })
+        }
+        DesktopAction::TypeElement {
+            resolved_x: Some(x),
+            resolved_y: Some(y),
+            ..
+        } => Some(TimelineActionHighlight {
+            kind: "click".to_string(),
+            x: *x,
+            y: *y,
+            from_x: None,
+            from_y: None,
+        }),
         _ => None,
     }
 }
@@ -525,6 +561,26 @@ fn control_mode_from_u8(v: u8) -> ControlMode {
     }
 }
 
+const MAX_CACHED_UI_SNAPSHOTS: usize = 3;
+const UI_SNAPSHOT_TTL: Duration = Duration::from_secs(120);
+
+struct CachedUiSnapshot {
+    scope: UiInspectScope,
+    max_depth: u8,
+    max_nodes: u16,
+    result: UiInspectResult,
+    captured_at: Instant,
+}
+
+/// A pre-resolved semantic action paired with its exact [`ApprovedTargetIdentity`] so `Auto` mode
+/// executes in a single UIA/OCR pass while post-approval execution verifies the exact approved
+/// control fail-closed without polluting `ui_snapshots`.
+#[derive(Debug, Clone)]
+pub struct PreparedSemanticAction {
+    pub action: DesktopAction,
+    pub target: Option<ApprovedTargetIdentity>,
+}
+
 struct SessionMutableState {
     pub last_activity_at: String,
     pub width: u32,
@@ -598,6 +654,7 @@ struct SessionMutableState {
     pub last_mouse_x: i32,
     pub last_mouse_y: i32,
     pub last_timeline_capture_at: Option<Instant>,
+    pub ui_snapshots: VecDeque<CachedUiSnapshot>,
 }
 
 impl DesktopSession {
@@ -711,6 +768,7 @@ impl DesktopSession {
                 last_mouse_x: 0,
                 last_mouse_y: 0,
                 last_timeline_capture_at: None,
+                ui_snapshots: VecDeque::new(),
             }),
             sandbox,
             transport_handle: Mutex::new(None),
@@ -3351,6 +3409,14 @@ impl DesktopSession {
     /// hosts, structured widget tree on Sandbox) and optionally enriches or falls back with local
     /// offline Windows OCR (`Windows.Media.Ocr.OcrEngine`) against the live in-memory framebuffer.
     pub async fn inspect_ui(&self, opts: UiInspectOptions) -> Result<UiInspectResult, String> {
+        self.inspect_ui_internal(opts, true).await
+    }
+
+    async fn inspect_ui_internal(
+        &self,
+        opts: UiInspectOptions,
+        cache_snapshot: bool,
+    ) -> Result<UiInspectResult, String> {
         if self.disposed.load(Ordering::Acquire) {
             return Err("Session is disposed.".into());
         }
@@ -3639,7 +3705,7 @@ impl DesktopSession {
         .to_string();
 
         let (final_dw, final_dh) = self.dimensions();
-        Ok(UiInspectResult {
+        let result = UiInspectResult {
             source,
             desktop_width: final_dw,
             desktop_height: final_dh,
@@ -3655,7 +3721,368 @@ impl DesktopSession {
             ocr_language,
             uia_error,
             ocr_error,
+        };
+        if cache_snapshot && !result.nodes.is_empty() && opts.scope != UiInspectScope::Point {
+            let mut st = self.state.lock().unwrap();
+            st.ui_snapshots.push_front(CachedUiSnapshot {
+                scope: opts.scope,
+                max_depth,
+                max_nodes,
+                result: result.clone(),
+                captured_at: Instant::now(),
+            });
+            while st.ui_snapshots.len() > MAX_CACHED_UI_SNAPSHOTS {
+                st.ui_snapshots.pop_back();
+            }
+        }
+        Ok(result)
+    }
+
+    /// Resolves a semantic [`UiElementSelector`] right before clicking or typing by querying the
+    /// live UI Automation tree (and optional local Windows OCR fallback) without polluting
+    /// `st.ui_snapshots`.
+    pub async fn resolve_semantic_target(
+        &self,
+        selector: &UiElementSelector,
+    ) -> Result<ResolvedUiTarget, String> {
+        self.resolve_semantic_target_with_context(selector)
+            .await
+            .map(|id| id.resolved)
+    }
+
+    async fn resolve_semantic_target_with_context(
+        &self,
+        selector: &UiElementSelector,
+    ) -> Result<ApprovedTargetIdentity, String> {
+        let sel = selector.clone().sanitized();
+        if !sel.has_semantic_criteria() && !sel.has_coordinate_fallback() {
+            return Err(
+                "Semantic selector requires nodeId, role, name, automationId, or explicit fallback coordinates."
+                    .into(),
+            );
+        }
+        let (dw, dh) = self.dimensions();
+        let max_x = dw.clamp(1, i32::MAX as u32) as i32 - 1;
+        let max_y = dh.clamp(1, i32::MAX as u32) as i32 - 1;
+
+        if !sel.has_semantic_criteria()
+            && let (Some(fx), Some(fy)) = (sel.fallback_x, sel.fallback_y)
+        {
+            let cx = fx.clamp(0, max_x);
+            let cy = fy.clamp(0, max_y);
+            let is_pwd = is_selector_password_sensitive(&sel, None);
+            return Ok(ApprovedTargetIdentity {
+                resolved: ResolvedUiTarget {
+                    source: "coordinate_fallback".into(),
+                    x: cx,
+                    y: cy,
+                    rect: None,
+                    node_id: None,
+                    role: None,
+                    name: None,
+                    automation_id: None,
+                    is_password: is_pwd,
+                    display_label: format!("({cx}, {cy})"),
+                },
+                scope: sel.scope.unwrap_or(UiInspectScope::Foreground),
+                desktop_name: None,
+                process_name: None,
+            });
+        }
+
+        // If `nodeId` was provided, look up its cached semantic identity + snapshot context before
+        // fresh re-resolution (respecting explicit `sel.scope` when supplied).
+        let cached_lookup = if let Some(ref want_id) = sel.node_id {
+            let now = Instant::now();
+            let st = self.state.lock().unwrap();
+            let mut found = None;
+            for snap in &st.ui_snapshots {
+                if now.duration_since(snap.captured_at) > UI_SNAPSHOT_TTL {
+                    continue;
+                }
+                if let Some(req_scope) = sel.scope
+                    && snap.scope != req_scope
+                {
+                    continue;
+                }
+                if let Some(node) = snap.result.nodes.iter().find(|n| n.id == *want_id) {
+                    found = Some((
+                        snap.scope,
+                        snap.max_depth,
+                        snap.max_nodes,
+                        snap.result.desktop_name.clone(),
+                        snap.result.process_name.clone(),
+                        node.clone(),
+                    ));
+                    break;
+                }
+            }
+            if found.is_none()
+                && sel.role.is_none()
+                && sel.name.is_none()
+                && sel.automation_id.is_none()
+                && !sel.has_coordinate_fallback()
+            {
+                return Err(format!(
+                    "Unknown or expired UI nodeId \"{want_id}\". Call desktop_inspect_ui first to obtain fresh node IDs."
+                ));
+            }
+            found
+        } else {
+            None
+        };
+
+        let query_scope = sel
+            .scope
+            .or_else(|| cached_lookup.as_ref().map(|(sc, ..)| *sc))
+            .unwrap_or(UiInspectScope::Foreground);
+        let (query_max_depth, query_max_nodes) = if let Some((_, sd, sn, _, _, ref node)) = cached_lookup {
+            (
+                sd.max(node.depth.saturating_add(2)).clamp(8, MAX_UI_DEPTH),
+                sn.clamp(DEFAULT_UI_MAX_NODES, MAX_UI_NODES),
+            )
+        } else {
+            (MAX_UI_DEPTH.min(8), DEFAULT_UI_MAX_NODES)
+        };
+        let resolved_region = self.resolve_region(sel.region, sel.region_name.as_deref())?;
+        let normalized_region = match resolved_region {
+            Some(r) => Some(normalize_region(
+                PartialRegion {
+                    x: r.x as f64,
+                    y: r.y as f64,
+                    width: r.width as f64,
+                    height: r.height as f64,
+                },
+                dw,
+                dh,
+            )?),
+            None => None,
+        };
+
+        let inspect_opts = UiInspectOptions {
+            scope: query_scope,
+            max_depth: Some(query_max_depth),
+            max_nodes: Some(query_max_nodes),
+            include_offscreen: false,
+            point_x: None,
+            point_y: None,
+            region: normalized_region,
+            region_name: None,
+            ocr_fallback: sel.ocr_fallback.unwrap_or(OcrFallbackMode::Auto),
+            ocr_include_words: false,
+            filter_text: None,
+            roles: None,
+        };
+        let mut live = self.inspect_ui_internal(inspect_opts, false).await?;
+
+        let mut resolved = if let Some((
+            snap_scope,
+            _,
+            _,
+            ref snap_desktop,
+            ref snap_process,
+            ref cached_node,
+        )) = cached_lookup
+        {
+            let ctx = CachedUiNodeContext {
+                scope: snap_scope,
+                desktop_name: snap_desktop.as_deref(),
+                process_name: snap_process.as_deref(),
+            };
+            if let Some(rebound) = rebind_cached_node_in_result(
+                cached_node,
+                &ctx,
+                Some(&sel),
+                normalized_region.as_ref(),
+                &live,
+            ) {
+                rebound
+            } else if sel.role.is_some()
+                || sel.name.is_some()
+                || sel.automation_id.is_some()
+                || sel.has_coordinate_fallback()
+            {
+                self.match_with_targeted_auto_ocr(&sel, &mut live, normalized_region, dw, dh)
+                    .await?
+            } else {
+                return Err(format!(
+                    "UI element #{} ([{}] \"{}\") is no longer present in the live window (or active window/desktop changed). Call desktop_inspect_ui to refresh.",
+                    cached_node.id, cached_node.role, cached_node.name
+                ));
+            }
+        } else {
+            self.match_with_targeted_auto_ocr(&sel, &mut live, normalized_region, dw, dh)
+                .await?
+        };
+
+        resolved.x = resolved.x.clamp(0, max_x);
+        resolved.y = resolved.y.clamp(0, max_y);
+        Ok(ApprovedTargetIdentity {
+            resolved,
+            scope: query_scope,
+            desktop_name: live.desktop_name,
+            process_name: live.process_name,
         })
+    }
+
+    /// Checks both selector hints and any cached UI snapshot node referenced by `nodeId` so even
+    /// a `nodeId`-only password `TypeElement` whose dialog closed before resolution stays redacted.
+    pub fn is_action_password_sensitive_for_session(&self, action: &DesktopAction) -> bool {
+        if is_action_password_sensitive(action) {
+            return true;
+        }
+        if let DesktopAction::TypeElement { target, .. } = action
+            && let Some(ref want_id) = target.node_id
+        {
+            let now = Instant::now();
+            let st = self.state.lock().unwrap();
+            for snap in &st.ui_snapshots {
+                if now.duration_since(snap.captured_at) > UI_SNAPSHOT_TTL {
+                    continue;
+                }
+                if let Some(req_scope) = target.scope
+                    && snap.scope != req_scope
+                {
+                    continue;
+                }
+                if let Some(node) = snap.result.nodes.iter().find(|n| n.id == *want_id) {
+                    return node.is_password;
+                }
+            }
+        }
+        false
+    }
+
+    async fn match_with_targeted_auto_ocr(
+        &self,
+        sel: &UiElementSelector,
+        live: &mut UiInspectResult,
+        normalized_region: Option<ScreenRegion>,
+        dw: u32,
+        dh: u32,
+    ) -> Result<ResolvedUiTarget, String> {
+        // First try matching with the full selector intact (preserving `fallback_x`/`fallback_y`
+        // for UIA proximity tie-breaking across duplicate controls). Return immediately whenever
+        // UIA or already-collected OCR matched; only proceed to targeted Auto OCR if the first
+        // pass missed or degraded to `coordinate_fallback`.
+        let initial = match_ui_element_from_result(sel, live, dw, dh);
+        if let Ok(ref found) = initial
+            && found.source != "coordinate_fallback"
+        {
+            return Ok(found.clone());
+        }
+
+        let host_screen_paused = live
+            .uia_error
+            .as_deref()
+            .is_some_and(|e| e.to_ascii_lowercase().contains("screen capture is paused"));
+        let should_try_targeted_ocr = sel.ocr_fallback.unwrap_or(OcrFallbackMode::Auto)
+            == OcrFallbackMode::Auto
+            && live.ocr_lines.is_empty()
+            && !host_screen_paused
+            && selector_allows_ocr_fallback(sel);
+
+        if should_try_targeted_ocr {
+            let can_grab_frame = self.sandbox.is_some()
+                || self.has_frame.load(Ordering::Acquire)
+                || self.state.lock().unwrap().connected;
+            if can_grab_frame
+                && let Ok(frame) = self.capture_raw_rgba().await
+                && let Ok(Ok(out)) = tokio::task::spawn_blocking(move || {
+                    run_local_windows_ocr(&frame, normalized_region, false)
+                })
+                .await
+            {
+                live.ocr_language = Some(out.language);
+                live.ocr_lines = out.lines;
+                return match_ui_element_from_result(sel, live, dw, dh);
+            }
+        }
+
+        initial
+    }
+
+    /// Pre-resolves `DesktopAction::ClickElement` / `TypeElement` against the live UI tree and
+    /// retains exact [`ApprovedTargetIdentity`] for single-pass (`Auto`) or fail-closed
+    /// post-approval verification (`Confirm` / `ConfirmAll` / `ConfirmSubmit`).
+    pub async fn prepare_semantic_action_with_identity(
+        &self,
+        action: DesktopAction,
+    ) -> Result<PreparedSemanticAction, String> {
+        let (dw, dh) = self.dimensions();
+        match action {
+            DesktopAction::ClickElement {
+                target,
+                button,
+                double_click,
+                ..
+            } => {
+                let identity = self.resolve_semantic_target_with_context(&target).await?;
+                let enriched = DesktopAction::ClickElement {
+                    target,
+                    button,
+                    double_click,
+                    resolved_x: Some(identity.resolved.x),
+                    resolved_y: Some(identity.resolved.y),
+                    resolved_rect: identity.resolved.rect,
+                    resolved_label: Some(identity.resolved.display_label.clone()),
+                }
+                .clamp_to_desktop(dw, dh);
+                Ok(PreparedSemanticAction {
+                    action: enriched,
+                    target: Some(identity),
+                })
+            }
+            DesktopAction::TypeElement {
+                target,
+                text,
+                clear_first,
+                submit,
+                newline_mode,
+                method,
+                restore_clipboard,
+                ..
+            } => {
+                let identity = self.resolve_semantic_target_with_context(&target).await?;
+                let is_pwd = identity.resolved.is_password
+                    || is_selector_password_sensitive(&target, None);
+                let enriched = DesktopAction::TypeElement {
+                    target,
+                    text,
+                    clear_first,
+                    submit,
+                    newline_mode,
+                    method,
+                    restore_clipboard,
+                    resolved_x: Some(identity.resolved.x),
+                    resolved_y: Some(identity.resolved.y),
+                    resolved_rect: identity.resolved.rect,
+                    resolved_label: Some(identity.resolved.display_label.clone()),
+                    resolved_is_password: is_pwd.then_some(true),
+                }
+                .clamp_to_desktop(dw, dh);
+                Ok(PreparedSemanticAction {
+                    action: enriched,
+                    target: Some(identity),
+                })
+            }
+            other => Ok(PreparedSemanticAction {
+                action: other.clamp_to_desktop(dw, dh),
+                target: None,
+            }),
+        }
+    }
+
+    /// Pre-resolves `DesktopAction::ClickElement` / `TypeElement` against the live UI tree and
+    /// attaches `resolved_x`, `resolved_y`, `resolved_rect`, `resolved_label` (and
+    /// `resolved_is_password`) so Ghost Action Previews and approval banners display exact target
+    /// geometry and Protected Zone diagnostics before the operator approves.
+    pub async fn prepare_semantic_action(
+        &self,
+        action: DesktopAction,
+    ) -> Result<(DesktopAction, Option<ResolvedUiTarget>), String> {
+        let prep = self.prepare_semantic_action_with_identity(action).await?;
+        Ok((prep.action, prep.target.map(|id| id.resolved)))
     }
 
     pub async fn wait_for_visual_change(
@@ -4016,6 +4443,11 @@ impl DesktopSession {
                     newline_mode,
                     method,
                     ..
+                } | DesktopAction::TypeElement {
+                    text,
+                    newline_mode,
+                    method,
+                    ..
                 } if (text.contains('\n') || text.contains('\r'))
                     && (*newline_mode == Some(NewlineMode::Enter)
                         || *method == Some(TypeMethod::Paste))
@@ -4030,11 +4462,13 @@ impl DesktopSession {
                 ) || is_embedded_newline_submit)
             {
                 paused_before_submit = true;
+                let pause_redact =
+                    redact_text_telemetry || self.is_action_password_sensitive_for_session(&action);
                 results.push(ActionSequenceStepResult {
                     index: i,
                     requested_action,
                     status: SequenceStepStatus::PausedBeforeSubmit,
-                    label: format_action_label_redacted(&action, redact_text_telemetry),
+                    label: format_action_label_redacted(&action, pause_redact),
                     duration_ms: step_start.elapsed().as_millis() as u64,
                     note: Some("Paused before submit action so you can inspect the checkpoint screenshot first.".into()),
                     error: None,
@@ -4060,16 +4494,89 @@ impl DesktopSession {
                         method,
                         restore_clipboard,
                     },
+                    DesktopAction::TypeElement {
+                        target,
+                        text,
+                        clear_first,
+                        newline_mode,
+                        method,
+                        restore_clipboard,
+                        resolved_x,
+                        resolved_y,
+                        resolved_rect,
+                        resolved_label,
+                        resolved_is_password,
+                        ..
+                    } => DesktopAction::TypeElement {
+                        target,
+                        text,
+                        clear_first,
+                        submit: Some(false),
+                        newline_mode,
+                        method,
+                        restore_clipboard,
+                        resolved_x,
+                        resolved_y,
+                        resolved_rect,
+                        resolved_label,
+                        resolved_is_password,
+                    },
                     other => other,
                 }
             } else {
                 action
             };
 
+            let mut prepared_semantic: Option<PreparedSemanticAction> = None;
+            let action_to_run = if use_mcp_approver
+                && matches!(
+                    action_to_run,
+                    DesktopAction::ClickElement { .. } | DesktopAction::TypeElement { .. }
+                )
+                && self.needs_mcp_approval(Some(&action_to_run), true)
+            {
+                match self
+                    .prepare_semantic_action_with_identity(action_to_run.clone())
+                    .await
+                {
+                    Ok(prepared) => {
+                        let act = prepared.action.clone();
+                        prepared_semantic = Some(prepared);
+                        act
+                    }
+                    Err(msg) => {
+                        let err_redact = redact_text_telemetry
+                            || self.is_action_password_sensitive_for_session(&action_to_run);
+                        failed = true;
+                        results.push(ActionSequenceStepResult {
+                            index: i,
+                            requested_action,
+                            status: SequenceStepStatus::Error,
+                            label: format_action_label_redacted(&action_to_run, err_redact),
+                            duration_ms: step_start.elapsed().as_millis() as u64,
+                            note: None,
+                            error: Some(msg),
+                        });
+                        mark_remaining_skipped(
+                            &mut results,
+                            i + 1,
+                            &format!("Stopped after error at step {}", i + 1),
+                            &steps,
+                        );
+                        break;
+                    }
+                }
+            } else {
+                action_to_run
+            };
+
+            let step_redact = redact_text_telemetry
+                || self.is_action_password_sensitive_for_session(&action_to_run);
             let mut tracked_mcp_act: Option<(McpActivityRecord, Instant)> = None;
+            let mut approved_by_human = false;
             if use_mcp_approver && self.needs_mcp_approval(Some(&action_to_run), true) {
                 let act_started = Instant::now();
-                let mcp_preview_act = if redact_text_telemetry {
+                let mcp_preview_act = if step_redact {
                     redact_action_text_payload(&action_to_run)
                 } else {
                     action_to_run.clone()
@@ -4081,9 +4588,9 @@ impl DesktopSession {
                     label: format!(
                         "Step {}: {}",
                         i + 1,
-                        format_action_label_redacted(&action_to_run, redact_text_telemetry)
+                        format_action_label_redacted(&action_to_run, step_redact)
                     ),
-                    args_summary: serde_json::to_string(&mcp_preview_act)
+                    args_summary: serde_json::to_string(&preview_action)
                         .unwrap_or_default()
                         .chars()
                         .take(120)
@@ -4108,7 +4615,7 @@ impl DesktopSession {
                         index: i,
                         requested_action,
                         status: SequenceStepStatus::Denied,
-                        label: format_action_label_redacted(&action_to_run, redact_text_telemetry),
+                        label: format_action_label_redacted(&action_to_run, step_redact),
                         duration_ms: step_start.elapsed().as_millis() as u64,
                         note: None,
                         error: Some("Step denied by approval policy.".into()),
@@ -4116,15 +4623,27 @@ impl DesktopSession {
                     mark_remaining_skipped(&mut results, i + 1, &format!("Stopped after step {} was denied", i + 1), &steps);
                     break;
                 }
+                approved_by_human = true;
                 act.status = McpActivityStatus::Running;
                 self.upsert_mcp_activity(act.clone());
                 tracked_mcp_act = Some((act, act_started));
             }
 
-            match self
-                .execute_action_with_redaction(action_to_run.clone(), source, redact_text_telemetry)
+            let exec_res = if let Some(prepared) = prepared_semantic.take() {
+                self.execute_prepared_semantic_action(
+                    prepared,
+                    source,
+                    step_redact,
+                    approved_by_human,
+                )
                 .await
-            {
+                .map(|(label, _)| label)
+            } else {
+                self.execute_action_with_redaction(action_to_run.clone(), source, step_redact)
+                    .await
+            };
+
+            match exec_res {
                 Ok(label) => {
                     if let Some((mut act, act_started)) = tracked_mcp_act.take() {
                         act.status = McpActivityStatus::Completed;
@@ -4176,7 +4695,7 @@ impl DesktopSession {
                         index: i,
                         requested_action,
                         status: SequenceStepStatus::Error,
-                        label: format_action_label_redacted(&action_to_run, redact_text_telemetry),
+                        label: format_action_label_redacted(&action_to_run, step_redact),
                         duration_ms: step_start.elapsed().as_millis() as u64,
                         note: None,
                         error: Some(msg),
@@ -4255,6 +4774,132 @@ impl DesktopSession {
         source: ActionSource,
         redact_text_telemetry: bool,
     ) -> Result<String, String> {
+        self.execute_action_returning_resolved(action, source, redact_text_telemetry)
+            .await
+            .map(|(label, _)| label)
+    }
+
+    pub async fn execute_action_returning_resolved(
+        &self,
+        action: DesktopAction,
+        source: ActionSource,
+        redact_text_telemetry: bool,
+    ) -> Result<(String, Option<ResolvedUiTarget>), String> {
+        let prepared = match action {
+            DesktopAction::ClickElement { .. } | DesktopAction::TypeElement { .. } => {
+                self.prepare_semantic_action_with_identity(action).await?
+            }
+            other => PreparedSemanticAction {
+                action: other,
+                target: None,
+            },
+        };
+        self.execute_prepared_semantic_action(prepared, source, redact_text_telemetry, false)
+            .await
+    }
+
+    /// Executes a [`PreparedSemanticAction`] in a single UIA/OCR pass when `reverify_after_approval`
+    /// is `false` (`Auto` / `Autonomous` modes), or performs fail-closed live verification against
+    /// the exact approved control identity when `reverify_after_approval` is `true` (after human
+    /// Co-Pilot / MCP approval) — never polluting `ui_snapshots` and never jumping to another control.
+    pub async fn execute_prepared_semantic_action(
+        &self,
+        prepared: PreparedSemanticAction,
+        source: ActionSource,
+        redact_text_telemetry: bool,
+        reverify_after_approval: bool,
+    ) -> Result<(String, Option<ResolvedUiTarget>), String> {
+        let (mut action, mut resolved_target) = match prepared.target {
+            Some(identity) => {
+                let skip_live_verify = identity.resolved.source == "coordinate_fallback"
+                    && identity.desktop_name.is_none()
+                    && identity.process_name.is_none();
+                if reverify_after_approval && !skip_live_verify {
+                    let (dw, dh) = self.dimensions();
+                    let verify_ocr = if identity.resolved.source == "ocr" {
+                        OcrFallbackMode::Always
+                    } else {
+                        OcrFallbackMode::Off
+                    };
+                    let verify_region = match &prepared.action {
+                        DesktopAction::ClickElement { target, .. }
+                        | DesktopAction::TypeElement { target, .. } => {
+                            self.resolve_region(target.region, target.region_name.as_deref())?
+                        }
+                        _ => None,
+                    };
+                    let live = self
+                        .inspect_ui_internal(
+                            UiInspectOptions {
+                                scope: identity.scope,
+                                max_depth: Some(MAX_UI_DEPTH),
+                                max_nodes: Some(MAX_UI_NODES),
+                                include_offscreen: false,
+                                point_x: None,
+                                point_y: None,
+                                region: verify_region,
+                                region_name: None,
+                                ocr_fallback: verify_ocr,
+                                ocr_include_words: false,
+                                filter_text: None,
+                                roles: None,
+                            },
+                            false,
+                        )
+                        .await?;
+                    let verified = verify_approved_target_in_result(&identity, &live, dw, dh)?;
+                    let updated_action = match prepared.action {
+                        DesktopAction::ClickElement {
+                            target,
+                            button,
+                            double_click,
+                            ..
+                        } => DesktopAction::ClickElement {
+                            target,
+                            button,
+                            double_click,
+                            resolved_x: Some(verified.x),
+                            resolved_y: Some(verified.y),
+                            resolved_rect: verified.rect,
+                            resolved_label: Some(verified.display_label.clone()),
+                        },
+                        DesktopAction::TypeElement {
+                            target,
+                            text,
+                            clear_first,
+                            submit,
+                            newline_mode,
+                            method,
+                            restore_clipboard,
+                            ..
+                        } => {
+                            let is_pwd = verified.is_password
+                                || is_selector_password_sensitive(&target, None);
+                            DesktopAction::TypeElement {
+                                target,
+                                text,
+                                clear_first,
+                                submit,
+                                newline_mode,
+                                method,
+                                restore_clipboard,
+                                resolved_x: Some(verified.x),
+                                resolved_y: Some(verified.y),
+                                resolved_rect: verified.rect,
+                                resolved_label: Some(verified.display_label.clone()),
+                                resolved_is_password: is_pwd.then_some(true),
+                            }
+                        }
+                        other => other,
+                    };
+                    (updated_action, Some(verified))
+                } else {
+                    (prepared.action, Some(identity.resolved))
+                }
+            }
+            None => (prepared.action, None),
+        };
+
         let now_iso = Utc::now().to_rfc3339();
         let (dw, dh) = {
             let mut st = self.state.lock().unwrap();
@@ -4268,8 +4913,15 @@ impl DesktopSession {
 
         // Clamp action coordinates BEFORE guardrail evaluation so out-of-bounds clicks/drags
         // cannot bypass protected zones along screen edges.
-        let action = action.clamp_to_desktop(dw, dh);
-        let recorded_action = if redact_text_telemetry {
+        action = action.clamp_to_desktop(dw, dh);
+        if let Some(ref mut rt) = resolved_target {
+            rt.x = clamp_x(rt.x);
+            rt.y = clamp_y(rt.y);
+        }
+        let effective_redact = redact_text_telemetry
+            || resolved_target.as_ref().is_some_and(|r| r.is_password)
+            || is_action_password_sensitive(&action);
+        let recorded_action = if effective_redact {
             redact_action_text_payload(&action)
         } else {
             action.clone()
@@ -4545,6 +5197,166 @@ impl DesktopSession {
                     timestamp: Utc::now().timestamp_millis(),
                 });
             }
+            DesktopAction::ClickElement {
+                button,
+                double_click,
+                resolved_x,
+                resolved_y,
+                ..
+            } => {
+                let (Some(raw_x), Some(raw_y)) = (*resolved_x, *resolved_y) else {
+                    return Err("Semantic click_element target failed to resolve coordinates.".into());
+                };
+                let cx = clamp_x(raw_x);
+                let cy = clamp_y(raw_y);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.last_mouse_x = cx;
+                    st.last_mouse_y = cy;
+                }
+                if double_click.unwrap_or(false) {
+                    self.broadcast_cursor(cx, cy, "double_click", &label);
+                    self.send_mouse_to_target(cx, cy, 0);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    self.send_mouse_to_target(cx, cy, 1);
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                    self.send_mouse_to_target(cx, cy, 0);
+                    tokio::time::sleep(Duration::from_millis(75)).await;
+                    self.send_mouse_to_target(cx, cy, 1);
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                    self.send_mouse_to_target(cx, cy, 0);
+                } else {
+                    let mask = match button {
+                        Some(MouseButton::Right) => 4,
+                        Some(MouseButton::Middle) => 2,
+                        _ => 1,
+                    };
+                    self.broadcast_cursor(
+                        cx,
+                        cy,
+                        if mask == 4 { "right_click" } else { "click" },
+                        &label,
+                    );
+                    self.send_mouse_to_target(cx, cy, 0);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    self.send_mouse_to_target(cx, cy, mask);
+                    tokio::time::sleep(Duration::from_millis(45)).await;
+                    self.send_mouse_to_target(cx, cy, 0);
+                }
+            }
+            DesktopAction::TypeElement {
+                text,
+                clear_first,
+                submit,
+                newline_mode,
+                method,
+                restore_clipboard,
+                resolved_x,
+                resolved_y,
+                ..
+            } => {
+                let (Some(raw_x), Some(raw_y)) = (*resolved_x, *resolved_y) else {
+                    return Err("Semantic type_element target failed to resolve coordinates.".into());
+                };
+                let cx = clamp_x(raw_x);
+                let cy = clamp_y(raw_y);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.last_mouse_x = cx;
+                    st.last_mouse_y = cy;
+                }
+                self.broadcast_cursor(cx, cy, "click", &label);
+                self.send_mouse_to_target(cx, cy, 0);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                self.send_mouse_to_target(cx, cy, 1);
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                self.send_mouse_to_target(cx, cy, 0);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+
+                if clear_first.unwrap_or(false) {
+                    for ev in hotkey_to_key_events(&["ctrl", "a"]) {
+                        self.send_key_to_target(ev.keysym, ev.pressed == 1);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    self.send_key_to_target(keysym::BACKSPACE, true);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    self.send_key_to_target(keysym::BACKSPACE, false);
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                }
+
+                if *method == Some(TypeMethod::Paste) {
+                    let prev_clip = self.clipboard_text();
+                    let is_rdp = self.host.protocol == HostProtocol::Rdp;
+                    let paste_hud = if effective_redact {
+                        format!(
+                            "Paste into control (secret){}",
+                            if submit.unwrap_or(false) { " + Enter" } else { "" }
+                        )
+                    } else {
+                        format!(
+                            "Paste into control ({} chars){}",
+                            text.chars().count(),
+                            if submit.unwrap_or(false) { " + Enter" } else { "" }
+                        )
+                    };
+                    self.broadcast_event(SessionStreamEvent::AgentHud {
+                        text: paste_hud,
+                        kind: "type".into(),
+                        timestamp: Utc::now().timestamp_millis(),
+                    });
+                    if effective_redact {
+                        self.send_clipboard_text_wire_only(text, true);
+                    } else {
+                        self.set_clipboard(text);
+                    }
+                    tokio::time::sleep(Duration::from_millis(if is_rdp { 140 } else { 90 })).await;
+                    for ev in hotkey_to_key_events(&["ctrl", "v"]) {
+                        self.send_key_to_target(ev.keysym, ev.pressed == 1);
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    if submit.unwrap_or(false) {
+                        tokio::time::sleep(Duration::from_millis(70)).await;
+                        self.send_key_to_target(keysym::ENTER, true);
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        self.send_key_to_target(keysym::ENTER, false);
+                    }
+                    if restore_clipboard.unwrap_or(false) {
+                        tokio::time::sleep(Duration::from_millis(if is_rdp { 450 } else { 180 })).await;
+                        if effective_redact {
+                            self.send_clipboard_text_wire_only(&prev_clip, false);
+                        } else {
+                            self.set_clipboard(&prev_clip);
+                        }
+                    }
+                } else {
+                    let hud_text = if effective_redact {
+                        "Type: ••••".to_string()
+                    } else {
+                        let preview = text.replace("\r\n", "↵").replace('\n', "↵");
+                        let short: String = preview.chars().take(48).collect();
+                        let ellipsis = if preview.chars().count() > 48 { "…" } else { "" };
+                        format!("Type: {short}{ellipsis}")
+                    };
+                    self.broadcast_event(SessionStreamEvent::AgentHud {
+                        text: hud_text,
+                        kind: "type".into(),
+                        timestamp: Utc::now().timestamp_millis(),
+                    });
+                    let events =
+                        text_to_key_events(text, newline_mode.unwrap_or(NewlineMode::ShiftEnter));
+                    for ev in events {
+                        self.send_key_to_target(ev.keysym, ev.pressed == 1);
+                        let delay = if ev.keysym == keysym::ENTER { 20 } else { 10 };
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    if submit.unwrap_or(false) {
+                        self.send_key_to_target(keysym::ENTER, true);
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        self.send_key_to_target(keysym::ENTER, false);
+                    }
+                }
+            }
             DesktopAction::Wait { ms } => {
                 let dur = (*ms).clamp(100, 10_000);
                 tokio::time::sleep(Duration::from_millis(dur)).await;
@@ -4594,7 +5406,7 @@ impl DesktopSession {
             }
         }
 
-        Ok(label)
+        Ok((label, resolved_target))
     }
 
     // ==================== Live MCP Feed & Co-Pilot Approval Gate ====================
@@ -4642,6 +5454,20 @@ impl DesktopSession {
             ) => {
                 self.broadcast_cursor(*x, *y, "preview", &format!("Approve MCP: {}", activity.label));
             }
+            Some(
+                DesktopAction::ClickElement {
+                    resolved_x: Some(x),
+                    resolved_y: Some(y),
+                    ..
+                }
+                | DesktopAction::TypeElement {
+                    resolved_x: Some(x),
+                    resolved_y: Some(y),
+                    ..
+                },
+            ) => {
+                self.broadcast_cursor(*x, *y, "preview", &format!("Approve MCP: {}", activity.label));
+            }
             Some(DesktopAction::Drag {
                 from_x,
                 from_y,
@@ -4685,6 +5511,28 @@ impl DesktopSession {
         }
     }
 
+    pub fn record_mcp_error(
+        &self,
+        tool: &str,
+        label: &str,
+        args_summary: &str,
+        error: &str,
+    ) {
+        let activity = McpActivityRecord {
+            id: format!("mcp-{}", random_hex(4)),
+            tool: tool.to_string(),
+            label: label.to_string(),
+            args_summary: args_summary.to_string(),
+            status: McpActivityStatus::Error,
+            timestamp: Utc::now().to_rfc3339(),
+            duration_ms: Some(0),
+            error: Some(error.to_string()),
+            action: None,
+            action_meta: None,
+        };
+        self.upsert_mcp_activity(activity);
+    }
+
     pub fn needs_mcp_approval(&self, action: Option<&DesktopAction>, is_mutating: bool) -> bool {
         if !is_mutating {
             return false;
@@ -4712,6 +5560,23 @@ impl DesktopSession {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<T, String>>,
     {
+        self.track_mcp_call_with_approval(tool, label, args_summary, action, mutating, |_| run())
+            .await
+    }
+
+    pub async fn track_mcp_call_with_approval<T, F, Fut>(
+        &self,
+        tool: &str,
+        label: &str,
+        args_summary: &str,
+        action: Option<&DesktopAction>,
+        mutating: bool,
+        run: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(bool) -> Fut,
+        Fut: std::future::Future<Output = Result<T, String>>,
+    {
         let started = Instant::now();
         let (preview_action, preview_meta) = match action {
             Some(act) => {
@@ -4733,6 +5598,7 @@ impl DesktopSession {
             action_meta: preview_meta,
         };
 
+        let mut waited_for_approval = false;
         if self.needs_mcp_approval(action, mutating) {
             let approved = self.request_mcp_human_approval(&mut activity, action).await;
             if !approved {
@@ -4743,11 +5609,12 @@ impl DesktopSession {
                 self.upsert_mcp_activity(activity);
                 return Err(err);
             }
+            waited_for_approval = true;
             activity.status = McpActivityStatus::Running;
         }
 
         self.upsert_mcp_activity(activity.clone());
-        match run().await {
+        match run(waited_for_approval).await {
             Ok(val) => {
                 activity.status = McpActivityStatus::Completed;
                 activity.duration_ms = Some(started.elapsed().as_millis() as u64);
@@ -7146,6 +8013,22 @@ impl Drop for TunnelDropGuard {
     }
 }
 
+/// Returns `true` when `action` targets a password/PIN field (either via live UIA `is_password`
+/// or defense-in-depth selector heuristics) so text payloads stay redacted across all surfaces.
+pub fn is_action_password_sensitive(action: &DesktopAction) -> bool {
+    match action {
+        DesktopAction::TypeElement {
+            target,
+            resolved_is_password,
+            ..
+        } => {
+            resolved_is_password.unwrap_or(false)
+                || is_selector_password_sensitive(target, None)
+        }
+        _ => false,
+    }
+}
+
 pub fn redact_action_text_payload(action: &DesktopAction) -> DesktopAction {
     match action {
         DesktopAction::TypeText {
@@ -7160,6 +8043,33 @@ pub fn redact_action_text_payload(action: &DesktopAction) -> DesktopAction {
             newline_mode: *newline_mode,
             method: *method,
             restore_clipboard: *restore_clipboard,
+        },
+        DesktopAction::TypeElement {
+            target,
+            clear_first,
+            submit,
+            newline_mode,
+            method,
+            restore_clipboard,
+            resolved_x,
+            resolved_y,
+            resolved_rect,
+            resolved_label,
+            resolved_is_password,
+            ..
+        } => DesktopAction::TypeElement {
+            target: target.clone(),
+            text: "••••".to_string(),
+            clear_first: *clear_first,
+            submit: *submit,
+            newline_mode: *newline_mode,
+            method: *method,
+            restore_clipboard: *restore_clipboard,
+            resolved_x: *resolved_x,
+            resolved_y: *resolved_y,
+            resolved_rect: *resolved_rect,
+            resolved_label: resolved_label.clone(),
+            resolved_is_password: *resolved_is_password,
         },
         DesktopAction::ClipboardSet { .. } => DesktopAction::ClipboardSet {
             text: "••••".to_string(),
@@ -7231,6 +8141,63 @@ pub fn format_action_label(action: &DesktopAction) -> String {
                 format!("Inspect UI ({scope_str}, \"{short}{ell}\")")
             } else {
                 format!("Inspect UI ({scope_str})")
+            }
+        }
+        DesktopAction::ClickElement {
+            target,
+            button,
+            double_click,
+            resolved_x,
+            resolved_y,
+            resolved_label,
+            ..
+        } => {
+            let verb = if double_click.unwrap_or(false) {
+                "Double-click"
+            } else if *button == Some(MouseButton::Right) {
+                "Right-click"
+            } else {
+                "Click"
+            };
+            let desc = resolved_label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| target.describe());
+            match (resolved_x, resolved_y) {
+                (Some(x), Some(y)) => format!("{verb} {desc} @({x}, {y})"),
+                _ => format!("{verb} {desc}"),
+            }
+        }
+        DesktopAction::TypeElement {
+            target,
+            text,
+            submit,
+            method,
+            resolved_label,
+            resolved_is_password,
+            ..
+        } => {
+            let verb = if *method == Some(TypeMethod::Paste) {
+                "Paste"
+            } else {
+                "Type"
+            };
+            let desc = resolved_label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| target.describe());
+            let ent = if submit.unwrap_or(false) { " + Enter" } else { "" };
+            if resolved_is_password.unwrap_or(false)
+                || is_selector_password_sensitive(target, None)
+            {
+                format!("{verb} \"••••\" into {desc}{ent}")
+            } else {
+                let preview = text.replace("\r\n", "↵").replace('\n', "↵");
+                let short: String = preview.chars().take(28).collect();
+                let ell = if preview.chars().count() > 28 { "…" } else { "" };
+                format!("{verb} \"{short}{ell}\" into {desc}{ent}")
             }
         }
         DesktopAction::Finish { summary, .. } => {

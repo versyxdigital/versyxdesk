@@ -372,8 +372,12 @@ pub fn render_agent_tab(
                                                 visible_items.into_iter().enumerate().map(|(ix, rec)| {
                                                     let is_wait = rec.status
                                                         == McpActivityStatus::AwaitingApproval;
-                                                    let is_mcp_uia =
-                                                        rec.tool == "desktop_inspect_ui";
+                                                    let is_mcp_uia = matches!(
+                                                        rec.tool.as_str(),
+                                                        "desktop_inspect_ui"
+                                                            | "desktop_click_element"
+                                                            | "desktop_type_element"
+                                                    );
                                                     let status_str = match rec.status {
                                                         McpActivityStatus::AwaitingApproval => {
                                                             "awaiting"
@@ -1427,6 +1431,7 @@ fn render_step_box(
     };
 
     let is_inspect_ui = is_inspect_ui_step(step);
+    let is_semantic_ui = is_semantic_ui_step(step);
     let (status_icon, status_color) = match step.status {
         AgentStepStatus::Completed => (IconName::CircleCheck, theme::signal_live_text()),
         AgentStepStatus::AwaitingApproval => (IconName::TriangleAlert, theme::amber_300()),
@@ -1506,7 +1511,7 @@ fn render_step_box(
                                 .text_color(theme::text_dim())
                                 .child(format!("#{}", step.step_number)),
                         )
-                        .when(is_inspect_ui, |row| {
+                        .when(is_semantic_ui, |row| {
                             row.child(
                                 div()
                                     .flex_none()
@@ -1778,6 +1783,17 @@ fn autonomy_pill(
 
 fn is_inspect_ui_step(step: &AgentStepRecord) -> bool {
     matches!(step.action, Some(DesktopAction::InspectUi { .. }))
+}
+
+fn is_semantic_ui_step(step: &AgentStepRecord) -> bool {
+    matches!(
+        step.action,
+        Some(
+            DesktopAction::InspectUi { .. }
+                | DesktopAction::ClickElement { .. }
+                | DesktopAction::TypeElement { .. }
+        )
+    )
 }
 
 fn filter_visible_playbooks<'a>(
@@ -2942,6 +2958,7 @@ mod tests {
     fn identifies_inspect_ui_steps_for_badge_rendering() {
         let mut step = mk_step(AgentStepStatus::Completed, None, Some("UI Tree (uia)"));
         assert!(!is_inspect_ui_step(&step));
+        assert!(!is_semantic_ui_step(&step));
         step.action = Some(DesktopAction::InspectUi {
             scope: None,
             filter_text: Some("Save".into()),
@@ -2949,6 +2966,23 @@ mod tests {
             ocr_fallback: None,
         });
         assert!(is_inspect_ui_step(&step));
+        assert!(is_semantic_ui_step(&step));
+
+        step.action = Some(DesktopAction::ClickElement {
+            target: versyxdesk_core::types::UiElementSelector {
+                role: Some("button".into()),
+                name: Some("Save".into()),
+                ..Default::default()
+            },
+            button: None,
+            double_click: None,
+            resolved_x: Some(100),
+            resolved_y: Some(200),
+            resolved_rect: None,
+            resolved_label: None,
+        });
+        assert!(!is_inspect_ui_step(&step));
+        assert!(is_semantic_ui_step(&step));
     }
 
     #[test]

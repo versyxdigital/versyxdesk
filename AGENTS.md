@@ -25,7 +25,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
 │   └── release.yml                    # Main push: release builds, SHA256SUMS, GitHub Release
 ├── docs/
 │   ├── ARCHITECTURE.md                # 3-crate architecture, threading, storage, testing
-│   ├── AGENT-API.md                   # MCP server (20 tools, Prompts & Resources/SSE), REST API, WebSockets, AI providers
+│   ├── AGENT-API.md                   # MCP server (22 tools, Prompts & Resources/SSE), REST API, WebSockets, AI providers
 │   ├── NATIVE-PROTOCOL.md             # Versyx Native v2 TLS 1.3 + DXGI protocol & host agent
 │   ├── UI-GUIDE.md                    # Versyx monochrome design system & GPUI/Taffy cookbook
 │   ├── ROADMAP.md                     # Tracked feature & release roadmap (keep updated)
@@ -45,7 +45,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   │   ├── agent/                 # runner, tools, providers/{anthropic,openai_sub,ollama,harness}
     │   │   ├── diagnostics.rs         # Zero-secret Markdown diagnostics builder, MCP setup snippets, local probe
     │   │   ├── playbooks.rs           # Reusable Prompt & ActionSequence workflows, {{param}} interpolation, built-ins
-    │   │   ├── mcp/                   # mod.rs (20 MCP tools, Prompts, Resources) + sse.rs (Streamable HTTP SSE registry)
+    │   │   ├── mcp/                   # mod.rs (22 MCP tools, Prompts, Resources) + sse.rs (Streamable HTTP SSE registry)
     │   │   ├── server/                # Axum HTTP/WS/SSE router (/api/*, /api/backup/*, /api/vault/*, /mcp) + security_guard_middleware
     │   │   ├── store/                 # config.rs (atomic JSON, masking, ACLs), vault.rs (DPAPI, Hello, Argon2id+XChaCha20),
     │   │   │                          # backup.rs (.vxdbackup encrypted export/preview/import)

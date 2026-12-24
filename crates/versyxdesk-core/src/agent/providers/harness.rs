@@ -703,7 +703,7 @@ pub fn build_harness_mcp_prompt(
     let guidance = match (ask_only, ui_automation_for_agent) {
         (true, true) => "ASK-ONLY MODE: Inspect desktop_inspect_ui (semantic UI tree + OCR) and/or desktop_screenshot and answer the user's question WITHOUT performing mutating clicks/keys/typing.".to_string(),
         (true, false) => "ASK-ONLY MODE (UI Tree Off): Inspect desktop_screenshot (do not call desktop_inspect_ui) and answer the user's question WITHOUT performing mutating clicks/keys/typing.".to_string(),
-        (false, true) => "Prefer desktop_inspect_ui to inspect window controls and exact click centers cheaply (with automatic local OCR fallback), alongside desktop_screenshot, desktop_click / desktop_action_sequence / desktop_paste / desktop_wait_for_change / desktop_hotkey to accomplish the goal, then verify on screen.".to_string(),
+        (false, true) => "Prefer desktop_inspect_ui + semantic actions (desktop_click_element / desktop_type_element) to inspect and target controls by nodeId or { role, name } with automatic local OCR fallback, alongside desktop_screenshot, desktop_click / desktop_action_sequence / desktop_paste / desktop_wait_for_change / desktop_hotkey to accomplish the goal, then verify on screen.".to_string(),
         (false, false) => "UI Tree Off: Use desktop_screenshot (with grid/region if needed; do not call desktop_inspect_ui), desktop_click / desktop_action_sequence / desktop_paste / desktop_wait_for_change / desktop_hotkey to accomplish the goal, then verify on screen.".to_string(),
     };
     [

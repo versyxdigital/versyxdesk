@@ -11,14 +11,18 @@
 //! - Ref-counted `ControlMode::Autonomous` transitions so concurrent autonomous runs on a session
 //!   restore the operator's prior mode ONLY when the last autonomous run exits.
 
+use crate::desktop::visual_diff::{
+    FrameDiffOptions, FrameSample, compare_frame_samples, extract_region_sample_from_rgba,
+};
 use crate::types::{
-    ActiveInputLease, ControlMode, LeaseWaiterInfo, SessionLeaseSnapshot,
+    ActiveInputLease, ControlMode, DesktopAction, LeaseWaiterInfo, RgbaFrame, ScreenRegion,
+    SessionLeaseSnapshot,
 };
 use chrono::Utc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{OwnedMutexGuard, watch};
+use tokio::sync::{Notify, OwnedMutexGuard, watch};
 
 /// Default per-session cooperative agent limit (configurable `1..=8` in `AgentDefaultsConfig`).
 pub const DEFAULT_MAX_AGENTS_PER_SESSION: u32 = 4;
@@ -28,6 +32,13 @@ pub const MAX_AGENTS_PER_SESSION_HARD_CAP: u32 = 8;
 pub const MAX_TOTAL_ACTIVE_AGENT_RUNS: usize = 24;
 /// Polite yield window (ms) after live human mouse/keyboard input before a queued agent injects.
 pub const HUMAN_INPUT_YIELD_MS: u64 = 600;
+/// Maximum bounded wait (ms) before taking a turn screenshot while a peer holds `input_lease`.
+pub const PRE_OBSERVE_LEASE_WAIT_MS: u64 = 1_500;
+/// Maximum bounded wait (ms) inside `input_lease` after mutating input for `RgbaFrame.seq` to advance.
+pub const POST_ACTION_FRAME_SETTLE_MS: u64 = 280;
+/// Maximum free stale-frame retries per step before proceeding (prevents infinite livelock under
+/// continuous background animation while protecting agents from burning `max_steps` on peer churn).
+pub const MAX_STALE_RETRIES_PER_STEP: u32 = 2;
 /// Maximum UTF-8 characters for a sanitized agent display label.
 pub const MAX_AGENT_LABEL_CHARS: usize = 40;
 /// Maximum UTF-8 characters for a lease action summary.
@@ -47,6 +58,16 @@ pub const AGENT_COLOR_PALETTE: [&str; 8] = [
 
 pub fn agent_color_for_slot(slot: usize) -> &'static str {
     AGENT_COLOR_PALETTE[slot % AGENT_COLOR_PALETTE.len()]
+}
+
+/// Stable deterministic accent color for external MCP subagents identified by `agentLabel`.
+pub fn agent_color_for_label(label: &str) -> &'static str {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in label.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    AGENT_COLOR_PALETTE[(hash as usize) % AGENT_COLOR_PALETTE.len()]
 }
 
 /// Strips Unicode bidi/format/tag characters, collapses control characters/newlines/whitespace
@@ -205,8 +226,13 @@ pub type LeaseBroadcastFn = Arc<dyn Fn(SessionLeaseSnapshot) + Send + Sync>;
 /// Per-session cooperative coordination engine owned by `DesktopSession`.
 pub struct SessionCoopState {
     input_lease: Arc<tokio::sync::Mutex<()>>,
+    lease_idle_notify: Notify,
     input_epoch: AtomicU64,
     human_input_epoch: AtomicU64,
+    /// Tracks the previous human mouse button mask so passive hover (`0 -> 0`) never spuriously
+    /// bumps `input_epoch` at 60 Hz, while press (`0 -> m`), drag (`m -> m`), and release (`m -> 0`)
+    /// all immediately trigger human preemption and freshness invalidation.
+    last_human_mouse_mask: AtomicI32,
     /// Monotonic anchor for `human_yield_until_ms` (immune to NTP / wall-clock jumps).
     monotonic_origin: Instant,
     /// Elapsed milliseconds since `monotonic_origin` until which queued agents politely yield
@@ -226,8 +252,10 @@ impl SessionCoopState {
     pub fn new() -> Self {
         Self {
             input_lease: Arc::new(tokio::sync::Mutex::new(())),
+            lease_idle_notify: Notify::new(),
             input_epoch: AtomicU64::new(1),
             human_input_epoch: AtomicU64::new(0),
+            last_human_mouse_mask: AtomicI32::new(0),
             monotonic_origin: Instant::now(),
             human_yield_until_ms: AtomicU64::new(0),
             revision: AtomicU64::new(1),
@@ -273,6 +301,17 @@ impl SessionCoopState {
         self.bump_revision();
     }
 
+    /// Records a live human mouse event, bumping `input_epoch` and the human yield window ONLY
+    /// on active button press, drag, or release (`mask != 0 || prev_mask != 0`). Passive hover
+    /// (`mask == 0 && prev_mask == 0`) does NOT bump `input_epoch` so moving the cursor across
+    /// the viewport to click **Approve** never causes 60 Hz false staleness.
+    pub fn record_human_mouse(&self, mask: i32) {
+        let prev = self.last_human_mouse_mask.swap(mask, Ordering::AcqRel);
+        if mask != 0 || prev != 0 {
+            self.record_human_input();
+        }
+    }
+
     pub fn human_yield_remaining(&self) -> Option<Duration> {
         let until = self.human_yield_until_ms.load(Ordering::Acquire);
         if until == 0 {
@@ -303,6 +342,52 @@ impl SessionCoopState {
             .is_some()
     }
 
+    /// Pre-observation barrier: if a peer currently holds `input_lease`, waits cleanly (bounded
+    /// and abort-aware) until that peer's action + post-action frame settle complete so this
+    /// agent never captures a half-finished stroke or mid-typing frame. Zero wait when idle.
+    pub async fn wait_for_idle_before_observe(
+        &self,
+        mut abort_rx: Option<watch::Receiver<bool>>,
+        max_wait: Duration,
+    ) {
+        if !self.is_lease_active() || max_wait.is_zero() {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            if let Some(ref rx) = abort_rx
+                && *rx.borrow()
+            {
+                return;
+            }
+            // Register waiter BEFORE checking `is_lease_active()` so we cannot miss a wakeup
+            // fired concurrently on lease drop.
+            let notified = self.lease_idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_lease_active() {
+                return;
+            }
+            match abort_rx.as_mut() {
+                Some(rx) => {
+                    tokio::select! {
+                        biased;
+                        _ = wait_abort(rx) => return,
+                        _ = tokio::time::sleep_until(deadline) => return,
+                        _ = notified => {}
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep_until(deadline) => return,
+                        _ = notified => {}
+                    }
+                }
+            }
+        }
+    }
+
     pub fn snapshot(&self) -> SessionLeaseSnapshot {
         let tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
         SessionLeaseSnapshot {
@@ -329,7 +414,7 @@ impl SessionCoopState {
         // Register waiter BEFORE awaiting mutex so UI immediately shows queue order and RAII
         // drop removes the waiter cleanly if cancelled while waiting.
         let ticket = {
-            let mut tr = self.tracker.lock().unwrap();
+            let mut tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
             let t = tr.next_ticket;
             tr.next_ticket = tr.next_ticket.wrapping_add(1).max(1);
             tr.waiters.push((
@@ -393,7 +478,7 @@ impl SessionCoopState {
         // Promote waiter -> active holder atomically under `tracker`.
         waiter_guard.disarmed = true;
         {
-            let mut tr = self.tracker.lock().unwrap();
+            let mut tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
             tr.waiters.retain(|(t, _)| *t != ticket);
             tr.active = Some(ActiveInputLease {
                 holder_id: req.holder_id,
@@ -475,16 +560,17 @@ impl InputLeaseGuard {
 
 impl Drop for InputLeaseGuard {
     fn drop(&mut self) {
-        // 1. Clear active metadata FIRST (poison-safe) so `tr.active` can never get stuck even if
-        //    a custom cleanup hook panics.
+        // 1. Run modifier-release cleanup FIRST (wrapped in `catch_unwind`) while `tr.active` is
+        //    still `Some` and `_mutex_guard` is still held — closing any micro-window where
+        //    `wait_for_idle_before_observe()` sees `is_lease_active() == false` while key-ups are
+        //    still in flight, while guaranteeing step 2 always clears `tr.active` even on panic.
+        if let Some(cleanup) = self.on_drop_release_modifiers.take() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cleanup));
+        }
+        // 2. Clear active metadata (poison-safe) and notify UI listeners.
         {
             let mut tr = self.coop.tracker.lock().unwrap_or_else(|e| e.into_inner());
             tr.active = None;
-        }
-        // 2. Run modifier-release cleanup while STILL holding `_mutex_guard` so the next queued
-        //    FIFO waiter observes clean key state, catching panics to prevent double-panic aborts.
-        if let Some(cleanup) = self.on_drop_release_modifiers.take() {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cleanup));
         }
         self.coop.bump_revision();
         if let Some(ref cb) = self.on_change {
@@ -493,8 +579,234 @@ impl Drop for InputLeaseGuard {
             }));
         }
         // 3. Explicitly release the underlying FIFO mutex guard LAST so the next waiter enters
-        //    only after metadata and modifier cleanup are completely finished.
+        //    only after metadata and modifier cleanup are completely finished, then wake any
+        //    pre-observation screenshot barriers.
         let _ = self._mutex_guard.take();
+        self.coop.lease_idle_notify.notify_waiters();
+    }
+}
+
+/// Snapshot of desktop state captured right when an agent observes a frame for planning.
+#[derive(Debug, Clone)]
+pub struct ObservationStamp {
+    pub input_epoch: u64,
+    pub frame_seq: u64,
+    pub region_sample: Option<FrameSample>,
+    pub region: Option<ScreenRegion>,
+}
+
+/// Outcome of optimistic pre-execution freshness verification inside `input_lease`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FreshnessVerdict {
+    Fresh,
+    Stale { reason: String },
+}
+
+fn point_in_region(x: i32, y: i32, r: ScreenRegion) -> bool {
+    if x < 0 || y < 0 {
+        return false;
+    }
+    let ux = x as u32;
+    let uy = y as u32;
+    ux >= r.x
+        && ux < r.x.saturating_add(r.width)
+        && uy >= r.y
+        && uy < r.y.saturating_add(r.height)
+}
+
+/// Returns `true` if `action` targets spatial coordinates strictly inside `region` (used to allow
+/// disjoint-region fast-path execution when a peer mutated another part of the screen).
+/// Keyboard-only actions (`TypeText`, `PressKey`, `Hotkey`, `ClipboardSet`) return `false`
+/// because keyboard focus is desktop-global on Windows unless atomically re-focused.
+pub fn action_targets_inside_region(action: &DesktopAction, region: ScreenRegion) -> bool {
+    match action {
+        DesktopAction::Click { x, y, .. }
+        | DesktopAction::DoubleClick { x, y }
+        | DesktopAction::RightClick { x, y }
+        | DesktopAction::MoveMouse { x, y }
+        | DesktopAction::Scroll { x, y, .. } => point_in_region(*x, *y, region),
+        DesktopAction::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+        } => point_in_region(*from_x, *from_y, region) && point_in_region(*to_x, *to_y, region),
+        DesktopAction::ClickElement {
+            resolved_x: Some(x),
+            resolved_y: Some(y),
+            ..
+        }
+        | DesktopAction::TypeElement {
+            resolved_x: Some(x),
+            resolved_y: Some(y),
+            ..
+        } => point_in_region(*x, *y, region),
+        DesktopAction::Wait { .. }
+        | DesktopAction::Screenshot
+        | DesktopAction::InspectUi { .. }
+        | DesktopAction::Finish { .. }
+        | DesktopAction::SpawnAgents { .. } => true,
+        _ => false,
+    }
+}
+
+/// Returns `Some(reason)` if `action` has explicit spatial coordinates that fall OUTSIDE the
+/// caller's declared `workspace_region`. Keyboard-only actions without coordinates return `None`.
+pub fn check_action_workspace_bounds(
+    action: &DesktopAction,
+    region: ScreenRegion,
+) -> Option<String> {
+    let outside = match action {
+        DesktopAction::Click { x, y, .. }
+        | DesktopAction::DoubleClick { x, y }
+        | DesktopAction::RightClick { x, y }
+        | DesktopAction::MoveMouse { x, y }
+        | DesktopAction::Scroll { x, y, .. } => !point_in_region(*x, *y, region),
+        DesktopAction::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+        } => !point_in_region(*from_x, *from_y, region) || !point_in_region(*to_x, *to_y, region),
+        DesktopAction::ClickElement {
+            resolved_x: Some(x),
+            resolved_y: Some(y),
+            ..
+        }
+        | DesktopAction::TypeElement {
+            resolved_x: Some(x),
+            resolved_y: Some(y),
+            ..
+        } => !point_in_region(*x, *y, region),
+        _ => false,
+    };
+    if outside {
+        Some(format!(
+            "Action target falls outside assigned workspaceRegion ({}x{} @ ({}, {})).",
+            region.width, region.height, region.x, region.y
+        ))
+    } else {
+        None
+    }
+}
+
+/// Bounded post-action frame-settle barrier run at the tail of an acquired `input_lease` so the
+/// next queued agent observes the newly rendered desktop frame (`RgbaFrame.seq > pre_action_seq`).
+pub async fn post_action_frame_settle(
+    frame_rx: &mut watch::Receiver<Arc<RgbaFrame>>,
+    pre_action_seq: u64,
+    max_wait: Duration,
+    mut abort_rx: Option<watch::Receiver<bool>>,
+) -> u64 {
+    let cur = frame_rx.borrow_and_update().seq;
+    if cur > pre_action_seq || max_wait.is_zero() {
+        return cur;
+    }
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        if let Some(ref rx) = abort_rx
+            && *rx.borrow()
+        {
+            return frame_rx.borrow().seq;
+        }
+        match abort_rx.as_mut() {
+            Some(rx) => {
+                tokio::select! {
+                    biased;
+                    _ = wait_abort(rx) => return frame_rx.borrow().seq,
+                    _ = tokio::time::sleep_until(deadline) => return frame_rx.borrow().seq,
+                    res = frame_rx.changed() => {
+                        if res.is_err() {
+                            return frame_rx.borrow().seq;
+                        }
+                        let seq = frame_rx.borrow_and_update().seq;
+                        if seq > pre_action_seq {
+                            return seq;
+                        }
+                    }
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => return frame_rx.borrow().seq,
+                    res = frame_rx.changed() => {
+                        if res.is_err() {
+                            return frame_rx.borrow().seq;
+                        }
+                        let seq = frame_rx.borrow_and_update().seq;
+                        if seq > pre_action_seq {
+                            return seq;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Optimistic pre-execution freshness gate (evaluated INSIDE `input_lease`):
+/// - Fast path (0 ms): `current_epoch == stamp.input_epoch` -> `Fresh`.
+/// - Disjoint workspace fast path: `stamp.region` + `stamp.region_sample` present AND action
+///   targets inside `region` -> off-thread `visual_diff` check; if `!metrics.significant`, returns
+///   `Fresh` so peers in disjoint quadrants never waste LLM retries!
+/// - Otherwise returns `Stale { reason }` so the agent releases the lease and re-observes.
+pub async fn evaluate_freshness(
+    stamp: ObservationStamp,
+    current_epoch: u64,
+    current_frame: Arc<RgbaFrame>,
+    desktop_width: u32,
+    desktop_height: u32,
+    action: &DesktopAction,
+) -> FreshnessVerdict {
+    if current_epoch == stamp.input_epoch {
+        return FreshnessVerdict::Fresh;
+    }
+
+    if let (Some(region), Some(obs_sample)) = (stamp.region, stamp.region_sample)
+        && action_targets_inside_region(action, region)
+    {
+        // Fail CLOSED if a peer or human bumped `input_epoch` yet no newer video frame has arrived
+        // (`current_frame.seq <= stamp.frame_seq`), rather than falsely assuming nothing changed.
+        if current_frame.seq <= stamp.frame_seq {
+            return FreshnessVerdict::Stale {
+                reason: format!(
+                    "Desktop input occurred (epoch {} -> {}) without a newer rendered frame yet; re-observing fresh frame.",
+                    stamp.input_epoch, current_epoch
+                ),
+            };
+        }
+        let diff_res = tokio::task::spawn_blocking(move || {
+            let live_sample = extract_region_sample_from_rgba(
+                &current_frame,
+                desktop_width,
+                desktop_height,
+                region,
+            );
+            compare_frame_samples(&obs_sample, &live_sample, &FrameDiffOptions::default())
+        })
+        .await;
+        if let Ok(metrics) = diff_res {
+            if !metrics.significant {
+                return FreshnessVerdict::Fresh;
+            }
+            return FreshnessVerdict::Stale {
+                reason: format!(
+                    "Assigned workspace region changed ({:.1}%, {} px) after peer/human input (epoch {} -> {}).",
+                    metrics.changed_percent,
+                    metrics.changed_pixels,
+                    stamp.input_epoch,
+                    current_epoch
+                ),
+            };
+        }
+    }
+
+    FreshnessVerdict::Stale {
+        reason: format!(
+            "Desktop state changed (inputEpoch {} -> {}) while planning action; re-observing fresh frame.",
+            stamp.input_epoch, current_epoch
+        ),
     }
 }
 
@@ -683,5 +995,286 @@ mod tests {
             yield_wait_start.elapsed() >= Duration::from_millis(HUMAN_INPUT_YIELD_MS - 100),
             "acquire_lease must politely yield across live human input window"
         );
+    }
+
+    #[tokio::test]
+    async fn freshness_gate_disjoint_vs_overlapping_and_barriers() {
+        let coop = Arc::new(SessionCoopState::new());
+
+        // 1. Pre-observation barrier returns immediately when idle, waits cleanly when held,
+        //    and aborts promptly if cancelled while waiting.
+        let t0 = Instant::now();
+        coop.wait_for_idle_before_observe(None, Duration::from_millis(500))
+            .await;
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        let g = coop
+            .acquire_lease(
+                LeaseAcquireRequest::for_agent("r1", "Agent 1", "#22c55e", "Draw"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let (obs_abort_tx, obs_abort_rx) = watch::channel(false);
+        let coop_ab = coop.clone();
+        let abort_wait_task = tokio::spawn(async move {
+            let start = Instant::now();
+            coop_ab
+                .wait_for_idle_before_observe(Some(obs_abort_rx), Duration::from_millis(1500))
+                .await;
+            start.elapsed()
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = obs_abort_tx.send(true);
+        assert!(
+            abort_wait_task.await.unwrap() < Duration::from_millis(300),
+            "wait_for_idle_before_observe must cancel promptly on abort"
+        );
+
+        let coop_w = coop.clone();
+        let wait_task = tokio::spawn(async move {
+            let start = Instant::now();
+            coop_w
+                .wait_for_idle_before_observe(None, Duration::from_millis(1000))
+                .await;
+            start.elapsed()
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        drop(g);
+        let waited = wait_task.await.unwrap();
+        assert!(waited >= Duration::from_millis(45) && waited < Duration::from_millis(500));
+
+        // 1b. Passive human hover (mask 0 -> 0) must NOT bump input_epoch, while press/drag/release do!
+        let ep_hover = coop.input_epoch();
+        coop.record_human_mouse(0);
+        coop.record_human_mouse(0);
+        assert_eq!(coop.input_epoch(), ep_hover, "passive hover must not bump input_epoch");
+        coop.record_human_mouse(1);
+        assert_eq!(coop.input_epoch(), ep_hover + 1, "button press must bump input_epoch");
+        coop.record_human_mouse(0);
+        assert_eq!(coop.input_epoch(), ep_hover + 2, "button release must bump input_epoch");
+        coop.record_human_mouse(0);
+        assert_eq!(coop.input_epoch(), ep_hover + 2, "hover after release must not bump input_epoch");
+
+        // 2. Post-action frame settle returns immediately on seq advance, bounds static frames,
+        //    and cancels promptly on abort!
+        let f1 = Arc::new(RgbaFrame {
+            width: 64,
+            height: 64,
+            data: Arc::new(vec![10u8; 64 * 64 * 4]),
+            seq: 1,
+        });
+        let (ftx, mut frx) = watch::channel(f1.clone());
+        let ftx_c = ftx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            ftx_c.send_replace(Arc::new(RgbaFrame {
+                width: 64,
+                height: 64,
+                data: Arc::new(vec![20u8; 64 * 64 * 4]),
+                seq: 2,
+            }));
+        });
+        let settled = post_action_frame_settle(&mut frx, 1, Duration::from_millis(280), None).await;
+        assert_eq!(settled, 2);
+
+        // Static frame bounds cleanly at max_wait
+        let static_start = Instant::now();
+        let static_seq =
+            post_action_frame_settle(&mut frx, 2, Duration::from_millis(70), None).await;
+        assert_eq!(static_seq, 2);
+        assert!(
+            static_start.elapsed() >= Duration::from_millis(50)
+                && static_start.elapsed() < Duration::from_millis(300)
+        );
+
+        // Abort cancels frame settle promptly without waiting out max_wait
+        let (s_abort_tx, s_abort_rx) = watch::channel(false);
+        let mut frx_ab = ftx.subscribe();
+        let ab_start = Instant::now();
+        let ab_task = tokio::spawn(async move {
+            post_action_frame_settle(&mut frx_ab, 2, Duration::from_millis(500), Some(s_abort_rx))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let _ = s_abort_tx.send(true);
+        assert_eq!(ab_task.await.unwrap(), 2);
+        assert!(ab_start.elapsed() < Duration::from_millis(250));
+
+        // 3. Optimistic freshness evaluation:
+        //    - Unchanged epoch -> Fresh (fast path)
+        //    - Disjoint right-half mutation while left-half region is unchanged -> Fresh!
+        //    - Mutation inside left-half region -> Stale!
+        //    - Unscoped desktop after epoch bump -> Stale!
+        let mut buf_base = vec![0u8; 100 * 100 * 4];
+        for px in buf_base.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[30, 30, 30, 255]);
+        }
+        let frame_base = Arc::new(RgbaFrame {
+            width: 100,
+            height: 100,
+            data: Arc::new(buf_base.clone()),
+            seq: 10,
+        });
+        let left_region = ScreenRegion {
+            x: 0,
+            y: 0,
+            width: 50,
+            height: 100,
+        };
+        let left_sample = extract_region_sample_from_rgba(&frame_base, 100, 100, left_region);
+        let click_left = DesktopAction::Click {
+            x: 20,
+            y: 40,
+            button: None,
+        };
+
+        // Fast path: same epoch
+        assert_eq!(
+            evaluate_freshness(
+                ObservationStamp {
+                    input_epoch: 5,
+                    frame_seq: 10,
+                    region_sample: Some(left_sample.clone()),
+                    region: Some(left_region),
+                },
+                5,
+                frame_base.clone(),
+                100,
+                100,
+                &click_left,
+            )
+            .await,
+            FreshnessVerdict::Fresh
+        );
+
+        // Epoch bumped while frame seq has NOT yet advanced -> fail CLOSED (Stale!)
+        assert!(matches!(
+            evaluate_freshness(
+                ObservationStamp {
+                    input_epoch: 5,
+                    frame_seq: 10,
+                    region_sample: Some(left_sample.clone()),
+                    region: Some(left_region),
+                },
+                6,
+                frame_base,
+                100,
+                100,
+                &click_left,
+            )
+            .await,
+            FreshnessVerdict::Stale { .. }
+        ));
+
+        // Disjoint right-half painted white (x=60..95) -> left_region unchanged -> Fresh!
+        let mut buf_right_changed = buf_base.clone();
+        for y in 10..90 {
+            for x in 60..95 {
+                let off = (y * 100 + x) * 4;
+                buf_right_changed[off..off + 4].copy_from_slice(&[240, 240, 240, 255]);
+            }
+        }
+        let frame_right_changed = Arc::new(RgbaFrame {
+            width: 100,
+            height: 100,
+            data: Arc::new(buf_right_changed),
+            seq: 11,
+        });
+        assert_eq!(
+            evaluate_freshness(
+                ObservationStamp {
+                    input_epoch: 5,
+                    frame_seq: 10,
+                    region_sample: Some(left_sample.clone()),
+                    region: Some(left_region),
+                },
+                6,
+                frame_right_changed.clone(),
+                100,
+                100,
+                &click_left,
+            )
+            .await,
+            FreshnessVerdict::Fresh
+        );
+
+        // Keyboard-only action on epoch bump is conservatively Stale (global focus)
+        let type_act = DesktopAction::TypeText {
+            text: "hi".into(),
+            submit: None,
+            newline_mode: None,
+            method: None,
+            restore_clipboard: None,
+        };
+        assert!(matches!(
+            evaluate_freshness(
+                ObservationStamp {
+                    input_epoch: 5,
+                    frame_seq: 10,
+                    region_sample: Some(left_sample.clone()),
+                    region: Some(left_region),
+                },
+                6,
+                frame_right_changed,
+                100,
+                100,
+                &type_act,
+            )
+            .await,
+            FreshnessVerdict::Stale { .. }
+        ));
+
+        // Overlapping left-half painted white -> Stale!
+        let mut buf_left_changed = buf_base;
+        for y in 10..60 {
+            for x in 5..45 {
+                let off = (y * 100 + x) * 4;
+                buf_left_changed[off..off + 4].copy_from_slice(&[250, 250, 250, 255]);
+            }
+        }
+        let frame_left_changed = Arc::new(RgbaFrame {
+            width: 100,
+            height: 100,
+            data: Arc::new(buf_left_changed),
+            seq: 12,
+        });
+        assert!(matches!(
+            evaluate_freshness(
+                ObservationStamp {
+                    input_epoch: 5,
+                    frame_seq: 10,
+                    region_sample: Some(left_sample),
+                    region: Some(left_region),
+                },
+                6,
+                frame_left_changed.clone(),
+                100,
+                100,
+                &click_left,
+            )
+            .await,
+            FreshnessVerdict::Stale { .. }
+        ));
+
+        // Unscoped shared desktop on epoch bump -> Stale!
+        assert!(matches!(
+            evaluate_freshness(
+                ObservationStamp {
+                    input_epoch: 5,
+                    frame_seq: 10,
+                    region_sample: None,
+                    region: None,
+                },
+                6,
+                frame_left_changed,
+                100,
+                100,
+                &click_left,
+            )
+            .await,
+            FreshnessVerdict::Stale { .. }
+        ));
     }
 }

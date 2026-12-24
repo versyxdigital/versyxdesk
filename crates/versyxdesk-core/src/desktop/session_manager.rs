@@ -2,7 +2,8 @@ use crate::desktop::clipboard_image::{sha256_hex, validate_clipboard_png_payload
 use crate::desktop::audio::SessionAudioPacket;
 use crate::desktop::coop::{
     AutoModeTracker, InputLeaseGuard, LeaseAcquireRequest, LeaseBroadcastFn, LeaseCursorTag,
-    SessionCoopState,
+    POST_ACTION_FRAME_SETTLE_MS, SessionCoopState, check_action_workspace_bounds,
+    post_action_frame_settle,
 };
 use crate::desktop::direct_native::{
     AudioSinkSlot, CursorSinkSlot, DirectNativeEvent, DirectNativeHandle, FileTransferWireMessage,
@@ -583,6 +584,34 @@ struct CachedUiSnapshot {
 /// A pre-resolved semantic action paired with its exact [`ApprovedTargetIdentity`] so `Auto` mode
 /// executes in a single UIA/OCR pass while post-approval execution verifies the exact approved
 /// control fail-closed without polluting `ui_snapshots`.
+/// Structured error returned by freshness-checked desktop execution helpers so MCP & REST
+/// callers can distinguish stale-frame rejection (`staleFrame: true`) from general action errors.
+#[derive(Debug, Clone)]
+pub enum ActionExecError {
+    StaleFrame {
+        expected_epoch: u64,
+        current_epoch: u64,
+        current_frame_seq: u64,
+    },
+    Other(String),
+}
+
+impl std::fmt::Display for ActionExecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StaleFrame {
+                expected_epoch,
+                current_epoch,
+                ..
+            } => write!(
+                f,
+                "Desktop state changed since expectedInputEpoch ({expected_epoch} -> {current_epoch}). Call desktop_screenshot to re-ground before retrying."
+            ),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PreparedSemanticAction {
     pub action: DesktopAction,
@@ -845,6 +874,31 @@ impl DesktopSession {
 
     pub fn input_epoch(&self) -> u64 {
         self.coop.input_epoch()
+    }
+
+    pub fn latest_frame_seq(&self) -> u64 {
+        self.frame_tx.borrow().seq
+    }
+
+    /// Runs the bounded post-action frame-settle barrier inside an acquired `input_lease` so the
+    /// next queued agent observes the newly rendered frame (`RgbaFrame.seq > pre_seq`). Returns
+    /// immediately (0 ms) when the session has no active framebuffer yet (`has_frame == false`).
+    pub async fn wait_for_post_action_frame_settle(
+        &self,
+        pre_seq: u64,
+        frame_rx: &mut watch::Receiver<Arc<RgbaFrame>>,
+        abort_rx: Option<watch::Receiver<bool>>,
+    ) -> u64 {
+        if !self.has_frame.load(Ordering::Acquire) {
+            return pre_seq;
+        }
+        post_action_frame_settle(
+            frame_rx,
+            pre_seq,
+            Duration::from_millis(POST_ACTION_FRAME_SETTLE_MS),
+            abort_rx,
+        )
+        .await
     }
 
     pub fn lease_broadcast_fn(&self) -> LeaseBroadcastFn {
@@ -3058,7 +3112,7 @@ impl DesktopSession {
         if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
             return;
         }
-        self.coop.record_human_input();
+        self.coop.record_human_mouse(mask);
         let (w, h) = self.dimensions();
         let max_x = w.clamp(1, i32::MAX as u32) as i32 - 1;
         let max_y = h.clamp(1, i32::MAX as u32) as i32 - 1;
@@ -3076,7 +3130,11 @@ impl DesktopSession {
         if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
             return;
         }
-        self.coop.record_human_input();
+        if delta_y != 0 || delta_x != 0 {
+            self.coop.record_human_input();
+        } else {
+            self.coop.record_human_mouse(mask);
+        }
         let (w, h) = self.dimensions();
         let max_x = w.clamp(1, i32::MAX as u32) as i32 - 1;
         let max_y = h.clamp(1, i32::MAX as u32) as i32 - 1;
@@ -3108,7 +3166,7 @@ impl DesktopSession {
         if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
             return;
         }
-        self.coop.record_human_input();
+        self.coop.record_human_mouse(mask);
         let (multi_supported, active_idx, mon_dims) = {
             let st = self.state.lock().unwrap();
             let dims = st
@@ -3149,7 +3207,11 @@ impl DesktopSession {
         if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
             return;
         }
-        self.coop.record_human_input();
+        if delta_y != 0 || delta_x != 0 {
+            self.coop.record_human_input();
+        } else {
+            self.coop.record_human_mouse(mask);
+        }
         let (multi_supported, active_idx, mon_dims) = {
             let st = self.state.lock().unwrap();
             let dims = st
@@ -3361,7 +3423,7 @@ impl DesktopSession {
                                 instr.args.get(1).map(|s| s.parse::<i32>()),
                                 instr.args.get(2).map(|s| s.parse::<i32>()),
                             ) {
-                                sess.coop.record_human_input();
+                                sess.coop.record_human_mouse(m);
                                 sess.send_mouse_to_target(x, y, m);
                             }
                         }
@@ -3516,12 +3578,30 @@ impl DesktopSession {
         region_name: Option<&str>,
         grid_step: Option<u32>,
     ) -> Result<CapturedScreenshot, String> {
+        self.capture_screenshot_with_frame(with_grid, max_width, region, region_name, grid_step)
+            .await
+            .map(|(shot, _, _)| shot)
+    }
+
+    /// Captures a PNG screenshot paired with the EXACT `Arc<RgbaFrame>` that was encoded and the
+    /// pre-capture `input_epoch` read immediately before snapshotting `frame_tx`, guaranteeing zero
+    /// mismatch between the LLM/MCP image, `frameSeq`, `inputEpoch`, and region pixel diffs.
+    pub async fn capture_screenshot_with_frame(
+        &self,
+        with_grid: bool,
+        max_width: Option<u32>,
+        region: Option<ScreenRegion>,
+        region_name: Option<&str>,
+        grid_step: Option<u32>,
+    ) -> Result<(CapturedScreenshot, Arc<RgbaFrame>, u64), String> {
         let resolved_region = self.resolve_region(region, region_name)?;
+        let input_epoch = self.coop.input_epoch();
         let frame = self.capture_raw_rgba().await?;
+        let frame_for_encode = frame.clone();
         let (dw, dh) = self.dimensions();
-        tokio::task::spawn_blocking(move || {
+        let shot = tokio::task::spawn_blocking(move || {
             render_screenshot_from_rgba(
-                &frame,
+                &frame_for_encode,
                 dw,
                 dh,
                 resolved_region,
@@ -3531,7 +3611,8 @@ impl DesktopSession {
             )
         })
         .await
-        .map_err(|e| format!("Screenshot encode task failed: {e}"))?
+        .map_err(|e| format!("Screenshot encode task failed: {e}"))??;
+        Ok((shot, frame, input_epoch))
     }
 
     /// Inspects the remote desktop's semantic UI tree (Win32 `IUIAutomation` on Versyx Native
@@ -4262,6 +4343,7 @@ impl DesktopSession {
 
         let started_at = Instant::now();
         let mut frame_rx = self.frame_tx.subscribe();
+        let mut latest_frame_epoch = self.coop.input_epoch();
         let mut latest_frame = self.capture_raw_rgba().await?;
         let mut last_seq = latest_frame.seq;
         // Mark current watch value as seen so `frame_rx.changed()` wakes on the next real frame.
@@ -4338,10 +4420,12 @@ impl DesktopSession {
                 watch_region = normalize_watch(dw, dh)?;
             }
 
-            latest_frame = frame_rx.borrow_and_update().clone();
+            let candidate_epoch = self.coop.input_epoch();
+            let candidate_frame = frame_rx.borrow_and_update().clone();
 
             // Short-circuit when the frame sequence number hasn't advanced and dimensions didn't change
-            if latest_frame.seq == last_seq && !dims_changed {
+            // (preserving `latest_frame_epoch` paired with the actual `latest_frame` snapshot).
+            if candidate_frame.seq == last_seq && !dims_changed {
                 if mode == VisualWaitMode::ChangeThenSettle
                     && changed
                     && stable_since.elapsed().as_millis() as u64 >= settle_ms
@@ -4352,6 +4436,8 @@ impl DesktopSession {
                 }
                 continue;
             }
+            latest_frame = candidate_frame;
+            latest_frame_epoch = candidate_epoch;
             last_seq = latest_frame.seq;
             last_diff_at = Instant::now();
 
@@ -4412,7 +4498,9 @@ impl DesktopSession {
         };
         let default_mw = if screenshot_region.is_some() { None } else { Some(1280) };
         let final_mw = opts.max_width.or(default_mw);
+        let final_input_epoch = latest_frame_epoch;
         let final_frame = latest_frame.clone();
+        let final_frame_seq = final_frame.seq;
         let screenshot = tokio::task::spawn_blocking(move || {
             render_screenshot_from_rgba(
                 &final_frame,
@@ -4441,6 +4529,8 @@ impl DesktopSession {
             region: watch_region,
             desktop_width: dw,
             desktop_height: dh,
+            input_epoch: final_input_epoch,
+            frame_seq: final_frame_seq,
             screenshot,
         })
     }
@@ -4499,6 +4589,48 @@ impl DesktopSession {
             use_mcp_approver,
             redact_text_telemetry,
             crate::playbooks::MAX_SINGLE_TURN_SEQUENCE_STEPS,
+            None,
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    /// Cooperative variant of `execute_action_sequence` supporting atomic `expected_input_epoch`
+    /// verification inside the acquired FIFO input lease, optional `workspace_region` enforcement
+    /// on every step, and custom subagent cursor/approval tagging.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_action_sequence_with_coop(
+        &self,
+        steps: Vec<ActionSequenceStepInput>,
+        source: ActionSource,
+        pause_before_submit: bool,
+        settle_ms: Option<u64>,
+        checkpoint_with_grid: bool,
+        checkpoint_region: Option<ScreenRegion>,
+        checkpoint_region_name: Option<&str>,
+        checkpoint_max_width: Option<u32>,
+        use_mcp_approver: bool,
+        expected_input_epoch: Option<u64>,
+        cursor_tag: Option<LeaseCursorTag>,
+        workspace_region: Option<ScreenRegion>,
+    ) -> Result<ActionSequenceResult, ActionExecError> {
+        self.execute_action_sequence_with_redaction_and_limit(
+            steps,
+            source,
+            pause_before_submit,
+            settle_ms,
+            checkpoint_with_grid,
+            checkpoint_region,
+            checkpoint_region_name,
+            checkpoint_max_width,
+            use_mcp_approver,
+            false,
+            crate::playbooks::MAX_SINGLE_TURN_SEQUENCE_STEPS,
+            expected_input_epoch,
+            cursor_tag,
+            workspace_region,
         )
         .await
     }
@@ -4527,8 +4659,12 @@ impl DesktopSession {
             use_mcp_approver,
             redact_text_telemetry,
             crate::playbooks::MAX_PLAYBOOK_STEPS,
+            None,
+            None,
+            None,
         )
         .await
+        .map_err(|e| e.to_string())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4545,32 +4681,42 @@ impl DesktopSession {
         use_mcp_approver: bool,
         redact_text_telemetry: bool,
         max_steps: usize,
-    ) -> Result<ActionSequenceResult, String> {
+        expected_input_epoch: Option<u64>,
+        cursor_tag: Option<LeaseCursorTag>,
+        workspace_region: Option<ScreenRegion>,
+    ) -> Result<ActionSequenceResult, ActionExecError> {
         let _seq_guard = self.action_sequence_lock.lock().await;
         let max_steps = max_steps.clamp(1, crate::playbooks::MAX_PLAYBOOK_STEPS);
         if steps.is_empty() {
-            return Err("Action sequence requires at least 1 step.".into());
+            return Err(ActionExecError::Other(
+                "Action sequence requires at least 1 step.".into(),
+            ));
         }
         if steps.len() > max_steps {
-            return Err(format!(
+            return Err(ActionExecError::Other(format!(
                 "Action sequence supports at most {max_steps} steps per call."
-            ));
+            )));
         }
 
         let (dw, dh) = self.dimensions();
         let settle = settle_ms.unwrap_or(200).min(5_000);
-        let resolved_cp_region = self.resolve_region(checkpoint_region, checkpoint_region_name)?;
+        let resolved_cp_region = self
+            .resolve_region(checkpoint_region, checkpoint_region_name)
+            .map_err(ActionExecError::Other)?;
         let cp_region = match resolved_cp_region {
-            Some(r) => Some(normalize_region(
-                PartialRegion {
-                    x: r.x as f64,
-                    y: r.y as f64,
-                    width: r.width as f64,
-                    height: r.height as f64,
-                },
-                dw,
-                dh,
-            )?),
+            Some(r) => Some(
+                normalize_region(
+                    PartialRegion {
+                        x: r.x as f64,
+                        y: r.y as f64,
+                        width: r.width as f64,
+                        height: r.height as f64,
+                    },
+                    dw,
+                    dh,
+                )
+                .map_err(ActionExecError::Other)?,
+            ),
             None => None,
         };
 
@@ -4586,6 +4732,9 @@ impl DesktopSession {
         // actually runs.
         let mut seq_lease_guard: Option<InputLeaseGuard> = None;
         let mut seq_modifier_cleanup_armed = false;
+        let mut seq_expected_epoch = expected_input_epoch;
+        let mut seq_last_pre_action_seq: Option<u64> = None;
+        let mut seq_settle_rx = self.subscribe_frames();
         let seq_source_label = match source {
             ActionSource::Mcp => "MCP Sequence",
             ActionSource::Agent => "Agent Sequence",
@@ -4768,8 +4917,18 @@ impl DesktopSession {
             let step_needs_approval =
                 use_mcp_approver && self.needs_mcp_approval(Some(&action_to_run), true);
             if step_needs_approval {
-                // Release any active sequence lease BEFORE pre-approval UIA inspection and human
-                // approval wait so concurrent peers never stall on operator confirmation.
+                // Settle any prior non-approval visual step before releasing the sequence lease
+                // ahead of pre-approval UIA inspection and human approval waits.
+                if seq_lease_guard.is_some()
+                    && completed_steps > 0
+                    && let Some(pre_seq) = seq_last_pre_action_seq.take()
+                {
+                    self.wait_for_post_action_frame_settle(pre_seq, &mut seq_settle_rx, None)
+                        .await;
+                }
+                if seq_lease_guard.is_some() && expected_input_epoch.is_some() {
+                    seq_expected_epoch = Some(self.coop.input_epoch());
+                }
                 drop(seq_lease_guard.take());
                 seq_modifier_cleanup_armed = false;
             }
@@ -4818,6 +4977,28 @@ impl DesktopSession {
 
             let step_redact = redact_text_telemetry
                 || self.is_action_password_sensitive_for_session(&action_to_run);
+            if let Some(ws_region) = workspace_region {
+                let clamped_check = action_to_run.clamp_to_desktop(dw, dh);
+                if let Some(bounds_err) = check_action_workspace_bounds(&clamped_check, ws_region) {
+                    failed = true;
+                    results.push(ActionSequenceStepResult {
+                        index: i,
+                        requested_action,
+                        status: SequenceStepStatus::Error,
+                        label: format_action_label_redacted(&action_to_run, step_redact),
+                        duration_ms: step_start.elapsed().as_millis() as u64,
+                        note: None,
+                        error: Some(bounds_err),
+                    });
+                    mark_remaining_skipped(
+                        &mut results,
+                        i + 1,
+                        &format!("Stopped after error at step {}", i + 1),
+                        &steps,
+                    );
+                    break;
+                }
+            }
             let mut tracked_mcp_act: Option<(McpActivityRecord, Instant)> = None;
             let mut approved_by_human = false;
             if step_needs_approval {
@@ -4847,9 +5028,15 @@ impl DesktopSession {
                     error: None,
                     action: Some(preview_action),
                     action_meta: Some(preview_meta),
+                    agent_label: cursor_tag.as_ref().map(|t| t.agent_label.clone()),
+                    agent_color: cursor_tag.as_ref().map(|t| t.agent_color.clone()),
                 };
                 let approved = self
-                    .request_mcp_human_approval(&mut act, Some(&mcp_preview_act))
+                    .request_mcp_human_approval(
+                        &mut act,
+                        Some(&mcp_preview_act),
+                        cursor_tag.as_ref(),
+                    )
                     .await;
                 if !approved {
                     act.status = McpActivityStatus::Denied;
@@ -4877,20 +5064,56 @@ impl DesktopSession {
 
             if source != ActionSource::Human && is_mutating_desktop_action(&action_to_run) {
                 if seq_lease_guard.is_none() {
-                    let g = self
-                        .coop
-                        .acquire_lease(
-                            LeaseAcquireRequest::for_source(
-                                format!("seq-{seq_source_label}"),
-                                seq_source_label,
-                                format!("Action sequence ({} steps)", steps.len()),
-                            ),
-                            None,
-                            Some(self.lease_broadcast_fn()),
+                    let req = if let Some(ref tag) = cursor_tag {
+                        LeaseAcquireRequest::for_agent(
+                            &tag.run_id,
+                            &tag.agent_label,
+                            &tag.agent_color,
+                            format!("Action sequence ({} steps)", steps.len()),
                         )
-                        .await?;
+                    } else {
+                        LeaseAcquireRequest::for_source(
+                            format!("seq-{seq_source_label}"),
+                            seq_source_label,
+                            format!("Action sequence ({} steps)", steps.len()),
+                        )
+                    };
+                    let g = match self
+                        .coop
+                        .acquire_lease(req, None, Some(self.lease_broadcast_fn()))
+                        .await
+                    {
+                        Ok(g) => g,
+                        Err(e) => {
+                            if let Some((mut act, act_started)) = tracked_mcp_act.take() {
+                                act.status = McpActivityStatus::Error;
+                                act.duration_ms = Some(act_started.elapsed().as_millis() as u64);
+                                act.error = Some(e.clone());
+                                self.upsert_mcp_activity(act);
+                            }
+                            return Err(ActionExecError::Other(e));
+                        }
+                    };
                     seq_lease_guard = Some(g);
                     seq_modifier_cleanup_armed = false;
+                }
+                if let Some(expected) = seq_expected_epoch.take() {
+                    let current_epoch = self.coop.input_epoch();
+                    if current_epoch != expected {
+                        drop(seq_lease_guard.take());
+                        let err = ActionExecError::StaleFrame {
+                            expected_epoch: expected,
+                            current_epoch,
+                            current_frame_seq: self.latest_frame_seq(),
+                        };
+                        if let Some((mut act, act_started)) = tracked_mcp_act.take() {
+                            act.status = McpActivityStatus::Error;
+                            act.duration_ms = Some(act_started.elapsed().as_millis() as u64);
+                            act.error = Some(err.to_string());
+                            self.upsert_mcp_activity(act);
+                        }
+                        return Err(err);
+                    }
                 }
                 if !seq_modifier_cleanup_armed
                     && action_uses_keyboard(&action_to_run)
@@ -4916,6 +5139,7 @@ impl DesktopSession {
                 })
             };
 
+            let expects_visual = action_expects_visual_frame(&action_to_run);
             let exec_res = match prepared_to_exec {
                 Ok(prepared) => self
                     .execute_prepared_semantic_action_under_lease(
@@ -4923,13 +5147,29 @@ impl DesktopSession {
                         source,
                         step_redact,
                         approved_by_human,
-                        None,
+                        cursor_tag.as_ref(),
+                        workspace_region,
+                        expects_visual.then_some(&mut seq_settle_rx),
                     )
                     .await
-                    .map(|(label, _)| label),
+                    .map(|(label, _, commit_pre_seq)| {
+                        if let Some(ps) = commit_pre_seq {
+                            seq_last_pre_action_seq = Some(ps);
+                        }
+                        label
+                    }),
                 Err(msg) => Err(msg),
             };
             if approved_by_human {
+                if exec_res.is_ok()
+                    && let Some(pre_seq) = seq_last_pre_action_seq.take()
+                {
+                    self.wait_for_post_action_frame_settle(pre_seq, &mut seq_settle_rx, None)
+                        .await;
+                }
+                if exec_res.is_ok() && expected_input_epoch.is_some() {
+                    seq_expected_epoch = Some(self.coop.input_epoch());
+                }
                 // Release immediately after an individually approved step so the next step can
                 // cleanly enter approval (or finish) without retaining the lease.
                 drop(seq_lease_guard.take());
@@ -4999,6 +5239,13 @@ impl DesktopSession {
             }
         }
 
+        if seq_lease_guard.is_some()
+            && completed_steps > 0
+            && let Some(pre_seq) = seq_last_pre_action_seq.take()
+        {
+            self.wait_for_post_action_frame_settle(pre_seq, &mut seq_settle_rx, None)
+                .await;
+        }
         drop(seq_lease_guard.take());
 
         if completed_steps > 0
@@ -5010,19 +5257,25 @@ impl DesktopSession {
         }
 
         let default_mw = if cp_region.is_some() { None } else { Some(1280) };
-        let (checkpoint, checkpoint_error) = match self
-            .capture_screenshot(
-                checkpoint_with_grid,
-                checkpoint_max_width.or(default_mw),
-                cp_region,
-                None,
-                None,
-            )
-            .await
-        {
-            Ok(shot) => (Some(shot), None),
-            Err(e) => (None, Some(e)),
-        };
+        let (checkpoint, checkpoint_error, checkpoint_input_epoch, checkpoint_frame_seq) =
+            match self
+                .capture_screenshot_with_frame(
+                    checkpoint_with_grid,
+                    checkpoint_max_width.or(default_mw),
+                    cp_region,
+                    None,
+                    None,
+                )
+                .await
+            {
+                Ok((shot, frame, ep)) => (Some(shot), None, ep, frame.seq),
+                Err(e) => (
+                    None,
+                    Some(e),
+                    self.coop.input_epoch(),
+                    self.latest_frame_seq(),
+                ),
+            };
 
         let status = if failed {
             ActionSequenceStatus::Error
@@ -5055,6 +5308,8 @@ impl DesktopSession {
             steps: results,
             checkpoint,
             checkpoint_error,
+            checkpoint_input_epoch,
+            checkpoint_frame_seq,
         })
     }
 
@@ -5112,47 +5367,122 @@ impl DesktopSession {
         redact_text_telemetry: bool,
         reverify_after_approval: bool,
     ) -> Result<(String, Option<ResolvedUiTarget>), String> {
-        let _lease_guard = if source != ActionSource::Human
-            && is_mutating_desktop_action(&prepared.action)
-        {
-            let source_label = match source {
-                ActionSource::Mcp => "MCP",
-                ActionSource::Agent => "Agent",
-                ActionSource::Api => "API",
-                ActionSource::Human => "Human",
-            };
-            let summary = format_action_label_redacted(&prepared.action, redact_text_telemetry);
-            let mut guard = self
-                .coop
-                .acquire_lease(
-                    LeaseAcquireRequest::for_source(
-                        format!("src-{source_label}"),
-                        source_label,
-                        summary,
-                    ),
-                    None,
-                    Some(self.lease_broadcast_fn()),
-                )
-                .await?;
-            if action_uses_keyboard(&prepared.action) {
-                guard.set_modifier_cleanup(self.modifier_cleanup_fn());
-            }
-            Some(guard)
-        } else {
-            None
-        };
-        self.execute_prepared_semantic_action_under_lease(
+        self.execute_prepared_semantic_action_with_coop(
             prepared,
             source,
             redact_text_telemetry,
             reverify_after_approval,
             None,
+            None,
+            None,
         )
         .await
+        .map(|(lbl, target, _)| (lbl, target))
+        .map_err(|e| e.to_string())
+    }
+
+    /// Cooperative freshness-checked execution wrapper used by external MCP tools and standalone
+    /// automated actions: acquires the fair FIFO input lease, atomically checks
+    /// `expected_input_epoch` inside the lease (failing closed with `ActionExecError::StaleFrame`
+    /// without injecting input or synthetic modifier key-ups), enforces optional `workspace_region`
+    /// (including post-`reverify_after_approval` coordinates), executes with optional cursor
+    /// tagging, runs the bounded post-action frame-settle barrier inside the lease for visual
+    /// actions, and returns `(label, resolved_target, new_input_epoch)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_prepared_semantic_action_with_coop(
+        &self,
+        prepared: PreparedSemanticAction,
+        source: ActionSource,
+        redact_text_telemetry: bool,
+        reverify_after_approval: bool,
+        expected_input_epoch: Option<u64>,
+        cursor_tag: Option<LeaseCursorTag>,
+        workspace_region: Option<ScreenRegion>,
+    ) -> Result<(String, Option<ResolvedUiTarget>, u64), ActionExecError> {
+        let mutating = is_mutating_desktop_action(&prepared.action);
+        let expects_visual = action_expects_visual_frame(&prepared.action);
+        let uses_kbd = action_uses_keyboard(&prepared.action);
+        let mut lease_guard = if source != ActionSource::Human && mutating {
+            let summary = format_action_label_redacted(&prepared.action, redact_text_telemetry);
+            let req = if let Some(ref tag) = cursor_tag {
+                LeaseAcquireRequest::for_agent(
+                    &tag.run_id,
+                    &tag.agent_label,
+                    &tag.agent_color,
+                    summary,
+                )
+            } else {
+                let source_label = match source {
+                    ActionSource::Mcp => "MCP",
+                    ActionSource::Agent => "Agent",
+                    ActionSource::Api => "API",
+                    ActionSource::Human => "Human",
+                };
+                LeaseAcquireRequest::for_source(
+                    format!("src-{source_label}"),
+                    source_label,
+                    summary,
+                )
+            };
+            let guard = self
+                .coop
+                .acquire_lease(req, None, Some(self.lease_broadcast_fn()))
+                .await
+                .map_err(ActionExecError::Other)?;
+            Some(guard)
+        } else {
+            None
+        };
+
+        // Check `expected_input_epoch` BEFORE arming `modifier_cleanup_fn` so stale-rejected
+        // keyboard actions drop the lease cleanly without transmitting synthetic modifier key-ups.
+        if let Some(expected) = expected_input_epoch {
+            let current_epoch = self.coop.input_epoch();
+            if current_epoch != expected {
+                drop(lease_guard);
+                return Err(ActionExecError::StaleFrame {
+                    expected_epoch: expected,
+                    current_epoch,
+                    current_frame_seq: self.latest_frame_seq(),
+                });
+            }
+        }
+
+        if uses_kbd && let Some(ref mut g) = lease_guard {
+            g.set_modifier_cleanup(self.modifier_cleanup_fn());
+        }
+
+        let mut settle_rx = self.subscribe_frames();
+        let res = self
+            .execute_prepared_semantic_action_under_lease(
+                prepared,
+                source,
+                redact_text_telemetry,
+                reverify_after_approval,
+                cursor_tag.as_ref(),
+                workspace_region,
+                (lease_guard.is_some() && expects_visual).then_some(&mut settle_rx),
+            )
+            .await
+            .map_err(ActionExecError::Other);
+        if let Ok((_, _, Some(commit_pre_seq))) = &res
+            && lease_guard.is_some()
+        {
+            self.wait_for_post_action_frame_settle(*commit_pre_seq, &mut settle_rx, None)
+                .await;
+        }
+        let new_epoch = self.coop.input_epoch();
+        drop(lease_guard);
+        res.map(|(lbl, target, _)| (lbl, target, new_epoch))
     }
 
     /// Inner execution core for callers that already hold the session's Cooperative Input Lease
     /// (or for strictly human-initiated actions that preempt agent leases).
+    /// When `settle_rx` is `Some`, snapshots `commit_pre_seq` atomically from `settle_rx` right
+    /// AFTER `reverify_after_approval`, guardrails, and `workspace_region` checks (immediately
+    /// before dispatching wire input) so post-action frame settle never finishes prematurely on
+    /// pre-action frames.
+    #[allow(clippy::too_many_arguments)]
     pub async fn execute_prepared_semantic_action_under_lease(
         &self,
         prepared: PreparedSemanticAction,
@@ -5160,7 +5490,9 @@ impl DesktopSession {
         redact_text_telemetry: bool,
         reverify_after_approval: bool,
         cursor_tag: Option<&LeaseCursorTag>,
-    ) -> Result<(String, Option<ResolvedUiTarget>), String> {
+        workspace_region: Option<ScreenRegion>,
+        settle_rx: Option<&mut watch::Receiver<Arc<RgbaFrame>>>,
+    ) -> Result<(String, Option<ResolvedUiTarget>, Option<u64>), String> {
         let (mut action, mut resolved_target) = match prepared.target {
             Some(identity) => {
                 let skip_live_verify = identity.resolved.source == "coordinate_fallback"
@@ -5281,6 +5613,11 @@ impl DesktopSession {
         let label = format_action_label(&recorded_action);
 
         if source != ActionSource::Human {
+            if let Some(ws_region) = workspace_region
+                && let Some(bounds_err) = check_action_workspace_bounds(&action, ws_region)
+            {
+                return Err(bounds_err);
+            }
             let latest_host = CONFIG_STORE
                 .get_host(&self.host.id)
                 .unwrap_or_else(|| self.host.clone());
@@ -5293,6 +5630,11 @@ impl DesktopSession {
                 return Err(violation);
             }
         }
+
+        // Snapshot frame seq atomically from `settle_rx` right before wire input starts (after
+        // `reverify_after_approval`, guardrails, and `workspace_region` checks) so post-action
+        // settle only waits for frames produced by this action.
+        let commit_pre_seq = settle_rx.map(|rx| rx.borrow_and_update().seq);
 
         match &action {
             DesktopAction::MoveMouse { x, y } => {
@@ -5773,7 +6115,7 @@ impl DesktopSession {
             }
         }
 
-        Ok((label, resolved_target))
+        Ok((label, resolved_target, commit_pre_seq))
     }
 
     // ==================== Live MCP Feed & Co-Pilot Approval Gate ====================
@@ -5833,8 +6175,8 @@ impl DesktopSession {
                 run_id: None,
                 label: format!("MCP · {}", a.tool),
                 action_summary: a.label.clone(),
-                agent_label: None,
-                agent_color: None,
+                agent_label: a.agent_label.clone(),
+                agent_color: a.agent_color.clone(),
                 timestamp: a.timestamp.clone(),
             })
             .collect()
@@ -5844,6 +6186,7 @@ impl DesktopSession {
         &self,
         activity: &mut McpActivityRecord,
         action: Option<&DesktopAction>,
+        cursor_tag: Option<&LeaseCursorTag>,
     ) -> bool {
         activity.status = McpActivityStatus::AwaitingApproval;
         self.upsert_mcp_activity(activity.clone());
@@ -5856,7 +6199,13 @@ impl DesktopSession {
                 | DesktopAction::MoveMouse { x, y }
                 | DesktopAction::Scroll { x, y, .. },
             ) => {
-                self.broadcast_cursor(*x, *y, "preview", &format!("Approve MCP: {}", activity.label));
+                self.broadcast_cursor_tagged(
+                    *x,
+                    *y,
+                    "preview",
+                    &format!("Approve MCP: {}", activity.label),
+                    cursor_tag,
+                );
             }
             Some(
                 DesktopAction::ClickElement {
@@ -5870,7 +6219,13 @@ impl DesktopSession {
                     ..
                 },
             ) => {
-                self.broadcast_cursor(*x, *y, "preview", &format!("Approve MCP: {}", activity.label));
+                self.broadcast_cursor_tagged(
+                    *x,
+                    *y,
+                    "preview",
+                    &format!("Approve MCP: {}", activity.label),
+                    cursor_tag,
+                );
             }
             Some(DesktopAction::Drag {
                 from_x,
@@ -5885,9 +6240,9 @@ impl DesktopSession {
                     label: Some(format!("Approve MCP: {}", activity.label)),
                     from_x: Some(*from_x),
                     from_y: Some(*from_y),
-                    run_id: None,
-                    agent_label: None,
-                    agent_color: None,
+                    run_id: cursor_tag.map(|t| t.run_id.clone()),
+                    agent_label: cursor_tag.map(|t| t.agent_label.clone()),
+                    agent_color: cursor_tag.map(|t| t.agent_color.clone()),
                     timestamp: Utc::now().timestamp_millis(),
                 });
             }
@@ -5942,6 +6297,8 @@ impl DesktopSession {
             error: Some(error.to_string()),
             action: None,
             action_meta: None,
+            agent_label: None,
+            agent_color: None,
         };
         self.upsert_mcp_activity(activity);
     }
@@ -5990,6 +6347,37 @@ impl DesktopSession {
         F: FnOnce(bool) -> Fut,
         Fut: std::future::Future<Output = Result<T, String>>,
     {
+        self.track_mcp_call_with_coop(
+            tool,
+            label,
+            args_summary,
+            action,
+            mutating,
+            None,
+            |waited| async move { run(waited).await.map_err(ActionExecError::Other) },
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    /// Cooperative MCP call tracker supporting `ActionExecError::StaleFrame` (always recorded as
+    /// `McpActivityStatus::Error`, never falsely marked `Completed`) and subagent `cursor_tag`
+    /// identity propagation onto approval previews and the Unified Approvals Queue.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn track_mcp_call_with_coop<T, F, Fut>(
+        &self,
+        tool: &str,
+        label: &str,
+        args_summary: &str,
+        action: Option<&DesktopAction>,
+        mutating: bool,
+        cursor_tag: Option<&LeaseCursorTag>,
+        run: F,
+    ) -> Result<T, ActionExecError>
+    where
+        F: FnOnce(bool) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ActionExecError>>,
+    {
         let started = Instant::now();
         let (preview_action, preview_meta) = match action {
             Some(act) => {
@@ -6009,18 +6397,22 @@ impl DesktopSession {
             error: None,
             action: preview_action,
             action_meta: preview_meta,
+            agent_label: cursor_tag.map(|t| t.agent_label.clone()),
+            agent_color: cursor_tag.map(|t| t.agent_color.clone()),
         };
 
         let mut waited_for_approval = false;
         if self.needs_mcp_approval(action, mutating) {
-            let approved = self.request_mcp_human_approval(&mut activity, action).await;
+            let approved = self
+                .request_mcp_human_approval(&mut activity, action, cursor_tag)
+                .await;
             if !approved {
                 activity.status = McpActivityStatus::Denied;
                 activity.duration_ms = Some(started.elapsed().as_millis() as u64);
                 let err = "Denied by human operator in VersyxDesk MCP Co-Pilot gate.".to_string();
                 activity.error = Some(err.clone());
                 self.upsert_mcp_activity(activity);
-                return Err(err);
+                return Err(ActionExecError::Other(err));
             }
             waited_for_approval = true;
             activity.status = McpActivityStatus::Running;
@@ -6037,7 +6429,7 @@ impl DesktopSession {
             Err(err) => {
                 activity.status = McpActivityStatus::Error;
                 activity.duration_ms = Some(started.elapsed().as_millis() as u64);
-                activity.error = Some(err.clone());
+                activity.error = Some(err.to_string());
                 self.upsert_mcp_activity(activity);
                 Err(err)
             }
@@ -8138,10 +8530,6 @@ impl DesktopSession {
         Ok(meta)
     }
 
-    fn broadcast_cursor(&self, x: i32, y: i32, action: &str, label: &str) {
-        self.broadcast_cursor_tagged(x, y, action, label, None);
-    }
-
     fn broadcast_cursor_tagged(
         &self,
         x: i32,
@@ -8455,6 +8843,12 @@ pub fn is_mutating_desktop_action(action: &DesktopAction) -> bool {
             | DesktopAction::Wait { .. }
             | DesktopAction::SpawnAgents { .. }
     )
+}
+
+/// Returns `true` for mutating desktop actions expected to produce a visual framebuffer change
+/// (used to skip the 280 ms post-action frame-settle barrier on non-visual `ClipboardSet`).
+pub fn action_expects_visual_frame(action: &DesktopAction) -> bool {
+    is_mutating_desktop_action(action) && !matches!(action, DesktopAction::ClipboardSet { .. })
 }
 
 /// Returns `true` for desktop actions that inject keyboard or modifier key events (requiring

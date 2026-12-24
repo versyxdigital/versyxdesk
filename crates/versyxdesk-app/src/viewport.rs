@@ -6112,6 +6112,8 @@ mod tests {
             error: None,
             action: Some(oob_act),
             action_meta: Some(oob_meta),
+            agent_label: None,
+            agent_color: None,
         };
         let preview_mcp =
             resolve_ghost_action_preview(None, Some(&mcp_rec), &guardrails, 1920, 1080)
@@ -6153,6 +6155,8 @@ mod tests {
             error: None,
             action: Some(prep_act),
             action_meta: Some(prep_meta),
+            agent_label: None,
+            agent_color: None,
         };
         let preview_long =
             resolve_ghost_action_preview(None, Some(&mcp_long), &guardrails, 1920, 1080)
@@ -6289,6 +6293,8 @@ mod tests {
             error: None,
             action: None,
             action_meta: None,
+            agent_label: None,
+            agent_color: None,
         };
         let file_preview =
             resolve_ghost_action_preview(None, Some(&mcp_file_rec), &guardrails, 1920, 1080)
@@ -6376,6 +6382,8 @@ mod tests {
             error: None,
             action: Some(prep_click),
             action_meta: Some(meta_click),
+            agent_label: None,
+            agent_color: None,
         };
         let preview =
             resolve_ghost_action_preview(None, Some(&rec), &guardrails, 1920, 1080).unwrap();
@@ -6441,6 +6449,8 @@ mod tests {
             error: None,
             action: Some(prep_pwd),
             action_meta: Some(meta_pwd),
+            agent_label: None,
+            agent_color: None,
         };
         let pwd_preview =
             resolve_ghost_action_preview(None, Some(&pwd_rec), &guardrails, 1920, 1080).unwrap();

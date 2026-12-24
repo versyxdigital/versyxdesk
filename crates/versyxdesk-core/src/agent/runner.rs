@@ -1,18 +1,21 @@
 use crate::agent::providers::{anthropic, gemini, harness, ollama, openai_compat, openai_sub};
 use crate::agent::tools::{HistoryEntry, ProviderTurnResult, StepTurnContext};
 use crate::desktop::coop::{
-    LeaseAcquireRequest, LeaseCursorTag, MAX_AGENTS_PER_SESSION_HARD_CAP,
-    MAX_TOTAL_ACTIVE_AGENT_RUNS, agent_color_for_slot, sanitize_agent_color, sanitize_agent_label,
-    sanitize_single_line_text,
+    FreshnessVerdict, LeaseAcquireRequest, LeaseCursorTag, MAX_AGENTS_PER_SESSION_HARD_CAP,
+    MAX_STALE_RETRIES_PER_STEP, MAX_TOTAL_ACTIVE_AGENT_RUNS, ObservationStamp,
+    PRE_OBSERVE_LEASE_WAIT_MS, agent_color_for_slot, evaluate_freshness, sanitize_agent_color,
+    sanitize_agent_label, sanitize_single_line_text,
 };
 use crate::desktop::framebuffer::encode_rgba_as_jpeg_thumbnail;
 use crate::desktop::session_manager::{
-    DesktopSession, PreparedSemanticAction, SESSION_MANAGER, action_uses_keyboard,
-    format_action_label, is_action_password_sensitive, is_mutating_desktop_action,
-    redact_action_text_payload,
+    DesktopSession, PreparedSemanticAction, SESSION_MANAGER, action_expects_visual_frame,
+    action_uses_keyboard, format_action_label, is_action_password_sensitive,
+    is_mutating_desktop_action, redact_action_text_payload,
 };
 use crate::desktop::ui_tree::format_ui_tree_for_agent;
-use crate::desktop::visual_diff::{PartialRegion, normalize_region};
+use crate::desktop::visual_diff::{
+    PartialRegion, extract_region_sample_from_rgba, normalize_region,
+};
 use crate::store::config::CONFIG_STORE;
 use crate::types::{
     ActionSource, AgentRunState, AgentRunStatus, AgentStepRecord, AgentStepStatus,
@@ -930,7 +933,35 @@ impl AgentRunner {
             run.max_steps
         };
 
-        for step_num in 1..=max_steps {
+        let mut step_num: u32 = 0;
+        let mut step_stale_retries: u32 = 0;
+        let mut retry_same_step = false;
+
+        loop {
+            if retry_same_step {
+                retry_same_step = false;
+            } else {
+                step_num += 1;
+                step_stale_retries = 0;
+                if step_num > max_steps {
+                    break;
+                }
+            }
+
+            if *abort_rx.borrow() {
+                run.status = AgentRunStatus::Stopped;
+                break;
+            }
+
+            // Pre-observation barrier: if a peer currently holds `input_lease`, wait cleanly
+            // until the peer's mutation + frame-settle barrier finish so we never snapshot mid-action.
+            session
+                .coop()
+                .wait_for_idle_before_observe(
+                    Some(abort_rx.clone()),
+                    Duration::from_millis(PRE_OBSERVE_LEASE_WAIT_MS),
+                )
+                .await;
             if *abort_rx.borrow() {
                 run.status = AgentRunStatus::Stopped;
                 break;
@@ -953,8 +984,10 @@ impl AgentRunner {
             };
             self.sync_step(&session, &mut run, step.clone());
 
-            let shot = match session
-                .capture_screenshot(
+            // Capture PNG + exact encoded `Arc<RgbaFrame>` + pre-frame `input_epoch` atomically
+            // so `obs_stamp`, `thumb_url`, and the LLM image always describe the exact same frame.
+            let (shot, obs_frame, obs_epoch) = match session
+                .capture_screenshot_with_frame(
                     grid_overlay,
                     if screenshot_max_width > 0 {
                         Some(screenshot_max_width)
@@ -967,7 +1000,7 @@ impl AgentRunner {
                 )
                 .await
             {
-                Ok(s) => s,
+                Ok(triple) => triple,
                 Err(err) => {
                     step.status = AgentStepStatus::Error;
                     step.error = Some(err.clone());
@@ -980,16 +1013,28 @@ impl AgentRunner {
             };
 
             let b64 = STANDARD.encode(&shot.buffer);
-            // Store compact 480px JPEG thumbnail (q=65) in step record to prevent O(N^2) screenshot bloat
-            let thumb_frame = session.latest_rgba_frame();
-            let thumb_url = tokio::task::spawn_blocking(move || {
-                encode_rgba_as_jpeg_thumbnail(&thumb_frame, 480, 65)
+            // Store compact 480px JPEG thumbnail (q=65) + extract off-thread workspace_region
+            // pixel sample from the EXACT same `obs_frame` used to encode `shot`.
+            let obs_frame_seq = obs_frame.seq;
+            let obs_region = run.workspace_region;
+            let (obs_dw, obs_dh) = session.dimensions();
+            let (thumb_url, obs_region_sample) = tokio::task::spawn_blocking(move || {
+                let thumb = encode_rgba_as_jpeg_thumbnail(&obs_frame, 480, 65)
                     .ok()
-                    .map(|jpg| format!("data:image/jpeg;base64,{}", STANDARD.encode(jpg)))
+                    .map(|jpg| format!("data:image/jpeg;base64,{}", STANDARD.encode(jpg)));
+                let sample = obs_region.map(|reg| {
+                    extract_region_sample_from_rgba(&obs_frame, obs_dw, obs_dh, reg)
+                });
+                (thumb, sample)
             })
             .await
-            .ok()
-            .flatten();
+            .unwrap_or((None, None));
+            let obs_stamp = ObservationStamp {
+                input_epoch: obs_epoch,
+                frame_seq: obs_frame_seq,
+                region_sample: obs_region_sample,
+                region: obs_region,
+            };
             step.screenshot_data_url = thumb_url;
             self.sync_step(&session, &mut run, step.clone());
 
@@ -1784,7 +1829,10 @@ impl AgentRunner {
                     .unwrap_or_else(|| agent_color_for_slot(0).to_string()),
             };
 
-            let lease_guard = if is_mutating_desktop_action(&prepared_to_exec.action) {
+            let is_mutating = is_mutating_desktop_action(&prepared_to_exec.action);
+            let expects_visual = action_expects_visual_frame(&prepared_to_exec.action);
+            let uses_kbd = action_uses_keyboard(&prepared_to_exec.action);
+            let mut lease_guard = if is_mutating {
                 match session
                     .coop()
                     .acquire_lease(
@@ -1799,12 +1847,7 @@ impl AgentRunner {
                     )
                     .await
                 {
-                    Ok(mut g) => {
-                        if action_uses_keyboard(&prepared_to_exec.action) {
-                            g.set_modifier_cleanup(session.modifier_cleanup_fn());
-                        }
-                        Some(g)
-                    }
+                    Ok(g) => Some(g),
                     Err(_) => {
                         run.status = AgentRunStatus::Stopped;
                         step.status = AgentStepStatus::Denied;
@@ -1818,6 +1861,50 @@ impl AgentRunner {
                 None
             };
 
+            // Pre-execution optimistic freshness gate (evaluated INSIDE `input_lease`, including
+            // post-approval in `Confirm` mode, BEFORE arming `modifier_cleanup_fn` so stale
+            // keyboard actions release the lease with zero synthetic key-ups).
+            if is_mutating && step_stale_retries < MAX_STALE_RETRIES_PER_STEP {
+                let cur_epoch = session.input_epoch();
+                let cur_frame = session.latest_rgba_frame();
+                let (cur_dw, cur_dh) = session.dimensions();
+                if let FreshnessVerdict::Stale { reason } = evaluate_freshness(
+                    obs_stamp,
+                    cur_epoch,
+                    cur_frame,
+                    cur_dw,
+                    cur_dh,
+                    &prepared_to_exec.action,
+                )
+                .await
+                {
+                    drop(lease_guard);
+                    step_stale_retries += 1;
+                    retry_same_step = true;
+                    run.stale_retries = run.stale_retries.saturating_add(1);
+                    step.status = AgentStepStatus::StaleRetried;
+                    step.error = Some(reason);
+                    step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                    self.sync_step(&session, &mut run, step);
+                    self.sync_run(&session, &run);
+                    continue;
+                }
+                if *abort_rx.borrow() {
+                    drop(lease_guard);
+                    run.status = AgentRunStatus::Stopped;
+                    step.status = AgentStepStatus::Denied;
+                    step.error = Some("Stopped by user.".into());
+                    step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                    self.sync_step(&session, &mut run, step);
+                    break;
+                }
+            }
+
+            if uses_kbd && let Some(ref mut g) = lease_guard {
+                g.set_modifier_cleanup(session.modifier_cleanup_fn());
+            }
+
+            let mut settle_rx = session.subscribe_frames();
             let is_pwd = is_action_password_sensitive(&prepared_to_exec.action);
             let exec_res = session
                 .execute_prepared_semantic_action_under_lease(
@@ -1826,10 +1913,23 @@ impl AgentRunner {
                     is_pwd,
                     run.autonomy_mode == AutonomyMode::Confirm,
                     Some(&cursor_tag),
+                    run.workspace_region,
+                    (lease_guard.is_some() && expects_visual).then_some(&mut settle_rx),
                 )
-                .await
-                .map(|(lbl, _)| lbl);
+                .await;
+            if let Ok((_, _, Some(commit_pre_seq))) = &exec_res
+                && lease_guard.is_some()
+            {
+                session
+                    .wait_for_post_action_frame_settle(
+                        *commit_pre_seq,
+                        &mut settle_rx,
+                        Some(abort_rx.clone()),
+                    )
+                    .await;
+            }
             drop(lease_guard);
+            let exec_res = exec_res.map(|(lbl, _, _)| lbl);
 
             match exec_res {
                 Ok(lbl) => {

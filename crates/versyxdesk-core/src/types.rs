@@ -935,6 +935,10 @@ pub struct McpActivityRecord {
     pub action: Option<DesktopAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_meta: Option<ActionPreviewMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_color: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1177,6 +1181,8 @@ pub struct VisualWaitResult {
     pub region: ScreenRegion,
     pub desktop_width: u32,
     pub desktop_height: u32,
+    pub input_epoch: u64,
+    pub frame_seq: u64,
     pub screenshot: CapturedScreenshot,
 }
 
@@ -1238,6 +1244,8 @@ pub struct ActionSequenceResult {
     pub steps: Vec<ActionSequenceStepResult>,
     pub checkpoint: Option<CapturedScreenshot>,
     pub checkpoint_error: Option<String>,
+    pub checkpoint_input_epoch: u64,
+    pub checkpoint_frame_seq: u64,
 }
 
 /// Target remote window metadata for window-scoped cooperative agents (Milestone 12).

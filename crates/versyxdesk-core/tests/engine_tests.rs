@@ -23511,6 +23511,1383 @@ async fn milestone12_phase1_review_hardening_and_edge_cases() {
     mock_server.abort();
 }
 
+#[tokio::test]
+async fn milestone12_phase2_screenshot_freshness_and_mcp_epochs() {
+    let _agent_lock = GLOBAL_AGENT_TEST_LOCK.lock().await;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use versyxdesk_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
+    use versyxdesk_core::desktop::coop::MAX_STALE_RETRIES_PER_STEP;
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::{CONFIG_STORE, SANDBOX_HOST_ID};
+    use versyxdesk_core::types::{
+        ActionSource, AgentRunStatus, AgentStepStatus, AutonomyMode, DesktopAction, ProviderId,
+        ScreenRegion, SessionStreamEvent,
+    };
+
+    let sess = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, None, None)
+        .expect("sandbox");
+    let sid = sess.id.clone();
+
+    let shared_calls = Arc::new(AtomicUsize::new(0));
+    let disjoint_calls = Arc::new(AtomicUsize::new(0));
+    let livelock_calls = Arc::new(AtomicUsize::new(0));
+
+    let shared_calls_c = shared_calls.clone();
+    let disjoint_calls_c = disjoint_calls.clone();
+    let livelock_calls_c = livelock_calls.clone();
+    let sess_for_mock = sess.clone();
+
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let shared_n = shared_calls_c.clone();
+            let disjoint_n = disjoint_calls_c.clone();
+            let livelock_n = livelock_calls_c.clone();
+            let sess_m = sess_for_mock.clone();
+            async move {
+                let user_text = body["messages"][1]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("");
+                let goal_line = user_text
+                    .lines()
+                    .find(|l| l.starts_with("Goal:"))
+                    .unwrap_or(user_text);
+                let is_step2 =
+                    user_text.contains("Step 2 of") || user_text.contains("Recent actions taken:");
+
+                if goal_line.contains("SHARED_STALE_TEST") && !is_step2 {
+                    let call_idx = shared_n.fetch_add(1, Ordering::AcqRel);
+                    if call_idx == 0 {
+                        // Simulate a peer mutating the shared desktop mid-inference
+                        sess_m.coop().bump_input_epoch();
+                    }
+                    return Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Clicking shared canvas",
+                                "tool_calls": [{
+                                    "id": "call_shared_click",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "click",
+                                        "arguments": "{\"x\":200,\"y\":220}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }));
+                }
+
+                if goal_line.contains("DISJOINT_FRESH_TEST") && !is_step2 {
+                    let call_idx = disjoint_n.fetch_add(1, Ordering::AcqRel);
+                    if call_idx == 0 {
+                        // Peer clicks far outside our (0..260, 0..260) region so our pixels stay unchanged
+                        let _ = sess_m
+                            .execute_action(
+                                DesktopAction::Click {
+                                    x: 1180,
+                                    y: 660,
+                                    button: None,
+                                },
+                                ActionSource::Api,
+                            )
+                            .await;
+                    }
+                    return Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Clicking inside my disjoint region",
+                                "tool_calls": [{
+                                    "id": "call_disjoint_click",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "click",
+                                        "arguments": "{\"x\":100,\"y\":100}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }));
+                }
+
+                if goal_line.contains("LIVELOCK_CAP_TEST") && !is_step2 {
+                    let _ = livelock_n.fetch_add(1, Ordering::AcqRel);
+                    // Bump input_epoch on EVERY single turn to prove retries cap at MAX_STALE_RETRIES_PER_STEP
+                    sess_m.coop().bump_input_epoch();
+                    return Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Clicking under constant peer churn",
+                                "tool_calls": [{
+                                    "id": "call_churn_click",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "click",
+                                        "arguments": "{\"x\":240,\"y\":240}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }));
+                }
+
+                Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Done",
+                            "tool_calls": [{
+                                "id": "call_done",
+                                "type": "function",
+                                "function": {
+                                    "name": "finish",
+                                    "arguments": "{\"summary\":\"Freshness OK\",\"success\":true}"
+                                }
+                            }]
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    let mock_server = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let prev_cfg = CONFIG_STORE.get_config();
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::OpenAICompat,
+        json!({
+            "preset": "custom",
+            "authStyle": "none",
+            "apiKey": "",
+            "baseUrl": format!("http://127.0.0.1:{mock_port}/v1"),
+            "model": "mock-fresh-vlm",
+            "supportsTools": true,
+        }),
+    );
+    let _ = CONFIG_STORE.update_agent_defaults(json!({
+        "activeProvider": "openai-compat",
+        "stepDelayMs": 15,
+        "maxAgentsPerSession": 4,
+    }));
+
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_port = api_listener.local_addr().unwrap().port();
+    let api_base = format!("http://127.0.0.1:{api_port}");
+    let api_server = tokio::spawn(async move {
+        let _ = axum::serve(api_listener, build_router(None)).await;
+    });
+    let client = reqwest::Client::new();
+
+    // 1. Shared desktop stale-frame deferral: peer epoch bump -> StaleRetried (free retry, doesn't burn step 1) -> succeeds!
+    let shared_run = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "SHARED_STALE_TEST".into(),
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Autonomous),
+            max_steps: Some(2),
+            grid_overlay: Some(false),
+            ..Default::default()
+        })
+        .expect("start shared_run");
+    for _ in 0..100 {
+        if AGENT_RUNNER
+            .get_run_history()
+            .iter()
+            .any(|r| r.run_id == shared_run.run_id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let shared_hist = AGENT_RUNNER
+        .get_run_history()
+        .into_iter()
+        .find(|r| r.run_id == shared_run.run_id)
+        .expect("shared_run history");
+    assert_eq!(shared_hist.status, AgentRunStatus::Completed);
+    assert_eq!(shared_hist.stale_retries, 1);
+    assert!(
+        shared_hist
+            .steps
+            .iter()
+            .any(|s| s.status == AgentStepStatus::StaleRetried),
+        "expected StaleRetried step when shared canvas epoch advanced mid-inference"
+    );
+    assert_eq!(
+        shared_hist.final_summary.as_deref(),
+        Some("Freshness OK"),
+        "stale retry must NOT burn max_steps=2 so step 2 finish still succeeds"
+    );
+
+    // 2. Disjoint workspace_region fast path: peer clicks outside (0..260, 0..260) -> ZERO stale retries!
+    let disjoint_run = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "DISJOINT_FRESH_TEST".into(),
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Autonomous),
+            max_steps: Some(2),
+            grid_overlay: Some(false),
+            workspace_region: Some(ScreenRegion {
+                x: 0,
+                y: 0,
+                width: 260,
+                height: 260,
+            }),
+            ..Default::default()
+        })
+        .expect("start disjoint_run");
+    for _ in 0..100 {
+        if AGENT_RUNNER
+            .get_run_history()
+            .iter()
+            .any(|r| r.run_id == disjoint_run.run_id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let disjoint_hist = AGENT_RUNNER
+        .get_run_history()
+        .into_iter()
+        .find(|r| r.run_id == disjoint_run.run_id)
+        .expect("disjoint_run history");
+    assert_eq!(disjoint_hist.status, AgentRunStatus::Completed);
+    assert_eq!(
+        disjoint_hist.stale_retries, 0,
+        "disjoint region with unchanged pixels must skip stale retry (0 wasted LLM calls)"
+    );
+    assert_eq!(disjoint_calls.load(Ordering::Acquire), 1);
+
+    // 3. Bounded livelock protection: continuous epoch churn caps at MAX_STALE_RETRIES_PER_STEP (2)
+    let churn_run = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "LIVELOCK_CAP_TEST".into(),
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Autonomous),
+            max_steps: Some(2),
+            grid_overlay: Some(false),
+            ..Default::default()
+        })
+        .expect("start churn_run");
+    for _ in 0..120 {
+        if AGENT_RUNNER
+            .get_run_history()
+            .iter()
+            .any(|r| r.run_id == churn_run.run_id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let churn_hist = AGENT_RUNNER
+        .get_run_history()
+        .into_iter()
+        .find(|r| r.run_id == churn_run.run_id)
+        .expect("churn_run history");
+    assert_eq!(churn_hist.status, AgentRunStatus::Completed);
+    assert_eq!(
+        churn_hist.stale_retries, MAX_STALE_RETRIES_PER_STEP,
+        "stale retries must be strictly capped at MAX_STALE_RETRIES_PER_STEP to prevent livelock"
+    );
+    assert_eq!(
+        livelock_calls.load(Ordering::Acquire),
+        (MAX_STALE_RETRIES_PER_STEP + 1) as usize
+    );
+
+    // 4. External MCP freshness: `desktop_screenshot` returns `inputEpoch`/`frameSeq`,
+    //    matching `expectedInputEpoch` + `agentLabel` succeeds & tags cursor, stale `expectedInputEpoch`
+    //    fails closed with `staleFrame: true` without mutating, and out-of-bounds `workspaceRegion` fails!
+    let mut evt_rx = sess.subscribe_events();
+    let shot_resp: Value = client
+        .post(format!("{api_base}/mcp"))
+        .header("x-versyxdesk-session", &sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 301,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_screenshot",
+                "arguments": { "withGrid": false }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(shot_resp["result"]["isError"], false);
+    let shot_meta: Value = serde_json::from_str(
+        shot_resp["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    let initial_epoch = shot_meta["inputEpoch"].as_u64().expect("inputEpoch present");
+    assert!(shot_meta["frameSeq"].as_u64().is_some(), "frameSeq present");
+
+    // 4a. Matching expectedInputEpoch + agentLabel + valid workspaceRegion succeeds!
+    let ok_click: Value = client
+        .post(format!("{api_base}/mcp"))
+        .header("x-versyxdesk-session", &sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 302,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_click",
+                "arguments": {
+                    "x": 150,
+                    "y": 150,
+                    "expectedInputEpoch": initial_epoch,
+                    "agentLabel": "MCP Painter",
+                    "workspaceRegion": { "x": 0, "y": 0, "width": 400, "height": 400 }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_click["result"]["isError"], false);
+    let ok_body: Value = serde_json::from_str(
+        ok_click["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    let next_epoch = ok_body["inputEpoch"].as_u64().expect("updated inputEpoch");
+    assert!(next_epoch > initial_epoch);
+
+    let mut saw_mcp_labeled_cursor = false;
+    while let Ok(evt) = evt_rx.try_recv() {
+        if let SessionStreamEvent::AgentCursor {
+            agent_label: Some(ref lbl),
+            agent_color: Some(_),
+            ..
+        } = evt
+            && lbl == "MCP Painter"
+        {
+            saw_mcp_labeled_cursor = true;
+        }
+    }
+    assert!(saw_mcp_labeled_cursor, "MCP agentLabel must tag AgentCursor event");
+
+    // 4b. Reusing the now-stale `initial_epoch` fails closed with `staleFrame: true` and does NOT bump epoch!
+    let epoch_before_stale = sess.input_epoch();
+    let stale_click: Value = client
+        .post(format!("{api_base}/mcp"))
+        .header("x-versyxdesk-session", &sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 303,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_click",
+                "arguments": {
+                    "x": 160,
+                    "y": 160,
+                    "expectedInputEpoch": initial_epoch
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stale_click["result"]["isError"], true);
+    let stale_body: Value = serde_json::from_str(
+        stale_click["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stale_body["staleFrame"], true);
+    assert_eq!(stale_body["expectedInputEpoch"], initial_epoch);
+    assert_eq!(stale_body["currentInputEpoch"], epoch_before_stale);
+    assert_eq!(
+        sess.input_epoch(),
+        epoch_before_stale,
+        "stale MCP click must NOT mutate desktop or bump inputEpoch"
+    );
+
+    // 4c. Out-of-bounds click against declared `workspaceRegion` fails cleanly
+    let oob_click: Value = client
+        .post(format!("{api_base}/mcp"))
+        .header("x-versyxdesk-session", &sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 304,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_click",
+                "arguments": {
+                    "x": 900,
+                    "y": 500,
+                    "workspaceRegion": { "x": 0, "y": 0, "width": 400, "height": 400 }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(oob_click["result"]["isError"], true);
+    assert!(
+        oob_click["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("workspaceRegion")
+    );
+
+    // 4d. `desktop_action_sequence` & `desktop_click_element` also reject stale `expectedInputEpoch`
+    let stale_seq: Value = client
+        .post(format!("{api_base}/mcp"))
+        .header("x-versyxdesk-session", &sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 305,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_action_sequence",
+                "arguments": {
+                    "expectedInputEpoch": initial_epoch,
+                    "steps": [{ "action": "click", "args": { "x": 100, "y": 100 } }]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stale_seq["result"]["isError"], true);
+    let stale_seq_body: Value = serde_json::from_str(
+        stale_seq["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stale_seq_body["staleFrame"], true);
+
+    let stale_elem: Value = client
+        .post(format!("{api_base}/mcp"))
+        .header("x-versyxdesk-session", &sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 306,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_click_element",
+                "arguments": {
+                    "role": "button",
+                    "name": "OK",
+                    "expectedInputEpoch": initial_epoch
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stale_elem["result"]["isError"], true);
+    let stale_elem_body: Value = serde_json::from_str(
+        stale_elem["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stale_elem_body["staleFrame"], true);
+
+    // Cleanup & restore
+    SESSION_MANAGER.delete_session(&sid);
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::OpenAICompat,
+        serde_json::to_value(&prev_cfg.providers.openai_compat).unwrap(),
+    );
+    let _ = CONFIG_STORE.update_agent_defaults(json!({
+        "activeProvider": prev_cfg.agent.active_provider,
+        "stepDelayMs": prev_cfg.agent.step_delay_ms,
+        "maxAgentsPerSession": prev_cfg.agent.max_agents_per_session,
+    }));
+    api_server.abort();
+    mock_server.abort();
+}
+
+#[tokio::test]
+async fn milestone12_phase2_review_hardening_and_stale_races() {
+    let _agent_lock = GLOBAL_AGENT_TEST_LOCK.lock().await;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
+    use versyxdesk_core::desktop::coop::LeaseAcquireRequest;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeMessage, ServerHelloPayload,
+        build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+        load_or_generate_host_cert, read_native_message, read_native_message_or_eof,
+        verify_client_auth_hmac, write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::{DesktopSession, PreparedSemanticAction};
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::{CONFIG_STORE, SANDBOX_HOST_ID};
+    use versyxdesk_core::types::{
+        ActionSource, AgentRunStatus, AgentStepStatus, AutonomyMode, DesktopAction, HostConfig,
+        HostProtocol, McpActivityStatus, McpApprovalMode, MonitorInfo, ProviderId, ScreenRegion,
+    };
+
+    let sess = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, None, None)
+        .expect("sandbox");
+    let sid = sess.id.clone();
+
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_port = api_listener.local_addr().unwrap().port();
+    let api_base = format!("http://127.0.0.1:{api_port}");
+    let api_server = tokio::spawn(async move {
+        let _ = axum::serve(api_listener, build_router(None)).await;
+    });
+    let client = reqwest::Client::new();
+
+    // Helper: send a single MCP tools/call request
+    let call_mcp = |c: reqwest::Client, base: String, session_id: String, id: u64, tool: &str, arguments: Value| {
+        let tool = tool.to_string();
+        async move {
+            c.post(format!("{base}/mcp"))
+                .header("x-versyxdesk-session", &session_id)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": tool,
+                        "arguments": arguments
+                    }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. W5: `desktop_inspect_ui` waits for idle lease and returns `inputEpoch` & `frameSeq`
+    let inspect_resp = call_mcp(
+        client.clone(),
+        api_base.clone(),
+        sid.clone(),
+        401,
+        "desktop_inspect_ui",
+        json!({ "ocrFallback": "off" }),
+    )
+    .await;
+    assert_eq!(inspect_resp["result"]["isError"], false);
+    let inspect_body: Value = serde_json::from_str(
+        inspect_resp["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert!(
+        inspect_body["inputEpoch"].as_u64().is_some(),
+        "desktop_inspect_ui must return inputEpoch"
+    );
+    assert!(
+        inspect_body["frameSeq"].as_u64().is_some(),
+        "desktop_inspect_ui must return frameSeq"
+    );
+
+    // 2. W6 & Nit 4: strict integer validation (rejects 5.7), strict string agentLabel (rejects 123),
+    //    `workspaceRegion` error message names `"workspaceRegion"`, and `desktop_clipboard` returns `frameSeq` without 280ms settle stall (W3)
+    let bad_float = call_mcp(
+        client.clone(),
+        api_base.clone(),
+        sid.clone(),
+        402,
+        "desktop_click",
+        json!({ "x": 100, "y": 100, "expectedInputEpoch": 5.7 }),
+    )
+    .await;
+    assert_eq!(bad_float["result"]["isError"], true);
+    assert!(
+        bad_float["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("non-negative integer")
+    );
+
+    let bad_label = call_mcp(
+        client.clone(),
+        api_base.clone(),
+        sid.clone(),
+        403,
+        "desktop_click",
+        json!({ "x": 100, "y": 100, "agentLabel": 123 }),
+    )
+    .await;
+    assert_eq!(bad_label["result"]["isError"], true);
+    assert!(
+        bad_label["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("agentLabel")
+    );
+
+    let bad_ws_reg = call_mcp(
+        client.clone(),
+        api_base.clone(),
+        sid.clone(),
+        404,
+        "desktop_click",
+        json!({ "x": 100, "y": 100, "workspaceRegion": { "x": 0, "y": 0, "width": 0, "height": 50 } }),
+    )
+    .await;
+    assert_eq!(bad_ws_reg["result"]["isError"], true);
+    assert!(
+        bad_ws_reg["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("workspaceRegion")
+    );
+
+    // W3 + W6: `desktop_clipboard` set returns both `inputEpoch` & `frameSeq` and skips 280ms visual settle
+    let clip_start = Instant::now();
+    let clip_ok = call_mcp(
+        client.clone(),
+        api_base.clone(),
+        sid.clone(),
+        405,
+        "desktop_clipboard",
+        json!({ "text": "fast-clipboard-check" }),
+    )
+    .await;
+    let clip_elapsed = clip_start.elapsed();
+    assert_eq!(clip_ok["result"]["isError"], false);
+    let clip_body: Value = serde_json::from_str(
+        clip_ok["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert!(clip_body["inputEpoch"].as_u64().is_some());
+    assert!(clip_body["frameSeq"].as_u64().is_some());
+    assert!(
+        clip_elapsed < Duration::from_millis(240),
+        "ClipboardSet should skip 280ms visual frame settle (elapsed: {clip_elapsed:?})"
+    );
+
+    // 3. B2 & W4: `workspaceRegion` enforced on `desktop_action_sequence` & `desktop_click_element`
+    let seq_oob = call_mcp(
+        client.clone(),
+        api_base.clone(),
+        sid.clone(),
+        406,
+        "desktop_action_sequence",
+        json!({
+            "workspaceRegion": { "x": 0, "y": 0, "width": 300, "height": 300 },
+            "steps": [
+                { "action": "click", "args": { "x": 950, "y": 550 } }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(seq_oob["result"]["isError"], true);
+    assert!(
+        seq_oob["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("workspaceRegion"),
+        "desktop_action_sequence must reject step outside workspaceRegion"
+    );
+
+    let elem_oob = call_mcp(
+        client.clone(),
+        api_base.clone(),
+        sid.clone(),
+        407,
+        "desktop_click_element",
+        json!({
+            "fallbackX": 950,
+            "fallbackY": 550,
+            "ocrFallback": "off",
+            "workspaceRegion": { "x": 0, "y": 0, "width": 300, "height": 300 }
+        }),
+    )
+    .await;
+    assert_eq!(elem_oob["result"]["isError"], true);
+    assert!(
+        elem_oob["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("workspaceRegion")
+    );
+
+    // 4. B1: In-lease queued stale race (Auto mode) -> `McpActivityStatus::Error` (NEVER Completed)
+    sess.set_mcp_approval_mode(McpApprovalMode::Auto);
+    let queued_epoch = sess.input_epoch();
+    let hold_guard = sess
+        .coop()
+        .acquire_lease(
+            LeaseAcquireRequest::for_agent("peer-hold", "PeerHold", "#22c55e", "Hold"),
+            None,
+            None,
+        )
+        .await
+        .expect("peer lease");
+    let c_q = client.clone();
+    let b_q = api_base.clone();
+    let s_q = sid.clone();
+    let queued_task = tokio::spawn(async move {
+        call_mcp(
+            c_q,
+            b_q,
+            s_q,
+            408,
+            "desktop_click",
+            json!({
+                "x": 120,
+                "y": 120,
+                "expectedInputEpoch": queued_epoch,
+                "agentLabel": "QueuedSub"
+            }),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    sess.coop().bump_input_epoch();
+    drop(hold_guard);
+    let queued_resp = queued_task.await.unwrap();
+    assert_eq!(queued_resp["result"]["isError"], true);
+    let queued_body: Value = serde_json::from_str(
+        queued_resp["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(queued_body["staleFrame"], true);
+    let latest_queued_act = sess
+        .mcp_activities()
+        .into_iter()
+        .rev()
+        .find(|a| a.tool == "desktop_click" && a.agent_label.as_deref() == Some("QueuedSub"))
+        .expect("queued desktop_click activity");
+    assert_eq!(
+        latest_queued_act.status,
+        McpActivityStatus::Error,
+        "In-lease stale-rejected MCP call must record McpActivityStatus::Error, never Completed"
+    );
+
+    // 5. B1 + W6: Post-approval (`ConfirmAll`) stale races across desktop_click, desktop_type,
+    //    desktop_click_element, desktop_clipboard, and desktop_action_sequence!
+    sess.set_mcp_approval_mode(McpApprovalMode::ConfirmAll);
+    let approval_cases: Vec<(&str, Value)> = vec![
+        (
+            "desktop_click",
+            json!({ "x": 110, "y": 110, "agentLabel": "ApproveClick" }),
+        ),
+        (
+            "desktop_type",
+            json!({ "text": "hello", "agentLabel": "ApproveType" }),
+        ),
+        (
+            "desktop_click_element",
+            json!({ "fallbackX": 140, "fallbackY": 140, "ocrFallback": "off", "agentLabel": "ApproveElem" }),
+        ),
+        (
+            "desktop_clipboard",
+            json!({ "text": "stale-clip", "agentLabel": "ApproveClip" }),
+        ),
+        (
+            "desktop_action_sequence",
+            json!({
+                "agentLabel": "ApproveSeq",
+                "steps": [{ "action": "click", "args": { "x": 150, "y": 150 } }]
+            }),
+        ),
+    ];
+
+    for (idx, (tool_name, mut tool_args)) in approval_cases.into_iter().enumerate() {
+        let ep = sess.input_epoch();
+        tool_args
+            .as_object_mut()
+            .unwrap()
+            .insert("expectedInputEpoch".into(), json!(ep));
+        let lbl = tool_args["agentLabel"].as_str().unwrap().to_string();
+
+        let c_t = client.clone();
+        let b_t = api_base.clone();
+        let s_t = sid.clone();
+        let t_name = tool_name.to_string();
+        let rpc_task = tokio::spawn(async move {
+            call_mcp(c_t, b_t, s_t, 420 + idx as u64, &t_name, tool_args).await
+        });
+
+        // Wait for AwaitingApproval activity & verify agentLabel/agentColor propagation (W6)
+        let pending_id = {
+            let mut found = None;
+            for _ in 0..80 {
+                if let Some(a) = sess
+                    .mcp_activities()
+                    .into_iter()
+                    .rev()
+                    .find(|a| a.status == McpActivityStatus::AwaitingApproval && a.tool == tool_name)
+                {
+                    assert_eq!(
+                        a.agent_label.as_deref(),
+                        Some(lbl.as_str()),
+                        "AwaitingApproval MCP activity for {tool_name} must retain agentLabel"
+                    );
+                    assert!(
+                        a.agent_color.is_some(),
+                        "AwaitingApproval MCP activity for {tool_name} must retain agentColor"
+                    );
+                    found = Some(a.id);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            found.unwrap_or_else(|| panic!("Timed out waiting for {tool_name} AwaitingApproval"))
+        };
+
+        // Peer mutates desktop while human is approving!
+        sess.coop().bump_input_epoch();
+        assert!(sess.resolve_mcp_approval(&pending_id, true));
+
+        let resp = rpc_task.await.unwrap();
+        assert_eq!(resp["result"]["isError"], true, "{tool_name} must return isError=true");
+        let body: Value = serde_json::from_str(
+            resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            body["staleFrame"], true,
+            "{tool_name} must fail closed with staleFrame=true after post-approval epoch bump"
+        );
+
+        let all_acts = sess.mcp_activities();
+        let pending_act = all_acts
+            .iter()
+            .find(|a| a.id == pending_id)
+            .expect("approved activity record");
+        assert_eq!(
+            pending_act.status,
+            McpActivityStatus::Error,
+            "{tool_name} approved activity must finalize to Error (not Completed or stuck Running)"
+        );
+        assert!(
+            !all_acts.iter().any(|a| a.status == McpActivityStatus::Running),
+            "Zero MCP activities may remain stuck in Running after {tool_name} stale rejection"
+        );
+    }
+    sess.set_mcp_approval_mode(McpApprovalMode::Auto);
+
+    // 6. B5: Zero synthetic modifier key-ups transmitted on stale-rejected keyboard action!
+    //    Spin up a tiny Native TLS loopback server that counts every `NativeMessage::Key` packet.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-m12-b5-keycount-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let native_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let native_port = native_listener.local_addr().unwrap().port();
+    let native_secret = "VXD-M12-B5-KEYCNT".to_string();
+    let wire_key_packets = Arc::new(AtomicUsize::new(0));
+    let wire_key_packets_srv = wire_key_packets.clone();
+    let srv_secret = native_secret.clone();
+
+    let native_server = tokio::spawn(async move {
+        let (tcp, _) = native_listener.accept().await.unwrap();
+        let tls = acceptor.accept(tcp).await.unwrap();
+        let (mut reader, mut writer) = tokio::io::split(tls);
+        let nonce = [0x44u8; 32];
+        write_native_message(
+            &mut writer,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce,
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let auth = match read_native_message(&mut reader).await.unwrap() {
+            NativeMessage::ClientAuth(c) => c,
+            other => panic!("expected ClientAuth, got {other:?}"),
+        };
+        assert!(verify_client_auth_hmac(
+            &srv_secret,
+            &cert_sha256,
+            &nonce,
+            &auth.client_nonce,
+            &auth.hmac_sha256
+        ));
+        let server_hmac =
+            compute_server_auth_hmac(&srv_secret, &cert_sha256, &nonce, &auth.client_nonce);
+        write_native_message(
+            &mut writer,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "OK".into(),
+                server_hmac,
+                host_name: "KeyCountHost".into(),
+                host_version: "0.1.23".into(),
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Display 1".into(),
+                    width: 64,
+                    height: 48,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                }],
+                active_monitor: 0,
+                width: 64,
+                height: 48,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        loop {
+            match read_native_message_or_eof(&mut reader).await {
+                Ok(Some(NativeMessage::KeyEvent { .. })) => {
+                    wire_key_packets_srv.fetch_add(1, Ordering::AcqRel);
+                }
+                Ok(Some(NativeMessage::Ping(s))) => {
+                    let _ = write_native_message(&mut writer, &NativeMessage::Pong(s)).await;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+    });
+
+    let native_host = HostConfig {
+        id: format!("native-b5-{}", uuid::Uuid::new_v4()),
+        name: "KeyCountHost".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port: native_port,
+        username: None,
+        password: Some(native_secret),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: Some(64),
+        height: Some(48),
+        dpi: Some(96),
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        mac_address: None,
+        wol_broadcast: None,
+        ssh_tunnel: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let native_sess = DesktopSession::new(native_host, Some(64), Some(48));
+    for _ in 0..100 {
+        if native_sess.get_info().connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(native_sess.get_info().connected);
+
+    let stale_kbd_res = native_sess
+        .execute_prepared_semantic_action_with_coop(
+            PreparedSemanticAction {
+                action: DesktopAction::TypeText {
+                    text: "should-not-send".into(),
+                    submit: Some(false),
+                    newline_mode: None,
+                    method: None,
+                    restore_clipboard: None,
+                },
+                target: None,
+            },
+            ActionSource::Mcp,
+            false,
+            false,
+            Some(native_sess.input_epoch() + 99),
+            None,
+            None,
+        )
+        .await;
+    assert!(stale_kbd_res.is_err());
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        wire_key_packets.load(Ordering::Acquire),
+        0,
+        "Stale-rejected keyboard action MUST transmit 0 wire Key packets (no synthetic modifier key-ups)"
+    );
+    native_sess.dispose();
+    let _ = tokio::time::timeout(Duration::from_secs(2), native_server).await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 7. B3 + W7: Built-in `AutonomyMode::Confirm` passive hover immunity, active click stale retry,
+    //    AND overlapping workspace region stale retry in `AgentRunner`!
+    let overlap_calls = Arc::new(AtomicUsize::new(0));
+    let overlap_calls_c = overlap_calls.clone();
+    let sess_for_mock = sess.clone();
+
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let overlap_n = overlap_calls_c.clone();
+            let sess_m = sess_for_mock.clone();
+            async move {
+                let user_text = body["messages"][1]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("");
+                let goal_line = user_text
+                    .lines()
+                    .find(|l| l.starts_with("Goal:"))
+                    .unwrap_or(user_text);
+                let is_step2 =
+                    user_text.contains("Step 2 of") || user_text.contains("Recent actions taken:");
+
+                if goal_line.contains("CONFIRM_HOVER_TEST") && !is_step2 {
+                    return Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Click under confirm",
+                                "tool_calls": [{
+                                    "id": "call_confirm_hover",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "click",
+                                        "arguments": "{\"x\":200,\"y\":200}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }));
+                }
+
+                if goal_line.contains("CONFIRM_STALE_TEST") && !is_step2 {
+                    return Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Click after active click",
+                                "tool_calls": [{
+                                    "id": "call_confirm_stale",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "click",
+                                        "arguments": "{\"x\":220,\"y\":220}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }));
+                }
+
+                if goal_line.contains("OVERLAP_REGION_TEST") && !is_step2 {
+                    let call_idx = overlap_n.fetch_add(1, Ordering::AcqRel);
+                    if call_idx == 0 {
+                        // Press Win key to pop up the centered Start menu right over (380..900, 300..680)!
+                        let _ = sess_m
+                            .execute_action(
+                                DesktopAction::PressKey {
+                                    key: "Win".into(),
+                                },
+                                ActionSource::Api,
+                            )
+                            .await;
+                    }
+                    return Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Clicking inside overlapped region",
+                                "tool_calls": [{
+                                    "id": "call_overlap_click",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "click",
+                                        "arguments": "{\"x\":500,\"y\":450}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }));
+                }
+
+                Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Done",
+                            "tool_calls": [{
+                                "id": "call_finish",
+                                "type": "function",
+                                "function": {
+                                    "name": "finish",
+                                    "arguments": "{\"summary\":\"Hardening OK\",\"success\":true}"
+                                }
+                            }]
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    let mock_server = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let prev_cfg = CONFIG_STORE.get_config();
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::OpenAICompat,
+        json!({
+            "preset": "custom",
+            "authStyle": "none",
+            "apiKey": "",
+            "baseUrl": format!("http://127.0.0.1:{mock_port}/v1"),
+            "model": "mock-hardening-vlm",
+            "supportsTools": true,
+        }),
+    );
+    let _ = CONFIG_STORE.update_agent_defaults(json!({
+        "activeProvider": "openai-compat",
+        "stepDelayMs": 15,
+        "maxAgentsPerSession": 4,
+    }));
+
+    // 7a. Passive hover (`mask == 0`) while `AutonomyMode::Confirm` awaits approval -> 0 stale retries!
+    let hover_run = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "CONFIRM_HOVER_TEST".into(),
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Confirm),
+            max_steps: Some(2),
+            grid_overlay: Some(false),
+            ..Default::default()
+        })
+        .expect("start hover_run");
+    let step_id_hover = {
+        let mut sid_step = None;
+        for _ in 0..100 {
+            if let Some(r) = AGENT_RUNNER.get_run_by_id(&hover_run.run_id)
+                && let Some(st) = r
+                    .steps
+                    .iter()
+                    .find(|s| s.status == AgentStepStatus::AwaitingApproval)
+            {
+                sid_step = Some(st.id.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        sid_step.expect("hover_run AwaitingApproval")
+    };
+    let ep_before_hover = sess.input_epoch();
+    for x in (100..200).step_by(10) {
+        sess.send_human_mouse(x, 150, 0);
+    }
+    assert_eq!(
+        sess.input_epoch(),
+        ep_before_hover,
+        "Passive human mouse hover (mask == 0) must NOT bump input_epoch"
+    );
+    assert!(AGENT_RUNNER.resolve_approval(&step_id_hover, true));
+    for _ in 0..100 {
+        if AGENT_RUNNER
+            .get_run_history()
+            .iter()
+            .any(|r| r.run_id == hover_run.run_id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let hover_hist = AGENT_RUNNER
+        .get_run_history()
+        .into_iter()
+        .find(|r| r.run_id == hover_run.run_id)
+        .expect("hover_run history");
+    assert_eq!(hover_hist.status, AgentRunStatus::Completed);
+    assert_eq!(
+        hover_hist.stale_retries, 0,
+        "Passive hover before clicking Approve must cause 0 stale retries"
+    );
+
+    // 7b. Active human click (`mask = 1 -> 0`) during `AutonomyMode::Confirm` approval -> StaleRetried + re-ground!
+    let active_run = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "CONFIRM_STALE_TEST".into(),
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Confirm),
+            max_steps: Some(2),
+            grid_overlay: Some(false),
+            ..Default::default()
+        })
+        .expect("start active_run");
+    let first_step_id = {
+        let mut found = None;
+        for _ in 0..100 {
+            if let Some(r) = AGENT_RUNNER.get_run_by_id(&active_run.run_id)
+                && let Some(st) = r
+                    .steps
+                    .iter()
+                    .find(|s| s.status == AgentStepStatus::AwaitingApproval)
+            {
+                found = Some(st.id.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        found.expect("first AwaitingApproval")
+    };
+    let ep_before_click = sess.input_epoch();
+    sess.send_human_wheel(200, 200, 0, -120, 0);
+    assert!(
+        sess.input_epoch() > ep_before_click,
+        "Human mouse wheel scroll (mask == 0, delta_y != 0) must bump input_epoch"
+    );
+    let ep_after_wheel = sess.input_epoch();
+    sess.send_human_mouse(500, 400, 1);
+    sess.send_human_mouse(500, 400, 0);
+    assert!(
+        sess.input_epoch() > ep_after_wheel,
+        "Active human click (mask != 0) must bump input_epoch"
+    );
+    assert!(AGENT_RUNNER.resolve_approval(&first_step_id, true));
+
+    // Wait for re-grounded second AwaitingApproval step after StaleRetried, then approve it
+    let second_step_id = {
+        let mut found = None;
+        for _ in 0..100 {
+            if let Some(r) = AGENT_RUNNER.get_run_by_id(&active_run.run_id)
+                && let Some(st) = r
+                    .steps
+                    .iter()
+                    .find(|s| s.status == AgentStepStatus::AwaitingApproval && s.id != first_step_id)
+            {
+                found = Some(st.id.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        found.expect("re-grounded second AwaitingApproval")
+    };
+    assert!(AGENT_RUNNER.resolve_approval(&second_step_id, true));
+    for _ in 0..100 {
+        if AGENT_RUNNER
+            .get_run_history()
+            .iter()
+            .any(|r| r.run_id == active_run.run_id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let active_hist = AGENT_RUNNER
+        .get_run_history()
+        .into_iter()
+        .find(|r| r.run_id == active_run.run_id)
+        .expect("active_run history");
+    assert_eq!(active_hist.status, AgentRunStatus::Completed);
+    assert_eq!(active_hist.stale_retries, 1);
+    assert!(
+        active_hist
+            .steps
+            .iter()
+            .any(|s| s.status == AgentStepStatus::StaleRetried)
+    );
+
+    // 7c. Overlapping workspace_region pixel mutation in live AgentRunner -> StaleRetried!
+    let overlap_run = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "OVERLAP_REGION_TEST".into(),
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Autonomous),
+            max_steps: Some(2),
+            grid_overlay: Some(false),
+            workspace_region: Some(ScreenRegion {
+                x: 380,
+                y: 300,
+                width: 520,
+                height: 380,
+            }),
+            ..Default::default()
+        })
+        .expect("start overlap_run");
+    for _ in 0..120 {
+        if AGENT_RUNNER
+            .get_run_history()
+            .iter()
+            .any(|r| r.run_id == overlap_run.run_id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let overlap_hist = AGENT_RUNNER
+        .get_run_history()
+        .into_iter()
+        .find(|r| r.run_id == overlap_run.run_id)
+        .expect("overlap_run history");
+    assert_eq!(overlap_hist.status, AgentRunStatus::Completed);
+    assert_eq!(
+        overlap_hist.stale_retries, 1,
+        "Overlapping pixel change inside workspace_region must trigger StaleRetried"
+    );
+    assert_eq!(overlap_calls.load(Ordering::Acquire), 2);
+
+    // Cleanup & restore
+    SESSION_MANAGER.delete_session(&sid);
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::OpenAICompat,
+        serde_json::to_value(&prev_cfg.providers.openai_compat).unwrap(),
+    );
+    let _ = CONFIG_STORE.update_agent_defaults(json!({
+        "activeProvider": prev_cfg.agent.active_provider,
+        "stepDelayMs": prev_cfg.agent.step_delay_ms,
+        "maxAgentsPerSession": prev_cfg.agent.max_agents_per_session,
+    }));
+    api_server.abort();
+    mock_server.abort();
+}
+
 
 
 

@@ -14861,15 +14861,30 @@ async fn test_m7_p3_mcp_sse_subscriptions_and_lifecycle() {
 
     sandbox.set_clipboard("SSE-NOTIFICATION-VERIFY");
 
-    let chunk = tokio::time::timeout(Duration::from_secs(3), sse_stream.next())
-        .await
-        .expect("timed out waiting for SSE notification")
-        .expect("SSE stream ended prematurely")
-        .expect("SSE chunk bytes");
-    let chunk_text = String::from_utf8_lossy(&chunk);
+    // Parallel tests may emit `versyxdesk://hosts` or `versyxdesk://sessions` updates onto the
+    // same subscribed SSE stream while we wait; drain until our specific clipboard URI arrives.
+    let mut saw_clip = false;
+    let mut seen_chunks = Vec::new();
+    let clip_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !saw_clip && tokio::time::Instant::now() < clip_deadline {
+        let remaining = clip_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, sse_stream.next()).await {
+            Ok(Some(Ok(bytes))) => {
+                let txt = String::from_utf8_lossy(&bytes).into_owned();
+                if txt.contains("notifications/resources/updated") && txt.contains(&clip_uri) {
+                    saw_clip = true;
+                } else {
+                    seen_chunks.push(txt);
+                }
+            }
+            Ok(Some(Err(err))) => panic!("SSE chunk bytes error: {err}"),
+            Ok(None) => panic!("SSE stream ended prematurely; saw: {seen_chunks:?}"),
+            Err(_) => break,
+        }
+    }
     assert!(
-        chunk_text.contains("notifications/resources/updated") && chunk_text.contains(&clip_uri),
-        "expected resource updated SSE event, got: {chunk_text}"
+        saw_clip,
+        "timed out waiting for clipboard resource updated SSE event ({clip_uri}); saw: {seen_chunks:?}"
     );
 
     // 6. Unsubscribe clipboard stops clipboard notifications; creating/deleting a session fires
@@ -14898,13 +14913,16 @@ async fn test_m7_p3_mcp_sse_subscriptions_and_lifecycle() {
     {}
 
     sandbox.set_clipboard("SSE-AFTER-UNSUB-SILENT");
-    let after_unsub = tokio::time::timeout(Duration::from_millis(250), sse_stream.next()).await;
-    if let Ok(Some(Ok(bytes))) = after_unsub {
-        let txt = String::from_utf8_lossy(&bytes);
-        assert!(
-            !txt.contains(&clip_uri),
-            "clipboard notification leaked after unsubscribe: {txt}"
-        );
+    let unsub_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    while tokio::time::Instant::now() < unsub_deadline {
+        let remaining = unsub_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Ok(Some(Ok(bytes))) = tokio::time::timeout(remaining, sse_stream.next()).await {
+            let txt = String::from_utf8_lossy(&bytes);
+            assert!(
+                !txt.contains(&clip_uri),
+                "clipboard notification leaked after unsubscribe: {txt}"
+            );
+        }
     }
 
     let tmp_sess = SESSION_MANAGER

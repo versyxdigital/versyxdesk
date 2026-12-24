@@ -307,6 +307,10 @@ pub enum ProviderId {
     Anthropic,
     #[serde(rename = "openai-sub")]
     OpenAISub,
+    #[serde(rename = "gemini")]
+    Gemini,
+    #[serde(rename = "openai-compat")]
+    OpenAICompat,
     #[serde(rename = "local-harness")]
     LocalHarness,
     #[serde(rename = "ollama")]
@@ -369,6 +373,7 @@ pub enum HarnessPreset {
     Claude,
     Opencode,
     Codex,
+    Antigravity,
     Gemini,
     Copilot,
     Aider,
@@ -382,12 +387,19 @@ impl HarnessPreset {
             HarnessPreset::Claude => "claude",
             HarnessPreset::Opencode => "opencode",
             HarnessPreset::Codex => "codex",
+            HarnessPreset::Antigravity => "agy",
             HarnessPreset::Gemini => "gemini",
             HarnessPreset::Copilot => "copilot",
             HarnessPreset::Aider => "aider",
             HarnessPreset::Goose => "goose",
             HarnessPreset::Custom => "custom",
         }
+    }
+
+    /// True when the harness runs strictly in native MCP mode (never Vision-Loop API proxying),
+    /// ensuring the external CLI remains the agent harness in compliance with vendor terms.
+    pub fn is_mcp_only(self) -> bool {
+        matches!(self, HarnessPreset::Antigravity)
     }
 }
 
@@ -440,12 +452,116 @@ pub struct AgentDefaultsConfig {
     pub ui_automation_for_agent: bool,
 }
 
+fn default_gemini_base_url() -> String {
+    "https://generativelanguage.googleapis.com".into()
+}
+
+fn default_gemini_model() -> String {
+    "gemini-2.5-flash".into()
+}
+
+fn default_gemini_max_tokens() -> u32 {
+    4096
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiProviderConfig {
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_gemini_base_url")]
+    pub base_url: String,
+    #[serde(default = "default_gemini_model")]
+    pub model: String,
+    #[serde(default = "default_gemini_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<u32>,
+}
+
+impl Default for GeminiProviderConfig {
+    fn default() -> Self {
+        Self {
+            api_key: String::new(),
+            base_url: default_gemini_base_url(),
+            model: default_gemini_model(),
+            max_tokens: default_gemini_max_tokens(),
+            thinking_budget: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAICompatAuthStyle {
+    #[default]
+    Bearer,
+    ApiKeyHeader,
+    None,
+}
+
+fn default_openai_compat_preset() -> String {
+    "openrouter".into()
+}
+
+fn default_openai_compat_base_url() -> String {
+    "https://openrouter.ai/api/v1".into()
+}
+
+fn default_openai_compat_model() -> String {
+    "google/gemini-2.5-flash".into()
+}
+
+fn default_openai_compat_max_tokens() -> u32 {
+    2048
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenAICompatProviderConfig {
+    #[serde(default = "default_openai_compat_preset")]
+    pub preset: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub auth_style: OpenAICompatAuthStyle,
+    #[serde(default = "default_openai_compat_base_url")]
+    pub base_url: String,
+    #[serde(default = "default_openai_compat_model")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    #[serde(default = "default_openai_compat_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default = "default_true")]
+    pub supports_tools: bool,
+}
+
+impl Default for OpenAICompatProviderConfig {
+    fn default() -> Self {
+        Self {
+            preset: default_openai_compat_preset(),
+            api_key: String::new(),
+            auth_style: OpenAICompatAuthStyle::Bearer,
+            base_url: default_openai_compat_base_url(),
+            model: default_openai_compat_model(),
+            api_version: None,
+            max_tokens: default_openai_compat_max_tokens(),
+            supports_tools: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProvidersConfig {
     pub anthropic: AnthropicProviderConfig,
     #[serde(rename = "openai-sub")]
     pub openai_sub: OpenAISubProviderConfig,
+    #[serde(default)]
+    pub gemini: GeminiProviderConfig,
+    #[serde(default, rename = "openai-compat")]
+    pub openai_compat: OpenAICompatProviderConfig,
     #[serde(rename = "local-harness")]
     pub local_harness: LocalHarnessProviderConfig,
     pub ollama: OllamaProviderConfig,
@@ -699,10 +815,40 @@ pub struct SanitizedOpenAISubConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SanitizedGeminiConfig {
+    pub has_api_key: bool,
+    pub api_key_preview: String,
+    pub base_url: String,
+    pub model: String,
+    pub max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SanitizedOpenAICompatConfig {
+    pub preset: String,
+    pub has_api_key: bool,
+    pub api_key_preview: String,
+    pub auth_style: OpenAICompatAuthStyle,
+    pub base_url: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    pub max_tokens: u32,
+    pub supports_tools: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SanitizedProvidersConfig {
     pub anthropic: SanitizedAnthropicConfig,
     #[serde(rename = "openai-sub")]
     pub openai_sub: SanitizedOpenAISubConfig,
+    pub gemini: SanitizedGeminiConfig,
+    #[serde(rename = "openai-compat")]
+    pub openai_compat: SanitizedOpenAICompatConfig,
     #[serde(rename = "local-harness")]
     pub local_harness: LocalHarnessProviderConfig,
     pub ollama: OllamaProviderConfig,

@@ -16,8 +16,10 @@ use crate::theme::{
     rgba_frame_to_thumbnail_render_image, rgba_to_render_image,
 };
 use versyxdesk_core::agent::providers::anthropic::{self, DiscoveredModel};
+use versyxdesk_core::agent::providers::gemini;
 use versyxdesk_core::agent::providers::harness::{self, DiscoveredHarness};
 use versyxdesk_core::agent::providers::ollama::{self, OllamaDiscoveryResult};
+use versyxdesk_core::agent::providers::openai_compat;
 use versyxdesk_core::agent::providers::openai_sub::{self, DeviceCodeResponse, OAuthFlowStatus};
 use versyxdesk_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
 use versyxdesk_core::desktop::direct_rdp::keysym_to_rdp_scancode;
@@ -863,6 +865,18 @@ pub struct ProviderInputs {
     pub openai_base_url: Entity<InputState>,
     pub openai_codex_base_url: Entity<InputState>,
 
+    pub gemini_key: Entity<InputState>,
+    pub gemini_base_url: Entity<InputState>,
+    pub gemini_model: Entity<InputState>,
+    pub gemini_max_tokens: Entity<InputState>,
+    pub gemini_thinking: Entity<InputState>,
+
+    pub openai_compat_key: Entity<InputState>,
+    pub openai_compat_base_url: Entity<InputState>,
+    pub openai_compat_model: Entity<InputState>,
+    pub openai_compat_api_version: Entity<InputState>,
+    pub openai_compat_max_tokens: Entity<InputState>,
+
     pub harness_binary: Entity<InputState>,
     pub harness_model: Entity<InputState>,
     pub harness_extra_args: Entity<InputState>,
@@ -1383,6 +1397,9 @@ pub struct VersyxDeskWorkbench {
     pub provider_banner: Option<(BannerKind, String)>,
     pub ollama_pulling: bool,
     pub openai_mode_draft: OpenAISubMode,
+    pub openai_compat_preset_draft: String,
+    pub openai_compat_auth_draft: versyxdesk_core::types::OpenAICompatAuthStyle,
+    pub openai_compat_supports_tools_draft: bool,
     pub harness_preset_draft: HarnessPreset,
     pub harness_mode_draft: HarnessMode,
     pub harness_timeout_ms_draft: u64,
@@ -1391,10 +1408,20 @@ pub struct VersyxDeskWorkbench {
     pub anthropic_models: Vec<DiscoveredModel>,
     pub openai_models: Vec<DiscoveredModel>,
     pub openai_models_source: String,
+    pub gemini_models: Vec<DiscoveredModel>,
+    pub gemini_models_source: String,
+    pub openai_compat_models: Vec<DiscoveredModel>,
+    pub openai_compat_models_source: String,
+    pub antigravity_models: Vec<DiscoveredModel>,
+    pub antigravity_models_loading: bool,
     pub anthropic_model_dropdown_open: bool,
     pub anthropic_custom_model_mode: bool,
     pub openai_model_dropdown_open: bool,
     pub openai_custom_model_mode: bool,
+    pub gemini_model_dropdown_open: bool,
+    pub gemini_custom_model_mode: bool,
+    pub openai_compat_model_dropdown_open: bool,
+    pub openai_compat_custom_model_mode: bool,
     pub provider_testing: bool,
     pub ollama_discovery: Option<OllamaDiscoveryResult>,
     pub oauth_status: OAuthFlowStatus,
@@ -1547,6 +1574,58 @@ impl VersyxDeskWorkbench {
                 window,
                 cx,
             ),
+            gemini_key: single_input("AIza… (blank to keep)", "", true, window, cx),
+            gemini_base_url: single_input(
+                "https://generativelanguage.googleapis.com",
+                &p.gemini.base_url,
+                false,
+                window,
+                cx,
+            ),
+            gemini_model: single_input("gemini-2.5-flash", &p.gemini.model, false, window, cx),
+            gemini_max_tokens: single_input(
+                "4096",
+                &p.gemini.max_tokens.to_string(),
+                false,
+                window,
+                cx,
+            ),
+            gemini_thinking: single_input(
+                "0 (off)",
+                &p.gemini.thinking_budget.unwrap_or(0).to_string(),
+                false,
+                window,
+                cx,
+            ),
+            openai_compat_key: single_input("API key (blank to keep)", "", true, window, cx),
+            openai_compat_base_url: single_input(
+                "https://openrouter.ai/api/v1",
+                &p.openai_compat.base_url,
+                false,
+                window,
+                cx,
+            ),
+            openai_compat_model: single_input(
+                "Model ID (e.g. google/gemini-2.5-flash)",
+                &p.openai_compat.model,
+                false,
+                window,
+                cx,
+            ),
+            openai_compat_api_version: single_input(
+                "Optional (e.g. 2024-10-21 for Azure)",
+                p.openai_compat.api_version.as_deref().unwrap_or(""),
+                false,
+                window,
+                cx,
+            ),
+            openai_compat_max_tokens: single_input(
+                "2048",
+                &p.openai_compat.max_tokens.to_string(),
+                false,
+                window,
+                cx,
+            ),
             harness_binary: single_input(
                 "Auto-detected if blank",
                 &p.local_harness.binary_path,
@@ -1668,6 +1747,8 @@ impl VersyxDeskWorkbench {
         let initial_subtab = match cfg.agent.active_provider {
             ProviderId::Anthropic => ProvidersSubTab::Anthropic,
             ProviderId::OpenAISub => ProvidersSubTab::OpenAISub,
+            ProviderId::Gemini => ProvidersSubTab::Gemini,
+            ProviderId::OpenAICompat => ProvidersSubTab::OpenAICompat,
             ProviderId::LocalHarness => ProvidersSubTab::LocalHarness,
             ProviderId::Ollama => ProvidersSubTab::Ollama,
         };
@@ -1992,18 +2073,35 @@ impl VersyxDeskWorkbench {
             provider_banner: None,
             ollama_pulling: false,
             openai_mode_draft: p.openai_sub.mode,
+            openai_compat_preset_draft: p.openai_compat.preset.clone(),
+            openai_compat_auth_draft: p.openai_compat.auth_style,
+            openai_compat_supports_tools_draft: p.openai_compat.supports_tools,
             harness_preset_draft: p.local_harness.harness,
-            harness_mode_draft: p.local_harness.mode,
+            harness_mode_draft: if p.local_harness.harness.is_mcp_only() {
+                HarnessMode::Mcp
+            } else {
+                p.local_harness.mode
+            },
             harness_timeout_ms_draft: p.local_harness.timeout_ms,
             discovered_harnesses: Vec::new(),
             harnesses_scanned: false,
             anthropic_models: Vec::new(),
             openai_models: Vec::new(),
             openai_models_source: String::new(),
+            gemini_models: gemini::fallback_gemini_models(),
+            gemini_models_source: "fallback".into(),
+            openai_compat_models: Vec::new(),
+            openai_compat_models_source: String::new(),
+            antigravity_models: Vec::new(),
+            antigravity_models_loading: false,
             anthropic_model_dropdown_open: false,
             anthropic_custom_model_mode: false,
             openai_model_dropdown_open: false,
             openai_custom_model_mode: false,
+            gemini_model_dropdown_open: false,
+            gemini_custom_model_mode: false,
+            openai_compat_model_dropdown_open: false,
+            openai_compat_custom_model_mode: false,
             provider_testing: false,
             ollama_discovery: None,
             oauth_status: openai_sub::get_openai_oauth_flow_status(),
@@ -5012,8 +5110,7 @@ impl VersyxDeskWorkbench {
         self.dvr_export_region_name = None;
         self.playbook_runner = None;
         self.close_topbar_popovers();
-        self.anthropic_model_dropdown_open = false;
-        self.openai_model_dropdown_open = false;
+        self.close_provider_dropdowns();
         self.pending_delete_host = None;
         self.pending_power_action = None;
         self.privacy_curtain_in_flight = None;
@@ -5434,8 +5531,7 @@ impl VersyxDeskWorkbench {
         }
         self.dvr_preview_id = None;
         self.close_topbar_popovers();
-        self.anthropic_model_dropdown_open = false;
-        self.openai_model_dropdown_open = false;
+        self.close_provider_dropdowns();
         self.pending_delete_host = None;
         self.pending_power_action = None;
         self.privacy_curtain_in_flight = None;
@@ -5762,9 +5858,12 @@ impl VersyxDeskWorkbench {
         } else if self.viewport_draw.is_some() {
             self.viewport_draw = None;
             dismissed = true;
-        } else if self.anthropic_model_dropdown_open || self.openai_model_dropdown_open {
-            self.anthropic_model_dropdown_open = false;
-            self.openai_model_dropdown_open = false;
+        } else if self.anthropic_model_dropdown_open
+            || self.openai_model_dropdown_open
+            || self.gemini_model_dropdown_open
+            || self.openai_compat_model_dropdown_open
+        {
+            self.close_provider_dropdowns();
             dismissed = true;
         }
         if dismissed {
@@ -10682,12 +10781,13 @@ impl VersyxDeskWorkbench {
             normalize_ollama_base_url(Some(&edited_url))
         };
         cx.spawn(async move |_, cx| {
-            let Ok((harnesses, anth, oai, ollama_res)) = rt
+            let Ok((harnesses, anth, oai, gem, ollama_res)) = rt
                 .spawn(async move {
                     tokio::join!(
                         harness::scan_local_harnesses(),
                         anthropic::fetch_anthropic_models(),
                         openai_sub::fetch_openai_sub_models(),
+                        gemini::fetch_gemini_models(),
                         ollama::fetch_ollama_models(Some(&ol_url)),
                     )
                 })
@@ -10701,12 +10801,114 @@ impl VersyxDeskWorkbench {
                 this.anthropic_models = anth.0;
                 this.openai_models = oai.0;
                 this.openai_models_source = oai.1.to_string();
+                this.gemini_models = gem.0;
+                this.gemini_models_source = gem.1.to_string();
                 this.ollama_discovery = Some(ollama_res);
                 this.sanitized_config = CONFIG_STORE.get_sanitized_config();
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub fn close_provider_dropdowns(&mut self) {
+        self.anthropic_model_dropdown_open = false;
+        self.openai_model_dropdown_open = false;
+        self.gemini_model_dropdown_open = false;
+        self.openai_compat_model_dropdown_open = false;
+    }
+
+    /// Re-synchronizes all Providers tab `InputState` fields and draft toggles from the active
+    /// `CONFIG_STORE` snapshot (used after Vault unlock or `.vxdbackup` restore so stale pre-unlock
+    /// or pre-restore UI drafts can never silently overwrite restored provider settings).
+    pub fn sync_provider_inputs_from_config(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = CONFIG_STORE.get_sanitized_config();
+        let p = &cfg.providers;
+        let set = |ent: &Entity<InputState>, val: String, win: &mut Window, cx: &mut Context<Self>| {
+            ent.update(cx, |st, cx| st.set_value(val, win, cx));
+        };
+
+        set(&self.provider_inputs.anthropic_key, String::new(), window, cx);
+        set(&self.provider_inputs.anthropic_base_url, p.anthropic.base_url.clone(), window, cx);
+        set(&self.provider_inputs.anthropic_model, p.anthropic.model.clone(), window, cx);
+        set(&self.provider_inputs.anthropic_max_tokens, p.anthropic.max_tokens.to_string(), window, cx);
+        set(&self.provider_inputs.anthropic_thinking, p.anthropic.thinking_budget.unwrap_or(0).to_string(), window, cx);
+
+        self.openai_mode_draft = p.openai_sub.mode;
+        set(&self.provider_inputs.openai_model, p.openai_sub.model.clone(), window, cx);
+        set(&self.provider_inputs.openai_api_key, String::new(), window, cx);
+        set(&self.provider_inputs.openai_oauth_token, String::new(), window, cx);
+        set(&self.provider_inputs.openai_base_url, p.openai_sub.base_url.clone(), window, cx);
+        set(&self.provider_inputs.openai_codex_base_url, p.openai_sub.codex_base_url.clone(), window, cx);
+
+        set(&self.provider_inputs.gemini_key, String::new(), window, cx);
+        set(&self.provider_inputs.gemini_base_url, p.gemini.base_url.clone(), window, cx);
+        set(&self.provider_inputs.gemini_model, p.gemini.model.clone(), window, cx);
+        set(&self.provider_inputs.gemini_max_tokens, p.gemini.max_tokens.to_string(), window, cx);
+        set(&self.provider_inputs.gemini_thinking, p.gemini.thinking_budget.unwrap_or(0).to_string(), window, cx);
+
+        self.openai_compat_preset_draft = p.openai_compat.preset.clone();
+        self.openai_compat_auth_draft = p.openai_compat.auth_style;
+        self.openai_compat_supports_tools_draft = p.openai_compat.supports_tools;
+        set(&self.provider_inputs.openai_compat_key, String::new(), window, cx);
+        set(&self.provider_inputs.openai_compat_base_url, p.openai_compat.base_url.clone(), window, cx);
+        set(&self.provider_inputs.openai_compat_model, p.openai_compat.model.clone(), window, cx);
+        set(&self.provider_inputs.openai_compat_api_version, p.openai_compat.api_version.clone().unwrap_or_default(), window, cx);
+        set(&self.provider_inputs.openai_compat_max_tokens, p.openai_compat.max_tokens.to_string(), window, cx);
+
+        self.harness_preset_draft = p.local_harness.harness;
+        self.harness_mode_draft = if p.local_harness.harness.is_mcp_only() {
+            HarnessMode::Mcp
+        } else {
+            p.local_harness.mode
+        };
+        self.harness_timeout_ms_draft = p.local_harness.timeout_ms;
+        set(&self.provider_inputs.harness_binary, p.local_harness.binary_path.clone(), window, cx);
+        set(&self.provider_inputs.harness_model, p.local_harness.model.clone(), window, cx);
+        set(&self.provider_inputs.harness_extra_args, p.local_harness.extra_args.clone(), window, cx);
+        set(&self.provider_inputs.harness_custom_cmd, p.local_harness.custom_command_template.clone(), window, cx);
+        set(&self.provider_inputs.harness_custom_mins, (p.local_harness.timeout_ms / 60_000).to_string(), window, cx);
+
+        set(&self.provider_inputs.ollama_base_url, p.ollama.base_url.clone(), window, cx);
+        set(&self.provider_inputs.ollama_model, p.ollama.model.clone(), window, cx);
+        set(&self.provider_inputs.ollama_num_ctx, p.ollama.num_ctx.to_string(), window, cx);
+        set(&self.provider_inputs.ollama_keep_alive, p.ollama.keep_alive.clone(), window, cx);
+
+        self.close_provider_dropdowns();
+        self.sanitized_config = cfg;
+    }
+
+    pub fn clear_saved_provider_api_key(
+        &mut self,
+        provider: ProviderId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = CONFIG_STORE.update_provider_config(provider, json!({ "clearApiKey": true })) {
+            self.provider_banner = Some((BannerKind::Error, err));
+            cx.notify();
+            return;
+        }
+        match provider {
+            ProviderId::Gemini => {
+                self.provider_inputs
+                    .gemini_key
+                    .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+            }
+            ProviderId::OpenAICompat => {
+                self.provider_inputs
+                    .openai_compat_key
+                    .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+            }
+            _ => {}
+        }
+        self.sanitized_config = CONFIG_STORE.get_sanitized_config();
+        self.provider_banner = Some((BannerKind::Info, "Saved API key cleared.".into()));
+        cx.notify();
     }
 
     /// Switches the Providers inspection tab without silently mutating the active saved engine
@@ -10718,12 +10920,162 @@ impl VersyxDeskWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.providers_subtab = subtab;
-        self.anthropic_model_dropdown_open = false;
-        self.openai_model_dropdown_open = false;
+        self.close_provider_dropdowns();
         self.provider_banner = None;
-        if provider == ProviderId::OpenAISub {
-            self.refresh_openai_models_for_mode(self.openai_mode_draft, cx);
+        match provider {
+            ProviderId::OpenAISub => {
+                self.refresh_openai_models_for_mode(self.openai_mode_draft, cx);
+            }
+            ProviderId::Gemini => {
+                self.refresh_gemini_models(cx);
+            }
+            ProviderId::OpenAICompat => {
+                self.refresh_openai_compat_models(false, cx);
+            }
+            ProviderId::LocalHarness
+                if self.harness_preset_draft == HarnessPreset::Antigravity
+                    && self.antigravity_models.is_empty() =>
+            {
+                self.refresh_antigravity_models(cx);
+            }
+            _ => {}
         }
+        cx.notify();
+    }
+
+    pub fn refresh_gemini_models(&mut self, cx: &mut Context<Self>) {
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let (models, src) = rt
+                .spawn(gemini::fetch_gemini_models())
+                .await
+                .unwrap_or_else(|_| (gemini::fallback_gemini_models(), "fallback"));
+            let _ = weak.update(cx, |this, cx| {
+                this.gemini_models = models;
+                this.gemini_models_source = src.to_string();
+                this.sanitized_config = CONFIG_STORE.get_sanitized_config();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_openai_compat_models(&mut self, show_feedback: bool, cx: &mut Context<Self>) {
+        if show_feedback {
+            self.provider_banner = Some((BannerKind::Info, "Fetching models from endpoint…".into()));
+            cx.notify();
+        }
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let Ok(res) = rt.spawn(openai_compat::fetch_openai_compat_models()).await else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                let count = res.models.len();
+                this.openai_compat_models = res.models;
+                this.openai_compat_models_source = res.source.to_string();
+                if count > 0 {
+                    this.openai_compat_custom_model_mode = false;
+                }
+                if show_feedback {
+                    if let Some(err) = res.error {
+                        this.provider_banner = Some((BannerKind::Error, err));
+                    } else if count > 0 {
+                        this.provider_banner = Some((
+                            BannerKind::Success,
+                            format!("Discovered {count} model{} from endpoint.", if count == 1 { "" } else { "s" }),
+                        ));
+                    } else {
+                        this.provider_banner = Some((
+                            BannerKind::Info,
+                            "Endpoint reachable, but /models returned 0 entries — enter a custom model ID below.".into(),
+                        ));
+                    }
+                }
+                this.sanitized_config = CONFIG_STORE.get_sanitized_config();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_antigravity_models(&mut self, cx: &mut Context<Self>) {
+        if self.antigravity_models_loading {
+            return;
+        }
+        self.antigravity_models_loading = true;
+        cx.notify();
+        let bin = self
+            .provider_inputs
+            .harness_binary
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move {
+                    harness::list_antigravity_models((!bin.is_empty()).then_some(bin.as_str()))
+                        .await
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            let _ = weak.update(cx, |this, cx| {
+                this.antigravity_models_loading = false;
+                match res {
+                    Ok(models) => {
+                        this.antigravity_models = models;
+                    }
+                    Err(err) => {
+                        this.provider_banner = Some((BannerKind::Error, err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn apply_openai_compat_preset(
+        &mut self,
+        preset_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = openai_compat::find_openai_compat_preset(preset_id) else {
+            return;
+        };
+        self.openai_compat_preset_draft = p.id.to_string();
+        self.openai_compat_auth_draft = p.default_auth_style;
+        self.openai_compat_supports_tools_draft = p.default_supports_tools;
+        self.openai_compat_model_dropdown_open = false;
+        self.openai_compat_models.clear();
+        self.openai_compat_models_source.clear();
+        if !p.default_base_url.is_empty() {
+            self.provider_inputs
+                .openai_compat_base_url
+                .update(cx, |st, cx| {
+                    st.set_value(p.default_base_url.to_string(), window, cx)
+                });
+        }
+        self.provider_inputs
+            .openai_compat_model
+            .update(cx, |st, cx| {
+                st.set_value(p.default_model.to_string(), window, cx)
+            });
+        self.provider_inputs
+            .openai_compat_api_version
+            .update(cx, |st, cx| {
+                st.set_value(
+                    p.default_api_version.unwrap_or("").to_string(),
+                    window,
+                    cx,
+                )
+            });
         cx.notify();
     }
 
@@ -10759,7 +11111,11 @@ impl VersyxDeskWorkbench {
             return;
         }
         // Persist draft provider fields first so Test verifies the edited URL/key/model!
-        self.persist_provider_draft(provider, window, cx);
+        if let Err(err) = self.persist_provider_draft(provider, window, cx) {
+            self.provider_banner = Some((BannerKind::Error, err));
+            cx.notify();
+            return;
+        }
         self.provider_testing = true;
         self.provider_banner = Some((BannerKind::Info, "Testing provider connection…".into()));
         cx.notify();
@@ -11560,7 +11916,7 @@ impl VersyxDeskWorkbench {
         provider: ProviderId,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), String> {
         let get = |ent: &Entity<InputState>, cx: &App| ent.read(cx).value().to_string();
         match provider {
             ProviderId::Anthropic => {
@@ -11577,7 +11933,7 @@ impl VersyxDeskWorkbench {
                         .anthropic_key
                         .update(cx, |st, cx| st.set_value(String::new(), window, cx));
                 }
-                let _ = CONFIG_STORE.update_provider_config(ProviderId::Anthropic, patch);
+                CONFIG_STORE.update_provider_config(ProviderId::Anthropic, patch)?;
             }
             ProviderId::OpenAISub => {
                 let key = get(&self.provider_inputs.openai_api_key, cx).trim().to_string();
@@ -11602,7 +11958,56 @@ impl VersyxDeskWorkbench {
                         .openai_oauth_token
                         .update(cx, |st, cx| st.set_value(String::new(), window, cx));
                 }
-                let _ = CONFIG_STORE.update_provider_config(ProviderId::OpenAISub, patch);
+                CONFIG_STORE.update_provider_config(ProviderId::OpenAISub, patch)?;
+            }
+            ProviderId::Gemini => {
+                let key = get(&self.provider_inputs.gemini_key, cx).trim().to_string();
+                let raw_url = get(&self.provider_inputs.gemini_base_url, cx);
+                let normalized_url = gemini::normalize_gemini_base_url(&raw_url)?;
+                let mut patch = json!({
+                    "baseUrl": normalized_url,
+                    "model": get(&self.provider_inputs.gemini_model, cx).trim(),
+                    "maxTokens": get(&self.provider_inputs.gemini_max_tokens, cx).trim().parse::<u32>().unwrap_or(4096),
+                    "thinkingBudget": get(&self.provider_inputs.gemini_thinking, cx).trim().parse::<u32>().unwrap_or(0),
+                });
+                if !key.is_empty() {
+                    patch["apiKey"] = json!(key);
+                }
+                CONFIG_STORE.update_provider_config(ProviderId::Gemini, patch)?;
+                self.provider_inputs
+                    .gemini_base_url
+                    .update(cx, |st, cx| st.set_value(normalized_url, window, cx));
+                if !key.is_empty() {
+                    self.provider_inputs
+                        .gemini_key
+                        .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                }
+            }
+            ProviderId::OpenAICompat => {
+                let key = get(&self.provider_inputs.openai_compat_key, cx)
+                    .trim()
+                    .to_string();
+                let ver = get(&self.provider_inputs.openai_compat_api_version, cx)
+                    .trim()
+                    .to_string();
+                let mut patch = json!({
+                    "preset": self.openai_compat_preset_draft,
+                    "authStyle": self.openai_compat_auth_draft,
+                    "baseUrl": get(&self.provider_inputs.openai_compat_base_url, cx).trim(),
+                    "model": get(&self.provider_inputs.openai_compat_model, cx).trim(),
+                    "apiVersion": if ver.is_empty() { serde_json::Value::Null } else { json!(ver) },
+                    "maxTokens": get(&self.provider_inputs.openai_compat_max_tokens, cx).trim().parse::<u32>().unwrap_or(2048),
+                    "supportsTools": self.openai_compat_supports_tools_draft,
+                });
+                if !key.is_empty() {
+                    patch["apiKey"] = json!(key);
+                }
+                CONFIG_STORE.update_provider_config(ProviderId::OpenAICompat, patch)?;
+                if !key.is_empty() {
+                    self.provider_inputs
+                        .openai_compat_key
+                        .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                }
             }
             ProviderId::LocalHarness => {
                 let raw_mins = get(&self.provider_inputs.harness_custom_mins, cx);
@@ -11613,6 +12018,9 @@ impl VersyxDeskWorkbench {
                         mins.saturating_mul(60_000).min(2_147_000_000)
                     };
                 }
+                if self.harness_preset_draft.is_mcp_only() {
+                    self.harness_mode_draft = HarnessMode::Mcp;
+                }
                 let patch = json!({
                     "harness": self.harness_preset_draft,
                     "mode": self.harness_mode_draft,
@@ -11622,7 +12030,7 @@ impl VersyxDeskWorkbench {
                     "customCommandTemplate": get(&self.provider_inputs.harness_custom_cmd, cx).trim(),
                     "timeoutMs": self.harness_timeout_ms_draft,
                 });
-                let _ = CONFIG_STORE.update_provider_config(ProviderId::LocalHarness, patch);
+                CONFIG_STORE.update_provider_config(ProviderId::LocalHarness, patch)?;
             }
             ProviderId::Ollama => {
                 let raw_url = get(&self.provider_inputs.ollama_base_url, cx);
@@ -11636,9 +12044,10 @@ impl VersyxDeskWorkbench {
                     "numCtx": get(&self.provider_inputs.ollama_num_ctx, cx).trim().parse::<u32>().unwrap_or(16384),
                     "keepAlive": get(&self.provider_inputs.ollama_keep_alive, cx).trim(),
                 });
-                let _ = CONFIG_STORE.update_provider_config(ProviderId::Ollama, patch);
+                CONFIG_STORE.update_provider_config(ProviderId::Ollama, patch)?;
             }
         }
+        Ok(())
     }
 
     pub fn save_provider_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -11651,6 +12060,14 @@ impl VersyxDeskWorkbench {
                 ProviderId::OpenAISub,
                 "OpenAI Sub settings saved and set active.",
             ),
+            ProvidersSubTab::Gemini => (
+                ProviderId::Gemini,
+                "Google Gemini settings saved and set active.",
+            ),
+            ProvidersSubTab::OpenAICompat => (
+                ProviderId::OpenAICompat,
+                "OpenAI-Compatible settings saved and set active.",
+            ),
             ProvidersSubTab::LocalHarness => (
                 ProviderId::LocalHarness,
                 "Local Harness settings saved and set active.",
@@ -11660,12 +12077,19 @@ impl VersyxDeskWorkbench {
                 "Local Ollama settings saved and set active.",
             ),
         };
-        self.persist_provider_draft(provider, window, cx);
+        if let Err(err) = self.persist_provider_draft(provider, window, cx) {
+            self.provider_banner = Some((BannerKind::Error, err));
+            cx.notify();
+            return;
+        }
         let _ = CONFIG_STORE.update_agent_defaults(json!({ "activeProvider": provider }));
 
         self.provider_banner = Some((BannerKind::Success, msg.to_string()));
         self.refresh_all_snapshots(cx);
         self.trigger_discovery(cx);
+        if provider == ProviderId::OpenAICompat {
+            self.refresh_openai_compat_models(false, cx);
+        }
     }
 
     /// Safely opens a validated external `http://` / `https://` URL in the default browser via
@@ -12273,13 +12697,18 @@ impl VersyxDeskWorkbench {
         }
     }
 
-    fn finish_vault_unlock(&mut self, status: VaultPublicStatus, cx: &mut Context<Self>) {
+    fn finish_vault_unlock(
+        &mut self,
+        status: VaultPublicStatus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.vault_status = status;
         self.vault_unlock_busy = false;
         self.vault_unlock_error = None;
         self.last_user_activity = Instant::now();
         self.hosts = CONFIG_STORE.list_public_hosts();
-        self.sanitized_config = CONFIG_STORE.get_sanitized_config();
+        self.sync_provider_inputs_from_config(window, cx);
         self.playbooks = CONFIG_STORE.list_playbooks(None);
         self.refresh_all_snapshots(cx);
         self.trigger_discovery(cx);
@@ -12287,7 +12716,7 @@ impl VersyxDeskWorkbench {
         cx.notify();
     }
 
-    pub fn trigger_vault_unlock_hello(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn trigger_vault_unlock_hello(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.vault_unlock_busy {
             return;
         }
@@ -12298,6 +12727,7 @@ impl VersyxDeskWorkbench {
         let hwnd = (self.window_hwnd != 0).then_some(self.window_hwnd);
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
+        let win_handle = window.window_handle();
         cx.notify();
 
         cx.spawn(async move |_, cx| {
@@ -12309,18 +12739,20 @@ impl VersyxDeskWorkbench {
                 .await
                 .unwrap_or_else(|e| Err(format!("Unlock task failed: {e}")));
 
-            let _ = weak.update(cx, |this, cx| {
-                if this.vault_action_gen != my_gen {
-                    return;
-                }
-                match outcome {
-                    Ok(status) => this.finish_vault_unlock(status, cx),
-                    Err(err) => {
-                        this.vault_unlock_busy = false;
-                        this.vault_unlock_error = Some(err);
-                        cx.notify();
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.vault_action_gen != my_gen {
+                        return;
                     }
-                }
+                    match outcome {
+                        Ok(status) => this.finish_vault_unlock(status, window, cx),
+                        Err(err) => {
+                            this.vault_unlock_busy = false;
+                            this.vault_unlock_error = Some(err);
+                            cx.notify();
+                        }
+                    }
+                });
             });
         })
         .detach();
@@ -12353,6 +12785,7 @@ impl VersyxDeskWorkbench {
         let my_gen = self.vault_action_gen;
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
+        let win_handle = window.window_handle();
         cx.notify();
 
         cx.spawn(async move |_, cx| {
@@ -12361,18 +12794,20 @@ impl VersyxDeskWorkbench {
                 .await
                 .unwrap_or_else(|e| Err(format!("Unlock task failed: {e}")));
 
-            let _ = weak.update(cx, |this, cx| {
-                if this.vault_action_gen != my_gen {
-                    return;
-                }
-                match outcome {
-                    Ok(status) => this.finish_vault_unlock(status, cx),
-                    Err(err) => {
-                        this.vault_unlock_busy = false;
-                        this.vault_unlock_error = Some(err);
-                        cx.notify();
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.vault_action_gen != my_gen {
+                        return;
                     }
-                }
+                    match outcome {
+                        Ok(status) => this.finish_vault_unlock(status, window, cx),
+                        Err(err) => {
+                            this.vault_unlock_busy = false;
+                            this.vault_unlock_error = Some(err);
+                            cx.notify();
+                        }
+                    }
+                });
             });
         })
         .detach();
@@ -12767,6 +13202,10 @@ impl VersyxDeskWorkbench {
                             this.backup_import_preview = None;
                             this.backup_import_path = None;
                             this.vault_status = CONFIG_STORE.get_vault_status();
+                            if applied.ai_providers_imported {
+                                this.sync_provider_inputs_from_config(window, cx);
+                                this.trigger_discovery(cx);
+                            }
                             if applied.preferences_imported {
                                 let ui_prefs = CONFIG_STORE.get_ui_preferences();
                                 this.show_overlays = ui_prefs.show_overlays;

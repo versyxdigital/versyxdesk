@@ -44,6 +44,19 @@ pub fn render_agent_tab(
             "OpenAI Sub",
             wb.sanitized_config.providers.openai_sub.model.clone(),
         ),
+        ProviderId::Gemini => (
+            "Google Gemini",
+            wb.sanitized_config.providers.gemini.model.clone(),
+        ),
+        ProviderId::OpenAICompat => {
+            let oc = &wb.sanitized_config.providers.openai_compat;
+            let model_str = if oc.model.trim().is_empty() {
+                oc.preset.clone()
+            } else {
+                oc.model.clone()
+            };
+            ("OpenAI-Compat", model_str)
+        }
         ProviderId::LocalHarness => {
             let h = &wb.sanitized_config.providers.local_harness;
             let t_lbl = if h.timeout_ms == 0 {
@@ -123,16 +136,20 @@ pub fn render_agent_tab(
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::bg_white_03()))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.providers_subtab = match active_provider {
+                            let subtab = match active_provider {
                                 ProviderId::Anthropic => crate::theme::ProvidersSubTab::Anthropic,
                                 ProviderId::OpenAISub => crate::theme::ProvidersSubTab::OpenAISub,
+                                ProviderId::Gemini => crate::theme::ProvidersSubTab::Gemini,
+                                ProviderId::OpenAICompat => {
+                                    crate::theme::ProvidersSubTab::OpenAICompat
+                                }
                                 ProviderId::LocalHarness => {
                                     crate::theme::ProvidersSubTab::LocalHarness
                                 }
                                 ProviderId::Ollama => crate::theme::ProvidersSubTab::Ollama,
                             };
                             this.sidebar_tab = SidebarTab::Providers;
-                            cx.notify();
+                            this.select_provider_card(subtab, active_provider, cx);
                         }))
                         .child(
                             div()

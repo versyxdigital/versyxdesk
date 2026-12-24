@@ -1,4 +1,4 @@
-use crate::agent::providers::{anthropic, harness, ollama, openai_sub};
+use crate::agent::providers::{anthropic, gemini, harness, ollama, openai_compat, openai_sub};
 use crate::agent::tools::{HistoryEntry, ProviderTurnResult, StepTurnContext};
 use crate::desktop::framebuffer::encode_rgba_as_jpeg_thumbnail;
 use crate::desktop::session_manager::{
@@ -128,6 +128,14 @@ impl AgentRunner {
         let model = match provider {
             ProviderId::Anthropic => cfg.providers.anthropic.model.clone(),
             ProviderId::OpenAISub => cfg.providers.openai_sub.model.clone(),
+            ProviderId::Gemini => cfg.providers.gemini.model.clone(),
+            ProviderId::OpenAICompat => {
+                if cfg.providers.openai_compat.model.trim().is_empty() {
+                    cfg.providers.openai_compat.preset.clone()
+                } else {
+                    cfg.providers.openai_compat.model.clone()
+                }
+            }
             ProviderId::Ollama => cfg.providers.ollama.model.clone(),
             ProviderId::LocalHarness => {
                 if cfg.providers.local_harness.model.trim().is_empty() {
@@ -275,7 +283,8 @@ impl AgentRunner {
 
         let cfg = CONFIG_STORE.get_config();
         let use_harness_mcp = run.provider == ProviderId::LocalHarness
-            && cfg.providers.local_harness.mode == HarnessMode::Mcp;
+            && (cfg.providers.local_harness.mode == HarnessMode::Mcp
+                || cfg.providers.local_harness.harness.is_mcp_only());
 
         if use_harness_mcp {
             let (dw, dh) = session.dimensions();
@@ -499,6 +508,10 @@ impl AgentRunner {
                     match run.provider {
                         ProviderId::Anthropic => anthropic::run_anthropic_step(&turn_ctx).await,
                         ProviderId::OpenAISub => openai_sub::run_openai_sub_step(&turn_ctx).await,
+                        ProviderId::Gemini => gemini::run_gemini_step(&turn_ctx).await,
+                        ProviderId::OpenAICompat => {
+                            openai_compat::run_openai_compat_step(&turn_ctx).await
+                        }
                         ProviderId::Ollama => ollama::run_ollama_step(&turn_ctx).await,
                         ProviderId::LocalHarness => harness::run_harness_step(&turn_ctx, abort_rx.clone()).await,
                     }

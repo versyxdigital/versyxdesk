@@ -152,9 +152,9 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 - `[ ]` **Concurrent Per-Session Agent Runs & Fleet Playbook Dispatch**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Upgrade `AgentRunner` from a single global active run to independent per-session runs across all open remote sessions, paired with a batch **"Run Playbook Across Selected Hosts"** dispatcher and unified Co-Pilot approval queue.
-- `[ ]` **Additional Native AI Providers (Google Gemini & OpenAI-Compatible Endpoints)**
+- `[~]` **Additional Native AI Providers (Google Gemini, OpenAI-Compatible Endpoints & Antigravity CLI `agy` Harness)** *(on `develop`)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
-  - **Scope:** Add first-class **Google Gemini** multimodal vision support and a generic **OpenAI-Compatible** provider profile (OpenRouter, LM Studio, vLLM, Azure OpenAI, LiteLLM) alongside Anthropic, OpenAI/Codex, Ollama, and CLI harnesses.
+  - **Scope:** Add first-class **Google Gemini** multimodal vision support (`x-goog-api-key` header + `functionDeclarations`), a generic **OpenAI-Compatible** provider profile (OpenRouter, LM Studio, vLLM, Azure OpenAI, LiteLLM, Custom), and a ToS-compliant MCP-only **Antigravity CLI (`agy`)** Local Harness preset alongside Anthropic, OpenAI/Codex, Ollama, and CLI harnesses.
 - `[ ]` **Visual Region Watchers & Smart Alerts ("Watch This Region")**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Reuse `desktop_wait_for_change` and local offline Windows OCR to watch a screen region on any live session (e.g., builds, renders, installers, dashboards) and fire a local Windows toast notification — or trigger a Playbook — when visuals settle or OCR text matches a configured pattern.

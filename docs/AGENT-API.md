@@ -239,11 +239,14 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | :--- | :--- | :--- |
 | `GET` | `/api/providers` | Get sanitized provider & agent defaults config |
 | `PUT` | `/api/providers/agent-defaults` | Update active provider, default autonomy mode, max steps, grid toggle, and `uiAutomationForAgent` toggle |
-| `PUT` / `POST` | `/api/providers/{provider}` & `.../test` | Configure or test `anthropic`, `openai-sub`, `local-harness`, or `ollama` |
+| `PUT` / `POST` | `/api/providers/{provider}` & `.../test` | Configure or test `anthropic`, `openai-sub`, `gemini`, `openai-compat`, `local-harness`, or `ollama` |
 | `GET` | `/api/providers/anthropic/models` | List live Anthropic models |
 | `GET` | `/api/providers/openai-sub/models` | List available OpenAI / ChatGPT subscription models |
+| `GET` | `/api/providers/gemini/models` | List live Google Gemini `generateContent` models (header `x-goog-api-key`, never query param) |
+| `GET` | `/api/providers/openai-compat/models` | List models from an OpenAI-Compatible endpoint (OpenRouter, LM Studio, vLLM, Azure OpenAI, LiteLLM, Custom) + preset metadata |
 | `GET` / `POST` | `/api/providers/openai-sub/oauth/*` | PKCE OAuth (`start`, `status`, `cancel`, `disconnect`), `import-codex`, Device Code (`device/start`, `device/poll`) |
-| `GET` | `/api/providers/local-harness/scan` | Scan `PATH` for installed CLI harnesses (`claude`, `codex`, `opencode`, `gemini`, `copilot`, `aider`, `goose`) |
+| `GET` | `/api/providers/local-harness/scan` | Scan `PATH` for installed CLI harnesses (`claude`, `codex`, `agy` [MCP-only], `opencode`, `gemini`, `copilot`, `aider`, `goose`) |
+| `GET` | `/api/providers/local-harness/antigravity/models` | List live models available in the signed-in Antigravity CLI (`agy models`, MCP-only ToS-compliant harness) |
 | `GET` / `POST` | `/api/providers/ollama/models` & `.../pull` | Probe local Ollama models (vision/tools/thinking capabilities) or pull a model |
 
 ---

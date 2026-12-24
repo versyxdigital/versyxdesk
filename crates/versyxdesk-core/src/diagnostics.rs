@@ -54,7 +54,9 @@ impl McpClientKind {
             Self::ClaudeCode => "Run in PowerShell, cmd.exe, or your terminal to register VersyxDesk as a Streamable HTTP MCP server.",
             Self::OpenAiCodex => "Add to ~/.codex/config.toml (or pass via `codex exec -c ...`).",
             Self::Cursor => "Add to ~/.cursor/mcp.json (or project .cursor/mcp.json).",
-            Self::Antigravity => "Add to your Antigravity MCP servers JSON configuration.",
+            Self::Antigravity => {
+                "Add to ~/.gemini/config/mcp_config.json (or run `agy mcp add --type http versyxdesk <url>`)."
+            }
         }
     }
 }
@@ -150,13 +152,13 @@ pub fn render_mcp_setup_snippet(
         McpClientKind::Antigravity => {
             let server = if api_token_configured {
                 serde_json::json!({
-                    "serverUrl": url,
+                    "url": url,
                     "headers": {
                         "Authorization": "Bearer <YOUR_VERSYXDESK_API_TOKEN>"
                     }
                 })
             } else {
-                serde_json::json!({ "serverUrl": url })
+                serde_json::json!({ "url": url })
             };
             serde_json::to_string_pretty(&serde_json::json!({
                 "mcpServers": {
@@ -348,6 +350,8 @@ fn provider_label(provider: ProviderId) -> &'static str {
     match provider {
         ProviderId::Anthropic => "anthropic",
         ProviderId::OpenAISub => "openai-sub",
+        ProviderId::Gemini => "gemini",
+        ProviderId::OpenAICompat => "openai-compat",
         ProviderId::LocalHarness => "local-harness",
         ProviderId::Ollama => "ollama",
     }
@@ -496,6 +500,31 @@ pub fn build_diagnostics_bundle(
         sanitize_url_for_diag(
             &config.providers.openai_sub.base_url,
             "https://api.openai.com/v1",
+            opts.mask_hosts
+        ),
+    );
+    let _ = writeln!(
+        md,
+        "- **Google Gemini:** key_configured=`{}`, model=`{}`, endpoint=`{}`",
+        config.providers.gemini.has_api_key,
+        sanitize_md_cell(&config.providers.gemini.model, 64),
+        sanitize_url_for_diag(
+            &config.providers.gemini.base_url,
+            "https://generativelanguage.googleapis.com",
+            opts.mask_hosts
+        ),
+    );
+    let _ = writeln!(
+        md,
+        "- **OpenAI-Compatible:** preset=`{}`, auth=`{:?}`, key_configured=`{}`, tools=`{}`, model=`{}`, endpoint=`{}`",
+        sanitize_md_cell(&config.providers.openai_compat.preset, 32),
+        config.providers.openai_compat.auth_style,
+        config.providers.openai_compat.has_api_key,
+        config.providers.openai_compat.supports_tools,
+        sanitize_md_cell(&config.providers.openai_compat.model, 64),
+        sanitize_url_for_diag(
+            &config.providers.openai_compat.base_url,
+            "https://openrouter.ai/api/v1",
             opts.mask_hosts
         ),
     );
@@ -903,8 +932,9 @@ mod tests {
     use crate::types::{
         AgentDefaultsConfig, AutonomyMode, ControlMode, HarnessMode, HarnessPreset,
         HostGuardrails, LocalHarnessProviderConfig, McpApprovalMode, MonitorPreset,
-        OllamaProviderConfig, OpenAISubMode, PlaybookKind, PlaybookParam, ProtectedZone,
-        SanitizedAnthropicConfig, SanitizedOpenAISubConfig, SanitizedProvidersConfig,
+        OllamaProviderConfig, OpenAICompatAuthStyle, OpenAISubMode, PlaybookKind, PlaybookParam,
+        ProtectedZone, SanitizedAnthropicConfig, SanitizedGeminiConfig,
+        SanitizedOpenAICompatConfig, SanitizedOpenAISubConfig, SanitizedProvidersConfig,
         SavedRegion, UiPreferences, UpdatePreferences,
     };
 
@@ -946,6 +976,25 @@ mod tests {
                     codex_cli_auth_path: r"C:\Users\SecretUsername\.codex\auth.json".into(),
                     codex_cli_email: Some("codex.private@secret-corp.example".into()),
                     codex_cli_plan_type: Some("pro".into()),
+                },
+                gemini: SanitizedGeminiConfig {
+                    has_api_key: true,
+                    api_key_preview: "AIzaSy-SECRET-PREVIEW-7777".into(),
+                    base_url: "https://generativelanguage.googleapis.com".into(),
+                    model: "gemini-2.5-flash".into(),
+                    max_tokens: 4096,
+                    thinking_budget: None,
+                },
+                openai_compat: SanitizedOpenAICompatConfig {
+                    preset: "openrouter".into(),
+                    has_api_key: true,
+                    api_key_preview: "sk-or-SECRET-PREVIEW-6666".into(),
+                    auth_style: OpenAICompatAuthStyle::Bearer,
+                    base_url: "https://internal-litellm.corp.local/v1".into(),
+                    model: "google/gemini-2.5-flash".into(),
+                    api_version: None,
+                    max_tokens: 2048,
+                    supports_tools: true,
                 },
                 local_harness: LocalHarnessProviderConfig {
                     harness: HarnessPreset::Claude,
@@ -1174,6 +1223,8 @@ mod tests {
         for (idx, forbidden) in [
             "sk-ant-SECRET",
             "sk-proj-OPENAI",
+            "AIzaSy-SECRET-PREVIEW-7777",
+            "sk-or-SECRET-PREVIEW-6666",
             "supersecret",
             "api_key=LEAK",
             "acct_SECRET_OAUTH_ID",
@@ -1195,6 +1246,7 @@ mod tests {
             "198.51.100.10",
             "198.51.100.42",
             "internal-proxy.corp.local",
+            "internal-litellm.corp.local",
         ]
         .into_iter()
         .enumerate()
@@ -1223,6 +1275,8 @@ mod tests {
         for (idx, still_forbidden) in [
             "sk-ant-SECRET",
             "sk-proj-OPENAI",
+            "AIzaSy-SECRET-PREVIEW-7777",
+            "sk-or-SECRET-PREVIEW-6666",
             "supersecret",
             "api_key=LEAK",
             "acct_SECRET_OAUTH_ID",

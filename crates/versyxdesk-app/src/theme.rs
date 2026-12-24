@@ -43,6 +43,8 @@ pub enum SidebarTab {
 pub enum ProvidersSubTab {
     Anthropic,
     OpenAISub,
+    Gemini,
+    OpenAICompat,
     LocalHarness,
     Ollama,
 }

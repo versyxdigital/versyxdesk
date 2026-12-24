@@ -383,6 +383,12 @@ pub fn to_ollama_tools() -> Vec<Value> {
 }
 
 pub fn to_ollama_tools_for(include_ui_tool: bool) -> Vec<Value> {
+    to_openai_chat_tools_for(include_ui_tool)
+}
+
+/// Converts desktop tool schemas into standard OpenAI Chat Completions `tools` format
+/// (`[{ "type": "function", "function": { name, description, parameters } }]`).
+pub fn to_openai_chat_tools_for(include_ui_tool: bool) -> Vec<Value> {
     desktop_tool_specs_for(include_ui_tool)
         .as_array()
         .unwrap()
@@ -395,6 +401,65 @@ pub fn to_ollama_tools_for(include_ui_tool: bool) -> Vec<Value> {
                     "description": t["description"],
                     "parameters": t["parameters"],
                 }
+            })
+        })
+        .collect()
+}
+
+fn to_gemini_schema(schema: &Value) -> Value {
+    let Some(obj) = schema.as_object() else {
+        return schema.clone();
+    };
+    let mut out = serde_json::Map::new();
+    if let Some(ty) = obj.get("type").and_then(|v| v.as_str()) {
+        let upper = match ty.to_ascii_lowercase().as_str() {
+            "object" => "OBJECT",
+            "string" => "STRING",
+            "number" => "NUMBER",
+            "integer" => "INTEGER",
+            "boolean" => "BOOLEAN",
+            "array" => "ARRAY",
+            _ => ty,
+        };
+        out.insert("type".into(), json!(upper));
+    }
+    if let Some(desc) = obj.get("description") {
+        out.insert("description".into(), desc.clone());
+    }
+    if let Some(en) = obj.get("enum") {
+        out.insert("enum".into(), en.clone());
+    }
+    if let Some(req) = obj.get("required") {
+        out.insert("required".into(), req.clone());
+    }
+    if let Some(props) = obj.get("properties").and_then(|v| v.as_object()) {
+        let mut mapped_props = serde_json::Map::new();
+        for (k, v) in props {
+            mapped_props.insert(k.clone(), to_gemini_schema(v));
+        }
+        out.insert("properties".into(), Value::Object(mapped_props));
+    }
+    if let Some(items) = obj.get("items") {
+        out.insert("items".into(), to_gemini_schema(items));
+    }
+    Value::Object(out)
+}
+
+pub fn to_gemini_tools() -> Vec<Value> {
+    to_gemini_tools_for(true)
+}
+
+/// Converts desktop tool schemas into Google Gemini `functionDeclarations` objects.
+pub fn to_gemini_tools_for(include_ui_tool: bool) -> Vec<Value> {
+    desktop_tool_specs_for(include_ui_tool)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            json!({
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": to_gemini_schema(&t["parameters"]),
             })
         })
         .collect()

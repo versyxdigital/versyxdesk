@@ -20502,6 +20502,463 @@ async fn m11_p2_record_to_playbook_uia_snap_compile_save_and_sandbox_replay() {
     SESSION_MANAGER.delete_session(&sid);
 }
 
+#[tokio::test]
+async fn m11_p3_gemini_openai_compat_antigravity_vault_backup_rest_and_agent_runs() {
+    use versyxdesk_core::agent::providers::harness::run_harness_step;
+    use versyxdesk_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
+    use versyxdesk_core::agent::tools::StepTurnContext;
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::backup::{
+        BackupExportOptions, BackupImportMode, decrypt_and_preview_backup, export_backup_bytes,
+    };
+    use versyxdesk_core::store::config::{ConfigStore, SANDBOX_HOST_ID};
+    use versyxdesk_core::types::{
+        AgentRunStatus, AutonomyMode, HarnessMode, HarnessPreset, OpenAICompatAuthStyle, ProviderId,
+    };
+
+    let _agent_guard = GLOBAL_AGENT_TEST_LOCK.lock().await;
+
+    // 1. Vault Passphrase + DPAPI at-rest sealing, lock RAM strip, and .vxdbackup roundtrip
+    let tmp_base = std::env::temp_dir().join(format!(
+        "versyxdesk-m11-p3-vault-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let src_dir = tmp_base.join("src");
+    let dst_dir = tmp_base.join("dst");
+    let store = ConfigStore::new_at(src_dir.clone());
+    store
+        .update_provider_config(
+            ProviderId::Gemini,
+            json!({
+                "apiKey": "AIza-M11-SECRET-GEMINI-KEY",
+                "baseUrl": "https://generativelanguage.googleapis.com",
+                "model": "gemini-2.5-flash"
+            }),
+        )
+        .expect("update gemini");
+    store
+        .update_provider_config(
+            ProviderId::OpenAICompat,
+            json!({
+                "preset": "azure",
+                "authStyle": "api_key_header",
+                "apiKey": "az-M11-SECRET-COMPAT-KEY",
+                "baseUrl": "https://demo.openai.azure.com/openai/deployments/gpt4o",
+                "model": "gpt-4o",
+                "apiVersion": "2024-10-21",
+                "supportsTools": true
+            }),
+        )
+        .expect("update openai-compat");
+
+    // SSRF link-local / trailing-dot / query-string URLs must be rejected atomically without mutating RAM
+    assert!(
+        store
+            .update_provider_config(
+                ProviderId::Gemini,
+                json!({ "baseUrl": "http://169.254.169.254/latest" })
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .update_provider_config(
+                ProviderId::Gemini,
+                json!({
+                    "baseUrl": "https://other.example.com",
+                    "model": "../bad"
+                })
+            )
+            .is_err()
+    );
+    // Atomic rollback check: rejected model patch must NOT have mutated baseUrl in RAM!
+    assert_eq!(
+        store.get_config().providers.gemini.base_url,
+        "https://generativelanguage.googleapis.com"
+    );
+    assert!(
+        store
+            .update_provider_config(
+                ProviderId::OpenAICompat,
+                json!({ "baseUrl": "http://metadata.google.internal./v1" })
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .update_provider_config(
+                ProviderId::OpenAICompat,
+                json!({
+                    "baseUrl": "https://other.example.com/v1",
+                    "apiKey": "should-not-stick",
+                    "apiVersion": "bad&version"
+                })
+            )
+            .is_err()
+    );
+    assert_eq!(
+        store.get_config().providers.openai_compat.api_key,
+        "az-M11-SECRET-COMPAT-KEY"
+    );
+
+    // Cross-origin baseUrl switch without explicit apiKey MUST clear the previous host's key!
+    store
+        .update_provider_config(
+            ProviderId::OpenAICompat,
+            json!({
+                "preset": "litellm",
+                "baseUrl": "http://127.0.0.1:4000/v1"
+            }),
+        )
+        .expect("switch origin");
+    assert!(
+        store.get_config().providers.openai_compat.api_key.is_empty(),
+        "switching OpenAI-Compat origin without a new apiKey must wipe previous vendor's key"
+    );
+    // Re-set Azure key for subsequent Vault & Backup roundtrip checks
+    store
+        .update_provider_config(
+            ProviderId::OpenAICompat,
+            json!({
+                "preset": "azure",
+                "authStyle": "api_key_header",
+                "apiKey": "az-M11-SECRET-COMPAT-KEY",
+                "baseUrl": "https://demo.openai.azure.com/openai/deployments/gpt4o",
+                "model": "gpt-4o",
+                "apiVersion": "2024-10-21",
+                "supportsTools": true
+            }),
+        )
+        .expect("restore azure config");
+
+    // Antigravity harness MUST auto-force MCP-only mode even if vision-loop is requested
+    store
+        .update_provider_config(
+            ProviderId::LocalHarness,
+            json!({
+                "harness": "antigravity",
+                "mode": "vision-loop"
+            }),
+        )
+        .expect("update antigravity");
+    assert_eq!(
+        store.get_config().providers.local_harness.harness,
+        HarnessPreset::Antigravity
+    );
+    assert_eq!(
+        store.get_config().providers.local_harness.mode,
+        HarnessMode::Mcp
+    );
+
+    // Enable Passphrase Vault, verify zero plaintext keys on disk, RAM wipe & mutation guard on lock
+    store
+        .configure_vault_passphrase("m11-vault-pass-2026", false, None, false)
+        .expect("configure passphrase vault");
+    let raw_disk = std::fs::read_to_string(src_dir.join("config.json")).unwrap();
+    assert!(!raw_disk.contains("AIza-M11-SECRET-GEMINI-KEY"));
+    assert!(!raw_disk.contains("az-M11-SECRET-COMPAT-KEY"));
+
+    store.lock_vault().expect("lock vault");
+    assert!(store.get_config().providers.gemini.api_key.is_empty());
+    assert!(store.get_config().providers.openai_compat.api_key.is_empty());
+    assert!(
+        store
+            .update_provider_config(ProviderId::Gemini, json!({ "model": "gemini-2.5-pro" }))
+            .is_err(),
+        "update_provider_config must fail closed while Vault is locked"
+    );
+
+    store
+        .unlock_vault_with_passphrase("m11-vault-pass-2026")
+        .expect("unlock vault");
+    assert_eq!(
+        store.get_config().providers.gemini.api_key,
+        "AIza-M11-SECRET-GEMINI-KEY"
+    );
+    assert_eq!(
+        store.get_config().providers.openai_compat.api_key,
+        "az-M11-SECRET-COMPAT-KEY"
+    );
+
+    // Sanitized config never exposes raw API keys
+    let san = store.get_sanitized_config();
+    assert!(san.providers.gemini.has_api_key);
+    assert!(!san.providers.gemini.api_key_preview.contains("SECRET-GEMINI"));
+    assert!(san.providers.openai_compat.has_api_key);
+    assert!(!san.providers.openai_compat.api_key_preview.contains("SECRET-COMPAT"));
+    assert_eq!(
+        san.providers.openai_compat.auth_style,
+        OpenAICompatAuthStyle::ApiKeyHeader
+    );
+
+    // Backup export + import into destination store roundtrips & re-seals secrets
+    let backup_bytes = export_backup_bytes(
+        &store,
+        &BackupExportOptions {
+            include_host_secrets: false,
+            include_ai_providers: true,
+            include_playbooks: false,
+            include_preferences: true,
+        },
+        "m11-backup-pass-2026",
+    )
+    .expect("export backup");
+    let raw_backup = std::str::from_utf8(&backup_bytes).unwrap();
+    assert!(!raw_backup.contains("AIza-M11-SECRET-GEMINI-KEY"));
+    assert!(!raw_backup.contains("az-M11-SECRET-COMPAT-KEY"));
+
+    let dst = ConfigStore::new_at(dst_dir.clone());
+    let dec = decrypt_and_preview_backup(&dst, &backup_bytes, "m11-backup-pass-2026")
+        .expect("preview backup");
+    dst.apply_backup(dec.payload, BackupImportMode::Merge)
+        .expect("apply backup");
+    assert_eq!(
+        dst.get_config().providers.gemini.api_key,
+        "AIza-M11-SECRET-GEMINI-KEY"
+    );
+    assert_eq!(
+        dst.get_config().providers.openai_compat.api_key,
+        "az-M11-SECRET-COMPAT-KEY"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_base);
+
+    // 2. Mock Gemini & OpenAI-Compatible servers wired through REST + live AgentRunner on Sandbox
+    let prev_cfg = CONFIG_STORE.get_config();
+    let app = build_router(None);
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+    let api_server = tokio::spawn(async move {
+        let _ = axum::serve(api_listener, app).await;
+    });
+    let api_base = format!("http://{api_addr}");
+
+    let mock_ai = axum::Router::new()
+        .route(
+            "/v1beta/models",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "models": [{
+                        "name": "models/gemini-2.5-flash",
+                        "displayName": "Gemini 2.5 Flash",
+                        "supportedGenerationMethods": ["generateContent"]
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/v1beta/models/gemini-2.5-flash:generateContent",
+            axum::routing::post(|_body: String| async {
+                axum::Json(json!({
+                    "modelVersion": "gemini-2.5-flash",
+                    "candidates": [{
+                        "content": {
+                            "parts": [{
+                                "functionCall": {
+                                    "name": "finish",
+                                    "args": { "summary": "Gemini Sandbox OK", "success": true }
+                                }
+                            }]
+                        }
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(json!({ "data": [{ "id": "local-vlm" }] }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(|_body: String| async {
+                axum::Json(json!({
+                    "model": "local-vlm",
+                    "choices": [{
+                        "message": {
+                            "tool_calls": [{
+                                "id": "tc1",
+                                "type": "function",
+                                "function": {
+                                    "name": "finish",
+                                    "arguments": "{\"summary\":\"OpenAI-Compat Sandbox OK\",\"success\":true}"
+                                }
+                            }]
+                        }
+                    }]
+                }))
+            }),
+        );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_ai).await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // REST configure Gemini + fetch models
+    let r_gem = client
+        .put(format!("{api_base}/api/providers/gemini"))
+        .json(&json!({
+            "apiKey": "AIza-mock-test",
+            "baseUrl": format!("http://{mock_addr}"),
+            "model": "gemini-2.5-flash"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_gem.status(), reqwest::StatusCode::OK);
+
+    let r_gem_models: Value = client
+        .get(format!("{api_base}/api/providers/gemini/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_gem_models["source"], "api");
+    assert_eq!(r_gem_models["models"][0]["id"], "gemini-2.5-flash");
+
+    // REST configure OpenAI-Compat + fetch models + SSRF reject
+    let r_ssrf = client
+        .put(format!("{api_base}/api/providers/openai-compat"))
+        .json(&json!({ "baseUrl": "http://169.254.169.254/v1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ssrf.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let r_oc = client
+        .put(format!("{api_base}/api/providers/openai-compat"))
+        .json(&json!({
+            "preset": "lmstudio",
+            "authStyle": "none",
+            "baseUrl": format!("http://{mock_addr}/v1"),
+            "model": "local-vlm",
+            "supportsTools": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_oc.status(), reqwest::StatusCode::OK);
+
+    let r_oc_models: Value = client
+        .get(format!("{api_base}/api/providers/openai-compat/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_oc_models["source"], "api");
+    assert_eq!(r_oc_models["models"][0]["id"], "local-vlm");
+
+    // REST Antigravity VisionLoop rejection check
+    let r_agy = client
+        .put(format!("{api_base}/api/providers/local-harness"))
+        .json(&json!({ "harness": "antigravity", "mode": "vision-loop" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_agy.status(), reqwest::StatusCode::OK);
+    let agy_cfg: Value = r_agy.json().await.unwrap();
+    assert_eq!(agy_cfg["providers"]["local-harness"]["harness"], "antigravity");
+    assert_eq!(agy_cfg["providers"]["local-harness"]["mode"], "mcp");
+
+    let (_abort_tx, abort_rx) = tokio::sync::watch::channel(false);
+    let dummy_ctx = StepTurnContext {
+        goal: "Test".into(),
+        desktop_width: 1280,
+        desktop_height: 720,
+        grid_overlay_enabled: false,
+        ui_automation_enabled: true,
+        step_number: 1,
+        max_steps: 2,
+        screenshot_base64: "iVBORw0KGgo=".into(),
+        ui_context: None,
+        history: vec![],
+        ask_only: false,
+    };
+    let agy_err = run_harness_step(&dummy_ctx, abort_rx).await.unwrap_err();
+    assert!(
+        agy_err.contains("MCP Native"),
+        "Antigravity VisionLoop must be blocked: {agy_err}"
+    );
+
+    // Live AgentRunner runs against Sandbox for both Gemini and OpenAI-Compat
+    let sess = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, None, None)
+        .expect("sandbox session");
+    let sid = sess.id.clone();
+
+    for (prov, expected_summary) in [
+        (ProviderId::Gemini, "Gemini Sandbox OK"),
+        (ProviderId::OpenAICompat, "OpenAI-Compat Sandbox OK"),
+    ] {
+        let run = AGENT_RUNNER
+            .start_run(StartAgentRunInput {
+                session_id: sid.clone(),
+                goal: "Complete check".into(),
+                display_goal: None,
+                provider: Some(prov),
+                autonomy_mode: Some(AutonomyMode::Autonomous),
+                max_steps: Some(3),
+                grid_overlay: Some(false),
+            })
+            .expect("start agent run");
+
+        let mut finished = None;
+        for _ in 0..80 {
+            if let Some(hist) = AGENT_RUNNER
+                .get_run_history()
+                .into_iter()
+                .find(|r| r.run_id == run.run_id)
+            {
+                finished = Some(hist);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let done = finished.expect("agent run should finish within 4s");
+        assert_eq!(done.status, AgentRunStatus::Completed, "run failed: {:?}", done.error);
+        assert_eq!(done.final_summary.as_deref(), Some(expected_summary));
+    }
+
+    // Cleanup & restore global CONFIG_STORE provider settings
+    SESSION_MANAGER.delete_session(&sid);
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::Gemini,
+        json!({
+            "apiKey": prev_cfg.providers.gemini.api_key,
+            "baseUrl": prev_cfg.providers.gemini.base_url,
+            "model": prev_cfg.providers.gemini.model,
+        }),
+    );
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::OpenAICompat,
+        json!({
+            "preset": prev_cfg.providers.openai_compat.preset,
+            "authStyle": prev_cfg.providers.openai_compat.auth_style,
+            "apiKey": prev_cfg.providers.openai_compat.api_key,
+            "baseUrl": prev_cfg.providers.openai_compat.base_url,
+            "model": prev_cfg.providers.openai_compat.model,
+            "apiVersion": prev_cfg.providers.openai_compat.api_version,
+            "supportsTools": prev_cfg.providers.openai_compat.supports_tools,
+        }),
+    );
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::LocalHarness,
+        json!({
+            "harness": prev_cfg.providers.local_harness.harness,
+            "mode": prev_cfg.providers.local_harness.mode,
+        }),
+    );
+    api_server.abort();
+    mock_server.abort();
+}
+
 
 
 

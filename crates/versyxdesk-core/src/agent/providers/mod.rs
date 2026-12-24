@@ -1,6 +1,8 @@
 pub mod anthropic;
+pub mod gemini;
 pub mod harness;
 pub mod ollama;
+pub mod openai_compat;
 pub mod openai_sub;
 
 use crate::store::config::CONFIG_STORE;
@@ -64,6 +66,49 @@ pub async fn test_provider(provider: ProviderId) -> Result<String, String> {
                 } else {
                     Err("Could not reach OpenAI /models — check your API key and Base URL.".into())
                 }
+            }
+        }
+        ProviderId::Gemini => {
+            if cfg.providers.gemini.api_key.trim().is_empty() {
+                return Err("Google Gemini API key is not configured.".into());
+            }
+            gemini::normalize_gemini_base_url(&cfg.providers.gemini.base_url)?;
+            gemini::validate_gemini_model_id(&cfg.providers.gemini.model)?;
+            let (models, src) = gemini::fetch_gemini_models().await;
+            if src == "api" {
+                Ok(format!(
+                    "Google Gemini API connected ({} models available, active: {}).",
+                    models.len(),
+                    cfg.providers.gemini.model
+                ))
+            } else {
+                Err("Could not reach Gemini /v1beta/models — check your API key and Base URL.".into())
+            }
+        }
+        ProviderId::OpenAICompat => {
+            let oc = &cfg.providers.openai_compat;
+            openai_compat::build_openai_compat_url(
+                &oc.base_url,
+                "chat/completions",
+                oc.api_version.as_deref(),
+            )?;
+            let disc = openai_compat::fetch_openai_compat_models().await;
+            if disc.source == "api" {
+                Ok(format!(
+                    "OpenAI-Compatible endpoint connected ({} models discovered, active: {}).",
+                    disc.models.len(),
+                    if oc.model.trim().is_empty() {
+                        "deployment-default"
+                    } else {
+                        oc.model.as_str()
+                    }
+                ))
+            } else if disc.source == "empty" {
+                Ok("Endpoint reachable (/models returned an empty list; set a custom model ID if required).".into())
+            } else {
+                Err(disc.error.unwrap_or_else(|| {
+                    "Could not reach OpenAI-Compatible /models endpoint.".into()
+                }))
             }
         }
         ProviderId::LocalHarness => {

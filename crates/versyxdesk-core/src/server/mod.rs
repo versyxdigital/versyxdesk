@@ -3,9 +3,11 @@ pub mod playbooks;
 pub mod providers;
 pub mod sessions;
 
-use crate::agent::runner::{AGENT_RUNNER, StartAgentRunInput, list_all_pending_approvals};
+use crate::agent::runner::{
+    AGENT_RUNNER, HarnessMcpGrantInfo, StartAgentRunInput, list_all_pending_approvals,
+};
 use crate::desktop::session_manager::{DesktopSession, SESSION_MANAGER};
-use crate::mcp::handle_mcp_json_rpc_with_context;
+use crate::mcp::handle_mcp_json_rpc_with_harness_grant;
 use crate::mcp::sse::{MCP_SSE_REGISTRY, MAX_MCP_SSE_SESSIONS, SseAttachError};
 use crate::store::backup::{
     BackupExportOptions, BackupImportMode, EncryptedBackupEnvelope, decrypt_and_preview_envelope,
@@ -120,6 +122,18 @@ pub fn build_router(web_dist: Option<&Path>) -> Router {
                 .post(mcp_post_handler)
                 .delete(mcp_delete_handler),
         )
+        .route(
+            "/mcp/agent",
+            get(mcp_agent_header_get_handler)
+                .post(mcp_agent_header_post_handler)
+                .delete(mcp_agent_header_delete_handler),
+        )
+        .route(
+            "/mcp/agent/{grant_token}",
+            get(mcp_agent_get_handler)
+                .post(mcp_agent_post_handler)
+                .delete(mcp_agent_delete_handler),
+        )
         .route("/ws/stream", get(ws_stream_handler))
         .route("/ws/events", get(ws_events_handler));
 
@@ -222,8 +236,9 @@ async fn security_guard_middleware(
     }
 
     // 2. Cross-site Origin check for state-changing HTTP methods, WebSocket upgrades & MCP SSE streams.
-    let is_ws = req.uri().path().starts_with("/ws/");
-    let is_mcp_sse = req.uri().path() == "/mcp" && accepts_sse(req.headers());
+    let path = req.uri().path();
+    let is_ws = path.starts_with("/ws/");
+    let is_mcp_sse = (path == "/mcp" || path.starts_with("/mcp/")) && accepts_sse(req.headers());
     let is_mutating = matches!(
         *req.method(),
         axum::http::Method::POST
@@ -246,8 +261,10 @@ async fn security_guard_middleware(
     if let Ok(expected_token) = std::env::var("VERSYXDESK_API_TOKEN")
         && !expected_token.is_empty()
     {
-        let path = req.uri().path();
-        let needs_auth = path.starts_with("/api/") || path == "/mcp" || path.starts_with("/ws/");
+        let needs_auth = path.starts_with("/api/")
+            || path == "/mcp"
+            || path.starts_with("/mcp/")
+            || path.starts_with("/ws/");
         if needs_auth && path != "/api/health" {
             let provided = req
                 .headers()
@@ -736,10 +753,57 @@ fn extract_mcp_session_id<'a>(headers: &'a HeaderMap, q: &'a McpQuery) -> Option
         })
 }
 
+fn extract_agent_grant_header(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("x-versyxdesk-agent-grant")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 async fn mcp_get_handler(
     headers: HeaderMap,
     Query(q): Query<McpQuery>,
-) -> impl IntoResponse {
+) -> Response {
+    mcp_get_handler_inner(headers, q, None).await
+}
+
+async fn mcp_agent_header_get_handler(
+    headers: HeaderMap,
+    Query(q): Query<McpQuery>,
+) -> Response {
+    let Some(grant) = extract_agent_grant_header(&headers)
+        .and_then(|tok| AGENT_RUNNER.verify_harness_mcp_token(tok))
+    else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Invalid or expired VersyxDesk agent MCP grant." })),
+        )
+            .into_response();
+    };
+    mcp_get_handler_inner(headers, q, Some(&grant)).await
+}
+
+async fn mcp_agent_get_handler(
+    axum::extract::Path(grant_token): axum::extract::Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<McpQuery>,
+) -> Response {
+    let Some(grant) = AGENT_RUNNER.verify_harness_mcp_token(&grant_token) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Invalid or expired VersyxDesk agent MCP grant." })),
+        )
+            .into_response();
+    };
+    mcp_get_handler_inner(headers, q, Some(&grant)).await
+}
+
+async fn mcp_get_handler_inner(
+    headers: HeaderMap,
+    q: McpQuery,
+    harness_grant: Option<&HarnessMcpGrantInfo>,
+) -> Response {
     if accepts_sse(&headers) {
         let Some(mcp_sid) = extract_mcp_session_id(&headers, &q) else {
             return (
@@ -795,7 +859,7 @@ async fn mcp_get_handler(
         return resp;
     }
 
-    let tool_count = crate::mcp::mcp_tool_definitions()
+    let tool_count = crate::mcp::mcp_tool_definitions_for_grant(harness_grant)
         .as_array()
         .map_or(0, Vec::len);
     let prompt_count = crate::store::config::CONFIG_STORE
@@ -810,7 +874,7 @@ async fn mcp_get_handler(
         "prompts": prompt_count,
         "resources": {
             "subscribe": true,
-            "static": 2,
+            "static": if harness_grant.is_some() { 0 } else { 2 },
             "templates": 4,
         },
         "activeSseSessions": MCP_SSE_REGISTRY.active_sse_count(),
@@ -825,11 +889,108 @@ async fn mcp_delete_handler(headers: HeaderMap, Query(q): Query<McpQuery>) -> St
     StatusCode::NO_CONTENT
 }
 
+async fn mcp_agent_header_delete_handler(
+    headers: HeaderMap,
+    Query(q): Query<McpQuery>,
+) -> StatusCode {
+    if extract_agent_grant_header(&headers)
+        .and_then(|tok| AGENT_RUNNER.verify_harness_mcp_token(tok))
+        .is_none()
+    {
+        return StatusCode::UNAUTHORIZED;
+    }
+    if let Some(mcp_sid) = extract_mcp_session_id(&headers, &q) {
+        let _ = MCP_SSE_REGISTRY.remove_session(mcp_sid);
+    }
+    StatusCode::NO_CONTENT
+}
+
+async fn mcp_agent_delete_handler(
+    axum::extract::Path(grant_token): axum::extract::Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<McpQuery>,
+) -> StatusCode {
+    if AGENT_RUNNER.verify_harness_mcp_token(&grant_token).is_none() {
+        return StatusCode::UNAUTHORIZED;
+    }
+    if let Some(mcp_sid) = extract_mcp_session_id(&headers, &q) {
+        let _ = MCP_SSE_REGISTRY.remove_session(mcp_sid);
+    }
+    StatusCode::NO_CONTENT
+}
+
 async fn mcp_post_handler(
     headers: HeaderMap,
     Query(q): Query<McpQuery>,
     Json(body): Json<Value>,
-) -> impl IntoResponse {
+) -> Response {
+    mcp_post_handler_inner(headers, q, body, None, None).await
+}
+
+async fn mcp_agent_header_post_handler(
+    headers: HeaderMap,
+    Query(q): Query<McpQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    let grant_tok = extract_agent_grant_header(&headers)
+        .map(|s| zeroize::Zeroizing::new(s.to_string()));
+    let Some(grant) = grant_tok
+        .as_deref()
+        .and_then(|tok| AGENT_RUNNER.verify_harness_mcp_token(tok.as_str()))
+    else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32001,
+                    "message": "Invalid or expired VersyxDesk agent MCP grant."
+                }
+            })),
+        )
+            .into_response();
+    };
+    mcp_post_handler_inner(
+        headers,
+        q,
+        body,
+        Some(&grant),
+        grant_tok.as_deref().map(String::as_str),
+    )
+    .await
+}
+
+async fn mcp_agent_post_handler(
+    axum::extract::Path(grant_token): axum::extract::Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<McpQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(grant) = AGENT_RUNNER.verify_harness_mcp_token(&grant_token) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32001,
+                    "message": "Invalid or expired VersyxDesk agent MCP grant."
+                }
+            })),
+        )
+            .into_response();
+    };
+    mcp_post_handler_inner(headers, q, body, Some(&grant), Some(grant_token.as_str())).await
+}
+
+async fn mcp_post_handler_inner(
+    headers: HeaderMap,
+    q: McpQuery,
+    body: Value,
+    harness_grant: Option<&HarnessMcpGrantInfo>,
+    grant_token: Option<&str>,
+) -> Response {
     const MAX_MCP_BATCH_LEN: usize = 32;
     if let Some(arr) = body.as_array()
         && arr.len() > MAX_MCP_BATCH_LEN
@@ -887,11 +1048,47 @@ async fn mcp_post_handler(
     if let Some(arr) = body.as_array() {
         let mut responses = Vec::new();
         for item in arr {
-            if let Some(resp) = handle_mcp_json_rpc_with_context(
+            // Re-verify per-run agent grant & Vault Lock state before every item in a batch so a
+            // stop/revocation or Vault Lock during an earlier blocking item fails closed immediately.
+            let fresh_grant = if let Some(tok) = grant_token {
+                match AGENT_RUNNER.verify_harness_mcp_token(tok) {
+                    Some(g) => Some(g),
+                    None => {
+                        if let Some(req_id) = item.get("id").cloned() {
+                            responses.push(json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": -32001,
+                                    "message": "Invalid or expired VersyxDesk agent MCP grant."
+                                }
+                            }));
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                if CONFIG_STORE.is_vault_locked() {
+                    if let Some(req_id) = item.get("id").cloned() {
+                        responses.push(json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32001,
+                                "message": "VersyxDesk vault is locked. Unlock in the desktop app to continue."
+                            }
+                        }));
+                    }
+                    continue;
+                }
+                None
+            };
+            if let Some(resp) = handle_mcp_json_rpc_with_harness_grant(
                 item,
                 header_session,
                 query_session,
                 effective_mcp_sid,
+                fresh_grant.as_ref().or(harness_grant),
             )
             .await
             {
@@ -904,11 +1101,12 @@ async fn mcp_post_handler(
         return attach_session_header((StatusCode::OK, Json(Value::Array(responses))).into_response());
     }
 
-    match handle_mcp_json_rpc_with_context(
+    match handle_mcp_json_rpc_with_harness_grant(
         &body,
         header_session,
         query_session,
         effective_mcp_sid,
+        harness_grant,
     )
     .await
     {
@@ -1134,6 +1332,8 @@ mod vault_gate_tests {
             "/api/agent/runs",
             "/api/agent/stop",
             "/mcp",
+            "/mcp/agent",
+            "/mcp/agent/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "/ws/events",
             "/ws/stream",
         ] {

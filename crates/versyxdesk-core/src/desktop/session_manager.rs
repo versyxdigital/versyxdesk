@@ -4835,8 +4835,10 @@ impl DesktopSession {
             checkpoint_region_name,
             checkpoint_max_width,
             use_mcp_approver,
+            false,
             redact_text_telemetry,
             crate::playbooks::MAX_SINGLE_TURN_SEQUENCE_STEPS,
+            None,
             None,
             None,
             None,
@@ -4864,7 +4866,7 @@ impl DesktopSession {
         cursor_tag: Option<LeaseCursorTag>,
         workspace_region: Option<ScreenRegion>,
     ) -> Result<ActionSequenceResult, ActionExecError> {
-        self.execute_action_sequence_with_redaction_and_limit(
+        self.execute_action_sequence_with_coop_policy(
             steps,
             source,
             pause_before_submit,
@@ -4875,10 +4877,54 @@ impl DesktopSession {
             checkpoint_max_width,
             use_mcp_approver,
             false,
+            false,
+            expected_input_epoch,
+            cursor_tag,
+            workspace_region,
+            None,
+        )
+        .await
+    }
+
+    /// Policy-enforced cooperative variant of `execute_action_sequence` allowing per-run harness
+    /// grants to force Co-Pilot human approval (`Confirm` autonomy mode regardless of session
+    /// `McpApprovalMode`), redact secret-goal telemetry, and enforce `target_window_hwnd` focus.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_action_sequence_with_coop_policy(
+        &self,
+        steps: Vec<ActionSequenceStepInput>,
+        source: ActionSource,
+        pause_before_submit: bool,
+        settle_ms: Option<u64>,
+        checkpoint_with_grid: bool,
+        checkpoint_region: Option<ScreenRegion>,
+        checkpoint_region_name: Option<&str>,
+        checkpoint_max_width: Option<u32>,
+        use_mcp_approver: bool,
+        force_approval: bool,
+        redact_text_telemetry: bool,
+        expected_input_epoch: Option<u64>,
+        cursor_tag: Option<LeaseCursorTag>,
+        workspace_region: Option<ScreenRegion>,
+        target_window_hwnd: Option<u64>,
+    ) -> Result<ActionSequenceResult, ActionExecError> {
+        self.execute_action_sequence_with_redaction_and_limit(
+            steps,
+            source,
+            pause_before_submit,
+            settle_ms,
+            checkpoint_with_grid,
+            checkpoint_region,
+            checkpoint_region_name,
+            checkpoint_max_width,
+            use_mcp_approver,
+            force_approval,
+            redact_text_telemetry,
             crate::playbooks::MAX_SINGLE_TURN_SEQUENCE_STEPS,
             expected_input_epoch,
             cursor_tag,
             workspace_region,
+            target_window_hwnd,
         )
         .await
     }
@@ -4905,8 +4951,10 @@ impl DesktopSession {
             None,
             None,
             use_mcp_approver,
+            false,
             redact_text_telemetry,
             crate::playbooks::MAX_PLAYBOOK_STEPS,
+            None,
             None,
             None,
             None,
@@ -4927,11 +4975,13 @@ impl DesktopSession {
         checkpoint_region_name: Option<&str>,
         checkpoint_max_width: Option<u32>,
         use_mcp_approver: bool,
+        force_approval: bool,
         redact_text_telemetry: bool,
         max_steps: usize,
         expected_input_epoch: Option<u64>,
         cursor_tag: Option<LeaseCursorTag>,
         workspace_region: Option<ScreenRegion>,
+        target_window_hwnd: Option<u64>,
     ) -> Result<ActionSequenceResult, ActionExecError> {
         let max_steps = max_steps.clamp(1, crate::playbooks::MAX_PLAYBOOK_STEPS);
         if steps.is_empty() {
@@ -5161,8 +5211,8 @@ impl DesktopSession {
                 action
             };
 
-            let step_needs_approval =
-                use_mcp_approver && self.needs_mcp_approval(Some(&action_to_run), true);
+            let step_needs_approval = use_mcp_approver
+                && (force_approval || self.needs_mcp_approval(Some(&action_to_run), true));
             if step_needs_approval {
                 // Settle any prior non-approval visual step before releasing the sequence lease
                 // ahead of pre-approval UIA inspection and human approval waits.
@@ -5396,7 +5446,7 @@ impl DesktopSession {
                         approved_by_human,
                         cursor_tag.as_ref(),
                         workspace_region,
-                        None,
+                        target_window_hwnd,
                         expects_visual.then_some(&mut seq_settle_rx),
                     )
                     .await
@@ -5647,6 +5697,34 @@ impl DesktopSession {
         cursor_tag: Option<LeaseCursorTag>,
         workspace_region: Option<ScreenRegion>,
     ) -> Result<(String, Option<ResolvedUiTarget>, u64), ActionExecError> {
+        self.execute_prepared_semantic_action_with_coop_and_window(
+            prepared,
+            source,
+            redact_text_telemetry,
+            reverify_after_approval,
+            expected_input_epoch,
+            cursor_tag,
+            workspace_region,
+            None,
+        )
+        .await
+    }
+
+    /// Cooperative freshness-checked execution wrapper with optional server-side `target_window_hwnd`
+    /// focus enforcement (bringing the assigned co-agent window to the foreground under the lease
+    /// before injecting clicks/typing/hotkeys).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_prepared_semantic_action_with_coop_and_window(
+        &self,
+        prepared: PreparedSemanticAction,
+        source: ActionSource,
+        redact_text_telemetry: bool,
+        reverify_after_approval: bool,
+        expected_input_epoch: Option<u64>,
+        cursor_tag: Option<LeaseCursorTag>,
+        workspace_region: Option<ScreenRegion>,
+        target_window_hwnd: Option<u64>,
+    ) -> Result<(String, Option<ResolvedUiTarget>, u64), ActionExecError> {
         let mutating = is_mutating_desktop_action(&prepared.action);
         let expects_visual = action_expects_visual_frame(&prepared.action);
         let uses_kbd = action_uses_keyboard(&prepared.action);
@@ -5709,7 +5787,7 @@ impl DesktopSession {
                 reverify_after_approval,
                 cursor_tag.as_ref(),
                 workspace_region,
-                None,
+                target_window_hwnd,
                 (lease_guard.is_some() && expects_visual).then_some(&mut settle_rx),
             )
             .await
@@ -6668,6 +6746,38 @@ impl DesktopSession {
         F: FnOnce(bool) -> Fut,
         Fut: std::future::Future<Output = Result<T, ActionExecError>>,
     {
+        self.track_mcp_call_with_coop_policy(
+            tool,
+            label,
+            args_summary,
+            action,
+            mutating,
+            false,
+            cursor_tag,
+            run,
+        )
+        .await
+    }
+
+    /// Policy-enforced cooperative MCP call tracker. When `mutating && force_approval` is `true`
+    /// (e.g. a `Confirm`-mode Local Harness grant), requires human Co-Pilot approval regardless of
+    /// the session's `McpApprovalMode`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn track_mcp_call_with_coop_policy<T, F, Fut>(
+        &self,
+        tool: &str,
+        label: &str,
+        args_summary: &str,
+        action: Option<&DesktopAction>,
+        mutating: bool,
+        force_approval: bool,
+        cursor_tag: Option<&LeaseCursorTag>,
+        run: F,
+    ) -> Result<T, ActionExecError>
+    where
+        F: FnOnce(bool) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ActionExecError>>,
+    {
         let started = Instant::now();
         let (preview_action, preview_meta) = match action {
             Some(act) => {
@@ -6692,7 +6802,7 @@ impl DesktopSession {
         };
 
         let mut waited_for_approval = false;
-        if self.needs_mcp_approval(action, mutating) {
+        if (mutating && force_approval) || self.needs_mcp_approval(action, mutating) {
             let approved = self
                 .request_mcp_human_approval(&mut activity, action, cursor_tag)
                 .await;
@@ -9236,7 +9346,7 @@ pub fn redact_action_text_payload(action: &DesktopAction) -> DesktopAction {
     }
 }
 
-fn format_action_label_redacted(action: &DesktopAction, redact_text_telemetry: bool) -> String {
+pub fn format_action_label_redacted(action: &DesktopAction, redact_text_telemetry: bool) -> String {
     if redact_text_telemetry {
         format_action_label(&redact_action_text_payload(action))
     } else {

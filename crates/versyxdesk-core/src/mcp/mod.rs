@@ -750,8 +750,11 @@ pub async fn execute_mcp_tool(
             let Some(steps_val) = args.get("steps").and_then(|v| v.as_array()) else {
                 return mcp_err("desktop_action_sequence requires a \"steps\" array.");
             };
-            if steps_val.len() > 8 {
-                return mcp_err("Action sequence supports at most 8 steps per call.");
+            if steps_val.len() > crate::playbooks::MAX_SINGLE_TURN_SEQUENCE_STEPS {
+                return mcp_err(format!(
+                    "Action sequence supports at most {} steps per call.",
+                    crate::playbooks::MAX_SINGLE_TURN_SEQUENCE_STEPS
+                ));
             }
             let mut steps = Vec::new();
             for sv in steps_val {

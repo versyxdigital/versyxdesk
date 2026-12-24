@@ -3,6 +3,7 @@ pub mod desktop;
 pub mod diagnostics;
 pub mod mcp;
 pub mod playbooks;
+pub mod recorder;
 pub mod server;
 pub mod store;
 pub mod types;

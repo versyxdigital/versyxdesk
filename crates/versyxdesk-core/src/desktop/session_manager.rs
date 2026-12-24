@@ -4358,12 +4358,74 @@ impl DesktopSession {
         use_mcp_approver: bool,
         redact_text_telemetry: bool,
     ) -> Result<ActionSequenceResult, String> {
+        self.execute_action_sequence_with_redaction_and_limit(
+            steps,
+            source,
+            pause_before_submit,
+            settle_ms,
+            checkpoint_with_grid,
+            checkpoint_region,
+            checkpoint_region_name,
+            checkpoint_max_width,
+            use_mcp_approver,
+            redact_text_telemetry,
+            crate::playbooks::MAX_SINGLE_TURN_SEQUENCE_STEPS,
+        )
+        .await
+    }
+
+    /// Executes a saved or recorded `ActionSequence` Playbook (up to `MAX_PLAYBOOK_STEPS = 24`
+    /// steps) while preserving per-step host guardrails and secret parameter telemetry redaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_playbook_action_sequence(
+        &self,
+        steps: Vec<ActionSequenceStepInput>,
+        source: ActionSource,
+        pause_before_submit: bool,
+        settle_ms: Option<u64>,
+        use_mcp_approver: bool,
+        redact_text_telemetry: bool,
+    ) -> Result<ActionSequenceResult, String> {
+        self.execute_action_sequence_with_redaction_and_limit(
+            steps,
+            source,
+            pause_before_submit,
+            settle_ms,
+            false,
+            None,
+            None,
+            None,
+            use_mcp_approver,
+            redact_text_telemetry,
+            crate::playbooks::MAX_PLAYBOOK_STEPS,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_action_sequence_with_redaction_and_limit(
+        &self,
+        steps: Vec<ActionSequenceStepInput>,
+        source: ActionSource,
+        pause_before_submit: bool,
+        settle_ms: Option<u64>,
+        checkpoint_with_grid: bool,
+        checkpoint_region: Option<ScreenRegion>,
+        checkpoint_region_name: Option<&str>,
+        checkpoint_max_width: Option<u32>,
+        use_mcp_approver: bool,
+        redact_text_telemetry: bool,
+        max_steps: usize,
+    ) -> Result<ActionSequenceResult, String> {
         let _seq_guard = self.action_sequence_lock.lock().await;
+        let max_steps = max_steps.clamp(1, crate::playbooks::MAX_PLAYBOOK_STEPS);
         if steps.is_empty() {
             return Err("Action sequence requires at least 1 step.".into());
         }
-        if steps.len() > 8 {
-            return Err("Action sequence supports at most 8 steps per call.".into());
+        if steps.len() > max_steps {
+            return Err(format!(
+                "Action sequence supports at most {max_steps} steps per call."
+            ));
         }
 
         let (dw, dh) = self.dimensions();

@@ -1895,6 +1895,7 @@ pub fn render_viewport(
                     if let Some(ref s) = this.active_session {
                         s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
                     }
+                    this.record_human_mouse_down(rx, ry, CoreMouseButton::Left, window, cx);
                 }
             }),
         )
@@ -1917,6 +1918,7 @@ pub fn render_viewport(
                     if let Some(ref s) = this.active_session {
                         s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
                     }
+                    this.record_human_mouse_down(rx, ry, CoreMouseButton::Middle, window, cx);
                 }
             }),
         )
@@ -1939,6 +1941,7 @@ pub fn render_viewport(
                     if let Some(ref s) = this.active_session {
                         s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
                     }
+                    this.record_human_mouse_down(rx, ry, CoreMouseButton::Right, window, cx);
                 }
             }),
         )
@@ -1964,6 +1967,7 @@ pub fn render_viewport(
                     let s = s.clone();
                     this.update_remote_cursor_local_pos(Some(evt.position), cx);
                     s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
+                    this.record_human_mouse_up(rx, ry, CoreMouseButton::Left, cx);
                 }
             }),
         )
@@ -1983,6 +1987,7 @@ pub fn render_viewport(
                     let s = s.clone();
                     this.update_remote_cursor_local_pos(Some(evt.position), cx);
                     s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
+                    this.record_human_mouse_up(rx, ry, CoreMouseButton::Middle, cx);
                 }
             }),
         )
@@ -2002,12 +2007,13 @@ pub fn render_viewport(
                     let s = s.clone();
                     this.update_remote_cursor_local_pos(Some(evt.position), cx);
                     s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
+                    this.record_human_mouse_up(rx, ry, CoreMouseButton::Right, cx);
                 }
             }),
         )
         .on_mouse_up_out(
             MouseButton::Left,
-            cx.listener(|this, _, _, _cx| {
+            cx.listener(|this, _, _, cx| {
                 // During Draw Mode, let viewport-stage / root handlers finalize the drag using
                 // the live MouseUpEvent position so edge/taskbar drags snap cleanly to 0/max!
                 if this.viewport_draw.is_some() {
@@ -2019,13 +2025,14 @@ pub fn render_viewport(
                     if let Some(ref s) = this.active_session {
                         let (rx, ry) = this.hover_coords.unwrap_or((0, 0));
                         s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
+                        this.record_human_mouse_up(rx, ry, CoreMouseButton::Left, cx);
                     }
                 }
             }),
         )
         .on_mouse_up_out(
             MouseButton::Middle,
-            cx.listener(|this, _, _, _cx| {
+            cx.listener(|this, _, _, cx| {
                 if this.viewport_draw.is_some() {
                     return;
                 }
@@ -2035,13 +2042,14 @@ pub fn render_viewport(
                     if let Some(ref s) = this.active_session {
                         let (rx, ry) = this.hover_coords.unwrap_or((0, 0));
                         s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
+                        this.record_human_mouse_up(rx, ry, CoreMouseButton::Middle, cx);
                     }
                 }
             }),
         )
         .on_mouse_up_out(
             MouseButton::Right,
-            cx.listener(|this, _, _, _cx| {
+            cx.listener(|this, _, _, cx| {
                 if this.viewport_draw.is_some() {
                     return;
                 }
@@ -2051,6 +2059,7 @@ pub fn render_viewport(
                     if let Some(ref s) = this.active_session {
                         let (rx, ry) = this.hover_coords.unwrap_or((0, 0));
                         s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
+                        this.record_human_mouse_up(rx, ry, CoreMouseButton::Right, cx);
                     }
                 }
             }),
@@ -3787,6 +3796,147 @@ pub fn render_viewport(
                 )
             },
         )
+        // ---------------- FLOATING RECORD-TO-PLAYBOOK HUD PILL (TOP-CENTER) ----------------
+        .when_some(
+            wb.viewport_draw.is_none().then(|| {
+                wb.playbook_recording.as_ref().and_then(|rec| {
+                    (rec.mode == crate::state::RecorderUiMode::Recording
+                        && rec.session_id == info.id)
+                        .then_some((
+                            rec.recorder.steps.len(),
+                            rec.recorder.limit_reached,
+                            rec.pending_uia_snaps,
+                        ))
+                })
+            })
+            .flatten(),
+            |stage, (step_count, limit_reached, pending_snaps)| {
+                let count_label = if limit_reached {
+                    format!(
+                        "{step_count}/{} (limit)",
+                        versyxdesk_core::playbooks::MAX_PLAYBOOK_STEPS
+                    )
+                } else if pending_snaps > 0 {
+                    format!("{step_count} steps · snapping UI…")
+                } else if step_count == 1 {
+                    "1 step".to_string()
+                } else {
+                    format!("{step_count} steps")
+                };
+                let has_display_confirm = wb
+                    .pending_display_confirm
+                    .as_ref()
+                    .is_some_and(|p| info.connected && p.session_id == info.id);
+                let has_sbs_bar = !wb.side_by_side_monitors.is_empty();
+                let top_offset = if window.is_fullscreen() && wb.is_fullscreen_pill_shown() {
+                    50.
+                } else if has_sbs_bar {
+                    36.
+                } else {
+                    12.
+                } + if has_display_confirm { 46. } else { 0. };
+
+                stage.child(
+                    div()
+                        .absolute()
+                        .top(px(top_offset))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .px(px(12.))
+                        .child(
+                            div()
+                                .id("vp-rec-hud-pill")
+                                .occlude()
+                                .cursor_default()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(theme::RADIUS_MD))
+                                .bg(rgba(0x16090cf2))
+                                .border_1()
+                                .border_color(theme::rose_border())
+                                .shadow_lg()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                    if *hovered {
+                                        this.update_remote_cursor_local_pos(None, cx);
+                                    }
+                                }))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
+                                .child(div().size(px(7.)).rounded_full().bg(theme::rose_400()))
+                                .child(
+                                    div()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::rose_200())
+                                        .child("REC"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_primary())
+                                        .child(count_label),
+                                )
+                                .child(
+                                    div()
+                                        .id("vp-rec-stop-btn")
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::rose_bg())
+                                        .border_1()
+                                        .border_color(theme::rose_border())
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::rose_200())
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(rgba(0xef444444)).text_color(theme::text_white())
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.stop_playbook_recording_for_review(window, cx);
+                                        }))
+                                        .child("Stop & Review"),
+                                )
+                                .child(
+                                    div()
+                                        .id("vp-rec-cancel-btn")
+                                        .size(px(20.))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(theme::text_muted())
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(theme::bg_hover()).text_color(theme::text_white())
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.cancel_playbook_recording(cx);
+                                        }))
+                                        .child(Icon::new(IconName::Close).size(px(11.))),
+                                ),
+                        ),
+                )
+            },
+        )
         // ---------------- FLOATING INTERACTIVE DRAW MODE HUD BAR ----------------
         .when_some(draw_hud_state, |stage, dm| {
             let is_zone = dm.target.is_protected_zone();
@@ -4754,6 +4904,17 @@ fn render_side_by_side_stage(
                                         ry,
                                         i32::from(this.pressed_mouse_mask),
                                     );
+                                    if is_primary {
+                                        this.record_human_mouse_down(
+                                            rx,
+                                            ry,
+                                            CoreMouseButton::Left,
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.record_secondary_monitor_click();
+                                    }
                                 }
                             }
                         }),
@@ -4777,6 +4938,17 @@ fn render_side_by_side_stage(
                                         ry,
                                         i32::from(this.pressed_mouse_mask),
                                     );
+                                    if is_primary {
+                                        this.record_human_mouse_down(
+                                            rx,
+                                            ry,
+                                            CoreMouseButton::Middle,
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.record_secondary_monitor_click();
+                                    }
                                 }
                             }
                         }),
@@ -4800,13 +4972,24 @@ fn render_side_by_side_stage(
                                         ry,
                                         i32::from(this.pressed_mouse_mask),
                                     );
+                                    if is_primary {
+                                        this.record_human_mouse_down(
+                                            rx,
+                                            ry,
+                                            CoreMouseButton::Right,
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.record_secondary_monitor_click();
+                                    }
                                 }
                             }
                         }),
                     )
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(move |this, evt: &MouseUpEvent, _, _| {
+                        cx.listener(move |this, evt: &MouseUpEvent, _, cx| {
                             this.pressed_mouse_mask &=
                                 !VersyxDeskWorkbench::mouse_button_bit(MouseButton::Left);
                             if let (Some(cb), Some(s)) = (cb_up_l.get(), &this.active_session)
@@ -4819,12 +5002,17 @@ fn render_side_by_side_stage(
                                     ry,
                                     i32::from(this.pressed_mouse_mask),
                                 );
+                                if is_primary {
+                                    this.record_human_mouse_up(rx, ry, CoreMouseButton::Left, cx);
+                                } else {
+                                    this.cancel_pending_recorded_mouse_press();
+                                }
                             }
                         }),
                     )
                     .on_mouse_up(
                         MouseButton::Middle,
-                        cx.listener(move |this, evt: &MouseUpEvent, _, _| {
+                        cx.listener(move |this, evt: &MouseUpEvent, _, cx| {
                             this.pressed_mouse_mask &=
                                 !VersyxDeskWorkbench::mouse_button_bit(MouseButton::Middle);
                             if let (Some(cb), Some(s)) = (cb_up_m.get(), &this.active_session)
@@ -4837,12 +5025,22 @@ fn render_side_by_side_stage(
                                     ry,
                                     i32::from(this.pressed_mouse_mask),
                                 );
+                                if is_primary {
+                                    this.record_human_mouse_up(
+                                        rx,
+                                        ry,
+                                        CoreMouseButton::Middle,
+                                        cx,
+                                    );
+                                } else {
+                                    this.cancel_pending_recorded_mouse_press();
+                                }
                             }
                         }),
                     )
                     .on_mouse_up(
                         MouseButton::Right,
-                        cx.listener(move |this, evt: &MouseUpEvent, _, _| {
+                        cx.listener(move |this, evt: &MouseUpEvent, _, cx| {
                             this.pressed_mouse_mask &=
                                 !VersyxDeskWorkbench::mouse_button_bit(MouseButton::Right);
                             if let (Some(cb), Some(s)) = (cb_up_r.get(), &this.active_session)
@@ -4855,12 +5053,17 @@ fn render_side_by_side_stage(
                                     ry,
                                     i32::from(this.pressed_mouse_mask),
                                 );
+                                if is_primary {
+                                    this.record_human_mouse_up(rx, ry, CoreMouseButton::Right, cx);
+                                } else {
+                                    this.cancel_pending_recorded_mouse_press();
+                                }
                             }
                         }),
                     )
                     .on_mouse_up_out(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _, _| {
+                        cx.listener(move |this, _, _, cx| {
                             // Only release on this tile if it was the last hovered tile — prevents
                             // cross-tile drags from warping button-up back onto the origin monitor!
                             if !this.hovered_monitor_index.is_none_or(|m| m == mon_idx) {
@@ -4877,13 +5080,23 @@ fn render_side_by_side_stage(
                                         ry,
                                         i32::from(this.pressed_mouse_mask),
                                     );
+                                    if is_primary {
+                                        this.record_human_mouse_up(
+                                            rx,
+                                            ry,
+                                            CoreMouseButton::Left,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.cancel_pending_recorded_mouse_press();
+                                    }
                                 }
                             }
                         }),
                     )
                     .on_mouse_up_out(
                         MouseButton::Middle,
-                        cx.listener(move |this, _, _, _| {
+                        cx.listener(move |this, _, _, cx| {
                             if !this.hovered_monitor_index.is_none_or(|m| m == mon_idx) {
                                 return;
                             }
@@ -4898,13 +5111,23 @@ fn render_side_by_side_stage(
                                         ry,
                                         i32::from(this.pressed_mouse_mask),
                                     );
+                                    if is_primary {
+                                        this.record_human_mouse_up(
+                                            rx,
+                                            ry,
+                                            CoreMouseButton::Middle,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.cancel_pending_recorded_mouse_press();
+                                    }
                                 }
                             }
                         }),
                     )
                     .on_mouse_up_out(
                         MouseButton::Right,
-                        cx.listener(move |this, _, _, _| {
+                        cx.listener(move |this, _, _, cx| {
                             if !this.hovered_monitor_index.is_none_or(|m| m == mon_idx) {
                                 return;
                             }
@@ -4919,6 +5142,16 @@ fn render_side_by_side_stage(
                                         ry,
                                         i32::from(this.pressed_mouse_mask),
                                     );
+                                    if is_primary {
+                                        this.record_human_mouse_up(
+                                            rx,
+                                            ry,
+                                            CoreMouseButton::Right,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.cancel_pending_recorded_mouse_press();
+                                    }
                                 }
                             }
                         }),
@@ -5056,7 +5289,7 @@ fn render_side_by_side_stage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{contain_rect, keystroke_to_x11_keysym};
+    use crate::theme::{contain_rect, keystroke_to_typed_char, keystroke_to_x11_keysym};
     use gpui::{Keystroke, Modifiers, size};
 
     #[test]
@@ -5131,7 +5364,39 @@ mod tests {
             key_char: Some("!".to_string()),
         };
         assert_eq!(keystroke_to_x11_keysym(&shift_1, false), Some('!' as u32));
+        assert_eq!(keystroke_to_typed_char(&plain_a, false), Some('a'));
+        assert_eq!(keystroke_to_typed_char(&plain_a, true), Some('A'));
+        assert_eq!(keystroke_to_typed_char(&shift_a, false), Some('A'));
+        assert_eq!(keystroke_to_typed_char(&shift_a, true), Some('a'));
+        assert_eq!(keystroke_to_typed_char(&shift_1, false), Some('!'));
+        assert_eq!(keystroke_to_typed_char(&shift_1, true), Some('!'));
 
+        let shift_space = Keystroke {
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            key: "space".to_string(),
+            key_char: None,
+        };
+        assert_eq!(keystroke_to_typed_char(&shift_space, false), Some(' '));
+
+        let enter_ks = Keystroke {
+            modifiers: Modifiers::default(),
+            key: "enter".to_string(),
+            key_char: Some("\r".to_string()),
+        };
+        assert_eq!(keystroke_to_typed_char(&enter_ks, false), None);
+
+        let ctrl_c = Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            key: "c".to_string(),
+            key_char: Some("c".to_string()),
+        };
+        assert_eq!(keystroke_to_typed_char(&ctrl_c, false), None);
         let ctrl_c = Keystroke {
             modifiers: Modifiers {
                 control: true,

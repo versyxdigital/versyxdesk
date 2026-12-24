@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
 
-const MAX_PLAYBOOK_HTTP_BODY_BYTES: usize = 64 * 1024;
+const MAX_PLAYBOOK_HTTP_BODY_BYTES: usize = 96 * 1024;
 
 pub fn router() -> Router<()> {
     Router::new()
@@ -241,15 +241,11 @@ async fn run_playbook(
             // hotkeys) remain strictly enforced without double-gating on MCP approvals, and redact
             // text telemetry/HUD/DVR whenever any `secret: true` parameter was substituted.
             match session
-                .execute_action_sequence_with_redaction(
+                .execute_playbook_action_sequence(
                     steps,
                     ActionSource::Api,
                     pause_before_submit,
                     settle_ms,
-                    false,
-                    None,
-                    None,
-                    None,
                     false,
                     redact_text_telemetry,
                 )

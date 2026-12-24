@@ -143,7 +143,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ## 11. Semantic AI, Record-to-Playbook & Multi-Host Orchestration *(Planned)*
 
-- `[ ]` **Record-to-Playbook ("Show, Don't Prompt" Workflow Recorder)**
+- `[~]` **Record-to-Playbook ("Show, Don't Prompt" Workflow Recorder)** *(on `develop`)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Record manual clicks, typing, and hotkeys on a live session directly into reusable deterministic `ActionSequence` Playbooks — automatically snapping clicks to semantic Windows UI Automation controls when available (with coordinate fallback) and allowing operators to mark fields as `{{param}}` or `secret: true`.
 - `[~]` **Semantic UI-Targeted Actions (`desktop_click_element` & `desktop_type_element`)** *(on `develop`)*

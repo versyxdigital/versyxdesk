@@ -533,6 +533,10 @@ pub fn render_session_tabbar(
                 .overflow_hidden()
                 .children(wb.sessions.iter().enumerate().map(|(ix, sess)| {
                     let is_active = active_sid == Some(sess.id.as_str());
+                    let is_recording_tab = wb.playbook_recording.as_ref().is_some_and(|r| {
+                        r.mode == crate::state::RecorderUiMode::Recording
+                            && r.session_id == sess.id
+                    });
                     let sid_open = sess.id.clone();
                     let sid_close = sess.id.clone();
                     let dot_color = if sess.connected {
@@ -606,6 +610,23 @@ pub fn render_session_tabbar(
                                 })
                                 .child(host_name),
                         )
+                        .when(is_recording_tab, |tab| {
+                            tab.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(3.5))
+                                    .py(px(0.5))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::rose_bg())
+                                    .border_1()
+                                    .border_color(theme::rose_border())
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(8.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::rose_200())
+                                    .child("REC"),
+                            )
+                        })
                         .when(show_audio, |tab| {
                             tab.child(
                                 Icon::new(VersyxIcon::Volume2)

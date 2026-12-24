@@ -865,6 +865,16 @@ pub enum PlaybookStoreError {
     Invalid(String),
 }
 
+impl std::fmt::Display for PlaybookStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict(msg) | Self::NotFound(msg) | Self::Invalid(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for PlaybookStoreError {}
+
 fn sanitize_loaded_playbooks(raw: Vec<Playbook>, hosts: &[HostConfig]) -> Vec<Playbook> {
     let valid_host_ids: std::collections::HashSet<&str> =
         hosts.iter().map(|h| h.id.as_str()).collect();

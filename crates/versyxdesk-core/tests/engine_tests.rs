@@ -12022,9 +12022,10 @@ fn test_playbook_config_store_persistence_host_cascade_and_secret_hygiene() {
     // Loading a hand-edited config with bogus builtin-*, duplicate IDs, secret defaults,
     // oversized prompts, over-limit sequences, and orphaned hostIds sanitizes cleanly
     let oversized_prompt = "P".repeat(versyxdesk_core::playbooks::MAX_PLAYBOOK_PROMPT_BYTES + 64);
-    let nine_steps: Vec<serde_json::Value> = (0..9)
-        .map(|_| serde_json::json!({ "action": "wait", "args": { "ms": 10 } }))
-        .collect();
+    let too_many_steps: Vec<serde_json::Value> =
+        (0..=versyxdesk_core::playbooks::MAX_PLAYBOOK_STEPS)
+            .map(|_| serde_json::json!({ "action": "wait", "args": { "ms": 10 } }))
+            .collect();
     let raw_corrupt_pbs = serde_json::json!({
         "hosts": [{ "id": "sandbox-win11", "name": "Sandbox", "protocol": "sandbox", "hostname": "sandbox.local", "port": 3389 }],
         "playbooks": [
@@ -12063,7 +12064,7 @@ fn test_playbook_config_store_persistence_host_cascade_and_secret_hygiene() {
                 "id": "pb-too-many-steps",
                 "name": "Too Many Steps",
                 "params": [],
-                "kind": { "type": "action_sequence", "steps": nine_steps }
+                "kind": { "type": "action_sequence", "steps": too_many_steps }
             }
         ]
     });
@@ -12667,10 +12668,10 @@ async fn test_mcp_prompts_list_get_and_rest_playbooks_crud_and_run() {
         .unwrap();
     assert_eq!(xhost_allowed.status(), reqwest::StatusCode::OK);
 
-    // 5b5. 64 KiB body cap returns 413 Payload Too Large
+    // 5b5. 96 KiB body cap returns 413 Payload Too Large
     let oversized_body = format!(
         r#"{{"name":"Huge","kind":{{"type":"prompt","prompt":"{}"}}}}"#,
-        "A".repeat(70 * 1024)
+        "A".repeat(104 * 1024)
     );
     let body_cap_resp = client
         .post(format!("{base}/api/playbooks"))
@@ -20255,6 +20256,250 @@ fn m11_p1_type_element_guardrails_hotkeys_subset_and_protected_zones() {
             .contains("LockedInput"),
         "resolved_x/y inside protected zone must be blocked"
     );
+}
+
+#[tokio::test]
+async fn m11_p2_record_to_playbook_uia_snap_compile_save_and_sandbox_replay() {
+    use versyxdesk_core::desktop::ui_tree::pick_best_point_hit_node;
+    use versyxdesk_core::playbooks::{
+        RenderedPlaybook, render_playbook_as_mcp_prompt, render_playbook_for_execution,
+    };
+    use versyxdesk_core::recorder::{PlaybookRecorder, RecordedControlSnap};
+    use versyxdesk_core::store::config::{CONFIG_STORE, SANDBOX_HOST_ID};
+    use versyxdesk_core::types::{
+        MouseButton, OcrFallbackMode, UiInspectOptions, UiInspectScope,
+    };
+
+    let sess = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, Some(1280), Some(720))
+        .expect("create sandbox session");
+    let sid = sess.id.clone();
+
+    // Ensure Sandbox Notepad is open and clean
+    let _ = sess
+        .execute_action(
+            DesktopAction::Hotkey {
+                keys: vec!["win".into(), "r".into()],
+            },
+            ActionSource::Api,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = sess
+        .execute_action(
+            DesktopAction::TypeText {
+                text: "notepad".into(),
+                submit: Some(true),
+                newline_mode: None,
+                method: None,
+                restore_clipboard: None,
+            },
+            ActionSource::Api,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let ui = sess
+        .inspect_ui(UiInspectOptions {
+            scope: UiInspectScope::Foreground,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let clear_node = ui
+        .nodes
+        .iter()
+        .find(|n| n.role == "button" && n.name == "Clear")
+        .expect("Clear button");
+    let edit_node = ui
+        .nodes
+        .iter()
+        .find(|n| n.automation_id.as_deref() == Some("NotepadEditor"))
+        .expect("NotepadEditor");
+
+    // 1. Simulate a live recording: click Clear button (with live Point UIA snap), click Notepad editor
+    //    (with live Point UIA snap), type parameterized message!
+    let mut rec = PlaybookRecorder::new(&sid, SANDBOX_HOST_ID);
+
+    let step_clear = rec
+        .record_mouse_down_at(clear_node.rect.cx, clear_node.rect.cy, MouseButton::Left, 100)
+        .unwrap();
+    rec.record_mouse_up(clear_node.rect.cx, clear_node.rect.cy, MouseButton::Left);
+    let clear_pt_ui = sess
+        .inspect_ui(UiInspectOptions {
+            scope: UiInspectScope::Point,
+            point_x: Some(clear_node.rect.cx),
+            point_y: Some(clear_node.rect.cy),
+            max_depth: Some(2),
+            max_nodes: Some(12),
+            ocr_fallback: OcrFallbackMode::Off,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let clear_hit =
+        pick_best_point_hit_node(&clear_pt_ui.nodes, clear_node.rect.cx, clear_node.rect.cy)
+            .expect("Point hit on Clear button");
+    assert!(rec.attach_uia_snap(
+        step_clear,
+        RecordedControlSnap::from_node(
+            &clear_hit,
+            clear_pt_ui.window_title,
+            clear_pt_ui.process_name
+        )
+    ));
+
+    let step_edit = rec
+        .record_mouse_down_at(edit_node.rect.cx, edit_node.rect.cy, MouseButton::Left, 600)
+        .unwrap();
+    rec.record_mouse_up(edit_node.rect.cx, edit_node.rect.cy, MouseButton::Left);
+    let edit_pt_ui = sess
+        .inspect_ui(UiInspectOptions {
+            scope: UiInspectScope::Point,
+            point_x: Some(edit_node.rect.cx),
+            point_y: Some(edit_node.rect.cy),
+            max_depth: Some(2),
+            max_nodes: Some(12),
+            ocr_fallback: OcrFallbackMode::Off,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let edit_hit =
+        pick_best_point_hit_node(&edit_pt_ui.nodes, edit_node.rect.cx, edit_node.rect.cy)
+            .expect("Point hit on NotepadEditor");
+    assert!(rec.attach_uia_snap(
+        step_edit,
+        RecordedControlSnap::from_node(
+            &edit_hit,
+            edit_pt_ui.window_title,
+            edit_pt_ui.process_name
+        )
+    ));
+
+    for (i, ch) in "Draft Note".chars().enumerate() {
+        rec.record_key_press_at(
+            &ch.to_string(),
+            Some(ch),
+            false,
+            false,
+            ch.is_uppercase(),
+            false,
+            900 + (i as u64) * 30,
+        );
+    }
+
+    // Parameterize the typing step as `{{note_body}}`
+    let type_step_id = rec.steps.last().unwrap().id;
+    rec.toggle_step_param(type_step_id);
+    rec.update_step_param(
+        type_step_id,
+        "note_body".into(),
+        "Default Note".into(),
+        true,
+        false,
+    );
+
+    // 2. Compile, save to ConfigStore, render with runtime param, and replay deterministically!
+    let upsert = rec
+        .compile_to_upsert_input(
+            "M11 P2 Recorded Notepad Flow".into(),
+            Some("Recorded semantic workflow".into()),
+            Some(SANDBOX_HOST_ID.into()),
+            false,
+        )
+        .expect("compile recorded workflow");
+    let saved_pb = CONFIG_STORE
+        .create_playbook(upsert)
+        .expect("save recorded playbook");
+
+    let mut params = HashMap::new();
+    params.insert("note_body".into(), "Replayed From Recording!".into());
+    let rendered = render_playbook_for_execution(&saved_pb, &params).unwrap();
+    let mcp_prompt = render_playbook_as_mcp_prompt(&saved_pb, &params).unwrap();
+    assert!(mcp_prompt.contains("click_element"));
+    assert!(mcp_prompt.contains("type_element"));
+    assert!(mcp_prompt.contains("Replayed From Recording!"));
+
+    match rendered {
+        RenderedPlaybook::ActionSequence {
+            steps,
+            pause_before_submit,
+            settle_ms,
+            redact_text_telemetry,
+        } => {
+            assert_eq!(steps.len(), 2, "Clear click + merged Notepad type_element");
+            let seq = sess
+                .execute_playbook_action_sequence(
+                    steps,
+                    ActionSource::Api,
+                    pause_before_submit,
+                    settle_ms,
+                    false,
+                    redact_text_telemetry,
+                )
+                .await
+                .unwrap();
+            assert!(seq.ok, "recorded playbook replay failed: {:?}", seq.steps);
+        }
+        other => panic!("expected ActionSequence, got {other:?}"),
+    }
+
+    // Verify Sandbox Notepad received the exact parameterized text
+    let ui_final = sess
+        .inspect_ui(UiInspectOptions {
+            scope: UiInspectScope::Foreground,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let final_edit = ui_final
+        .nodes
+        .iter()
+        .find(|n| n.automation_id.as_deref() == Some("NotepadEditor"))
+        .unwrap();
+    assert_eq!(final_edit.value.as_deref(), Some("Replayed From Recording!"));
+
+    // 3. Also verify >8 step (12-step) ActionSequence playbook runs cleanly via execute_playbook_action_sequence
+    //    while single-turn execute_action_sequence still enforces its 8-step cap!
+    let twelve_waits: Vec<ActionSequenceStepInput> = (0..12)
+        .map(|_| ActionSequenceStepInput {
+            action: "wait".into(),
+            tool: None,
+            args: Some([("ms".to_string(), json!(100))].into_iter().collect()),
+            arguments: None,
+            delay_after_ms: Some(0),
+            extra: HashMap::new(),
+        })
+        .collect();
+    assert!(
+        sess.execute_action_sequence(
+            twelve_waits.clone(),
+            ActionSource::Mcp,
+            false,
+            Some(0),
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .is_err(),
+        "MCP single-turn execute_action_sequence must keep 8-step cap"
+    );
+    let long_res = sess
+        .execute_playbook_action_sequence(twelve_waits, ActionSource::Api, false, Some(0), false, false)
+        .await
+        .unwrap();
+    assert!(long_res.ok);
+    assert_eq!(long_res.completed_steps, 12);
+
+    // Clean up saved test playbook & session
+    let _ = CONFIG_STORE.delete_playbook(&saved_pb.id);
+    SESSION_MANAGER.delete_session(&sid);
 }
 
 

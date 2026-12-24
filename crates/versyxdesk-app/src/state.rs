@@ -12,8 +12,8 @@ use crate::keyboard_grab::{
 use crate::monitor_window::MonitorWindowView;
 use crate::theme::{
     ProvidersSubTab, ScaleMode, SidebarTab, data_url_to_render_image, image_bytes_to_render_image,
-    keystroke_to_x11_keysym, rgba_bytes_to_render_image, rgba_frame_to_thumbnail_render_image,
-    rgba_to_render_image,
+    keystroke_to_typed_char, keystroke_to_x11_keysym, rgba_bytes_to_render_image,
+    rgba_frame_to_thumbnail_render_image, rgba_to_render_image,
 };
 use versyxdesk_core::agent::providers::anthropic::{self, DiscoveredModel};
 use versyxdesk_core::agent::providers::harness::{self, DiscoveredHarness};
@@ -44,14 +44,18 @@ use versyxdesk_core::desktop::session_manager::{
 use versyxdesk_core::desktop::ssh_tunnel::{
     parse_and_normalize_ssh_host_key_pin, probe_ssh_host_key,
 };
+use versyxdesk_core::desktop::ui_tree::pick_best_point_hit_node;
 use versyxdesk_core::diagnostics::{
     DiagnosticsBundle, DiagnosticsOptions, McpClientKind, build_diagnostics_bundle,
     detect_runtime_environment_with_ffmpeg, export_diagnostics_bundle_atomic,
     probe_local_mcp_engine,
 };
 use versyxdesk_core::playbooks::{
-    RenderedPlaybook, UpsertPlaybookInput, extract_sequence_placeholders,
+    MAX_PLAYBOOK_STEPS, RenderedPlaybook, UpsertPlaybookInput, extract_sequence_placeholders,
     extract_template_placeholders, render_playbook_for_execution,
+};
+use versyxdesk_core::recorder::{
+    PlaybookRecorder, RecordedControlSnap, RecordedStepKind, keysym_to_recordable_key_name,
 };
 use versyxdesk_core::store::backup::{
     BackupExportOptions, BackupImportMode, BackupPreviewSummary, decrypt_and_preview_backup,
@@ -65,11 +69,12 @@ use versyxdesk_core::types::{
     ActionSequenceStepInput, ActionSource, AgentRunState, AgentRunStatus, AutonomyMode,
     ControlMode, DesktopAction, DvrExportFormat, DvrExportOptions, FileTransferProgressInfo,
     FileTransferState, HarnessMode, HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig,
-    KeyboardGrabEscapeChord, McpActivityRecord, MonitorInfo, NewlineMode,
-    OpenAISubMode, Playbook, PlaybookKind, PlaybookParam, ProtectedZone, ProviderId, RdpSecurity,
-    RecordedAction, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion, SessionInfo,
-    SessionStreamEvent, SshAuthMethod, SshTunnelConfig, TimelineFrame, TransferredFileInfo,
-    TypeMethod, VaultLockMode, VaultPublicStatus, WindowsHelloAvailability,
+    KeyboardGrabEscapeChord, McpActivityRecord, MonitorInfo, MouseButton as CoreMouseButton,
+    NewlineMode, OcrFallbackMode, OpenAISubMode, Playbook, PlaybookKind, PlaybookParam,
+    ProtectedZone, ProviderId, RdpSecurity, RecordedAction, ResizeMethod, SanitizedConfig,
+    SavedRegion, ScreenRegion, SessionInfo, SessionStreamEvent, SshAuthMethod, SshTunnelConfig,
+    TimelineFrame, TransferredFileInfo, TypeMethod, UiInspectOptions, UiInspectScope,
+    VaultLockMode, VaultPublicStatus, WindowsHelloAvailability,
 };
 use versyxdesk_core::updater::{
     self, DownloadProgress, DownloadStage, InstallEligibility, SemVer, StagedUpdate,
@@ -904,6 +909,35 @@ pub struct PlaybookRunnerState {
     pub _subscriptions: Vec<gpui::Subscription>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecorderUiMode {
+    Recording,
+    Review,
+}
+
+pub struct PlaybookRecordingReviewInputs {
+    pub name: Entity<InputState>,
+    pub description: Entity<InputState>,
+    /// Per-step parameter inputs keyed by `RecordedStep.id`: `(param_name_input, default_value_input)`.
+    pub step_param_inputs: HashMap<u64, (Entity<InputState>, Entity<InputState>)>,
+    /// Live change subscriptions for parameter name inputs so Review labels & collision checks stay current.
+    pub _subscriptions: Vec<gpui::Subscription>,
+}
+
+pub struct PlaybookRecordingState {
+    pub recording_id: u64,
+    pub mode: RecorderUiMode,
+    pub session_id: String,
+    pub host_id: String,
+    pub recorder: PlaybookRecorder,
+    pub host_scoped: bool,
+    pub pause_before_submit: bool,
+    pub pending_uia_snaps: usize,
+    pub last_click_on_secondary_monitor: bool,
+    pub error: Option<String>,
+    pub inputs: PlaybookRecordingReviewInputs,
+}
+
 /// Tracks an open secondary pop-out GPUI monitor window so focus, grab slot lifecycle,
 /// preference sync, and subscription cleanup stay 100% deterministic without ever calling
 /// `Entity::read(cx)` on a leased `MonitorWindowView`.
@@ -1083,6 +1117,7 @@ pub struct VersyxDeskWorkbench {
     pub f11_key_held: bool,
     last_f11_event: Option<Instant>,
     pub grabbed_pressed_keys: HashSet<u32>,
+    grabbed_win_combo_used: bool,
     pub pressed_mouse_mask: u8,
     pub held_modifier_syms: HashSet<u32>,
     /// Tracks exact X11 keysym sent on KeyDown per physical key so Shift-release ordering never leaves stuck keys.
@@ -1295,6 +1330,8 @@ pub struct VersyxDeskWorkbench {
     /// mid-edit doesn't reset flags or defaults.
     pub playbook_editor_param_stash: HashMap<String, PlaybookEditorParamDraft>,
     pub playbook_runner: Option<PlaybookRunnerState>,
+    pub playbook_recording: Option<PlaybookRecordingState>,
+    pub next_recording_id: u64,
     pub playbook_sequence_running: bool,
     pub pending_delete_playbook: Option<(String, Instant)>,
     /// Run IDs whose entire card is collapsed down to the header bar.
@@ -1740,6 +1777,7 @@ impl VersyxDeskWorkbench {
             f11_key_held: false,
             last_f11_event: None,
             grabbed_pressed_keys: HashSet::new(),
+            grabbed_win_combo_used: false,
             pressed_mouse_mask: 0,
             held_modifier_syms: HashSet::new(),
             pressed_keys: HashMap::new(),
@@ -1913,6 +1951,8 @@ impl VersyxDeskWorkbench {
             playbook_editor_params: Vec::new(),
             playbook_editor_param_stash: HashMap::new(),
             playbook_runner: None,
+            playbook_recording: None,
+            next_recording_id: 1,
             playbook_sequence_running: false,
             pending_delete_playbook: None,
             collapsed_runs: HashSet::new(),
@@ -3702,6 +3742,13 @@ impl VersyxDeskWorkbench {
                     };
                     if was_tracked {
                         s.send_human_key(false, ks);
+                        if is_win_ks
+                            && !self.grabbed_win_combo_used
+                            && !self.held_modifier_syms.contains(&keysym::WIN)
+                            && !self.held_modifier_syms.contains(&keysym::SUPER_RIGHT)
+                        {
+                            self.record_human_grabbed_bare_win(cx);
+                        }
                     }
                     return;
                 }
@@ -3735,13 +3782,33 @@ impl VersyxDeskWorkbench {
                 {
                     s.send_human_key(true, keysym::WIN);
                     self.held_modifier_syms.insert(keysym::WIN);
+                    self.grabbed_win_combo_used = false;
                 }
 
                 s.send_human_key(true, ks);
                 if is_win_ks {
+                    if !self.held_modifier_syms.contains(&keysym::WIN)
+                        && !self.held_modifier_syms.contains(&keysym::SUPER_RIGHT)
+                    {
+                        self.grabbed_win_combo_used = false;
+                    }
                     self.held_modifier_syms.insert(ks);
                 } else {
+                    let win_held = required_mods.win
+                        || self.held_modifier_syms.contains(&keysym::WIN)
+                        || self.held_modifier_syms.contains(&keysym::SUPER_RIGHT);
+                    if win_held {
+                        self.grabbed_win_combo_used = true;
+                    }
                     self.grabbed_pressed_keys.insert(ks);
+                    self.record_human_grabbed_key(
+                        ks,
+                        required_mods.ctrl || self.held_modifier_syms.contains(&keysym::CTRL),
+                        required_mods.alt || self.held_modifier_syms.contains(&keysym::ALT),
+                        required_mods.shift || self.held_modifier_syms.contains(&keysym::SHIFT),
+                        win_held,
+                        cx,
+                    );
                 }
             }
         }
@@ -5353,6 +5420,9 @@ impl VersyxDeskWorkbench {
         self.dvr_export_panel_open = false;
         self.dvr_export_region_name = None;
         self.playbook_runner = None;
+        if let Some(ref mut rec) = self.playbook_recording {
+            rec.recorder.cancel_pending_mouse_press();
+        }
         self.desktop_frame_view
             .update(cx, |fv, cx| fv.clear(window, cx));
         self.remote_cursor_view
@@ -5417,6 +5487,13 @@ impl VersyxDeskWorkbench {
             .is_some_and(|(sid, _)| sid == session_id)
         {
             self.privacy_curtain_in_flight = None;
+        }
+        if self
+            .playbook_recording
+            .as_ref()
+            .is_some_and(|rec| rec.session_id == session_id && rec.mode == RecorderUiMode::Recording)
+        {
+            self.stop_playbook_recording_for_review(window, cx);
         }
         SESSION_MANAGER.delete_session(session_id);
         if is_active {
@@ -5525,6 +5602,7 @@ impl VersyxDeskWorkbench {
         for step in hotkey_to_key_events(keys) {
             s.send_human_key(step.pressed == 1, step.keysym);
         }
+        self.record_human_hotkey(keys, cx);
         self.show_toast(format!("Sent {}", keys.join("+")), "key", cx);
     }
 
@@ -5583,6 +5661,7 @@ impl VersyxDeskWorkbench {
             s.send_human_key(true, keysym::TAB);
             s.send_human_key(false, keysym::TAB);
         }
+        self.record_human_tab(shift, cx);
         cx.stop_propagation();
     }
 
@@ -5623,6 +5702,18 @@ impl VersyxDeskWorkbench {
             }
             if self.playbook_editor_open {
                 self.close_playbook_editor(cx);
+                self.suppressed_keyups.insert("escape".to_string());
+                if self.active_session.is_some() {
+                    self.focus_viewport(window, cx);
+                }
+                return true;
+            }
+            if self
+                .playbook_recording
+                .as_ref()
+                .is_some_and(|r| r.mode == RecorderUiMode::Review)
+            {
+                // Blur Review input without silently discarding a recorded workflow; require explicit Discard click.
                 self.suppressed_keyups.insert("escape".to_string());
                 if self.active_session.is_some() {
                     self.focus_viewport(window, cx);
@@ -5962,6 +6053,12 @@ impl VersyxDeskWorkbench {
                 s.send_human_key(false, prev_sym);
             }
             s.send_human_key(true, sym);
+            if self.held_modifier_syms.contains(&keysym::WIN)
+                || self.held_modifier_syms.contains(&keysym::SUPER_RIGHT)
+            {
+                self.grabbed_win_combo_used = true;
+            }
+            self.record_human_key_down(event, cx);
         }
         // Prevent Windows DefWindowProcW from intercepting Alt+F4 / Alt+Space locally!
         cx.stop_propagation();
@@ -6071,6 +6168,10 @@ impl VersyxDeskWorkbench {
             self.pressed_mouse_mask = 0;
         }
         self.held_modifier_syms.clear();
+        self.grabbed_win_combo_used = false;
+        if let Some(ref mut rec) = self.playbook_recording {
+            rec.recorder.cancel_pending_mouse_press();
+        }
         if reset_prev_mods {
             self.prev_mods = Modifiers::default();
         }
@@ -8052,6 +8153,18 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .playbook_recording
+            .as_ref()
+            .is_some_and(|r| r.mode == RecorderUiMode::Review)
+        {
+            self.show_toast(
+                "Save or discard your recorded workflow before opening the Playbook editor",
+                "warning",
+                cx,
+            );
+            return;
+        }
         self.playbooks_collapsed = Some(false);
         self.playbook_runner = None;
         self.playbook_editor_open = true;
@@ -8092,6 +8205,18 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .playbook_recording
+            .as_ref()
+            .is_some_and(|r| r.mode == RecorderUiMode::Review)
+        {
+            self.show_toast(
+                "Save or discard your recorded workflow before editing a Playbook",
+                "warning",
+                cx,
+            );
+            return;
+        }
         self.playbooks_collapsed = Some(false);
         self.playbook_runner = None;
         self.playbook_editor_open = true;
@@ -8339,6 +8464,18 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .playbook_recording
+            .as_ref()
+            .is_some_and(|r| r.mode == RecorderUiMode::Review)
+        {
+            self.show_toast(
+                "Save or discard your recorded workflow before running another Playbook",
+                "warning",
+                cx,
+            );
+            return;
+        }
         if self.active_session.is_none() {
             if let PlaybookKind::Prompt { ref prompt, .. } = pb.kind {
                 self.agent_goal_input
@@ -8537,15 +8674,11 @@ impl VersyxDeskWorkbench {
                     let result = rt
                         .spawn(async move {
                             session
-                                .execute_action_sequence_with_redaction(
+                                .execute_playbook_action_sequence(
                                     steps,
                                     ActionSource::Api,
                                     pause_before_submit,
                                     settle_ms,
-                                    false,
-                                    None,
-                                    None,
-                                    None,
                                     false,
                                     redact_text_telemetry,
                                 )
@@ -8671,15 +8804,17 @@ impl VersyxDeskWorkbench {
         }
         let submit = self.control_submit_enter;
         let restore = self.control_restore_clipboard;
+        let method = if as_paste {
+            TypeMethod::Paste
+        } else {
+            TypeMethod::Keys
+        };
+        let text_for_rec = text.clone();
         let action = DesktopAction::TypeText {
             text,
             submit: Some(submit),
             newline_mode: Some(NewlineMode::ShiftEnter),
-            method: Some(if as_paste {
-                TypeMethod::Paste
-            } else {
-                TypeMethod::Keys
-            }),
+            method: Some(method),
             restore_clipboard: Some(restore),
         };
         let rt = self.tokio_rt.clone();
@@ -8694,6 +8829,13 @@ impl VersyxDeskWorkbench {
                 let _ = weak.update(cx, |this, cx| {
                     match res {
                         Ok(lbl) => {
+                            this.record_human_text_injection(
+                                &text_for_rec,
+                                submit,
+                                method,
+                                restore,
+                                cx,
+                            );
                             this.control_inputs
                                 .type_text
                                 .update(cx, |s, cx| s.set_value(String::new(), window, cx));
@@ -8706,6 +8848,738 @@ impl VersyxDeskWorkbench {
             });
         })
         .detach();
+    }
+
+    // ==================== Record-to-Playbook ("Show, Don't Prompt") ====================
+
+    pub fn is_recording_active_session(&self) -> bool {
+        let Some(ref active_sid) = self.active_session_id else {
+            return false;
+        };
+        self.playbook_recording.as_ref().is_some_and(|r| {
+            r.mode == RecorderUiMode::Recording && r.session_id == *active_sid
+        })
+    }
+
+    fn make_recorded_step_param_inputs(
+        step_id: u64,
+        param_name: &str,
+        default_value: &str,
+        secret: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ((Entity<InputState>, Entity<InputState>), gpui::Subscription) {
+        let safe_def = if secret { "" } else { default_value };
+        let name_in = single_input("param_name", param_name, false, window, cx);
+        let def_in = single_input("Default value (optional)", safe_def, false, window, cx);
+        let sub = cx.subscribe_in(
+            &name_in,
+            window,
+            move |this, ent, evt: &InputEvent, _window, cx| {
+                if matches!(evt, InputEvent::Change)
+                    && let Some(ref mut rec) = this.playbook_recording
+                    && let Some(step) = rec.recorder.steps.iter_mut().find(|s| s.id == step_id)
+                    && let Some(ref mut p) = step.param
+                {
+                    p.param_name = ent.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        );
+        ((name_in, def_in), sub)
+    }
+
+    fn notify_if_recording_limit_reached(&mut self, was_at_limit: bool, cx: &mut Context<Self>) {
+        if !was_at_limit
+            && self
+                .playbook_recording
+                .as_ref()
+                .is_some_and(|r| r.recorder.limit_reached)
+        {
+            self.show_toast(
+                format!(
+                    "Recording limit reached ({MAX_PLAYBOOK_STEPS} steps) — click Stop & Review"
+                ),
+                "warning",
+                cx,
+            );
+        }
+    }
+
+    pub fn start_playbook_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ref sess) = self.active_session else {
+            self.show_toast("Connect to a Windows target before recording", "warning", cx);
+            return;
+        };
+        let info = sess.get_info();
+        if !info.connected {
+            self.show_toast("Session is not connected", "warning", cx);
+            return;
+        }
+        if !info.input_allowed {
+            self.show_toast(
+                "View-only access token: input must be enabled to record a playbook",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        if !Self::is_human_input_mode(info.control_mode) {
+            self.show_toast(
+                "Switch to Human or Co-Pilot mode before recording",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        if let Some(ref existing) = self.playbook_recording {
+            if existing.mode == RecorderUiMode::Review {
+                self.show_toast(
+                    "Save or discard your recorded workflow before starting a new recording",
+                    "warning",
+                    cx,
+                );
+                return;
+            }
+            if existing.session_id != info.id && !existing.recorder.steps.is_empty() {
+                self.show_toast(
+                    "Stop or discard the active recording on the other session first",
+                    "warning",
+                    cx,
+                );
+                return;
+            }
+        }
+        let session_id = info.id.clone();
+        let host_id = info.host_id.clone();
+        let default_name = format!("{} Workflow", info.host_name);
+        let name_input = single_input("Playbook name (e.g. Deploy & Verify)", &default_name, false, window, cx);
+        let desc_input = single_input("Optional description", "", false, window, cx);
+
+        let recording_id = self.next_recording_id;
+        self.next_recording_id = self.next_recording_id.wrapping_add(1).max(1);
+
+        self.viewport_draw = None;
+        self.close_playbook_editor(cx);
+        self.playbook_runner = None;
+        self.playbook_recording = Some(PlaybookRecordingState {
+            recording_id,
+            mode: RecorderUiMode::Recording,
+            session_id: session_id.clone(),
+            host_id: host_id.clone(),
+            recorder: PlaybookRecorder::new(session_id, host_id),
+            host_scoped: self.active_saved_host_id().is_some(),
+            pause_before_submit: true,
+            pending_uia_snaps: 0,
+            last_click_on_secondary_monitor: false,
+            error: None,
+            inputs: PlaybookRecordingReviewInputs {
+                name: name_input,
+                description: desc_input,
+                step_param_inputs: HashMap::new(),
+                _subscriptions: Vec::new(),
+            },
+        });
+        self.focus_viewport(window, cx);
+        self.show_toast(
+            "Recording started — interact normally, then click Stop & Review",
+            "info",
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn stop_playbook_recording_for_review(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let steps_snapshot: Vec<(u64, String, String, bool)> = {
+            let Some(ref mut rec) = self.playbook_recording else {
+                return;
+            };
+            if rec.recorder.steps.is_empty() {
+                self.playbook_recording = None;
+                self.show_toast("Recording cancelled (no steps captured)", "info", cx);
+                cx.notify();
+                return;
+            }
+            rec.recorder.cancel_pending_mouse_press();
+            rec.mode = RecorderUiMode::Review;
+            rec.error = None;
+            rec.recorder
+                .steps
+                .iter()
+                .filter_map(|s| {
+                    let p = s.param.as_ref().filter(|p| p.enabled)?;
+                    (!rec.inputs.step_param_inputs.contains_key(&s.id)).then(|| {
+                        (s.id, p.param_name.clone(), p.default_value.clone(), p.secret)
+                    })
+                })
+                .collect()
+        };
+        let mut created = Vec::with_capacity(steps_snapshot.len());
+        for (step_id, pname, pdef, secret) in steps_snapshot {
+            created.push((
+                step_id,
+                Self::make_recorded_step_param_inputs(step_id, &pname, &pdef, secret, window, cx),
+            ));
+        }
+        if let Some(ref mut rec) = self.playbook_recording {
+            for (step_id, (pair, sub)) in created {
+                rec.inputs.step_param_inputs.insert(step_id, pair);
+                rec.inputs._subscriptions.push(sub);
+            }
+        }
+        self.show_sidebar = true;
+        self.sidebar_tab = SidebarTab::Agent;
+        self.playbooks_collapsed = Some(false);
+        self.agent_feed_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    pub fn cancel_playbook_recording(&mut self, cx: &mut Context<Self>) {
+        if self.playbook_recording.take().is_some() {
+            self.show_toast("Recording discarded", "info", cx);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_recorded_step_semantic(&mut self, step_id: u64, cx: &mut Context<Self>) {
+        if let Some(ref mut rec) = self.playbook_recording {
+            rec.recorder.toggle_step_semantic(step_id);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_recorded_step_param(
+        &mut self,
+        step_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let need_inputs = if let Some(ref mut rec) = self.playbook_recording {
+            rec.recorder
+                .toggle_step_param(step_id)
+                .filter(|cfg| cfg.enabled && !rec.inputs.step_param_inputs.contains_key(&step_id))
+                .map(|cfg| (cfg.param_name.clone(), cfg.default_value.clone(), cfg.secret))
+        } else {
+            return;
+        };
+        if let Some((pname, pdef, secret)) = need_inputs {
+            let (pair, sub) =
+                Self::make_recorded_step_param_inputs(step_id, &pname, &pdef, secret, window, cx);
+            if let Some(ref mut rec) = self.playbook_recording {
+                rec.inputs.step_param_inputs.insert(step_id, pair);
+                rec.inputs._subscriptions.push(sub);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_recorded_step_param_secret(
+        &mut self,
+        step_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref mut rec) = self.playbook_recording
+            && let Some(step) = rec.recorder.steps.iter_mut().find(|s| s.id == step_id)
+        {
+            let force_secret = matches!(
+                step.kind,
+                RecordedStepKind::TypeText {
+                    redacted_literal: true,
+                    ..
+                }
+            );
+            if let Some(ref mut p) = step.param {
+                p.secret = if force_secret { true } else { !p.secret };
+                if p.secret {
+                    p.default_value.clear();
+                    if let Some((_, def_in)) = rec.inputs.step_param_inputs.get(&step_id) {
+                        def_in.update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                    }
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_recorded_step_param_required(&mut self, step_id: u64, cx: &mut Context<Self>) {
+        if let Some(ref mut rec) = self.playbook_recording
+            && let Some(step) = rec.recorder.steps.iter_mut().find(|s| s.id == step_id)
+            && let Some(ref mut p) = step.param
+        {
+            let force_secret = matches!(
+                step.kind,
+                RecordedStepKind::TypeText {
+                    redacted_literal: true,
+                    ..
+                }
+            );
+            p.required = if force_secret { true } else { !p.required };
+            cx.notify();
+        }
+    }
+
+    pub fn move_recorded_step_up(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(ref mut rec) = self.playbook_recording {
+            rec.recorder.move_step_up(idx);
+            cx.notify();
+        }
+    }
+
+    pub fn move_recorded_step_down(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(ref mut rec) = self.playbook_recording {
+            rec.recorder.move_step_down(idx);
+            cx.notify();
+        }
+    }
+
+    pub fn delete_recorded_step(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(ref mut rec) = self.playbook_recording {
+            if let Some(step) = rec.recorder.steps.get(idx) {
+                let sid = step.id;
+                rec.inputs.step_param_inputs.remove(&sid);
+            }
+            rec.recorder.delete_step(idx);
+            cx.notify();
+        }
+    }
+
+    pub fn save_recorded_playbook(&mut self, cx: &mut Context<Self>) {
+        let Some(ref mut rec) = self.playbook_recording else {
+            return;
+        };
+        if rec.pending_uia_snaps > 0 {
+            self.show_toast(
+                "Waiting for UI snap verification to complete — try saving again in a moment",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        let name = rec.inputs.name.read(cx).value().to_string();
+        let desc_raw = rec.inputs.description.read(cx).value().to_string();
+        let desc = (!desc_raw.trim().is_empty()).then_some(desc_raw);
+        let pause = rec.pause_before_submit;
+        let host_id = if rec.host_scoped {
+            let hid = rec.host_id.clone();
+            self.hosts
+                .iter()
+                .any(|h| h.id == hid)
+                .then_some(hid)
+        } else {
+            None
+        };
+
+        let param_updates: Vec<(u64, String, String, bool, bool)> = rec
+            .recorder
+            .steps
+            .iter()
+            .filter_map(|step| {
+                let p = step.param.as_ref()?;
+                if !p.enabled {
+                    return None;
+                }
+                let (pname, pdef) = match rec.inputs.step_param_inputs.get(&step.id) {
+                    Some((name_ent, def_ent)) => (
+                        name_ent.read(cx).value().to_string(),
+                        if p.secret {
+                            String::new()
+                        } else {
+                            def_ent.read(cx).value().to_string()
+                        },
+                    ),
+                    None => (p.param_name.clone(), p.default_value.clone()),
+                };
+                Some((step.id, pname, pdef, p.required, p.secret))
+            })
+            .collect();
+        for (step_id, pname, pdef, req, sec) in param_updates {
+            rec.recorder.update_step_param(step_id, pname, pdef, req, sec);
+        }
+
+        let input = match rec
+            .recorder
+            .compile_to_upsert_input(name, desc, host_id, pause)
+        {
+            Ok(inp) => inp,
+            Err(err) => {
+                rec.error = Some(err.clone());
+                self.show_toast(err, "warning", cx);
+                cx.notify();
+                return;
+            }
+        };
+
+        match CONFIG_STORE.create_playbook(input) {
+            Ok(saved) => {
+                self.playbooks = CONFIG_STORE.list_playbooks(None);
+                self.playbook_recording = None;
+                self.show_toast(
+                    format!("Saved recorded playbook \"{}\"", saved.name),
+                    "info",
+                    cx,
+                );
+                cx.notify();
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if let Some(ref mut rec) = self.playbook_recording {
+                    rec.error = Some(msg.clone());
+                }
+                self.show_toast(msg, "warning", cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn record_human_mouse_down(
+        &mut self,
+        rx: i32,
+        ry: i32,
+        button: CoreMouseButton,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_recording_active_session() {
+            return;
+        }
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        let info = sess.get_info();
+        if !info.connected || !info.input_allowed || !Self::is_human_input_mode(info.control_mode) {
+            return;
+        }
+        let Some(ref mut rec) = self.playbook_recording else {
+            return;
+        };
+        rec.last_click_on_secondary_monitor = false;
+        let prev_limit = rec.recorder.limit_reached;
+        let maybe_step_id = rec.recorder.record_mouse_down(rx, ry, button);
+        let can_snap_uia = info.ui_automation_supported && info.ui_automation_allowed;
+
+        if let Some(step_id) = maybe_step_id
+            && can_snap_uia
+        {
+            rec.pending_uia_snaps = rec.pending_uia_snaps.saturating_add(1);
+            let target_rec_id = rec.recording_id;
+            let target_sid = rec.session_id.clone();
+            let rt = self.tokio_rt.clone();
+            let weak = cx.entity().downgrade();
+            let win_handle = window.window_handle();
+            cx.spawn(async move |_, cx| {
+                let snap_opt = rt
+                    .spawn(async move {
+                        let opts = UiInspectOptions {
+                            scope: UiInspectScope::Point,
+                            max_depth: Some(2),
+                            max_nodes: Some(12),
+                            include_offscreen: false,
+                            point_x: Some(rx),
+                            point_y: Some(ry),
+                            region: None,
+                            region_name: None,
+                            ocr_fallback: OcrFallbackMode::Off,
+                            ocr_include_words: false,
+                            filter_text: None,
+                            roles: None,
+                        };
+                        match tokio::time::timeout(
+                            Duration::from_millis(600),
+                            sess.inspect_ui(opts),
+                        )
+                        .await
+                        {
+                            Ok(Ok(res)) => pick_best_point_hit_node(&res.nodes, rx, ry).map(|n| {
+                                RecordedControlSnap::from_node(
+                                    &n,
+                                    res.window_title,
+                                    res.process_name,
+                                )
+                            }),
+                            _ => None,
+                        }
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+
+                let _ = cx.update_window(win_handle, |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        let (redacted_defs_to_wipe, missing_inputs) = {
+                            let Some(ref mut rec) = this.playbook_recording else {
+                                return;
+                            };
+                            if rec.recording_id != target_rec_id || rec.session_id != target_sid {
+                                return;
+                            }
+                            rec.pending_uia_snaps = rec.pending_uia_snaps.saturating_sub(1);
+                            let Some(snap) = snap_opt else {
+                                cx.notify();
+                                return;
+                            };
+                            if !rec.recorder.attach_uia_snap(step_id, snap) {
+                                cx.notify();
+                                return;
+                            }
+                            // Unconditionally wipe any existing default_value InputState on
+                            // retroactively redacted password steps so plaintext cannot persist in RAM.
+                            let wipe: Vec<Entity<InputState>> = rec
+                                .recorder
+                                .steps
+                                .iter()
+                                .filter(|s| {
+                                    matches!(
+                                        s.kind,
+                                        RecordedStepKind::TypeText {
+                                            redacted_literal: true,
+                                            ..
+                                        }
+                                    )
+                                })
+                                .filter_map(|s| {
+                                    rec.inputs
+                                        .step_param_inputs
+                                        .get(&s.id)
+                                        .map(|(_, def_in)| def_in.clone())
+                                })
+                                .collect();
+                            let missing: Vec<(u64, String, String, bool)> = if rec.mode
+                                == RecorderUiMode::Review
+                            {
+                                rec.recorder
+                                    .steps
+                                    .iter()
+                                    .filter_map(|s| {
+                                        let p = s.param.as_ref()?;
+                                        (p.enabled
+                                            && !rec.inputs.step_param_inputs.contains_key(&s.id))
+                                        .then(|| {
+                                            (
+                                                s.id,
+                                                p.param_name.clone(),
+                                                p.default_value.clone(),
+                                                p.secret,
+                                            )
+                                        })
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            (wipe, missing)
+                        };
+                        for def_in in redacted_defs_to_wipe {
+                            def_in.update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                        }
+                        let mut created = Vec::with_capacity(missing_inputs.len());
+                        for (sid_step, pname, pdef, secret) in missing_inputs {
+                            created.push((
+                                sid_step,
+                                Self::make_recorded_step_param_inputs(
+                                    sid_step, &pname, &pdef, secret, window, cx,
+                                ),
+                            ));
+                        }
+                        if let Some(ref mut rec) = this.playbook_recording
+                            && rec.recording_id == target_rec_id
+                        {
+                            for (sid_step, (pair, sub)) in created {
+                                rec.inputs.step_param_inputs.insert(sid_step, pair);
+                                rec.inputs._subscriptions.push(sub);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        }
+        self.notify_if_recording_limit_reached(prev_limit, cx);
+        cx.notify();
+    }
+
+    /// Marks that the user clicked on a secondary display in Side-by-Side mode so subsequent
+    /// typing on that non-primary display is never recorded in plaintext without UIA snapping.
+    pub fn record_secondary_monitor_click(&mut self) {
+        if !self.is_recording_active_session() {
+            return;
+        }
+        if let Some(ref mut rec) = self.playbook_recording {
+            rec.last_click_on_secondary_monitor = true;
+            rec.recorder.reset_focus_tracking();
+        }
+    }
+
+    pub fn cancel_pending_recorded_mouse_press(&mut self) {
+        if let Some(ref mut rec) = self.playbook_recording {
+            rec.recorder.cancel_pending_mouse_press();
+        }
+    }
+
+    pub fn record_human_mouse_up(
+        &mut self,
+        rx: i32,
+        ry: i32,
+        button: CoreMouseButton,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_recording_active_session() {
+            return;
+        }
+        if let Some(ref mut rec) = self.playbook_recording {
+            rec.recorder.record_mouse_up(rx, ry, button);
+            cx.notify();
+        }
+    }
+
+    pub fn record_human_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if !self.is_recording_active_session() {
+            return;
+        }
+        let Some(ref sess) = self.active_session else {
+            return;
+        };
+        let info = sess.get_info();
+        if !info.connected || !info.input_allowed || !Self::is_human_input_mode(info.control_mode) {
+            return;
+        }
+        let mods = event.keystroke.modifiers;
+        let text_char = keystroke_to_typed_char(&event.keystroke, self.prev_capslock);
+        let prev_limit = {
+            let Some(ref mut rec) = self.playbook_recording else {
+                return;
+            };
+            if rec.last_click_on_secondary_monitor {
+                return;
+            }
+            let prev = rec.recorder.limit_reached;
+            rec.recorder.record_key_press(
+                &event.keystroke.key,
+                text_char,
+                mods.control,
+                mods.alt,
+                mods.shift,
+                mods.platform,
+            );
+            prev
+        };
+        self.notify_if_recording_limit_reached(prev_limit, cx);
+        cx.notify();
+    }
+
+    pub fn record_human_tab(&mut self, shift: bool, cx: &mut Context<Self>) {
+        if !self.is_recording_active_session() {
+            return;
+        }
+        let prev_limit = {
+            let Some(ref mut rec) = self.playbook_recording else {
+                return;
+            };
+            if rec.last_click_on_secondary_monitor {
+                return;
+            }
+            let prev = rec.recorder.limit_reached;
+            rec.recorder
+                .record_key_press("Tab", None, false, false, shift, false);
+            prev
+        };
+        self.notify_if_recording_limit_reached(prev_limit, cx);
+        cx.notify();
+    }
+
+    pub fn record_human_grabbed_bare_win(&mut self, cx: &mut Context<Self>) {
+        if !self.is_recording_active_session() {
+            return;
+        }
+        let prev_limit = {
+            let Some(ref mut rec) = self.playbook_recording else {
+                return;
+            };
+            if rec.last_click_on_secondary_monitor {
+                return;
+            }
+            let prev = rec.recorder.limit_reached;
+            rec.recorder.record_hotkey(&["Win"]);
+            prev
+        };
+        self.notify_if_recording_limit_reached(prev_limit, cx);
+        cx.notify();
+    }
+
+    pub fn record_human_grabbed_key(
+        &mut self,
+        ks: u32,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_recording_active_session() {
+            return;
+        }
+        let Some(key_name) = keysym_to_recordable_key_name(ks) else {
+            return;
+        };
+        let prev_limit = {
+            let Some(ref mut rec) = self.playbook_recording else {
+                return;
+            };
+            if rec.last_click_on_secondary_monitor {
+                return;
+            }
+            let prev = rec.recorder.limit_reached;
+            rec.recorder
+                .record_key_press(&key_name, None, ctrl, alt, shift, win);
+            prev
+        };
+        self.notify_if_recording_limit_reached(prev_limit, cx);
+        cx.notify();
+    }
+
+    pub fn record_human_hotkey(&mut self, keys: &[&str], cx: &mut Context<Self>) {
+        if !self.is_recording_active_session() {
+            return;
+        }
+        let prev_limit = {
+            let Some(ref mut rec) = self.playbook_recording else {
+                return;
+            };
+            let prev = rec.recorder.limit_reached;
+            rec.recorder.record_hotkey(keys);
+            prev
+        };
+        self.notify_if_recording_limit_reached(prev_limit, cx);
+        cx.notify();
+    }
+
+    pub fn record_human_text_injection(
+        &mut self,
+        text: &str,
+        submit: bool,
+        method: TypeMethod,
+        restore_clipboard: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_recording_active_session() {
+            return;
+        }
+        let prev_limit = {
+            let Some(ref mut rec) = self.playbook_recording else {
+                return;
+            };
+            let prev = rec.recorder.limit_reached;
+            rec.recorder
+                .record_text_injection(text, submit, method, restore_clipboard);
+            prev
+        };
+        self.notify_if_recording_limit_reached(prev_limit, cx);
+        cx.notify();
     }
 
     pub fn replay_recorded_actions(&mut self, cx: &mut Context<Self>) {
@@ -11375,6 +12249,7 @@ impl VersyxDeskWorkbench {
         self.update_modal_open = false;
         self.dvr_zoom_open = false;
         self.viewport_draw = None;
+        self.playbook_recording = None;
 
         if self.vault_status.disconnect_sessions_on_lock {
             SESSION_MANAGER.dispose_all();

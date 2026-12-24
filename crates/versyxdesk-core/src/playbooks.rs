@@ -7,10 +7,13 @@ pub const MAX_PLAYBOOKS: usize = 128;
 pub const MAX_PLAYBOOK_NAME_CHARS: usize = 120;
 pub const MAX_PLAYBOOK_DESC_CHARS: usize = 500;
 pub const MAX_PLAYBOOK_PROMPT_BYTES: usize = 16 * 1024;
-pub const MAX_PLAYBOOK_SEQUENCE_BYTES: usize = 32 * 1024;
+pub const MAX_PLAYBOOK_SEQUENCE_BYTES: usize = 64 * 1024;
 pub const MAX_PLAYBOOK_PARAMS: usize = 16;
 pub const MAX_PLAYBOOK_PARAM_VALUE_BYTES: usize = 4 * 1024;
-pub const MAX_PLAYBOOK_STEPS: usize = 8;
+pub const MAX_PLAYBOOK_STEPS: usize = 24;
+/// Single-turn MCP / REST `desktop_action_sequence` cap (kept at 8 steps per turn so agents
+/// receive frequent visual checkpoints; saved `ActionSequence` Playbooks allow up to 24 steps).
+pub const MAX_SINGLE_TURN_SEQUENCE_STEPS: usize = 8;
 pub const MAX_PLAYBOOK_AGENT_STEPS: u32 = 50;
 pub const MAX_PLAYBOOK_TAGS: usize = 12;
 pub const MAX_JSON_INTERPOLATION_DEPTH: usize = 16;
@@ -710,6 +713,8 @@ pub fn render_playbook_for_execution(
 }
 
 /// Renders a playbook into an MCP `prompts/get` message text payload.
+/// Sequences with `<= 8` steps render as a single `desktop_action_sequence` payload; longer
+/// recorded playbooks (9–24 steps) are automatically split into ordered `<= 8`-step batches.
 pub fn render_playbook_as_mcp_prompt(
     playbook: &Playbook,
     supplied: &HashMap<String, String>,
@@ -722,16 +727,43 @@ pub fn render_playbook_as_mcp_prompt(
             settle_ms,
             ..
         } => {
-            let payload = json!({
-                "steps": steps,
-                "pauseBeforeSubmit": pause_before_submit,
-                "settleMs": settle_ms.unwrap_or(200),
-            });
-            let pretty = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
-            Ok(format!(
-                "Execute the VersyxDesk playbook \"{}\" using the `desktop_action_sequence` MCP tool with the following arguments:\n\n```json\n{pretty}\n```",
-                playbook.name
-            ))
+            let settle = settle_ms.unwrap_or(200);
+            if steps.len() <= MAX_SINGLE_TURN_SEQUENCE_STEPS {
+                let payload = json!({
+                    "steps": steps,
+                    "pauseBeforeSubmit": pause_before_submit,
+                    "settleMs": settle,
+                });
+                let pretty = serde_json::to_string_pretty(&payload)
+                    .unwrap_or_else(|_| payload.to_string());
+                Ok(format!(
+                    "Execute the VersyxDesk playbook \"{}\" using the `desktop_action_sequence` MCP tool with the following arguments:\n\n```json\n{pretty}\n```",
+                    playbook.name
+                ))
+            } else {
+                let chunks: Vec<&[ActionSequenceStepInput]> =
+                    steps.chunks(MAX_SINGLE_TURN_SEQUENCE_STEPS).collect();
+                let total_batches = chunks.len();
+                let mut sections = vec![format!(
+                    "Execute the {}-step VersyxDesk playbook \"{}\" by invoking `desktop_action_sequence` for each ordered batch below (1/{total_batches} through {total_batches}/{total_batches}):",
+                    steps.len(),
+                    playbook.name
+                )];
+                for (ix, chunk) in chunks.into_iter().enumerate() {
+                    let payload = json!({
+                        "steps": chunk,
+                        "pauseBeforeSubmit": pause_before_submit,
+                        "settleMs": settle,
+                    });
+                    let pretty = serde_json::to_string_pretty(&payload)
+                        .unwrap_or_else(|_| payload.to_string());
+                    sections.push(format!(
+                        "### Batch {}/{total_batches}\n```json\n{pretty}\n```",
+                        ix + 1
+                    ));
+                }
+                Ok(sections.join("\n\n"))
+            }
         }
     }
 }
@@ -1102,7 +1134,7 @@ mod tests {
             .is_err()
         );
 
-        // 3. Oversized ActionSequence (> 32 KiB) rejected at save
+        // 3. Oversized ActionSequence (> 64 KiB) rejected at save
         let mut huge_args = HashMap::new();
         huge_args.insert("text".into(), json!("X".repeat(MAX_PLAYBOOK_SEQUENCE_BYTES + 1024)));
         let huge_seq = UpsertPlaybookInput {
@@ -1211,7 +1243,7 @@ mod tests {
             String::new(),
             String::new(),
         )
-        .expect("sequence itself fits within 32 KiB save cap");
+        .expect("sequence itself fits within 64 KiB save cap");
         let seq_err = render_playbook_for_execution(&seq_pb, &supplied)
             .expect_err("expanded 144 KiB sequence must exceed 128 KiB cap");
         assert!(seq_err.contains("exceeds maximum allowed size"));
@@ -1221,5 +1253,69 @@ mod tests {
         small.insert("x".into(), "ok".into());
         assert!(render_playbook_for_execution(&prompt_pb, &small).is_ok());
         assert!(render_playbook_for_execution(&seq_pb, &small).is_ok());
+    }
+
+    #[test]
+    fn supports_up_to_24_steps_and_chunks_mcp_prompt_into_8_step_batches() {
+        let mk_step = |ms: u64| {
+            let mut args = HashMap::new();
+            args.insert("ms".into(), json!(ms));
+            ActionSequenceStepInput {
+                action: "wait".into(),
+                tool: None,
+                args: Some(args),
+                arguments: None,
+                delay_after_ms: None,
+                extra: HashMap::new(),
+            }
+        };
+
+        // 24 steps valid; 25 steps rejected
+        let pb24 = validate_and_normalize_playbook(
+            UpsertPlaybookInput {
+                id: None,
+                name: "24-Step Recorded Flow".into(),
+                description: None,
+                host_id: None,
+                tags: vec!["recorded".into()],
+                params: vec![],
+                kind: PlaybookKind::ActionSequence {
+                    steps: (0..24).map(|i| mk_step(100 + i)).collect(),
+                    pause_before_submit: true,
+                    settle_ms: Some(150),
+                },
+            },
+            "pb-24".into(),
+            String::new(),
+            String::new(),
+        )
+        .expect("24-step ActionSequence playbook must validate");
+
+        assert!(
+            validate_and_normalize_playbook(
+                UpsertPlaybookInput {
+                    id: None,
+                    name: "25-Step Too Long".into(),
+                    description: None,
+                    host_id: None,
+                    tags: vec![],
+                    params: vec![],
+                    kind: PlaybookKind::ActionSequence {
+                        steps: (0..25).map(|_| mk_step(100)).collect(),
+                        pause_before_submit: true,
+                        settle_ms: None,
+                    },
+                },
+                "pb-25".into(),
+                String::new(),
+                String::new(),
+            )
+            .is_err()
+        );
+
+        let mcp_text = render_playbook_as_mcp_prompt(&pb24, &HashMap::new()).unwrap();
+        assert!(mcp_text.contains("Batch 1/3"));
+        assert!(mcp_text.contains("Batch 2/3"));
+        assert!(mcp_text.contains("Batch 3/3"));
     }
 }

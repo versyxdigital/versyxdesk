@@ -62,10 +62,11 @@ async fn wait_for_agent_run_history(
         if tokio::time::Instant::now() >= deadline {
             let active = versyxdesk_core::agent::runner::AGENT_RUNNER.list_active_runs();
             panic!(
-                "Timed out waiting {timeout:?} for agent run {run_id} to reach history (still active: {:?})",
+                "Timed out waiting {timeout:?} for agent run to reach history (still active count={}, states={:?})",
+                active.len(),
                 active
                     .iter()
-                    .map(|r| (&r.run_id, &r.status, r.steps.len()))
+                    .map(|r| (r.status, r.steps.len()))
                     .collect::<Vec<_>>()
             );
         }
@@ -25988,7 +25989,7 @@ async fn milestone12_phase3_review_hardening_security_and_vault_gate() {
 
     // 5b. B4: `has_secret_goal` blocks `PostNote` at runtime & redacts `TypeText` in `recent_peer_actions`
     sess.coop().clear_board();
-    let secret_run = AGENT_RUNNER
+    let redacted_goal_run = AGENT_RUNNER
         .start_run(StartAgentRunInput {
             session_id: sid.clone(),
             goal: "SECRET_EXFIL_TEST with TOP_SECRET_VALUE_8822".into(),
@@ -25999,8 +26000,9 @@ async fn milestone12_phase3_review_hardening_security_and_vault_gate() {
             grid_overlay: Some(false),
             ..Default::default()
         })
-        .expect("start secret_run");
-    let sec_hist = wait_for_agent_run_history(&secret_run.run_id, Duration::from_secs(15)).await;
+        .expect("start redacted_goal_run");
+    let sec_hist =
+        wait_for_agent_run_history(&redacted_goal_run.run_id, Duration::from_secs(15)).await;
     assert!(
         sec_hist.steps.iter().any(|s| s.status == AgentStepStatus::Error
             && s.error.as_deref().unwrap_or("").contains("secret parameters")),

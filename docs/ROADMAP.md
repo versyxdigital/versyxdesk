@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.23**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.24**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -161,18 +161,18 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 12. Multi-Agent Cooperative Desktop Collaboration *(In Progress on `develop`)*
+## 12. Multi-Agent Cooperative Desktop Collaboration *(Shipped in v0.1.24)*
 
-- `[~]` **Multi-Agent Per-Session Runtime, Configurable Cap (`1..=8`), Lead Delegation & Cooperative Input Lease** *(on `develop`)*
+- `[x]` **Multi-Agent Per-Session Runtime, Configurable Cap (`1..=8`), Lead Delegation & Cooperative Input Lease** *(v0.1.24)*
   - **Target crates:** `versyxdesk-core`
   - **Scope:** Upgrade `AgentRunner` from one active run per `session_id` to multiple concurrent collaborative runs on the same `DesktopSession` (keyed by `run_id`, configurable `agent.maxAgentsPerSession` `1..=8`, default `4`, global cap `24`) with a fair FIFO per-session **Cooperative Input Lease** that serializes only brief atomic input/clipboard bursts while all agents run LLM inference in parallel, built-in depth-1 lead-agent `spawn_agents` delegation (Co-Pilot approval gated in `Confirm` mode, inherits autonomy without escalation), automatic modifier hygiene between leases, Unicode typing to avoid clipboard races, and immediate human input / `Esc` preemption.
-- `[~]` **Fresh-Frame Turn Barrier & Optimistic Frame-Epoch Verification (Screenshot Freshness)** *(on `develop`)*
+- `[x]` **Fresh-Frame Turn Barrier & Optimistic Frame-Epoch Verification (Screenshot Freshness)** *(v0.1.24)*
   - **Target crates:** `versyxdesk-core`
   - **Scope:** Track a monotonic per-session `input_epoch` and `frame_seq` across every completed leased action, enforce a bounded post-action frame-settle barrier before handing the lease to the next queued agent so peers always observe completed mutations, verify freshness before executing any leased action (`input_epoch` plus off-thread `visual_diff` inside the target window/region) to cleanly defer and re-ground stale built-in turns with a fresh screenshot + UIA snapshot, and return `inputEpoch` / `frameSeq` on MCP `desktop_screenshot` with optional `expectedInputEpoch` stale-frame guards on MCP mutations.
-- `[~]` **Window-Scoped & Region-Scoped Workspaces, Shared Coordination Board & Cooperative MCP Tools** *(on `develop`)*
+- `[x]` **Window-Scoped & Region-Scoped Workspaces, Shared Coordination Board & Cooperative MCP Tools** *(v0.1.24)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
   - **Scope:** Allow each agent on a shared desktop to bind to an optional **Saved Region / spatial workspace** or a **target Win32 window** (`0x35`/`0x46` Versyx Native v2 Window Control + Sandbox support, atomically focused inside each input lease before acting), paired with a bounded ephemeral per-session **Shared Coordination Board** (claimed controls/regions, peer notes, redacted peer action log, and `post_note` tool) and 3 cooperative MCP tools (`desktop_list_windows`, `desktop_focus_window`, `desktop_coop_board` — 25 MCP tools total, with Local Harness multi-subagent prompt hints while keeping built-in paid agent spawning strictly excluded from MCP).
-- `[~]` **Multi-Agent Viewport Overlays, Max-Agent Slider & Team Roster UX** *(on `develop`)*
+- `[x]` **Multi-Agent Viewport Overlays, Max-Agent Slider & Team Roster UX** *(v0.1.24)*
   - **Target crates:** `versyxdesk-app`, `versyxdesk-core`
   - **Scope:** Render distinct 8-color live agent cursor reticles, workspace boundary overlays, and active-lease pills on the remote viewport; add a configurable `1..=8` max-agents-per-session slider/stepper, a multi-agent **Team Roster & Shared Board** view inside the Agent sidebar (spawn co-agents with role/region/window presets, switch live transcripts, stop individual agents or **Stop All**, steer via operator notes, and review per-agent Ghost Action Previews in the Unified Approvals Queue); and extend REST/WebSocket events with multi-run and input-lease telemetry.
 

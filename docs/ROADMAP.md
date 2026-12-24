@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.22**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.23**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -141,21 +141,21 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 11. Semantic AI, Record-to-Playbook & Multi-Host Orchestration *(In Progress)*
+## 11. Semantic AI, Record-to-Playbook & Multi-Host Orchestration *(Shipped in v0.1.23)*
 
-- `[~]` **Record-to-Playbook ("Show, Don't Prompt" Workflow Recorder)** *(on `develop`)*
+- `[x]` **Record-to-Playbook ("Show, Don't Prompt" Workflow Recorder)** *(v0.1.23)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Record manual clicks, typing, and hotkeys on a live session directly into reusable deterministic `ActionSequence` Playbooks — automatically snapping clicks to semantic Windows UI Automation controls when available (with coordinate fallback) and allowing operators to mark fields as `{{param}}` or `secret: true`.
-- `[~]` **Semantic UI-Targeted Actions (`desktop_click_element` & `desktop_type_element`)** *(on `develop`)*
+- `[x]` **Semantic UI-Targeted Actions (`desktop_click_element` & `desktop_type_element`)** *(v0.1.23)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
   - **Scope:** Add atomic semantic action tools for both the built-in AI Co-Pilot and external MCP clients that resolve target controls by UIA `nodeId` or `{ role, name }` right before clicking or typing — cutting vision-token usage, round-trips, and layout-shift misclicks while continuing to enforce Protected Zones and Ghost Action Previews.
-- `[~]` **Concurrent Per-Session Agent Runs & Fleet Playbook Dispatch** *(on `develop`)*
+- `[x]` **Concurrent Per-Session Agent Runs & Fleet Playbook Dispatch** *(v0.1.23)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Upgrade `AgentRunner` from a single global active run to independent per-session runs across all open remote sessions, paired with a batch **"Run Playbook Across Selected Hosts"** dispatcher and unified Co-Pilot approval queue.
-- `[~]` **Additional Native AI Providers (Google Gemini, OpenAI-Compatible Endpoints & Antigravity CLI `agy` Harness)** *(on `develop`)*
+- `[x]` **Additional Native AI Providers (Google Gemini, OpenAI-Compatible Endpoints & Antigravity CLI `agy` Harness)** *(v0.1.23)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Add first-class **Google Gemini** multimodal vision support (`x-goog-api-key` header + `functionDeclarations`), a generic **OpenAI-Compatible** provider profile (OpenRouter, LM Studio, vLLM, Azure OpenAI, LiteLLM, Custom), and a ToS-compliant MCP-only **Antigravity CLI (`agy`)** Local Harness preset alongside Anthropic, OpenAI/Codex, Ollama, and CLI harnesses.
-- `[~]` **Visual Region Watchers & Smart Alerts ("Watch This Region")** *(on `develop`)*
+- `[x]` **Visual Region Watchers & Smart Alerts ("Watch This Region")** *(v0.1.23)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Reuse `desktop_wait_for_change` and local offline Windows OCR to watch a screen region on any live session (e.g., builds, renders, installers, dashboards) and fire a local Windows toast notification — or trigger a Playbook — when visuals settle or OCR text matches a configured pattern.
 

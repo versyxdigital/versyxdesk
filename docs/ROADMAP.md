@@ -161,7 +161,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 12. Multi-Agent Cooperative Desktop Collaboration *(Shipped in v0.1.24)*
+## 12. Multi-Agent Cooperative Desktop Collaboration *(Shipped in v0.1.24 – v0.1.25)*
 
 - `[x]` **Multi-Agent Per-Session Runtime, Configurable Cap (`1..=8`), Lead Delegation & Cooperative Input Lease** *(v0.1.24)*
   - **Target crates:** `versyxdesk-core`
@@ -175,6 +175,9 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 - `[x]` **Multi-Agent Viewport Overlays, Max-Agent Slider & Team Roster UX** *(v0.1.24)*
   - **Target crates:** `versyxdesk-app`, `versyxdesk-core`
   - **Scope:** Render distinct 8-color live agent cursor reticles, workspace boundary overlays, and active-lease pills on the remote viewport; add a configurable `1..=8` max-agents-per-session slider/stepper, a multi-agent **Team Roster & Shared Board** view inside the Agent sidebar (spawn co-agents with role/region/window presets, switch live transcripts, stop individual agents or **Stop All**, steer via operator notes, and review per-agent Ghost Action Previews in the Unified Approvals Queue); and extend REST/WebSocket events with multi-run and input-lease telemetry.
+- `[x]` **Local CLI Harness Multi-Agent Delegation (`desktop_spawn_agents`) & Ephemeral Per-Run MCP Grants** *(v0.1.25)*
+  - **Target crates:** `versyxdesk-core`
+  - **Scope:** Enable MCP-mode **Local CLI Harnesses** (`codex`, `claude`, `agy`, `opencode`, `custom`) to spawn real concurrent depth-1 VersyxDesk Co-Agents (`Agent 2..8`) in the Active Agents roster via a dynamically exposed `desktop_spawn_agents` tool authenticated by an ephemeral per-run 256-bit loopback grant (`X-VersyxDesk-Agent-Grant` on `/mcp/agent` or `/mcp/agent/{grant_token}`), keeping external `/mcp` clients strictly at 25 tools while enforcing session/host/resource/prompt pinning, `Confirm` Co-Pilot approvals on spawning and all mutating MCP tools (inherited by children without escalation), parent workspace/window scope containment, owner-bound SSE stream teardown, secret-goal redaction, and secret scrubbing across CLI output.
 
 ---
 

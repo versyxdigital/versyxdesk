@@ -1632,7 +1632,7 @@ pub enum AgentStepStatus {
     Error,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentStepRecord {
     pub id: String,
@@ -1666,7 +1666,14 @@ pub enum AgentRunStatus {
     Error,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl AgentRunStatus {
+    /// Returns `true` when the run is currently in flight (`Running`, `AwaitingApproval`, or `Paused`).
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Running | Self::AwaitingApproval | Self::Paused)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRunState {
     pub run_id: String,
@@ -1936,4 +1943,91 @@ pub struct RgbaFrame {
     /// Tightly packed RGBA bytes (width * height * 4)
     pub data: Arc<Vec<u8>>,
     pub seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingApprovalKind {
+    AgentStep,
+    McpCall,
+}
+
+/// Unified cross-session pending approval item covering both built-in Co-Pilot (`AgentStep`)
+/// and external MCP Co-Pilot (`McpCall`) approval gates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingApprovalItem {
+    pub kind: PendingApprovalKind,
+    pub session_id: String,
+    pub host_id: String,
+    pub host_name: String,
+    /// `step_id` for `AgentStep`, `activity_id` for `McpCall`.
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub label: String,
+    pub action_summary: String,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FleetTargetState {
+    Queued,
+    Connecting,
+    Running,
+    AwaitingApproval,
+    PausedBeforeSubmit,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetTargetStatus {
+    pub host_id: String,
+    pub host_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub state: FleetTargetState,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_steps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_steps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FleetDispatchStatus {
+    Running,
+    Completed,
+    PartialFailure,
+    Failed,
+    Cancelled,
+}
+
+/// Live & historical record of a multi-host batch Playbook dispatch (strictly human-only;
+/// never stores plaintext `secret: true` parameter values).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetDispatchRun {
+    pub dispatch_id: String,
+    pub playbook_id: String,
+    pub playbook_name: String,
+    /// `"prompt"` or `"action_sequence"`.
+    pub kind: String,
+    pub status: FleetDispatchStatus,
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    pub display_summary: String,
+    pub targets: Vec<FleetTargetStatus>,
 }

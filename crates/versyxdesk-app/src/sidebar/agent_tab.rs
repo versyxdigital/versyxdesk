@@ -6,10 +6,12 @@ use crate::state::{
 };
 use crate::theme::{self, SidebarTab};
 use versyxdesk_core::agent::runner::AGENT_RUNNER;
+use versyxdesk_core::fleet::MAX_FLEET_TARGETS;
 use versyxdesk_core::recorder::RecordedStepKind;
 use versyxdesk_core::types::{
     AgentRunState, AgentRunStatus, AgentStepRecord, AgentStepStatus, AutonomyMode, DesktopAction,
-    McpActivityStatus, McpApprovalMode, Playbook, PlaybookKind, ProviderId, SessionInfo,
+    FleetDispatchRun, FleetDispatchStatus, FleetTargetState, McpActivityStatus, McpApprovalMode,
+    PendingApprovalKind, Playbook, PlaybookKind, ProviderId, SessionInfo,
 };
 use gpui::{
     Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
@@ -88,22 +90,44 @@ pub fn render_agent_tab(
     let is_running = wb
         .active_run
         .as_ref()
-        .map(|r| {
-            matches!(
-                r.status,
-                AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
-            )
-        })
-        .unwrap_or(false);
+        .is_some_and(|r| r.status.is_live());
+
+    let active_sid = active_info.map(|i| i.id.as_str());
+    let total_active_runs = wb.active_runs.iter().filter(|r| r.status.is_live()).count();
+    let show_scope_toggle = active_sid.is_some()
+        && (wb.agent_runs_scope_all
+            || total_active_runs > 1
+            || (total_active_runs > 0 && !is_running)
+            || wb.sessions.len() > 1
+            || wb
+                .run_history
+                .iter()
+                .any(|r| active_sid.is_some_and(|sid| r.session_id != sid)));
 
     // Borrow runs directly without deep-cloning step histories on every render
     let mut all_runs: Vec<&AgentRunState> = Vec::new();
-    if let Some(ref ar) = wb.active_run {
-        all_runs.push(ar);
-    }
-    for r in &wb.run_history {
-        if wb.active_run.as_ref().map(|a| a.run_id.as_str()) != Some(r.run_id.as_str()) {
-            all_runs.push(r);
+    let mut seen_run_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    if wb.agent_runs_scope_all || active_sid.is_none() {
+        for r in &wb.active_runs {
+            if seen_run_ids.insert(r.run_id.as_str()) {
+                all_runs.push(r);
+            }
+        }
+        for r in &wb.run_history {
+            if seen_run_ids.insert(r.run_id.as_str()) {
+                all_runs.push(r);
+            }
+        }
+    } else if let Some(sid) = active_sid {
+        if let Some(ref ar) = wb.active_run
+            && seen_run_ids.insert(ar.run_id.as_str())
+        {
+            all_runs.push(ar);
+        }
+        for r in &wb.run_history {
+            if r.session_id == sid && seen_run_ids.insert(r.run_id.as_str()) {
+                all_runs.push(r);
+            }
         }
     }
 
@@ -291,6 +315,11 @@ pub fn render_agent_tab(
                                 .flex()
                                 .flex_col()
                                 .gap(px(12.))
+                                // Unified Cross-Session Pending Approvals Queue (Mission Control renders this
+                                // inline on the main canvas when `active_info.is_none()`, avoiding duplicate rendering)
+                                .when(has_session && !wb.all_pending_approvals.is_empty(), |col| {
+                                    col.child(render_unified_approvals_card(wb, "sb", cx))
+                                })
                                 // Live MCP Activity Stream (collapsible; pending approvals always remain visible)
                                 .when(!wb.mcp_activities.is_empty(), |col| {
                                     let collapsed = wb.mcp_stream_collapsed;
@@ -622,9 +651,98 @@ pub fn render_agent_tab(
                                     window,
                                     cx,
                                 ))
+                                // Multi-Session Run Scope Filter (`This Session` | `All Sessions`)
+                                .when(show_scope_toggle, |col| {
+                                    let all_scope = wb.agent_runs_scope_all;
+                                    let all_label = if total_active_runs > 0 {
+                                        format!("All ({total_active_runs} active)")
+                                    } else {
+                                        "All Sessions".to_string()
+                                    };
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(theme::TEXT_2XS))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::text_dim())
+                                                    .child("AGENT RUNS"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(2.))
+                                                    .p(px(2.))
+                                                    .rounded(px(theme::RADIUS_SM))
+                                                    .bg(theme::bg_input())
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .child(
+                                                        div()
+                                                            .id("ag-runs-scope-session")
+                                                            .px(px(6.))
+                                                            .py(px(1.5))
+                                                            .rounded(px(theme::RADIUS_XS))
+                                                            .bg(if !all_scope {
+                                                                theme::bg_selected()
+                                                            } else {
+                                                                rgba(0x00000000).into()
+                                                            })
+                                                            .text_size(px(10.))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(if !all_scope {
+                                                                theme::text_white()
+                                                            } else {
+                                                                theme::text_muted()
+                                                            })
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.agent_runs_scope_all = false;
+                                                                cx.notify();
+                                                            }))
+                                                            .child("This Session"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("ag-runs-scope-all")
+                                                            .px(px(6.))
+                                                            .py(px(1.5))
+                                                            .rounded(px(theme::RADIUS_XS))
+                                                            .bg(if all_scope {
+                                                                theme::bg_selected()
+                                                            } else {
+                                                                rgba(0x00000000).into()
+                                                            })
+                                                            .text_size(px(10.))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(if all_scope {
+                                                                theme::text_white()
+                                                            } else {
+                                                                theme::text_muted()
+                                                            })
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.agent_runs_scope_all = true;
+                                                                cx.notify();
+                                                            }))
+                                                            .child(all_label),
+                                                    ),
+                                            ),
+                                    )
+                                })
                                 // Run History Cards (keyed by stable run_id hash, not shifting list index!)
                                 .children(all_runs.into_iter().map(|run| {
-                                    render_run_card(wb, run, cx)
+                                    let show_host = wb.agent_runs_scope_all
+                                        || active_sid.is_none()
+                                        || active_sid.is_some_and(|sid| sid != run.session_id);
+                                    render_run_card(wb, run, show_host, cx)
                                 })),
                         ),
                 )
@@ -894,8 +1012,9 @@ pub fn render_agent_tab(
                                             s.bg(rgba(0xef444438)).text_color(theme::text_white())
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            AGENT_RUNNER.stop_run();
-                                            this.refresh_all_snapshots(cx);
+                                            if let Some(sid) = this.active_session_id.clone() {
+                                                this.stop_agent_run_for_session(&sid, false, cx);
+                                            }
                                         }))
                                         .child("■  Stop Agent")
                                         .into_any_element()
@@ -1029,9 +1148,15 @@ fn run_total_duration_ms(run: &AgentRunState) -> Option<u64> {
 fn render_run_card(
     wb: &VersyxDeskWorkbench,
     run: &AgentRunState,
+    show_host_badge: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     let run_key = stable_hash_id(&run.run_id);
+    let is_live_run = run.status.is_live();
+    let host_label = wb.session_host_label(&run.session_id);
+    let session_still_open = wb.sessions.iter().any(|s| s.id == run.session_id);
+    let run_sid_jump = run.session_id.clone();
+    let run_id_stop = run.run_id.clone();
     let (status_txt, status_bg, status_col) = match run.status {
         AgentRunStatus::Running => ("RUNNING", theme::signal_live_bg(), theme::signal_live_text()),
         AgentRunStatus::Paused => ("PAUSED", theme::amber_bg(), theme::amber_300()),
@@ -1214,6 +1339,34 @@ fn render_run_card(
                                         }))
                                         .child(Icon::new(IconName::Plus).size(px(10.)))
                                 })
+                                .when(is_live_run, |hdr| {
+                                    hdr.child(
+                                        div()
+                                            .id(("run-stop", run_key))
+                                            .flex_none()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .bg(theme::rose_bg())
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(9.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::rose_200())
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(rgba(0xef444438))
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.stop_agent_run_by_id(&run_id_stop, cx);
+                                            }))
+                                            .child("Stop"),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .flex_none()
@@ -1232,11 +1385,61 @@ fn render_run_card(
                 .child(
                     div()
                         .pl(px(19.))
-                        .truncate()
-                        .font_family(theme::MONO_FONT)
-                        .text_size(px(theme::TEXT_2XS))
-                        .text_color(theme::text_dim())
-                        .child(meta_line),
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .when(show_host_badge, |row| {
+                            row.child(
+                                div()
+                                    .id(("run-host-jump", run_key))
+                                    .flex_none()
+                                    .px(px(5.))
+                                    .py(px(0.5))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::bg_pill())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(9.5))
+                                    .text_color(if session_still_open {
+                                        theme::text_primary()
+                                    } else {
+                                        theme::text_dim()
+                                    })
+                                    .when(session_still_open, |b| {
+                                        b.cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme::bg_pill_hover())
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.jump_to_session(
+                                                    &run_sid_jump,
+                                                    false,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                    })
+                                    .child(host_label),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(theme::text_dim())
+                                .child(meta_line),
+                        ),
                 ),
         )
         // Collapsible Execution Trace / Steps Section
@@ -1857,14 +2060,22 @@ fn render_playbooks_section(
         .as_ref()
         .map(|r| r.recorder.steps.len())
         .unwrap_or(0);
-    let force_open = wb.playbook_editor_open || wb.playbook_runner.is_some() || is_reviewing_rec;
+    let has_session = active_info.is_some();
+    let force_open = wb.playbook_editor_open
+        || wb.playbook_runner.is_some()
+        || is_reviewing_rec
+        || (has_session
+            && (wb.fleet_drawer.is_some()
+                || wb
+                    .fleet_runs
+                    .iter()
+                    .any(|f| f.status == FleetDispatchStatus::Running)));
     let collapsed = if force_open {
         false
     } else {
         wb.playbooks_collapsed.unwrap_or(!runs_empty)
     };
     let next_collapsed = !collapsed;
-    let has_session = active_info.is_some();
 
     let scope_pill = |id: &'static str,
                       label: &'static str,
@@ -2082,6 +2293,48 @@ fn render_playbooks_section(
                         })
                         .child(
                             div()
+                                .id("pb-fleet-hdr")
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(if wb.fleet_drawer.is_some() {
+                                    theme::bg_selected()
+                                } else {
+                                    theme::bg_pill()
+                                })
+                                .border_1()
+                                .border_color(if wb.fleet_drawer.is_some() {
+                                    theme::border_strong()
+                                } else {
+                                    theme::border_subtle()
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(3.))
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                })
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Run a Playbook concurrently across multiple Windows PCs")
+                                        .build(window, cx)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if this.fleet_drawer.is_some() {
+                                        this.close_fleet_dispatch(cx);
+                                    } else {
+                                        this.open_fleet_dispatch(None, window, cx);
+                                    }
+                                }))
+                                .child("Fleet"),
+                        )
+                        .child(
+                            div()
                                 .id("pb-new-btn")
                                 .px(px(6.))
                                 .py(px(2.))
@@ -2142,6 +2395,13 @@ fn render_playbooks_section(
                         |col, rec| {
                             col.child(render_playbook_recording_review_card(wb, rec, cx))
                         },
+                    )
+                    // Inline Multi-Host Fleet Playbook Dispatch & Progress Panel (only mount in sidebar
+                    // when a session is active; on Mission Control `launcher.rs` owns the single
+                    // mounted instance so `Entity<InputState>` fields are never rendered twice!)
+                    .when(
+                        has_session && (wb.fleet_drawer.is_some() || !wb.fleet_runs.is_empty()),
+                        |col| col.child(render_fleet_dispatch_panel(wb, "sb", cx)),
                     )
                     // Inline Playbook Editor
                     .when(wb.playbook_editor_open, |col| {
@@ -3279,6 +3539,7 @@ fn render_playbook_row(
 ) -> impl IntoElement + use<> {
     let pb_key = stable_hash_id(&pb.id);
     let pb_for_run = pb.clone();
+    let pb_id_fleet = pb.id.clone();
     let pb_for_dup = pb.clone();
     let pb_for_edit = pb.clone();
     let pb_id_del = pb.id.clone();
@@ -3441,6 +3702,31 @@ fn render_playbook_row(
                                     this.trigger_playbook(&pb_for_run, window, cx);
                                 }))
                                 .child(run_label),
+                        )
+                        .child(
+                            div()
+                                .id(("pb-fleet", pb_key))
+                                .px(px(6.))
+                                .py(px(3.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(theme::bg_pill())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_secondary())
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                })
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Run this playbook across multiple Windows PCs")
+                                        .build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_fleet_dispatch(Some(pb_id_fleet.clone()), window, cx);
+                                }))
+                                .child("Fleet"),
                         )
                         .child(
                             div()
@@ -3641,6 +3927,921 @@ fn render_playbook_row(
                     ),
             )
         })
+}
+
+/// Renders the Unified Cross-Session Pending Approvals Queue card covering both built-in Co-Pilot
+/// (`AgentStep`) and external MCP (`McpCall`) approval gates across every open session.
+pub fn render_unified_approvals_card(
+    wb: &VersyxDeskWorkbench,
+    id_prefix: &'static str,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement + use<> {
+    let count = wb.all_pending_approvals.len();
+    div()
+        .w_full()
+        .rounded(px(theme::RADIUS_MD))
+        .bg(theme::amber_bg_dark())
+        .border_1()
+        .border_color(theme::amber_border())
+        .p(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .size(px(6.5))
+                                .rounded_full()
+                                .bg(theme::amber_400()),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::amber_200())
+                                .child(format!("PENDING APPROVALS ({count})")),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(9.5))
+                        .text_color(theme::text_muted())
+                        .child("ALL SESSIONS"),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .children(wb.all_pending_approvals.iter().map(|item| {
+                    let key = stable_hash_id(&format!(
+                        "{id_prefix}:{}:{}:{}",
+                        item.session_id,
+                        item.item_id,
+                        match item.kind {
+                            PendingApprovalKind::AgentStep => "ag",
+                            PendingApprovalKind::McpCall => "mcp",
+                        }
+                    ));
+                    let kind_badge = match item.kind {
+                        PendingApprovalKind::AgentStep => "CO-PILOT",
+                        PendingApprovalKind::McpCall => "MCP",
+                    };
+                    let host_name = item.host_name.clone();
+                    let summary = item.action_summary.clone();
+                    let sid_jump = item.session_id.clone();
+                    let item_approve = item.clone();
+                    let item_deny = item.clone();
+                    let is_active_sess =
+                        wb.active_session_id.as_deref() == Some(item.session_id.as_str());
+
+                    div()
+                        .w_full()
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::bg_card())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .p(px(8.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .px(px(4.5))
+                                                .py(px(0.5))
+                                                .rounded(px(theme::RADIUS_XS))
+                                                .bg(theme::amber_bg())
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(9.5))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme::amber_200())
+                                                .child(kind_badge),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(theme::TEXT_XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::text_white())
+                                                .child(host_name),
+                                        ),
+                                )
+                                .when(!is_active_sess, |row| {
+                                    row.child(
+                                        div()
+                                            .id(("ua-jump", key))
+                                            .flex_none()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .bg(theme::bg_pill())
+                                            .text_size(px(10.))
+                                            .text_color(theme::text_secondary())
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme::bg_pill_hover())
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.jump_to_session(&sid_jump, true, window, cx);
+                                            }))
+                                            .child("Jump"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_XS))
+                                .text_color(theme::text_secondary())
+                                .child(summary),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id(("ua-ok", key))
+                                        .flex_1()
+                                        .py(px(4.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::signal_live_bg())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::signal_live_text())
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba(0x22c55e33)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.resolve_unified_approval(&item_approve, true, cx);
+                                        }))
+                                        .child("Approve"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("ua-no", key))
+                                        .flex_1()
+                                        .py(px(4.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::rose_bg())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::rose_300())
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(rgba(0xef444438))
+                                                .text_color(theme::rose_200())
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.resolve_unified_approval(&item_deny, false, cx);
+                                        }))
+                                        .child("Deny"),
+                                ),
+                        )
+                })),
+        )
+}
+
+/// Renders the Multi-Host Fleet Playbook Dispatch configuration drawer (when open) AND
+/// live/recent Fleet Dispatch progress cards (shared cleanly between Mission Control and Agent sidebar).
+pub fn render_fleet_dispatch_panel(
+    wb: &VersyxDeskWorkbench,
+    id_prefix: &'static str,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement + use<> {
+    let eligible_hosts = wb.fleet_eligible_hosts();
+    let connected_host_ids: std::collections::HashSet<&str> = wb
+        .sessions
+        .iter()
+        .filter(|s| s.connected)
+        .map(|s| s.host_id.as_str())
+        .collect();
+    let recent_dispatches: Vec<&FleetDispatchRun> = wb.fleet_runs.iter().take(3).collect();
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        // Fleet Dispatch Config Card (when open)
+        .when_some(wb.fleet_drawer.as_ref(), |col, drawer| {
+            let selected_pb = wb.playbooks.iter().find(|p| p.id == drawer.playbook_id);
+            let selected_count = drawer
+                .selected_host_ids
+                .iter()
+                .filter(|hid| eligible_hosts.iter().any(|h| &h.id == *hid))
+                .count();
+            let cross_host_warn = selected_pb
+                .and_then(|pb| pb.host_id.as_deref())
+                .is_some_and(|scoped_hid| {
+                    drawer
+                        .selected_host_ids
+                        .iter()
+                        .any(|hid| hid.as_str() != scoped_hid)
+                });
+            let hdr_key = stable_hash_id(&format!("{id_prefix}:fleet-drawer"));
+
+            col.child(
+                div()
+                    .w_full()
+                    .rounded(px(theme::RADIUS_MD))
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::border_strong())
+                    .p(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    // Header
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_white())
+                                            .child("FLEET PLAYBOOK DISPATCH"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(0.5))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .bg(theme::bg_pill())
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(9.5))
+                                            .text_color(theme::text_muted())
+                                            .child(format!("{selected_count}/{MAX_FLEET_TARGETS}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("fl-close", hdr_key))
+                                    .size(px(20.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(theme::text_dim())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_fleet_dispatch(cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).size(px(11.))),
+                            ),
+                    )
+                    // Step 1: Playbook selector chips
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(10.))
+                                    .text_color(theme::text_muted())
+                                    .child("1. SELECT PLAYBOOK"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(4.))
+                                    .children(wb.playbooks.iter().map(|pb| {
+                                        let is_sel = pb.id == drawer.playbook_id;
+                                        let pb_id = pb.id.clone();
+                                        let chip_key = stable_hash_id(&format!(
+                                            "{id_prefix}:fl-pb:{}",
+                                            pb.id
+                                        ));
+                                        let is_seq =
+                                            matches!(pb.kind, PlaybookKind::ActionSequence { .. });
+                                        div()
+                                            .id(("fl-pb", chip_key))
+                                            .px(px(7.))
+                                            .py(px(3.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(if is_sel {
+                                                theme::bg_selected()
+                                            } else {
+                                                theme::bg_input()
+                                            })
+                                            .border_1()
+                                            .border_color(if is_sel {
+                                                theme::border_strong()
+                                            } else {
+                                                theme::border_subtle()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .text_size(px(theme::TEXT_XS))
+                                            .text_color(if is_sel {
+                                                theme::text_white()
+                                            } else {
+                                                theme::text_secondary()
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme::bg_pill_hover())
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.select_fleet_playbook(
+                                                    pb_id.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(pb.name.clone())
+                                            .when(is_seq, |chip| {
+                                                chip.child(
+                                                    div()
+                                                        .font_family(theme::MONO_FONT)
+                                                        .text_size(px(9.))
+                                                        .text_color(theme::amber_200())
+                                                        .child("SEQ"),
+                                                )
+                                            })
+                                    })),
+                            ),
+                    )
+                    // Step 2: Target Windows PCs checklist
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(10.))
+                                            .text_color(theme::text_muted())
+                                            .child("2. TARGET HOSTS"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .id(("fl-all", hdr_key))
+                                                    .text_size(px(10.))
+                                                    .text_color(theme::text_secondary())
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.text_color(theme::text_white()))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.select_all_fleet_hosts(cx);
+                                                    }))
+                                                    .child("Select All"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("fl-none", hdr_key))
+                                                    .text_size(px(10.))
+                                                    .text_color(theme::text_dim())
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.text_color(theme::text_white()))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.clear_fleet_hosts(cx);
+                                                    }))
+                                                    .child("Clear"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(5.))
+                                    .children(eligible_hosts.iter().map(|host| {
+                                        let checked = drawer.selected_host_ids.contains(&host.id);
+                                        let is_conn = connected_host_ids.contains(host.id.as_str());
+                                        let hid = host.id.clone();
+                                        let hkey = stable_hash_id(&format!(
+                                            "{id_prefix}:fl-host:{}",
+                                            host.id
+                                        ));
+                                        div()
+                                            .id(("fl-host", hkey))
+                                            .px(px(8.))
+                                            .py(px(4.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(if checked {
+                                                theme::bg_selected()
+                                            } else {
+                                                theme::bg_input()
+                                            })
+                                            .border_1()
+                                            .border_color(if checked {
+                                                theme::border_strong()
+                                            } else {
+                                                theme::border_subtle()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .text_size(px(theme::TEXT_XS))
+                                            .text_color(if checked {
+                                                theme::text_white()
+                                            } else {
+                                                theme::text_secondary()
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme::bg_pill_hover())
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_fleet_host(hid.clone(), cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .size(px(5.5))
+                                                    .rounded_full()
+                                                    .bg(if is_conn {
+                                                        theme::signal_live()
+                                                    } else if checked {
+                                                        theme::text_white()
+                                                    } else {
+                                                        theme::text_dim()
+                                                    }),
+                                            )
+                                            .child(host.name.clone())
+                                            .child(
+                                                div()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(9.5))
+                                                    .text_color(if checked {
+                                                        theme::signal_live_text()
+                                                    } else {
+                                                        theme::text_dim()
+                                                    })
+                                                    .child(if checked { "✓" } else { "+" }),
+                                            )
+                                    })),
+                            ),
+                    )
+                    // Optional cross-host notice for host-scoped playbooks
+                    .when(cross_host_warn, |card| {
+                        card.child(
+                            div()
+                                .w_full()
+                                .px(px(8.))
+                                .py(px(5.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::amber_bg())
+                                .text_size(px(theme::TEXT_XS))
+                                .text_color(theme::amber_200())
+                                .child("Note: This playbook was originally scoped to a single host and will run across all selected targets."),
+                        )
+                    })
+                    // Step 3: Shared parameters (if any)
+                    .when(!drawer.fields.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(10.))
+                                        .text_color(theme::text_muted())
+                                        .child("3. PARAMETERS"),
+                                )
+                                .children(drawer.fields.iter().map(|(param, input_ent)| {
+                                    let lbl = param.label.as_deref().unwrap_or(&param.name);
+                                    let req_star = if param.required { " *" } else { "" };
+                                    let input_el = if param.secret {
+                                        theme::styled_secret_input(input_ent)
+                                    } else {
+                                        theme::styled_input(input_ent)
+                                    };
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.))
+                                        .child(
+                                            div()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(10.))
+                                                .text_color(theme::text_secondary())
+                                                .child(format!("{lbl}{req_star}")),
+                                        )
+                                        .child(input_el)
+                                })),
+                        )
+                    })
+                    // Inline validation error
+                    .when_some(drawer.error.clone(), |card, err| {
+                        card.child(
+                            div()
+                                .w_full()
+                                .px(px(8.))
+                                .py(px(5.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::rose_bg())
+                                .text_size(px(theme::TEXT_XS))
+                                .text_color(theme::rose_200())
+                                .child(err),
+                        )
+                    })
+                    // Footer Actions
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id(("fl-cancel", hdr_key))
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(theme::bg_pill())
+                                    .text_size(px(theme::TEXT_XS))
+                                    .text_color(theme::text_secondary())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_fleet_dispatch(cx);
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id(("fl-submit", hdr_key))
+                                    .px(px(12.))
+                                    .py(px(4.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(if selected_count > 0 {
+                                        theme::signal_live_bg()
+                                    } else {
+                                        theme::bg_pill()
+                                    })
+                                    .border_1()
+                                    .border_color(if selected_count > 0 {
+                                        theme::signal_live_border()
+                                    } else {
+                                        theme::border_subtle()
+                                    })
+                                    .text_size(px(theme::TEXT_XS))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if selected_count > 0 {
+                                        theme::signal_live_text()
+                                    } else {
+                                        theme::text_dim()
+                                    })
+                                    .when(selected_count > 0, |btn| {
+                                        btn.cursor_pointer().hover(|s| s.bg(rgba(0x22c55e33)))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_fleet_dispatch(cx);
+                                    }))
+                                    .child(format!(
+                                        "Dispatch to {selected_count} Host{}",
+                                        if selected_count == 1 { "" } else { "s" }
+                                    )),
+                            ),
+                    ),
+            )
+        })
+        // Live & Recent Fleet Dispatches
+        .children(recent_dispatches.into_iter().map(|dispatch| {
+            let dkey = stable_hash_id(&format!("{id_prefix}:fl-run:{}", dispatch.dispatch_id));
+            let is_running = dispatch.status == FleetDispatchStatus::Running;
+            let (st_label, st_bg, st_col) = match dispatch.status {
+                FleetDispatchStatus::Running => {
+                    ("RUNNING", theme::signal_live_bg(), theme::signal_live_text())
+                }
+                FleetDispatchStatus::Completed => {
+                    ("DONE", theme::signal_live_bg(), theme::signal_live_text())
+                }
+                FleetDispatchStatus::PartialFailure => {
+                    ("PARTIAL", theme::amber_bg(), theme::amber_200())
+                }
+                FleetDispatchStatus::Failed => ("FAILED", theme::rose_bg(), theme::rose_300()),
+                FleetDispatchStatus::Cancelled => {
+                    ("CANCELLED", theme::bg_white_06(), theme::text_muted())
+                }
+            };
+            let did_cancel = dispatch.dispatch_id.clone();
+            let did_dismiss = dispatch.dispatch_id.clone();
+
+            div()
+                .w_full()
+                .rounded(px(theme::RADIUS_MD))
+                .bg(theme::bg_card())
+                .border_1()
+                .border_color(if is_running {
+                    theme::border_strong()
+                } else {
+                    theme::border_hairline()
+                })
+                .p(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(9.5))
+                                        .text_color(theme::text_dim())
+                                        .child("FLEET"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(theme::TEXT_SM))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::text_white())
+                                        .child(dispatch.playbook_name.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .when(is_running, |row| {
+                                    row.child(
+                                        div()
+                                            .id(("fl-stop", dkey))
+                                            .px(px(6.))
+                                            .py(px(1.5))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .bg(theme::rose_bg())
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(9.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::rose_200())
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(rgba(0xef444438))
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.cancel_fleet_dispatch(did_cancel.clone(), cx);
+                                            }))
+                                            .child("Stop Fleet"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .bg(st_bg)
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(9.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(st_col)
+                                        .child(st_label),
+                                )
+                                .when(!is_running, |row| {
+                                    row.child(
+                                        div()
+                                            .id(("fl-dismiss", dkey))
+                                            .size(px(18.))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(theme::text_dim())
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme::bg_pill_hover())
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("Dismiss finished Fleet dispatch")
+                                                    .build(window, cx)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dismiss_fleet_dispatch(
+                                                    did_dismiss.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(Icon::new(IconName::Close).size(px(10.))),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .children(dispatch.targets.iter().map(|t| {
+                            let tkey = stable_hash_id(&format!(
+                                "{id_prefix}:fl-t:{}:{}",
+                                dispatch.dispatch_id, t.host_id
+                            ));
+                            let (dot_col, state_txt) = match t.state {
+                                FleetTargetState::Queued => (theme::text_dim(), "QUEUED"),
+                                FleetTargetState::Connecting => (theme::amber_400(), "CONNECTING"),
+                                FleetTargetState::Running => (theme::signal_live(), "RUNNING"),
+                                FleetTargetState::AwaitingApproval => {
+                                    (theme::amber_400(), "APPROVAL")
+                                }
+                                FleetTargetState::PausedBeforeSubmit => {
+                                    (theme::amber_400(), "PAUSED")
+                                }
+                                FleetTargetState::Completed => (theme::signal_live(), "DONE"),
+                                FleetTargetState::Failed => (theme::rose_400(), "FAILED"),
+                                FleetTargetState::Cancelled => (theme::text_dim(), "CANCELLED"),
+                            };
+                            let jump_sid = t.session_id.clone().filter(|sid| {
+                                wb.sessions.iter().any(|s| &s.id == sid)
+                            });
+
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px(px(7.))
+                                .py(px(5.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::bg_input())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(6.))
+                                                .rounded_full()
+                                                .bg(dot_col),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .max_w(px(140.))
+                                                .truncate()
+                                                .text_size(px(theme::TEXT_XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::text_primary())
+                                                .child(t.host_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(10.))
+                                                .text_color(theme::text_dim())
+                                                .child(t.message.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .child(
+                                            div()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(9.5))
+                                                .text_color(dot_col)
+                                                .child(state_txt),
+                                        )
+                                        .when_some(jump_sid, |row, sid| {
+                                            row.child(
+                                                div()
+                                                    .id(("fl-jump", tkey))
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::bg_pill())
+                                                    .text_size(px(9.5))
+                                                    .text_color(theme::text_secondary())
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme::bg_pill_hover())
+                                                            .text_color(theme::text_white())
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.jump_to_session(
+                                                                &sid, true, window, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child("Jump"),
+                                            )
+                                        }),
+                                )
+                        })),
+                )
+        }))
 }
 
 #[cfg(test)]

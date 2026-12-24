@@ -133,29 +133,89 @@ pub fn render_launcher(
                                         )
                                         .child(
                                             div()
-                                                .id("mc-add-pc-cta")
                                                 .flex_none()
-                                                .h(px(32.))
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.))
-                                                .px(px(12.))
-                                                .rounded(px(theme::RADIUS_SM))
-                                                .bg(theme::btn_elevated_bg())
-                                                .text_size(px(theme::TEXT_SM))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme::text_white())
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(theme::btn_elevated_hover()))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.open_new_host_modal(window, cx);
-                                                }))
+                                                .gap(px(8.))
                                                 .child(
-                                                    Icon::new(IconName::Plus)
-                                                        .size(px(14.))
-                                                        .text_color(theme::text_primary()),
+                                                    div()
+                                                        .id("mc-fleet-playbook-cta")
+                                                        .flex_none()
+                                                        .h(px(32.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .px(px(12.))
+                                                        .rounded(px(theme::RADIUS_SM))
+                                                        .bg(if wb.fleet_drawer.is_some() {
+                                                            theme::bg_selected()
+                                                        } else {
+                                                            theme::bg_pill()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if wb.fleet_drawer.is_some() {
+                                                            theme::border_strong()
+                                                        } else {
+                                                            theme::border_subtle()
+                                                        })
+                                                        .text_size(px(theme::TEXT_SM))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme::text_primary())
+                                                        .cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(theme::bg_pill_hover())
+                                                                .text_color(theme::text_white())
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                if this.fleet_drawer.is_some() {
+                                                                    this.close_fleet_dispatch(cx);
+                                                                } else {
+                                                                    this.open_fleet_dispatch(
+                                                                        None, window, cx,
+                                                                    );
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            Icon::new(IconName::Bot)
+                                                                .size(px(13.5))
+                                                                .text_color(theme::text_secondary()),
+                                                        )
+                                                        .child("Fleet Playbook"),
                                                 )
-                                                .child("Add Windows PC"),
+                                                .child(
+                                                    div()
+                                                        .id("mc-add-pc-cta")
+                                                        .flex_none()
+                                                        .h(px(32.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .px(px(12.))
+                                                        .rounded(px(theme::RADIUS_SM))
+                                                        .bg(theme::btn_elevated_bg())
+                                                        .text_size(px(theme::TEXT_SM))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme::text_white())
+                                                        .cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(theme::btn_elevated_hover())
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.open_new_host_modal(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            Icon::new(IconName::Plus)
+                                                                .size(px(14.))
+                                                                .text_color(theme::text_primary()),
+                                                        )
+                                                        .child("Add Windows PC"),
+                                                ),
                                         ),
                                 )
                                 // Optional cross-account DPAPI unseal warning banner
@@ -210,6 +270,25 @@ pub fn render_launcher(
                                             ),
                                     )
                                 })
+                                // Unified Cross-Session Pending Approvals Queue (visible even while on Mission Control)
+                                .when(!wb.all_pending_approvals.is_empty(), |col| {
+                                    col.child(
+                                        crate::sidebar::agent_tab::render_unified_approvals_card(
+                                            wb, "mc", cx,
+                                        ),
+                                    )
+                                })
+                                // Multi-Host Fleet Playbook Dispatch & Progress Panel (Mission Control inline)
+                                .when(
+                                    wb.fleet_drawer.is_some() || !wb.fleet_runs.is_empty(),
+                                    |col| {
+                                        col.child(
+                                            crate::sidebar::agent_tab::render_fleet_dispatch_panel(
+                                                wb, "mc", cx,
+                                            ),
+                                        )
+                                    },
+                                )
                                 // ---------------- 2. LIVE TELEMETRY STRIP (3 EQUAL CARDS) ----------------
                                 .child(
                                     div()

@@ -165,14 +165,16 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/health` | Engine health, version, active session count, vault lock status (`vaultLocked`), and active agent run summary (remains reachable while vault is locked; discloses zero secrets/hosts) |
+| `GET` | `/api/health` | Engine health, version, active session count, vault lock status (`vaultLocked`), concurrent active agent run summaries (`activeAgentRuns`), pending approval count (`pendingApprovals`), and primary active agent run summary (remains reachable while vault is locked; discloses zero secrets/hosts) |
 | `GET` | `/api/vault/status` | Sanitized `VaultPublicStatus` (lock mode, DPAPI availability, auto-lock timeout, unseal warnings; zero key material; `423 Locked` when locked) |
 | `POST` | `/api/backup/export` | Export a passphrase-encrypted `.vxdbackup` JSON archive (`Argon2id` + `XChaCha20-Poly1305` with strict AAD header binding; human-only, excluded from MCP) |
 | `POST` | `/api/backup/preview` | Dry-run decrypt and inspect a `.vxdbackup` archive (counts, overlapping host IDs, host names) without mutating `ConfigStore` (24 MiB HTTP cap / 16 MiB archive cap; human-only, excluded from MCP) |
 | `POST` | `/api/backup/import` | Apply a `.vxdbackup` archive in `merge` or `replace` mode (always preserving `sandbox-win11`, re-sealing every secret into the active Vault; human-only, excluded from MCP) |
-| `GET` / `POST` | `/api/agent/run` | Get active run + history, or start an agent run (`{ sessionId, goal, provider, autonomyMode, maxSteps, gridOverlay }`) |
-| `POST` | `/api/agent/stop` | Immediately cancel the active agent run |
+| `GET` / `POST` | `/api/agent/run` | Get per-session `activeRun` (`?sessionId=...`), all concurrent `activeRuns`, and `history` (60-run ring), or start an independent per-session agent run (`{ sessionId, goal, provider, autonomyMode, maxSteps, gridOverlay }`) |
+| `POST` | `/api/agent/stop` | Cancel a specific session/run (`{ sessionId?, runId?, all? }`, or active run when omitted) without interrupting other concurrent sessions |
 | `POST` | `/api/agent/approve` | Approve or deny a pending Co-Pilot agent step |
+| `GET` | `/api/approvals` | List the unified cross-session pending approvals queue (`agent_step` Co-Pilot + `mcp_call` MCP gate items across all open sessions) |
+| `POST` | `/api/approvals/resolve` | Approve or deny any unified pending approval item (`{ kind: "agent_step" \| "mcp_call", sessionId?, itemId, approved }`, max `4 KiB` body) |
 | `GET` / `POST` / `DELETE` | `/mcp` | MCP discovery JSON (`GET`), Streamable HTTP SSE resource notifications (`GET` with `Accept: text/event-stream` + `Mcp-Session-Id`), JSON-RPC 2.0 (`POST` — 22 tools, Prompts & Resources), and SSE session teardown (`DELETE`) |
 | `GET` (WS) | `/ws/events` | Real-time JSON event stream (`session_update`, `telemetry_update`, `host_update_status`, `clipboard_update` / `clipboard_image_update` with `fromRemote`, AI cursor reticle, DVR frames, MCP gate requests, agent step updates) |
 | `GET` (WS) | `/ws/stream` | Binary/protocol session stream endpoint |
@@ -232,6 +234,9 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `GET` / `POST` | `/api/playbooks` | List built-in + saved playbooks (`?hostId=...` filters to global + matching host) / create a user playbook (max `96 KiB` body, `128` saved playbooks, `16 KiB` prompt or `64 KiB` / `24`-step action sequence; `secret: true` defaults are stripped; returns `409` on duplicate explicit `id`) |
 | `GET` / `PUT` / `DELETE` | `/api/playbooks/{id}` | Inspect, update, or delete a user playbook (`400` on read-only `builtin-*` IDs, `404` if missing) |
 | `POST` | `/api/playbooks/{id}/run` | Execute a playbook with optional JSON body `{ sessionId?, params?, autonomyMode?, maxSteps?, allowCrossHost? }` (empty body accepted for zero-param playbooks). `Prompt` playbooks launch `AGENT_RUNNER` with secret parameters masked as `••••` in `AgentRunState.goal` and `/api/health`; `ActionSequence` playbooks serialize per session, enforce host guardrails, and redact secret `TypeText`/`ClipboardSet` telemetry in HUD, `RecordedAction`, step results, and DVR frames. Returns `409` on cross-host mismatch unless `allowCrossHost: true`. |
+| `POST` | `/api/playbooks/{id}/fleet-run` | Concurrently dispatch a saved or built-in Playbook (`Prompt` or `ActionSequence`) across up to `16` saved hosts (`{ hostIds, params?, autonomyMode?, maxSteps?, connectTimeoutMs?, allowCrossHost? }`), reusing live sessions or auto-connecting without stealing active focus, and never storing plaintext `secret: true` parameter values. Strictly **human-only** (intentionally excluded from MCP). |
+| `GET` | `/api/playbooks/fleet` & `/api/playbooks/fleet/{dispatchId}` | List recent or inspect a single multi-host Fleet Playbook dispatch and per-host target progress (`FleetDispatchRun`, strictly human-only). |
+| `POST` | `/api/playbooks/fleet/{dispatchId}/cancel` | Cancel an active Fleet Playbook dispatch and stop its in-flight per-host agent runs (strictly human-only). |
 
 ### AI Providers
 

@@ -20959,6 +20959,824 @@ async fn m11_p3_gemini_openai_compat_antigravity_vault_backup_rest_and_agent_run
     mock_server.abort();
 }
 
+#[tokio::test]
+async fn milestone11_phase4_concurrent_agents_unified_approvals_and_fleet_dispatch() {
+    let _agent_lock = GLOBAL_AGENT_TEST_LOCK.lock().await;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use versyxdesk_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
+    use versyxdesk_core::playbooks::UpsertPlaybookInput;
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::{CONFIG_STORE, SANDBOX_HOST_ID, UpsertHostInput};
+    use versyxdesk_core::types::{
+        ActionSequenceStepInput, AgentRunStatus, AutonomyMode, HostProtocol, McpApprovalMode,
+        PlaybookKind, PlaybookParam, ProviderId,
+    };
+
+    // Mock OpenAI-Compatible chat completions server that supports:
+    // - "CONFIRM_CLICK": proposes click(120, 120) on step 1, then finish on step 2
+    // - "SLOW_FINISH": sleeps 350ms then calls finish (for true concurrent overlap & selective stop)
+    // - otherwise: calls finish immediately
+    let mock_calls = Arc::new(AtomicUsize::new(0));
+    let mock_calls_c = mock_calls.clone();
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let calls = mock_calls_c.clone();
+            async move {
+                let _n = calls.fetch_add(1, Ordering::Relaxed);
+                let raw = serde_json::to_string(&body).unwrap_or_default();
+                let is_step2 = raw.contains("Step 2 of") || raw.contains("Recent actions taken:");
+                if raw.contains("SLOW_FINISH") {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+                if raw.contains("CONFIRM_CLICK") && !is_step2 {
+                    Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Clicking target button",
+                                "tool_calls": [{
+                                    "id": "call_click_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "click",
+                                        "arguments": "{\"x\":120,\"y\":120}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }))
+                } else {
+                    Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Completed task",
+                                "tool_calls": [{
+                                    "id": "call_done_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "finish",
+                                        "arguments": "{\"summary\":\"Concurrent run OK\",\"success\":true}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }))
+                }
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    let mock_server = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    // Save & configure OpenAI-Compat provider pointing to local mock
+    let prev_cfg = CONFIG_STORE.get_config();
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::OpenAICompat,
+        json!({
+            "preset": "custom",
+            "authStyle": "none",
+            "apiKey": "",
+            "baseUrl": format!("http://127.0.0.1:{mock_port}/v1"),
+            "model": "mock-vlm",
+            "supportsTools": true,
+        }),
+    );
+    let _ = CONFIG_STORE.update_agent_defaults(json!({
+        "activeProvider": "openai-compat",
+        "stepDelayMs": 20,
+    }));
+
+    // Start embedded REST/MCP server
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_port = api_listener.local_addr().unwrap().port();
+    let api_base = format!("http://127.0.0.1:{api_port}");
+    let api_server = tokio::spawn(async move {
+        let _ = axum::serve(api_listener, build_router(None)).await;
+    });
+    let client = reqwest::Client::new();
+
+    // 1. Open TWO independent Sandbox sessions concurrently
+    let sess_a = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, None, None)
+        .expect("sess_a");
+    let sess_b = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, None, None)
+        .expect("sess_b");
+    let sid_a = sess_a.id.clone();
+    let sid_b = sess_b.id.clone();
+
+    // 2. Concurrent runs across Session A and Session B + selective per-session Stop
+    let run_a = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid_a.clone(),
+            goal: "SLOW_FINISH task A".into(),
+            display_goal: None,
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Autonomous),
+            max_steps: Some(3),
+            grid_overlay: Some(false),
+        })
+        .expect("start run_a");
+    let run_b = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid_b.clone(),
+            goal: "SLOW_FINISH task B".into(),
+            display_goal: None,
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Autonomous),
+            max_steps: Some(3),
+            grid_overlay: Some(false),
+        })
+        .expect("start run_b");
+
+    // Duplicate run on Session A must be rejected while both A & B are running concurrently
+    let dup_err = AGENT_RUNNER.start_run(StartAgentRunInput {
+        session_id: sid_a.clone(),
+        goal: "Duplicate".into(),
+        display_goal: None,
+        provider: Some(ProviderId::OpenAICompat),
+        autonomy_mode: Some(AutonomyMode::Autonomous),
+        max_steps: Some(2),
+        grid_overlay: Some(false),
+    });
+    assert!(dup_err.is_err(), "same session must reject duplicate active run");
+
+    let run_state_resp: Value = client
+        .get(format!("{api_base}/api/agent/run?sessionId={sid_a}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(run_state_resp["activeRun"]["runId"], run_a.run_id);
+    assert!(
+        run_state_resp["activeRuns"].as_array().unwrap().len() >= 2,
+        "both concurrent runs must appear in activeRuns"
+    );
+
+    let health_resp: Value = client
+        .get(format!("{api_base}/api/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        health_resp["activeAgentRuns"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+            >= 2,
+        "health activeAgentRuns should list both concurrent runs: {health_resp}"
+    );
+
+    // Verify /ws/events?sessionId=<sid_b> delivers Session B's initial AgentRunUpdate even while
+    // Session A is the globally active session!
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut ws_tcp = tokio::net::TcpStream::connect(("127.0.0.1", api_port))
+            .await
+            .expect("connect /ws/events");
+        let req_txt = format!(
+            "GET /ws/events?sessionId={sid_b} HTTP/1.1\r\n\
+             Host: 127.0.0.1:{api_port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        ws_tcp.write_all(req_txt.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), ws_tcp.read(&mut tmp)).await {
+                Ok(Ok(n)) if n > 0 => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    let hay = String::from_utf8_lossy(&buf);
+                    if hay.contains("agent_run_update") && hay.contains(&run_b.run_id) {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let hay = String::from_utf8_lossy(&buf);
+        assert!(
+            hay.contains("101 Switching Protocols")
+                && hay.contains("agent_run_update")
+                && hay.contains(&run_b.run_id),
+            "/ws/events?sessionId=B must send initial AgentRunUpdate for run_b: {hay}"
+        );
+    }
+
+    // Malformed JSON to /api/agent/stop must return 400 Bad Request
+    let bad_stop = client
+        .post(format!("{api_base}/api/agent/stop"))
+        .header("content-type", "application/json")
+        .body("{invalid-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_stop.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Stop ONLY Session A via REST; Session B must finish cleanly as Completed
+    let stop_resp = client
+        .post(format!("{api_base}/api/agent/stop"))
+        .json(&json!({ "sessionId": sid_a }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_resp.status(), reqwest::StatusCode::OK);
+
+    let mut done_a = None;
+    let mut done_b = None;
+    for _ in 0..80 {
+        let hist = AGENT_RUNNER.get_run_history();
+        if done_a.is_none() {
+            done_a = hist.iter().find(|r| r.run_id == run_a.run_id).cloned();
+        }
+        if done_b.is_none() {
+            done_b = hist.iter().find(|r| r.run_id == run_b.run_id).cloned();
+        }
+        if done_a.is_some() && done_b.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(done_a.expect("run_a history").status, AgentRunStatus::Stopped);
+    assert_eq!(
+        done_b.expect("run_b history").status,
+        AgentRunStatus::Completed,
+        "stopping Session A must NOT stop Session B"
+    );
+
+    // 3. Unified Cross-Session Approvals Queue (Co-Pilot AgentStep on A + MCP McpCall on B)
+    let run_confirm = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid_a.clone(),
+            goal: "CONFIRM_CLICK on A".into(),
+            display_goal: None,
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Confirm),
+            max_steps: Some(4),
+            grid_overlay: Some(false),
+        })
+        .expect("start confirm run");
+
+    sess_b.set_mcp_approval_mode(McpApprovalMode::ConfirmAll);
+    let client_mcp = client.clone();
+    let mcp_url = format!("{api_base}/mcp");
+    let sid_b_mcp = sid_b.clone();
+    let mcp_call_task = tokio::spawn(async move {
+        client_mcp
+            .post(&mcp_url)
+            .header("x-versyxdesk-session", &sid_b_mcp)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_click",
+                    "arguments": { "x": 140, "y": 140 }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+
+    // Wait until both AgentStep (sid_a) and McpCall (sid_b) appear in GET /api/approvals
+    let mut agent_item: Option<Value> = None;
+    let mut mcp_item: Option<Value> = None;
+    for _ in 0..80 {
+        let appr: Value = client
+            .get(format!("{api_base}/api/approvals"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(arr) = appr["approvals"].as_array() {
+            agent_item = arr
+                .iter()
+                .find(|i| i["kind"] == "agent_step" && i["sessionId"] == sid_a)
+                .cloned();
+            mcp_item = arr
+                .iter()
+                .find(|i| i["kind"] == "mcp_call" && i["sessionId"] == sid_b)
+                .cloned();
+            if agent_item.is_some() && mcp_item.is_some() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let agent_item = agent_item.expect("AgentStep pending item should appear in /api/approvals");
+    let mcp_item = mcp_item.expect("McpCall pending item should appear in /api/approvals");
+
+    // Validation checks on POST /api/approvals/resolve:
+    // - empty itemId -> 400
+    // - mismatched sessionId on agent_step -> 404 (and MUST NOT resolve Session A's pending step!)
+    // - nonexistent itemId -> 404
+    let empty_item_resp = client
+        .post(format!("{api_base}/api/approvals/resolve"))
+        .json(&json!({
+            "kind": "agent_step",
+            "sessionId": sid_a,
+            "itemId": "   ",
+            "approved": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_item_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let mismatch_resp = client
+        .post(format!("{api_base}/api/approvals/resolve"))
+        .json(&json!({
+            "kind": "agent_step",
+            "sessionId": sid_b,
+            "itemId": agent_item["itemId"],
+            "approved": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        mismatch_resp.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "mismatched sessionId must NOT resolve another session's pending agent_step"
+    );
+
+    let missing_item_resp = client
+        .post(format!("{api_base}/api/approvals/resolve"))
+        .json(&json!({
+            "kind": "mcp_call",
+            "sessionId": sid_b,
+            "itemId": "nonexistent-approval-id",
+            "approved": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_item_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Approve AgentStep on A and Deny McpCall on B via POST /api/approvals/resolve
+    let res_ag = client
+        .post(format!("{api_base}/api/approvals/resolve"))
+        .json(&json!({
+            "kind": "agent_step",
+            "sessionId": sid_a,
+            "itemId": agent_item["itemId"],
+            "approved": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_ag.status(), reqwest::StatusCode::OK);
+
+    let res_mcp = client
+        .post(format!("{api_base}/api/approvals/resolve"))
+        .json(&json!({
+            "kind": "mcp_call",
+            "sessionId": sid_b,
+            "itemId": mcp_item["itemId"],
+            "approved": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_mcp.status(), reqwest::StatusCode::OK);
+
+    let mcp_reply = mcp_call_task.await.unwrap();
+    assert_eq!(mcp_reply["result"]["isError"], true);
+    sess_b.set_mcp_approval_mode(McpApprovalMode::Auto);
+
+    let mut done_confirm = None;
+    for _ in 0..80 {
+        if let Some(h) = AGENT_RUNNER
+            .get_run_history()
+            .into_iter()
+            .find(|r| r.run_id == run_confirm.run_id)
+        {
+            done_confirm = Some(h);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        done_confirm.expect("confirm run finished").status,
+        AgentRunStatus::Completed
+    );
+
+    // 4. Session disposal immediately aborts ONLY the deleted session's active run
+    let run_disp_a = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid_a.clone(),
+            goal: "CONFIRM_CLICK dispose A".into(),
+            display_goal: None,
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Confirm),
+            max_steps: Some(3),
+            grid_overlay: Some(false),
+        })
+        .expect("run_disp_a");
+    let run_disp_b = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid_b.clone(),
+            goal: "CONFIRM_CLICK keep B".into(),
+            display_goal: None,
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Confirm),
+            max_steps: Some(3),
+            grid_overlay: Some(false),
+        })
+        .expect("run_disp_b");
+    for _ in 0..60 {
+        let a_wait = AGENT_RUNNER
+            .get_active_run_for_session(&sid_a)
+            .is_some_and(|r| r.status == AgentRunStatus::AwaitingApproval);
+        let b_wait = AGENT_RUNNER
+            .get_active_run_for_session(&sid_b)
+            .is_some_and(|r| r.status == AgentRunStatus::AwaitingApproval);
+        if a_wait && b_wait {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    SESSION_MANAGER.delete_session(&sid_a);
+    let mut disp_a_stopped = false;
+    for _ in 0..40 {
+        if AGENT_RUNNER
+            .get_run_history()
+            .iter()
+            .any(|r| r.run_id == run_disp_a.run_id && r.status == AgentRunStatus::Stopped)
+        {
+            disp_a_stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(disp_a_stopped, "deleting Session A must stop its active run");
+    assert!(
+        AGENT_RUNNER
+            .get_active_run_for_session(&sid_b)
+            .is_some_and(|r| r.run_id == run_disp_b.run_id),
+        "deleting Session A must keep Session B's run alive"
+    );
+    // Stop Session B via POST /api/agent/stop { "runId": ... }
+    let stop_by_id_resp = client
+        .post(format!("{api_base}/api/agent/stop"))
+        .json(&json!({ "runId": run_disp_b.run_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_by_id_resp.status(), reqwest::StatusCode::OK);
+    // Also verify bodyless legacy POST /api/agent/stop and { "all": true } succeed cleanly
+    let legacy_stop_resp = client
+        .post(format!("{api_base}/api/agent/stop"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy_stop_resp.status(), reqwest::StatusCode::OK);
+    let stop_all_resp = client
+        .post(format!("{api_base}/api/agent/stop"))
+        .json(&json!({ "all": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_all_resp.status(), reqwest::StatusCode::OK);
+    SESSION_MANAGER.delete_session(&sid_b);
+
+    // 5. Multi-Host Fleet Playbook Dispatch (ActionSequence secret redaction + cross-host + Prompt cancel)
+    // Use two dedicated temporary Sandbox hosts so parallel integration tests sharing `sandbox-win11`
+    // are never affected by Fleet session reuse or cleanup.
+    let mk_temp_sandbox = |tag: &str| {
+        CONFIG_STORE.upsert_host(UpsertHostInput {
+            id: Some(format!(
+                "sandbox-fleet-{tag}-{}",
+                &uuid::Uuid::new_v4().to_string()[..8]
+            )),
+            name: format!("Fleet Test Sandbox {tag}"),
+            description: None,
+            protocol: Some(HostProtocol::Sandbox),
+            hostname: "localhost".into(),
+            port: Some(0),
+            username: None,
+            password: None,
+            domain: None,
+            security: None,
+            ignore_cert: None,
+            pinned_cert_sha256: None,
+            mac_address: None,
+            wol_broadcast: None,
+            ssh_tunnel: None,
+            width: None,
+            height: None,
+            dpi: None,
+            resize_method: None,
+            monitor_preset: None,
+            enable_wallpaper: None,
+            enable_font_smoothing: None,
+            enable_desktop_composition: None,
+            enable_audio: Some(false),
+            color_depth: None,
+            tags: None,
+        })
+    };
+    let first_sb = mk_temp_sandbox("a");
+    let first_sb_id = first_sb.id.clone();
+    let second_sb = mk_temp_sandbox("b");
+    let second_sb_id = second_sb.id.clone();
+
+    let seq_steps: Vec<ActionSequenceStepInput> = serde_json::from_value(json!([
+        { "action": "clipboard_set", "args": { "text": "{{secret_token}}" }, "delayAfterMs": 10 },
+        { "action": "wait", "args": { "ms": 20 } }
+    ]))
+    .expect("parse seq steps");
+
+    let seq_pb = CONFIG_STORE
+        .upsert_playbook(UpsertPlaybookInput {
+            id: None,
+            name: "Fleet Secret Seq Test".into(),
+            description: None,
+            host_id: Some(first_sb_id.clone()),
+            tags: vec![],
+            params: vec![PlaybookParam {
+                name: "secret_token".into(),
+                label: Some("Secret".into()),
+                description: None,
+                default_value: None,
+                required: true,
+                secret: true,
+            }],
+            kind: PlaybookKind::ActionSequence {
+                steps: seq_steps,
+                pause_before_submit: false,
+                settle_ms: Some(10),
+            },
+        })
+        .expect("create seq playbook");
+
+    // 5a. Unknown host -> 400
+    let bad_host_resp = client
+        .post(format!("{api_base}/api/playbooks/{}/fleet-run", seq_pb.id))
+        .json(&json!({
+            "hostIds": ["nonexistent-host-xyz"],
+            "params": { "secret_token": "SUPER-SECRET-FLEET-VAL-991" },
+            "allowCrossHost": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_host_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 5b. Host-scoped playbook across 2 hosts without allowCrossHost -> 409 Conflict
+    let conflict_resp = client
+        .post(format!("{api_base}/api/playbooks/{}/fleet-run", seq_pb.id))
+        .json(&json!({
+            "hostIds": [first_sb_id, second_sb_id],
+            "params": { "secret_token": "SUPER-SECRET-FLEET-VAL-991" },
+            "allowCrossHost": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // 5c. Valid multi-host ActionSequence dispatch with secret param redaction
+    let fleet_start: Value = client
+        .post(format!("{api_base}/api/playbooks/{}/fleet-run", seq_pb.id))
+        .json(&json!({
+            "hostIds": [first_sb_id, second_sb_id],
+            "params": { "secret_token": "SUPER-SECRET-FLEET-VAL-991" },
+            "allowCrossHost": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dispatch_id = fleet_start["dispatch"]["dispatchId"]
+        .as_str()
+        .expect("dispatchId")
+        .to_string();
+
+    let mut finished_dispatch = None;
+    for _ in 0..80 {
+        let d: Value = client
+            .get(format!("{api_base}/api/playbooks/fleet/{dispatch_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["dispatch"]["status"] != "running" {
+            finished_dispatch = Some(d["dispatch"].clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let finished_dispatch = finished_dispatch.expect("fleet sequence dispatch should finish");
+    assert_eq!(finished_dispatch["status"], "completed");
+    let targets = finished_dispatch["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    assert!(targets.iter().all(|t| t["state"] == "completed"));
+    let serialized = serde_json::to_string(&finished_dispatch).unwrap();
+    assert!(
+        !serialized.contains("SUPER-SECRET-FLEET-VAL-991"),
+        "secret parameter must NEVER appear in FleetDispatchRun"
+    );
+
+    // 5d. Prompt Fleet dispatch with secret param redaction + cancellation
+    let prompt_pb = CONFIG_STORE
+        .upsert_playbook(UpsertPlaybookInput {
+            id: None,
+            name: "Fleet Prompt Cancel Test".into(),
+            description: None,
+            host_id: None,
+            tags: vec![],
+            params: vec![PlaybookParam {
+                name: "prompt_secret".into(),
+                label: Some("Prompt Secret".into()),
+                description: None,
+                default_value: None,
+                required: true,
+                secret: true,
+            }],
+            kind: PlaybookKind::Prompt {
+                prompt: "CONFIRM_CLICK fleet cancel test token={{prompt_secret}}".into(),
+                autonomy_mode: Some(AutonomyMode::Confirm),
+                max_steps: Some(3),
+            },
+        })
+        .expect("create prompt playbook");
+
+    // 5d-i. show_sandbox == false rejects Sandbox targets in Fleet dispatch
+    let prev_show_sandbox = CONFIG_STORE.get_ui_preferences().show_sandbox;
+    CONFIG_STORE.set_show_sandbox(false);
+    let hidden_sb_resp = client
+        .post(format!("{api_base}/api/playbooks/{}/fleet-run", prompt_pb.id))
+        .json(&json!({
+            "hostIds": [first_sb_id],
+            "params": { "prompt_secret": "PROMPT-SECRET-XYZ-777" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        hidden_sb_resp.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "Fleet dispatch must reject Sandbox when show_sandbox == false"
+    );
+    CONFIG_STORE.set_show_sandbox(prev_show_sandbox);
+
+    let cancel_start: Value = client
+        .post(format!("{api_base}/api/playbooks/{}/fleet-run", prompt_pb.id))
+        .json(&json!({
+            "hostIds": [first_sb_id, second_sb_id],
+            "params": { "prompt_secret": "PROMPT-SECRET-XYZ-777" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cancel_did = cancel_start["dispatch"]["dispatchId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        !serde_json::to_string(&cancel_start)
+            .unwrap()
+            .contains("PROMPT-SECRET-XYZ-777"),
+        "prompt secret must NEVER appear in FleetDispatchRun response"
+    );
+
+    for _ in 0..60 {
+        let d: Value = client
+            .get(format!("{api_base}/api/playbooks/fleet/{cancel_did}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["dispatch"]["targets"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|t| t["state"] == "awaiting_approval"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Verify AgentRunState.goal also masks the Prompt secret
+    for run in AGENT_RUNNER.list_active_runs() {
+        assert!(
+            !run.goal.contains("PROMPT-SECRET-XYZ-777"),
+            "prompt secret must NEVER appear in AgentRunState.goal"
+        );
+    }
+
+    let cancel_resp = client
+        .post(format!("{api_base}/api/playbooks/fleet/{cancel_did}/cancel"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), reqwest::StatusCode::OK);
+
+    let mut cancelled_final = None;
+    for _ in 0..60 {
+        let d: Value = client
+            .get(format!("{api_base}/api/playbooks/fleet/{cancel_did}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["dispatch"]["status"] == "cancelled" {
+            cancelled_final = Some(d["dispatch"].clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        cancelled_final.is_some(),
+        "cancelled fleet dispatch should reach status=cancelled"
+    );
+
+    // 5e. Verify Fleet Dispatch & Approvals are strictly human-only (never exposed on MCP)
+    let mcp_tools: Value = client
+        .post(format!("{api_base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 100, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tool_names: Vec<&str> = mcp_tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(tool_names.len(), 22);
+    assert!(tool_names.iter().all(|n| !n.contains("fleet")));
+
+    // Cleanup ONLY sessions created for our dedicated temporary Sandbox hosts
+    for s in SESSION_MANAGER.list_sessions() {
+        if s.host_id == first_sb_id || s.host_id == second_sb_id {
+            AGENT_RUNNER.stop_run_for_session(&s.id);
+            SESSION_MANAGER.delete_session(&s.id);
+        }
+    }
+    let _ = CONFIG_STORE.delete_playbook(&seq_pb.id);
+    let _ = CONFIG_STORE.delete_playbook(&prompt_pb.id);
+    let _ = CONFIG_STORE.delete_host(&first_sb_id);
+    let _ = CONFIG_STORE.delete_host(&second_sb_id);
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::OpenAICompat,
+        json!({
+            "preset": prev_cfg.providers.openai_compat.preset,
+            "authStyle": prev_cfg.providers.openai_compat.auth_style,
+            "apiKey": prev_cfg.providers.openai_compat.api_key,
+            "baseUrl": prev_cfg.providers.openai_compat.base_url,
+            "model": prev_cfg.providers.openai_compat.model,
+            "apiVersion": prev_cfg.providers.openai_compat.api_version,
+            "supportsTools": prev_cfg.providers.openai_compat.supports_tools,
+        }),
+    );
+    let _ = CONFIG_STORE.update_agent_defaults(json!({
+        "activeProvider": prev_cfg.agent.active_provider,
+        "stepDelayMs": prev_cfg.agent.step_delay_ms,
+    }));
+    api_server.abort();
+    mock_server.abort();
+}
+
 
 
 

@@ -1387,6 +1387,10 @@ impl ConfigStore {
         strip_secrets_for_locked_ram(&mut cfg);
         drop(vstate);
         drop(cfg);
+        if std::ptr::eq(self, &*CONFIG_STORE) {
+            crate::fleet::FLEET_DISPATCHER.cancel_all();
+            crate::agent::runner::AGENT_RUNNER.stop_all_runs();
+        }
         self.vault_lock_tx.send_replace(true);
         Ok(self.get_vault_status())
     }

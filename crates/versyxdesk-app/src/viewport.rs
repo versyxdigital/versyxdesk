@@ -3753,11 +3753,12 @@ pub fn render_viewport(
                                 .text_color(theme::rose_300())
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgba(0xef444438)).text_color(theme::rose_200()))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    AGENT_RUNNER.stop_run();
-                                    this.show_toast("Agent stopped — human takeover", "warning", cx);
-                                    this.refresh_all_snapshots(cx);
-                                }))
+                                .on_click({
+                                    let takeover_sid = info.id.clone();
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.stop_agent_run_for_session(&takeover_sid, true, cx);
+                                    })
+                                })
                                 .child("Take Over (Esc)"),
                         )
                         .into_any_element()

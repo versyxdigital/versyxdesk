@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod desktop;
 pub mod diagnostics;
+pub mod fleet;
 pub mod mcp;
 pub mod playbooks;
 pub mod recorder;

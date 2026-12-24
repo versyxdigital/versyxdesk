@@ -65,6 +65,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
+
+static MCP_APPROVALS_REVISION: AtomicU64 = AtomicU64::new(1);
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
@@ -5491,11 +5493,46 @@ impl DesktopSession {
 
     pub fn resolve_mcp_approval(&self, activity_id: &str, approved: bool) -> bool {
         if let Some(tx) = self.pending_mcp_approvals.lock().unwrap().remove(activity_id) {
+            MCP_APPROVALS_REVISION.fetch_add(1, Ordering::Release);
             let _ = tx.send(approved);
             true
         } else {
             false
         }
+    }
+
+    /// Returns all currently pending MCP Co-Pilot approval requests on this session in a
+    /// unified cross-session format (lock-order safe: reads pending IDs first, then snapshots
+    /// matching activity records without nesting mutexes).
+    pub fn pending_mcp_approval_items(&self) -> Vec<crate::types::PendingApprovalItem> {
+        let pending_ids: std::collections::HashSet<String> = self
+            .pending_mcp_approvals
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        if pending_ids.is_empty() {
+            return Vec::new();
+        }
+        let st = self.state.lock().unwrap();
+        st.mcp_activities
+            .iter()
+            .filter(|a| {
+                a.status == McpActivityStatus::AwaitingApproval && pending_ids.contains(&a.id)
+            })
+            .map(|a| crate::types::PendingApprovalItem {
+                kind: crate::types::PendingApprovalKind::McpCall,
+                session_id: self.id.clone(),
+                host_id: self.host.id.clone(),
+                host_name: self.host.name.clone(),
+                item_id: a.id.clone(),
+                run_id: None,
+                label: format!("MCP · {}", a.tool),
+                action_summary: a.label.clone(),
+                timestamp: a.timestamp.clone(),
+            })
+            .collect()
     }
 
     async fn request_mcp_human_approval(
@@ -5560,14 +5597,20 @@ impl DesktopSession {
             .lock()
             .unwrap()
             .insert(activity.id.clone(), tx);
+        MCP_APPROVALS_REVISION.fetch_add(1, Ordering::Release);
 
         match tokio::time::timeout(Duration::from_secs(300), rx).await {
             Ok(Ok(approved)) => approved,
             _ => {
-                self.pending_mcp_approvals
+                if self
+                    .pending_mcp_approvals
                     .lock()
                     .unwrap()
-                    .remove(&activity.id);
+                    .remove(&activity.id)
+                    .is_some()
+                {
+                    MCP_APPROVALS_REVISION.fetch_add(1, Ordering::Release);
+                }
                 false
             }
         }
@@ -7820,8 +7863,12 @@ impl DesktopSession {
             }
         }
         if let Ok(mut approvals) = self.pending_mcp_approvals.lock() {
+            let had_approvals = !approvals.is_empty();
             for (_, tx) in approvals.drain() {
                 let _ = tx.send(false);
+            }
+            if had_approvals {
+                MCP_APPROVALS_REVISION.fetch_add(1, Ordering::Release);
             }
         }
         if let Ok(mut cancels) = self.transfer_cancels.lock() {
@@ -8310,6 +8357,10 @@ impl SessionManager {
         *self.sessions_revision.borrow()
     }
 
+    pub fn approvals_revision(&self) -> u64 {
+        MCP_APPROVALS_REVISION.load(Ordering::Acquire)
+    }
+
     fn bump_sessions_revision(&self) {
         self.sessions_revision
             .send_modify(|rev| *rev = rev.wrapping_add(1));
@@ -8456,7 +8507,25 @@ impl SessionManager {
         list
     }
 
+    pub fn list_pending_mcp_approvals(&self) -> Vec<crate::types::PendingApprovalItem> {
+        let all: Vec<Arc<DesktopSession>> = self
+            .registry
+            .read()
+            .unwrap()
+            .sessions
+            .values()
+            .cloned()
+            .collect();
+        let mut items = Vec::new();
+        for sess in all {
+            items.extend(sess.pending_mcp_approval_items());
+        }
+        items.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+        items
+    }
+
     pub fn delete_session(&self, id: &str) -> bool {
+        crate::agent::runner::AGENT_RUNNER.stop_run_for_session(id);
         let removed = {
             let mut reg = self.registry.write().unwrap();
             let sess = reg.sessions.remove(id);
@@ -8475,6 +8544,8 @@ impl SessionManager {
     }
 
     pub fn dispose_all(&self) {
+        crate::fleet::FLEET_DISPATCHER.cancel_all();
+        crate::agent::runner::AGENT_RUNNER.stop_all_runs();
         let all: Vec<Arc<DesktopSession>> = {
             let mut reg = self.registry.write().unwrap();
             reg.latest_session_id = None;

@@ -21,7 +21,9 @@ use versyxdesk_core::agent::providers::harness::{self, DiscoveredHarness};
 use versyxdesk_core::agent::providers::ollama::{self, OllamaDiscoveryResult};
 use versyxdesk_core::agent::providers::openai_compat;
 use versyxdesk_core::agent::providers::openai_sub::{self, DeviceCodeResponse, OAuthFlowStatus};
-use versyxdesk_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
+use versyxdesk_core::agent::runner::{
+    AGENT_RUNNER, StartAgentRunInput, list_all_pending_approvals,
+};
 use versyxdesk_core::desktop::direct_rdp::keysym_to_rdp_scancode;
 use versyxdesk_core::desktop::discovery::{
     DiscoveredHost, discover_nearby_hosts, parse_pairing_uri,
@@ -52,6 +54,7 @@ use versyxdesk_core::diagnostics::{
     detect_runtime_environment_with_ffmpeg, export_diagnostics_bundle_atomic,
     probe_local_mcp_engine,
 };
+use versyxdesk_core::fleet::{FLEET_DISPATCHER, FleetRunInput, MAX_FLEET_TARGETS};
 use versyxdesk_core::playbooks::{
     MAX_PLAYBOOK_STEPS, RenderedPlaybook, UpsertPlaybookInput, extract_sequence_placeholders,
     extract_template_placeholders, render_playbook_for_execution,
@@ -70,9 +73,10 @@ use versyxdesk_core::store::vault::{
 use versyxdesk_core::types::{
     ActionSequenceStepInput, ActionSource, AgentRunState, AgentRunStatus, AutonomyMode,
     ControlMode, DesktopAction, DvrExportFormat, DvrExportOptions, FileTransferProgressInfo,
-    FileTransferState, HarnessMode, HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig,
-    KeyboardGrabEscapeChord, McpActivityRecord, MonitorInfo, MouseButton as CoreMouseButton,
-    NewlineMode, OcrFallbackMode, OpenAISubMode, Playbook, PlaybookKind, PlaybookParam,
+    FileTransferState, FleetDispatchRun, FleetDispatchStatus, HarnessMode, HarnessPreset,
+    HostGuardrails, HostProtocol, HostPublicConfig, KeyboardGrabEscapeChord, McpActivityRecord,
+    MonitorInfo, MouseButton as CoreMouseButton, NewlineMode, OcrFallbackMode, OpenAISubMode,
+    PendingApprovalItem, PendingApprovalKind, Playbook, PlaybookKind, PlaybookParam,
     ProtectedZone, ProviderId, RdpSecurity, RecordedAction, ResizeMethod, SanitizedConfig,
     SavedRegion, ScreenRegion, SessionInfo, SessionStreamEvent, SshAuthMethod, SshTunnelConfig,
     TimelineFrame, TransferredFileInfo, TypeMethod, UiInspectOptions, UiInspectScope,
@@ -923,6 +927,14 @@ pub struct PlaybookRunnerState {
     pub _subscriptions: Vec<gpui::Subscription>,
 }
 
+pub struct FleetDispatchUiState {
+    pub playbook_id: String,
+    pub selected_host_ids: HashSet<String>,
+    pub fields: Vec<(PlaybookParam, Entity<InputState>)>,
+    pub _subscriptions: Vec<gpui::Subscription>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecorderUiMode {
     Recording,
@@ -1067,8 +1079,18 @@ pub struct VersyxDeskWorkbench {
     pub active_session: Option<Arc<DesktopSession>>,
     pub active_host_regions: Vec<SavedRegion>,
     pub active_host_guardrails: HostGuardrails,
+    /// Active AI run scoped to `active_session_id` (if any).
     pub active_run: Option<AgentRunState>,
+    /// All active AI runs across every open session simultaneously.
+    pub active_runs: Vec<AgentRunState>,
     pub run_history: Vec<AgentRunState>,
+    /// Unified pending approvals across ALL open sessions (built-in Co-Pilot + external MCP).
+    pub all_pending_approvals: Vec<PendingApprovalItem>,
+    /// `false` = filter Agent feed to active session; `true` = show runs across all sessions.
+    pub agent_runs_scope_all: bool,
+    /// Active and recent multi-host Fleet Playbook dispatches.
+    pub fleet_runs: Vec<FleetDispatchRun>,
+    pub fleet_drawer: Option<FleetDispatchUiState>,
     pub mcp_activities: Vec<McpActivityRecord>,
     pub timeline_frames: Vec<TimelineFrame>,
     pub transferred_files: Vec<TransferredFileInfo>,
@@ -1431,6 +1453,9 @@ pub struct VersyxDeskWorkbench {
     privacy_curtain_in_flight: Option<(String, Instant)>,
     last_seen_config_rev: u64,
     last_seen_sessions_rev: u64,
+    last_seen_agent_rev: u64,
+    last_seen_approvals_rev: u64,
+    last_seen_fleet_rev: u64,
     active_host_cache_id: Option<String>,
     last_rendered_countdown_secs: Option<u64>,
 
@@ -1801,8 +1826,13 @@ impl VersyxDeskWorkbench {
             active_session: None,
             active_host_regions: Vec::new(),
             active_host_guardrails: HostGuardrails::default(),
-            active_run: AGENT_RUNNER.get_active_run(),
+            active_run: None,
+            active_runs: AGENT_RUNNER.list_active_runs(),
             run_history: AGENT_RUNNER.get_run_history(),
+            all_pending_approvals: list_all_pending_approvals(),
+            agent_runs_scope_all: false,
+            fleet_runs: FLEET_DISPATCHER.list_dispatches(),
+            fleet_drawer: None,
             mcp_activities: Vec::new(),
             timeline_frames: Vec::new(),
             transferred_files: Vec::new(),
@@ -2110,6 +2140,9 @@ impl VersyxDeskWorkbench {
             privacy_curtain_in_flight: None,
             last_seen_config_rev: CONFIG_STORE.config_revision(),
             last_seen_sessions_rev: SESSION_MANAGER.sessions_revision(),
+            last_seen_agent_rev: AGENT_RUNNER.revision(),
+            last_seen_approvals_rev: SESSION_MANAGER.approvals_revision(),
+            last_seen_fleet_rev: FLEET_DISPATCHER.revision(),
             active_host_cache_id: None,
             last_rendered_countdown_secs: None,
             event_rx: None,
@@ -3933,6 +3966,12 @@ impl VersyxDeskWorkbench {
         }
 
         let has_active_work = self.active_session.is_some()
+            || !self.active_runs.is_empty()
+            || !self.all_pending_approvals.is_empty()
+            || self
+                .fleet_runs
+                .iter()
+                .any(|f| f.status == FleetDispatchStatus::Running)
             || self.agent_cursor.is_some()
             || self.hud_toast.is_some()
             || self.copied_badge.is_some()
@@ -4168,8 +4207,10 @@ impl VersyxDeskWorkbench {
                 }
                 SessionStreamEvent::AgentRunUpdate { run } => {
                     let is_awaiting = run.status == AgentRunStatus::AwaitingApproval;
-                    self.active_run = Some(run);
-                    need_run_refresh = false;
+                    if self.active_session_id.as_deref() == Some(run.session_id.as_str()) {
+                        self.active_run = Some(run);
+                    }
+                    need_run_refresh = true;
                     need_history_refresh = true;
                     if is_awaiting && self.refresh_active_host_cache() {
                         changed = true;
@@ -4449,11 +4490,56 @@ impl VersyxDeskWorkbench {
                 }
             }
         }
-        if need_run_refresh {
-            self.active_run = AGENT_RUNNER.get_active_run();
+        // O(1) lock-free revision checks avoid cloning active runs (which include base64 step
+        // screenshots) or fleet history on unchanged 20 Hz ticks.
+        let cur_agent_rev = AGENT_RUNNER.revision();
+        let cur_approvals_rev = SESSION_MANAGER.approvals_revision();
+        let cur_fleet_rev = FLEET_DISPATCHER.revision();
+        let agent_rev_changed = cur_agent_rev != self.last_seen_agent_rev;
+        let approvals_rev_changed = cur_approvals_rev != self.last_seen_approvals_rev;
+        let fleet_rev_changed = cur_fleet_rev != self.last_seen_fleet_rev;
+
+        if need_run_refresh || agent_rev_changed || sessions_polled_changed {
+            self.last_seen_agent_rev = cur_agent_rev;
+            let next_active_runs = AGENT_RUNNER.list_active_runs();
+            if next_active_runs != self.active_runs {
+                self.active_runs = next_active_runs;
+                need_history_refresh = true;
+                changed = true;
+            }
+            let next_active_run = self.active_session_id.as_deref().and_then(|sid| {
+                self.active_runs
+                    .iter()
+                    .find(|r| r.session_id == sid)
+                    .cloned()
+            });
+            if next_active_run != self.active_run {
+                self.active_run = next_active_run;
+                changed = true;
+            }
+        }
+        if agent_rev_changed || approvals_rev_changed || need_mcp_refresh || sessions_polled_changed {
+            self.last_seen_approvals_rev = cur_approvals_rev;
+            let next_approvals = list_all_pending_approvals();
+            if next_approvals != self.all_pending_approvals {
+                self.all_pending_approvals = next_approvals;
+                changed = true;
+            }
+        }
+        if fleet_rev_changed {
+            self.last_seen_fleet_rev = cur_fleet_rev;
+            let next_fleet = FLEET_DISPATCHER.list_dispatches();
+            if next_fleet != self.fleet_runs {
+                self.fleet_runs = next_fleet;
+                changed = true;
+            }
         }
         if need_history_refresh {
-            self.run_history = AGENT_RUNNER.get_run_history();
+            let next_history = AGENT_RUNNER.get_run_history();
+            if next_history != self.run_history {
+                self.run_history = next_history;
+                changed = true;
+            }
         }
         if let Some(ref s) = self.active_session {
             if need_mcp_refresh {
@@ -4976,8 +5062,19 @@ impl VersyxDeskWorkbench {
         self.sessions = SESSION_MANAGER.list_sessions();
         self.sanitized_config = CONFIG_STORE.get_sanitized_config();
         self.agent_ui_automation = self.sanitized_config.agent.ui_automation_for_agent;
-        self.active_run = AGENT_RUNNER.get_active_run();
+        self.last_seen_agent_rev = AGENT_RUNNER.revision();
+        self.active_runs = AGENT_RUNNER.list_active_runs();
+        self.active_run = self.active_session_id.as_deref().and_then(|sid| {
+            self.active_runs
+                .iter()
+                .find(|r| r.session_id == sid)
+                .cloned()
+        });
         self.run_history = AGENT_RUNNER.get_run_history();
+        self.last_seen_approvals_rev = SESSION_MANAGER.approvals_revision();
+        self.all_pending_approvals = list_all_pending_approvals();
+        self.last_seen_fleet_rev = FLEET_DISPATCHER.revision();
+        self.fleet_runs = FLEET_DISPATCHER.list_dispatches();
         self.refresh_active_host_cache();
         self.refresh_playbooks_cache();
         if let Some(ref s) = self.active_session {
@@ -5539,16 +5636,8 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn end_session(&mut self, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // Stop any active agent run targeting this session before disposing it
-        if let Some(run) = AGENT_RUNNER.get_active_run()
-            && run.session_id == session_id
-            && matches!(
-                run.status,
-                AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
-            )
-        {
-            AGENT_RUNNER.stop_run();
-        }
+        // Stop ONLY the active agent run targeting this session before disposing it
+        AGENT_RUNNER.stop_run_for_session(session_id);
         let is_active = self.active_session_id.as_deref() == Some(session_id);
         self.close_popout_windows_for_session(session_id, cx);
         self.pending_remote_updates.remove(session_id);
@@ -5773,15 +5862,24 @@ impl VersyxDeskWorkbench {
             return true;
         }
         if let Some(ref run) = self.active_run
-            && matches!(
-                run.status,
-                AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
-            )
+            && run.status.is_live()
         {
-            AGENT_RUNNER.stop_run();
+            let sid = run.session_id.clone();
+            AGENT_RUNNER.stop_run_for_session(&sid);
             self.suppressed_keyups.insert("escape".to_string());
             self.show_toast("Agent stopped — human takeover", "warning", cx);
             self.refresh_all_snapshots(cx);
+            return true;
+        }
+        if self.fleet_drawer.is_some()
+            && (self.active_session.is_none() || !self.viewport_focus.is_focused(window))
+        {
+            self.fleet_drawer = None;
+            self.suppressed_keyups.insert("escape".to_string());
+            if self.active_session.is_some() {
+                self.focus_viewport(window, cx);
+            }
+            cx.notify();
             return true;
         }
         if self.show_sidebar
@@ -8150,6 +8248,7 @@ impl VersyxDeskWorkbench {
         }) {
             Ok(run) => {
                 self.active_run = Some(run);
+                self.active_runs = AGENT_RUNNER.list_active_runs();
                 if let Some(window) = clear_input {
                     self.agent_goal_input
                         .update(cx, |s, cx| s.set_value(String::new(), window, cx));
@@ -8157,6 +8256,371 @@ impl VersyxDeskWorkbench {
                 cx.notify();
             }
             Err(e) => self.show_toast(e, "warning", cx),
+        }
+    }
+
+    pub fn stop_agent_run_for_session(
+        &mut self,
+        session_id: &str,
+        show_takeover_toast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let stopped = AGENT_RUNNER.stop_run_for_session(session_id);
+        if stopped.is_some() && show_takeover_toast {
+            self.show_toast("Agent stopped — human takeover", "warning", cx);
+        }
+        self.refresh_all_snapshots(cx);
+    }
+
+    pub fn stop_agent_run_by_id(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        if AGENT_RUNNER.stop_run_by_id(run_id).is_some() {
+            self.show_toast("Agent run stopped", "warning", cx);
+        }
+        self.refresh_all_snapshots(cx);
+    }
+
+    /// Switches the active viewport to `session_id` (if still open) and optionally opens the Agent sidebar.
+    pub fn jump_to_session(
+        &mut self,
+        session_id: &str,
+        open_agent_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_session_id.as_deref() != Some(session_id) {
+            if let Some(sess) = SESSION_MANAGER.get_session(session_id) {
+                self.attach_session(sess, window, cx);
+            } else {
+                self.show_toast("That session is no longer open", "warning", cx);
+                return;
+            }
+        }
+        if open_agent_tab {
+            self.show_sidebar = true;
+            self.sidebar_tab = SidebarTab::Agent;
+            self.agent_feed_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        cx.notify();
+    }
+
+    /// Resolves a unified cross-session Co-Pilot (`AgentStep`) or external MCP (`McpCall`) approval.
+    pub fn resolve_unified_approval(
+        &mut self,
+        item: &PendingApprovalItem,
+        approved: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = match item.kind {
+            PendingApprovalKind::AgentStep => AGENT_RUNNER.resolve_approval(&item.item_id, approved),
+            PendingApprovalKind::McpCall => SESSION_MANAGER
+                .get_session(&item.session_id)
+                .is_some_and(|s| s.resolve_mcp_approval(&item.item_id, approved)),
+        };
+        if resolved {
+            let verb = if approved { "Approved" } else { "Denied" };
+            self.show_toast(
+                format!("{verb} on {}: {}", item.host_name, item.action_summary),
+                if approved { "info" } else { "warning" },
+                cx,
+            );
+        }
+        self.refresh_all_snapshots(cx);
+    }
+
+    /// Resolves a concise host label for a `session_id` (from live sessions or short ID fallback).
+    pub fn session_host_label(&self, session_id: &str) -> String {
+        if let Some(info) = self.sessions.iter().find(|s| s.id == session_id) {
+            return info.host_name.clone();
+        }
+        if session_id.len() > 8 {
+            format!("session {}", &session_id[..8])
+        } else {
+            session_id.to_string()
+        }
+    }
+
+    // ==================== Multi-Host Fleet Playbook Dispatch ====================
+
+    pub fn fleet_eligible_hosts(&self) -> Vec<HostPublicConfig> {
+        let show_sandbox = self.is_sandbox_enabled();
+        self.hosts
+            .iter()
+            .filter(|h| show_sandbox || h.protocol != HostProtocol::Sandbox)
+            .cloned()
+            .collect()
+    }
+
+    fn build_fleet_param_fields(
+        pb: &Playbook,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Vec<(PlaybookParam, Entity<InputState>)>, Vec<gpui::Subscription>) {
+        let mut subscriptions = Vec::new();
+        let fields = pb
+            .params
+            .iter()
+            .map(|p| {
+                let initial = if p.secret {
+                    String::new()
+                } else {
+                    p.default_value.clone().unwrap_or_default()
+                };
+                let ph = p
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| format!("Enter {}", p.label.as_deref().unwrap_or(&p.name)));
+                let input = single_input(&ph, &initial, p.secret, window, cx);
+                subscriptions.push(cx.subscribe_in(
+                    &input,
+                    window,
+                    |this, _, evt: &InputEvent, _, cx| {
+                        if matches!(evt, InputEvent::PressEnter { .. }) {
+                            this.submit_fleet_dispatch(cx);
+                        }
+                    },
+                ));
+                (p.clone(), input)
+            })
+            .collect::<Vec<_>>();
+        (fields, subscriptions)
+    }
+
+    pub fn open_fleet_dispatch(
+        &mut self,
+        playbook_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .playbook_recording
+            .as_ref()
+            .is_some_and(|r| r.mode == RecorderUiMode::Review)
+        {
+            self.show_toast(
+                "Save or discard your recorded workflow before opening Fleet Dispatch",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        self.refresh_playbooks_cache();
+        let target_pb = playbook_id
+            .as_deref()
+            .and_then(|id| self.playbooks.iter().find(|p| p.id == id))
+            .or_else(|| self.playbooks.first())
+            .cloned();
+        let Some(pb) = target_pb else {
+            self.show_toast("Create a Playbook first before starting a Fleet dispatch", "warning", cx);
+            return;
+        };
+
+        let eligible = self.fleet_eligible_hosts();
+        if eligible.is_empty() {
+            self.show_toast("Add at least one Windows PC before starting a Fleet dispatch", "warning", cx);
+            return;
+        }
+
+        // Pre-select the playbook's scoped host if host-scoped; otherwise pre-select connected
+        // saved hosts (or up to 4 eligible hosts when none are connected yet).
+        let mut selected = HashSet::new();
+        if let Some(ref scoped_hid) = pb.host_id
+            && eligible.iter().any(|h| &h.id == scoped_hid)
+        {
+            selected.insert(scoped_hid.clone());
+        } else {
+            let connected_ids: HashSet<&str> = self
+                .sessions
+                .iter()
+                .filter(|s| s.connected)
+                .map(|s| s.host_id.as_str())
+                .collect();
+            for h in &eligible {
+                if connected_ids.contains(h.id.as_str()) && selected.len() < MAX_FLEET_TARGETS {
+                    selected.insert(h.id.clone());
+                }
+            }
+            if selected.is_empty() {
+                for h in eligible.iter().take(4.min(MAX_FLEET_TARGETS)) {
+                    selected.insert(h.id.clone());
+                }
+            }
+        }
+
+        let (fields, subscriptions) = Self::build_fleet_param_fields(&pb, window, cx);
+        if let Some((_, first)) = fields.first() {
+            first.update(cx, |s, cx| s.focus(window, cx));
+        }
+
+        self.close_playbook_editor(cx);
+        self.playbook_runner = None;
+        self.playbooks_collapsed = Some(false);
+        self.fleet_drawer = Some(FleetDispatchUiState {
+            playbook_id: pb.id,
+            selected_host_ids: selected,
+            fields,
+            _subscriptions: subscriptions,
+            error: None,
+        });
+        if self.active_session.is_some() {
+            self.show_sidebar = true;
+            self.sidebar_tab = SidebarTab::Agent;
+            self.agent_feed_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        cx.notify();
+    }
+
+    pub fn select_fleet_playbook(
+        &mut self,
+        playbook_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pb) = self.playbooks.iter().find(|p| p.id == playbook_id).cloned() else {
+            return;
+        };
+        let (fields, subscriptions) = Self::build_fleet_param_fields(&pb, window, cx);
+        if let Some((_, first)) = fields.first() {
+            first.update(cx, |s, cx| s.focus(window, cx));
+        }
+        if let Some(ref mut drawer) = self.fleet_drawer {
+            drawer.playbook_id = pb.id;
+            drawer.fields = fields;
+            drawer._subscriptions = subscriptions;
+            drawer.error = None;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_fleet_host(&mut self, host_id: String, cx: &mut Context<Self>) {
+        if let Some(ref mut drawer) = self.fleet_drawer {
+            if !drawer.selected_host_ids.remove(&host_id) {
+                if drawer.selected_host_ids.len() >= MAX_FLEET_TARGETS {
+                    drawer.error = Some(format!(
+                        "Fleet dispatch supports at most {MAX_FLEET_TARGETS} targets at once."
+                    ));
+                } else {
+                    drawer.selected_host_ids.insert(host_id);
+                    drawer.error = None;
+                }
+            } else {
+                drawer.error = None;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn select_all_fleet_hosts(&mut self, cx: &mut Context<Self>) {
+        let eligible = self.fleet_eligible_hosts();
+        if let Some(ref mut drawer) = self.fleet_drawer {
+            drawer.selected_host_ids = eligible
+                .into_iter()
+                .take(MAX_FLEET_TARGETS)
+                .map(|h| h.id)
+                .collect();
+            drawer.error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn clear_fleet_hosts(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref mut drawer) = self.fleet_drawer {
+            drawer.selected_host_ids.clear();
+            drawer.error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn close_fleet_dispatch(&mut self, cx: &mut Context<Self>) {
+        if self.fleet_drawer.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn submit_fleet_dispatch(&mut self, cx: &mut Context<Self>) {
+        let _tokio_guard = self.tokio_rt.enter();
+        let Some(drawer) = self.fleet_drawer.as_ref() else {
+            return;
+        };
+        let pb_id = drawer.playbook_id.clone();
+        let eligible_order: Vec<String> = self
+            .fleet_eligible_hosts()
+            .into_iter()
+            .filter(|h| drawer.selected_host_ids.contains(&h.id))
+            .map(|h| h.id)
+            .collect();
+        if eligible_order.is_empty() {
+            if let Some(ref mut d) = self.fleet_drawer {
+                d.error = Some("Select at least one Windows PC target.".into());
+            }
+            cx.notify();
+            return;
+        }
+        let mut supplied = HashMap::with_capacity(drawer.fields.len());
+        for (param, ent) in &drawer.fields {
+            supplied.insert(param.name.clone(), ent.read(cx).value().to_string());
+        }
+
+        // Preserve any explicit autonomyMode/maxSteps pinned on a Prompt playbook (never silently
+        // escalate an `Ask` or `Confirm` playbook to `Autonomous`!), only falling back to composer
+        // defaults when the playbook leaves them as `None`.
+        let (pb_autonomy, pb_max_steps) = self
+            .playbooks
+            .iter()
+            .find(|p| p.id == pb_id)
+            .map(|pb| match &pb.kind {
+                PlaybookKind::Prompt {
+                    autonomy_mode,
+                    max_steps,
+                    ..
+                } => (*autonomy_mode, *max_steps),
+                PlaybookKind::ActionSequence { .. } => (None, None),
+            })
+            .unwrap_or((None, None));
+
+        // Human operator explicitly selected target hosts in the Fleet UI -> allow_cross_host = true
+        match FLEET_DISPATCHER.start_dispatch(FleetRunInput {
+            playbook_id: pb_id,
+            host_ids: eligible_order,
+            params: supplied,
+            autonomy_mode: pb_autonomy.or(Some(self.agent_autonomy_mode)),
+            max_steps: pb_max_steps.or(Some(self.agent_max_steps)),
+            connect_timeout_ms: None,
+            allow_cross_host: true,
+        }) {
+            Ok(dispatch) => {
+                let target_count = dispatch.targets.len();
+                let pb_name = dispatch.playbook_name.clone();
+                self.fleet_drawer = None;
+                self.fleet_runs = FLEET_DISPATCHER.list_dispatches();
+                self.show_toast(
+                    format!(
+                        "Fleet dispatch \"{pb_name}\" started across {target_count} host{}",
+                        if target_count == 1 { "" } else { "s" }
+                    ),
+                    "info",
+                    cx,
+                );
+                self.refresh_all_snapshots(cx);
+            }
+            Err(err) => {
+                if let Some(ref mut d) = self.fleet_drawer {
+                    d.error = Some(err.to_string());
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn cancel_fleet_dispatch(&mut self, dispatch_id: String, cx: &mut Context<Self>) {
+        if FLEET_DISPATCHER.cancel_dispatch(&dispatch_id).is_some() {
+            self.show_toast("Fleet dispatch cancelled", "warning", cx);
+        }
+        self.refresh_all_snapshots(cx);
+    }
+
+    pub fn dismiss_fleet_dispatch(&mut self, dispatch_id: String, cx: &mut Context<Self>) {
+        if FLEET_DISPATCHER.dismiss_dispatch(&dispatch_id) {
+            self.refresh_all_snapshots(cx);
         }
     }
 
@@ -8172,6 +8636,11 @@ impl VersyxDeskWorkbench {
             && !self.playbooks.iter().any(|p| p.id == runner.playbook_id)
         {
             self.playbook_runner = None;
+        }
+        if let Some(ref fleet) = self.fleet_drawer
+            && !self.playbooks.iter().any(|p| p.id == fleet.playbook_id)
+        {
+            self.fleet_drawer = None;
         }
         true
     }
@@ -8266,6 +8735,7 @@ impl VersyxDeskWorkbench {
         }
         self.playbooks_collapsed = Some(false);
         self.playbook_runner = None;
+        self.fleet_drawer = None;
         self.playbook_editor_open = true;
         self.playbook_editor_id = None;
         self.playbook_editor_host_id = None;
@@ -8318,6 +8788,7 @@ impl VersyxDeskWorkbench {
         }
         self.playbooks_collapsed = Some(false);
         self.playbook_runner = None;
+        self.fleet_drawer = None;
         self.playbook_editor_open = true;
         self.playbook_editor_id = if duplicate || pb.builtin {
             None
@@ -8647,6 +9118,7 @@ impl VersyxDeskWorkbench {
                 first.update(cx, |s, cx| s.focus(window, cx));
             }
             self.close_playbook_editor(cx);
+            self.fleet_drawer = None;
             self.agent_feed_scroll.set_offset(point(px(0.), px(0.)));
             self.playbook_runner = Some(PlaybookRunnerState {
                 playbook_id: pb.id.clone(),
@@ -8725,12 +9197,7 @@ impl VersyxDeskWorkbench {
                 max_steps,
                 display_summary,
             } => {
-                let is_running = self.active_run.as_ref().is_some_and(|r| {
-                    matches!(
-                        r.status,
-                        AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
-                    )
-                });
+                let is_running = self.active_run.as_ref().is_some_and(|r| r.status.is_live());
                 if is_running {
                     self.show_toast(
                         "Stop the active agent run before launching another playbook.",
@@ -8857,13 +9324,7 @@ impl VersyxDeskWorkbench {
         let is_running = self
             .active_run
             .as_ref()
-            .map(|r| {
-                matches!(
-                    r.status,
-                    AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
-                )
-            })
-            .unwrap_or(false);
+            .is_some_and(|r| r.status.is_live());
         if is_running {
             return;
         }
@@ -9061,6 +9522,7 @@ impl VersyxDeskWorkbench {
         self.viewport_draw = None;
         self.close_playbook_editor(cx);
         self.playbook_runner = None;
+        self.fleet_drawer = None;
         self.playbook_recording = Some(PlaybookRecordingState {
             recording_id,
             mode: RecorderUiMode::Recording,
@@ -12123,30 +12585,51 @@ impl VersyxDeskWorkbench {
         }
     }
 
-    /// Returns a human-readable warning when remote sessions or an AI agent run are currently active.
+    /// Returns a human-readable warning when remote sessions, concurrent AI runs, or Fleet dispatches are active.
     pub fn active_work_warning_summary(&self) -> Option<String> {
-        let session_count = self.sessions.len().max(usize::from(self.active_session.is_some()));
-        let agent_running = self
-            .active_run
-            .as_ref()
-            .is_some_and(|r| {
-                matches!(
-                    r.status,
-                    AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
-                )
-            });
+        let session_count = self
+            .sessions
+            .len()
+            .max(usize::from(self.active_session.is_some()));
+        let active_agent_count = self
+            .active_runs
+            .iter()
+            .filter(|r| r.status.is_live())
+            .count();
+        let active_fleet_count = self
+            .fleet_runs
+            .iter()
+            .filter(|f| f.status == FleetDispatchStatus::Running)
+            .count();
 
-        match (session_count > 0, agent_running) {
-            (true, true) => Some(format!(
-                "{session_count} active remote session{} and an active AI agent run are in progress.",
+        let mut parts = Vec::new();
+        if session_count > 0 {
+            parts.push(format!(
+                "{session_count} active remote session{}",
                 if session_count == 1 { "" } else { "s" }
-            )),
-            (true, false) => Some(format!(
-                "{session_count} active remote session{} currently open.",
-                if session_count == 1 { " is" } else { "s are" }
-            )),
-            (false, true) => Some("An AI agent run is currently in progress.".to_string()),
-            (false, false) => None,
+            ));
+        }
+        if active_agent_count > 0 {
+            parts.push(format!(
+                "{active_agent_count} active AI agent run{}",
+                if active_agent_count == 1 { "" } else { "s" }
+            ));
+        }
+        if active_fleet_count > 0 {
+            parts.push(format!(
+                "{active_fleet_count} Fleet Playbook dispatch{}",
+                if active_fleet_count == 1 { "" } else { "es" }
+            ));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            let joined = match parts.len() {
+                1 => parts.remove(0),
+                2 => format!("{} and {}", parts[0], parts[1]),
+                _ => format!("{}, {}, and {}", parts[0], parts[1], parts[2]),
+            };
+            Some(format!("{joined} in progress."))
         }
     }
 
@@ -12674,21 +13157,31 @@ impl VersyxDeskWorkbench {
         self.dvr_zoom_open = false;
         self.viewport_draw = None;
         self.playbook_recording = None;
+        self.fleet_drawer = None;
 
-        if self.vault_status.disconnect_sessions_on_lock {
-            SESSION_MANAGER.dispose_all();
-            self.active_session = None;
-            self.active_session_id = None;
-            self.sessions.clear();
-        }
-
+        // Lock the vault FIRST so `is_vault_locked()` flips fail-closed and cancels in-flight
+        // Fleet dispatches & concurrent agent runs BEFORE disposing open sessions (eliminating
+        // any race where an in-flight fleet worker connects a new session after `dispose_all`).
         match CONFIG_STORE.lock_vault() {
             Ok(status) => {
+                if status.disconnect_sessions_on_lock {
+                    SESSION_MANAGER.dispose_all();
+                    self.active_session = None;
+                    self.active_session_id = None;
+                    self.sessions.clear();
+                }
                 self.vault_status = status;
                 self.vault_unlock_error = None;
                 self.hosts.clear();
                 self.playbooks.clear();
                 self.active_host_regions.clear();
+                self.active_run = None;
+                self.active_runs.clear();
+                self.all_pending_approvals.clear();
+                self.fleet_runs = FLEET_DISPATCHER.list_dispatches();
+                self.last_seen_agent_rev = AGENT_RUNNER.revision();
+                self.last_seen_approvals_rev = SESSION_MANAGER.approvals_revision();
+                self.last_seen_fleet_rev = FLEET_DISPATCHER.revision();
                 cx.notify();
             }
             Err(err) => {
@@ -13376,18 +13869,12 @@ impl VersyxDeskWorkbench {
                 return;
             }
 
-            // Pre-flight passed — cleanly stop any active AI run and close open sessions before swap/relaunch.
+            // Pre-flight passed — cleanly stop all active AI runs, fleet dispatches, and open sessions before swap/relaunch.
             let teardown_ok = cx
                 .update_window(win_handle, |_, window, cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        if let Some(run) = AGENT_RUNNER.get_active_run()
-                            && matches!(
-                                run.status,
-                                AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
-                            )
-                        {
-                            AGENT_RUNNER.stop_run();
-                        }
+                        FLEET_DISPATCHER.cancel_all();
+                        AGENT_RUNNER.stop_all_runs();
                         let all_session_ids: Vec<String> = SESSION_MANAGER
                             .list_sessions()
                             .into_iter()
@@ -13401,7 +13888,10 @@ impl VersyxDeskWorkbench {
                             SESSION_MANAGER.delete_session(&sid);
                         }
                         this.sessions = SESSION_MANAGER.list_sessions();
-                        this.active_run = AGENT_RUNNER.get_active_run();
+                        this.active_run = None;
+                        this.active_runs.clear();
+                        this.all_pending_approvals.clear();
+                        this.fleet_runs = FLEET_DISPATCHER.list_dispatches();
                         cx.notify();
                     });
                 })

@@ -474,7 +474,7 @@ fn render_about_tab(
                         versyxdesk_core::mcp::mcp_tool_definitions()
                             .as_array()
                             .map(Vec::len)
-                            .unwrap_or(22)
+                            .unwrap_or(25)
                     ),
                 )),
         ))

@@ -5,6 +5,9 @@ use versyxdesk_core::agent::providers::harness::HARNESS_TIMEOUT_PRESETS;
 use versyxdesk_core::agent::providers::ollama;
 use versyxdesk_core::agent::providers::openai_compat::OPENAI_COMPAT_PRESETS;
 use versyxdesk_core::agent::providers::openai_sub;
+use versyxdesk_core::desktop::coop::{
+    MAX_AGENTS_PER_SESSION_HARD_CAP, agent_color_for_slot,
+};
 use versyxdesk_core::store::config::CONFIG_STORE;
 use versyxdesk_core::types::{
     HarnessMode, HarnessPreset, OpenAICompatAuthStyle, OpenAISubMode, ProviderId,
@@ -293,6 +296,157 @@ pub fn render_providers_tab(
                         render_local_harness_card(wb, cx).into_any_element()
                     }
                     ProvidersSubTab::Ollama => render_ollama_card(wb, cx).into_any_element(),
+                })
+                // ---------------- MULTI-AGENT CONCURRENCY LIMIT CARD ----------------
+                .child(render_multi_agent_settings_card(wb, cx)),
+        )
+}
+
+fn render_multi_agent_settings_card(
+    wb: &VersyxDeskWorkbench,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement {
+    let max_agents = wb.max_agents_per_session();
+    let badge_text = if max_agents == 1 {
+        "Solo Only".to_string()
+    } else {
+        format!("Up to {max_agents} Agents")
+    };
+
+    div()
+        .rounded(px(theme::RADIUS_MD))
+        .bg(theme::bg_card())
+        .border_1()
+        .border_color(theme::border_hairline())
+        .p(px(14.))
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(theme::TEXT_SM))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_white())
+                        .child("Multi-Agent Collaboration"),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(theme::RADIUS_XS))
+                        .bg(if max_agents > 1 {
+                            theme::signal_live_bg()
+                        } else {
+                            theme::bg_pill()
+                        })
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(theme::TEXT_2XS))
+                        .text_color(if max_agents > 1 {
+                            theme::signal_live_text()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .child(badge_text),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(theme::TEXT_XS))
+                .text_color(theme::text_muted())
+                .child(
+                    "Max concurrent AI agents per desktop session. Set to 1 for solo-only mode with zero delegation prompt overhead.",
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .p(px(2.))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(theme::bg_input())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .grid()
+                .grid_cols(MAX_AGENTS_PER_SESSION_HARD_CAP as u16)
+                .gap(px(2.))
+                .children((1..=MAX_AGENTS_PER_SESSION_HARD_CAP).map(|n| {
+                    let is_selected = n == max_agents;
+                    let is_in_range = n <= max_agents;
+                    let slot_hex = agent_color_for_slot((n - 1) as usize);
+                    let dot_col = theme::agent_color_hsla(
+                        Some(slot_hex),
+                        if is_in_range { 0xff } else { 0x40 },
+                    );
+                    div()
+                        .id(("ag-max-slot", n as usize))
+                        .min_w_0()
+                        .h(px(30.))
+                        .rounded(px(theme::RADIUS_XS))
+                        .bg(if is_selected {
+                            theme::bg_selected()
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .border_1()
+                        .border_color(if is_selected {
+                            theme::border_strong()
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(2.))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            if is_selected {
+                                s
+                            } else {
+                                s.bg(theme::bg_hover())
+                            }
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_max_agents_per_session(n, cx);
+                        }))
+                        .child(
+                            div()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(if is_selected {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::MEDIUM
+                                })
+                                .text_color(if is_selected {
+                                    theme::text_white()
+                                } else if is_in_range {
+                                    theme::text_primary()
+                                } else {
+                                    theme::text_dim()
+                                })
+                                .child(n.to_string()),
+                        )
+                        .child(div().size(px(4.)).rounded_full().bg(dot_col))
+                })),
+        )
+        .child(
+            div()
+                .text_size(px(theme::TEXT_2XS))
+                .text_color(theme::text_dim())
+                .child(if max_agents == 1 {
+                    "Delegation disabled. Only one agent may run per session at a time."
+                } else {
+                    "Built-in providers can delegate depth-1 co-agents (approval-gated in Confirm mode); Local Harnesses coordinate native subagents via MCP."
                 }),
         )
 }

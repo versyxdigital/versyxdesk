@@ -34,7 +34,8 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     ├── versyxdesk-core/               # Pure-Rust engine (zero GUI dependencies) + headless server
     │   ├── src/
     │   │   ├── bin/versyxdesk-server.rs # Headless REST/WS/MCP binary
-    │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/SHA-256), discovery (mDNS/Tailscale/URI),
+    │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/SHA-256), coop (multi-agent FIFO lease,
+    │   │   │                          # freshness barrier & Shared Board), discovery (mDNS/Tailscale/URI),
     │   │   │                          # native_proto, power (Wake-on-LAN MAC/Magic Packet), ssh_tunnel (russh/ring),
     │   │   │                          # ui_tree (UIA/redaction), ocr (WinRT Windows.Media.Ocr),
     │   │   │                          # video_codec (Win MF H.264/HEVC + BT.709 NV12),

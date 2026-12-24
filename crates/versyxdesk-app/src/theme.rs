@@ -284,6 +284,15 @@ pub fn rose_border() -> Hsla {
     rgba(0xef444455).into()
 }
 
+/// Converts a `#RRGGBB` agent palette color into a GPUI `Hsla` with the requested 8-bit `alpha`,
+/// falling back cleanly to Emerald (`#22c55e`) when absent or malformed.
+pub fn agent_color_hsla(hex: Option<&str>, alpha: u8) -> Hsla {
+    let (r, g, b) = hex
+        .and_then(crate::color_picker::parse_hex_color)
+        .unwrap_or((0x22, 0xc5, 0x5e));
+    crate::color_picker::rgb_to_hsla(r, g, b, alpha)
+}
+
 // Official Versyx Digital Typography Tokens
 pub fn text_white() -> Hsla {
     rgba(0xf2f2f2ff).into()

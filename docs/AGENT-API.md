@@ -191,7 +191,8 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `POST` | `/api/backup/export` | Export a passphrase-encrypted `.vxdbackup` JSON archive (`Argon2id` + `XChaCha20-Poly1305` with strict AAD header binding; human-only, excluded from MCP) |
 | `POST` | `/api/backup/preview` | Dry-run decrypt and inspect a `.vxdbackup` archive (counts, overlapping host IDs, host names) without mutating `ConfigStore` (24 MiB HTTP cap / 16 MiB archive cap; human-only, excluded from MCP) |
 | `POST` | `/api/backup/import` | Apply a `.vxdbackup` archive in `merge` or `replace` mode (always preserving `sandbox-win11`, re-sealing every secret into the active Vault; human-only, excluded from MCP) |
-| `GET` / `POST` | `/api/agent/run` | Get per-session `activeRun` (`?sessionId=...`), all concurrent `activeRuns`, and `history` (60-run ring), or start an independent per-session agent run (`{ sessionId, goal, provider, autonomyMode, maxSteps, gridOverlay }`) |
+| `GET` / `POST` | `/api/agent/run` | Get per-session `activeRun` (`?sessionId=...`), all concurrent `activeRuns`, and `history` (60-run ring), or start a collaborative agent run (`{ sessionId, goal, provider, autonomyMode, maxSteps, gridOverlay, agentLabel?, agentColor?, workspaceRegion?, workspaceRegionName?, targetWindow? }`) |
+| `GET` | `/api/agent/runs` | List active concurrent agent runs across all sessions or filtered by `?sessionId=...` |
 | `POST` | `/api/agent/stop` | Cancel a specific session/run (`{ sessionId?, runId?, all? }`, or active run when omitted) without interrupting other concurrent sessions |
 | `POST` | `/api/agent/approve` | Approve or deny a pending Co-Pilot agent step |
 | `GET` | `/api/approvals` | List the unified cross-session pending approvals queue (`agent_step` Co-Pilot + `mcp_call` MCP gate items across all open sessions) |
@@ -271,7 +272,7 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | Method | Path | Description |
 | :--- | :--- | :--- |
 | `GET` | `/api/providers` | Get sanitized provider & agent defaults config |
-| `PUT` | `/api/providers/agent-defaults` | Update active provider, default autonomy mode, max steps, grid toggle, and `uiAutomationForAgent` toggle |
+| `PUT` | `/api/providers/agent-defaults` | Update active provider, default autonomy mode, max steps, `maxAgentsPerSession` (`1..=8`, default `4`), grid toggle, and `uiAutomationForAgent` toggle |
 | `PUT` / `POST` | `/api/providers/{provider}` & `.../test` | Configure or test `anthropic`, `openai-sub`, `gemini`, `openai-compat`, `local-harness`, or `ollama` |
 | `GET` | `/api/providers/anthropic/models` | List live Anthropic models |
 | `GET` | `/api/providers/openai-sub/models` | List available OpenAI / ChatGPT subscription models |

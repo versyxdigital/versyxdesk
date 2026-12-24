@@ -172,7 +172,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 - `[~]` **Window-Scoped & Region-Scoped Workspaces, Shared Coordination Board & Cooperative MCP Tools** *(on `develop`)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
   - **Scope:** Allow each agent on a shared desktop to bind to an optional **Saved Region / spatial workspace** or a **target Win32 window** (`0x35`/`0x46` Versyx Native v2 Window Control + Sandbox support, atomically focused inside each input lease before acting), paired with a bounded ephemeral per-session **Shared Coordination Board** (claimed controls/regions, peer notes, redacted peer action log, and `post_note` tool) and 3 cooperative MCP tools (`desktop_list_windows`, `desktop_focus_window`, `desktop_coop_board` — 25 MCP tools total, with Local Harness multi-subagent prompt hints while keeping built-in paid agent spawning strictly excluded from MCP).
-- `[ ]` **Multi-Agent Viewport Overlays, Max-Agent Slider & Team Roster UX**
+- `[~]` **Multi-Agent Viewport Overlays, Max-Agent Slider & Team Roster UX** *(on `develop`)*
   - **Target crates:** `versyxdesk-app`, `versyxdesk-core`
   - **Scope:** Render distinct 8-color live agent cursor reticles, workspace boundary overlays, and active-lease pills on the remote viewport; add a configurable `1..=8` max-agents-per-session slider/stepper, a multi-agent **Team Roster & Shared Board** view inside the Agent sidebar (spawn co-agents with role/region/window presets, switch live transcripts, stop individual agents or **Stop All**, steer via operator notes, and review per-agent Ghost Action Previews in the Unified Approvals Queue); and extend REST/WebSocket events with multi-run and input-lease telemetry.
 

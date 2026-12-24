@@ -11,7 +11,8 @@ use versyxdesk_core::desktop::guardrails::check_action_guardrails;
 use versyxdesk_core::types::{
     ActionPreviewMeta, AgentRunState, AgentRunStatus, AgentStepStatus, ControlMode, DesktopAction,
     HostGuardrails, HostProtocol, McpActivityRecord, McpActivityStatus, MonitorInfo,
-    MouseButton as CoreMouseButton, RegionWatcherStatus, ScreenRegion, SessionInfo, TypeMethod,
+    MouseButton as CoreMouseButton, RegionWatcherStatus, RemoteWindowInfo, ScreenRegion,
+    SessionInfo, SessionLeaseSnapshot, TypeMethod,
 };
 use gpui::{
     AnyElement, Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
@@ -313,10 +314,102 @@ impl GhostActionSource {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GhostActionPreview {
     pub source: GhostActionSource,
+    pub run_id: Option<String>,
+    pub agent_label: Option<String>,
+    pub agent_color: Option<String>,
     pub action: Option<DesktopAction>,
     pub meta: ActionPreviewMeta,
     pub label: String,
     pub guardrail_violation: Option<String>,
+}
+
+/// Picks which Co-Pilot run awaiting approval on `session_id` should be shown in the Viewport
+/// Ghost Action Preview: prefers the operator's currently selected run if it is awaiting approval
+/// on `session_id`, falling back to the first awaiting run on `session_id`.
+pub fn pick_awaiting_agent_for_preview<'a>(
+    active_runs: &'a [AgentRunState],
+    session_id: &str,
+    selected_run_id: Option<&str>,
+) -> Option<&'a AgentRunState> {
+    if let Some(sel) = selected_run_id
+        && let Some(found) = active_runs.iter().find(|r| {
+            r.session_id == session_id
+                && r.run_id == sel
+                && r.status == AgentRunStatus::AwaitingApproval
+        })
+    {
+        return Some(found);
+    }
+    active_runs
+        .iter()
+        .find(|r| r.session_id == session_id && r.status == AgentRunStatus::AwaitingApproval)
+}
+
+/// Formats the Ghost Preview source tag with an optional sanitized agent label (e.g. `CO-PILOT · Agent 2`).
+pub fn format_ghost_source_badge(
+    source: GhostActionSource,
+    agent_label: Option<&str>,
+) -> String {
+    let base = source.tag();
+    match agent_label
+        .map(sanitize_ghost_inline_text)
+        .filter(|s| !s.is_empty())
+    {
+        Some(lbl) => format!("{base} · {lbl}"),
+        None => base.to_string(),
+    }
+}
+
+/// Returns `true` when the live cursor reticle keyed by `cursor_key` belongs to the exact same
+/// agent currently represented by `preview` (suppressing overlapping reticles on the previewed
+/// agent while keeping collaborating peers visible across both Co-Pilot and labeled MCP calls).
+pub fn should_suppress_cursor_for_preview(
+    cursor_key: &str,
+    preview: &GhostActionPreview,
+) -> bool {
+    let preview_key = crate::state::cursor_overlay_key(
+        preview.run_id.as_deref(),
+        preview.agent_label.as_deref(),
+    );
+    cursor_key == preview_key
+}
+
+/// Formats the bottom-left Active Lease / Multi-Agent Team HUD badge when >= 2 agents are live
+/// or when external MCP / built-in participants are actively contending for `input_lease`.
+pub fn format_viewport_lease_hud(
+    session_live_count: usize,
+    lease: Option<&SessionLeaseSnapshot>,
+) -> Option<(gpui::Hsla, String)> {
+    let active_lease = lease.and_then(|l| l.active.as_ref());
+    let waiter_count = lease.map(|l| l.waiters.len()).unwrap_or(0);
+    if session_live_count < 2 && !(active_lease.is_some() && waiter_count > 0) {
+        return None;
+    }
+    let participant_count = session_live_count.max(1 + waiter_count);
+    let noun = if participant_count == 1 {
+        "Agent"
+    } else {
+        "Agents"
+    };
+    let dot = active_lease
+        .map(|a| theme::agent_color_hsla(Some(a.agent_color.as_str()), 0xff))
+        .unwrap_or_else(theme::signal_live);
+    let text = if let Some(holder) = active_lease {
+        let clean_lbl = sanitize_ghost_inline_text(&holder.agent_label);
+        let holder_name = if clean_lbl.is_empty() {
+            "Agent"
+        } else {
+            clean_lbl.as_str()
+        };
+        if waiter_count > 0 {
+            format!("{participant_count} {noun} · {holder_name} [LEASE +{waiter_count}]")
+        } else {
+            format!("{participant_count} {noun} · {holder_name} [LEASE]")
+        }
+    } else {
+        format!("{participant_count} {noun} · Parallel")
+    };
+    Some((dot, text))
 }
 
 /// Returns `true` when `action` has screen-space coordinates rendered directly onto the remote
@@ -454,6 +547,9 @@ pub fn resolve_ghost_action_preview(
             .unwrap_or_else(|| "Pending desktop action".to_string());
         return Some(GhostActionPreview {
             source: GhostActionSource::CoPilot,
+            run_id: Some(run.run_id.clone()),
+            agent_label: run.agent_label.clone(),
+            agent_color: run.agent_color.clone(),
             action,
             meta,
             label,
@@ -485,6 +581,9 @@ pub fn resolve_ghost_action_preview(
         };
         return Some(GhostActionPreview {
             source: GhostActionSource::ExternalMcp,
+            run_id: None,
+            agent_label: rec.agent_label.clone(),
+            agent_color: rec.agent_color.clone(),
             action,
             meta,
             label,
@@ -763,7 +862,13 @@ fn render_ghost_spatial_overlay(
         )
     };
 
-    let source_tag = preview.source.tag();
+    let source_tag = format_ghost_source_badge(preview.source, preview.agent_label.as_deref());
+    let agent_dot_col = preview
+        .agent_label
+        .as_deref()
+        .map(sanitize_ghost_inline_text)
+        .filter(|s| !s.is_empty())
+        .map(|_| theme::agent_color_hsla(preview.agent_color.as_deref(), 0xff));
     let guardrail_msg = preview
         .guardrail_violation
         .as_deref()
@@ -893,10 +998,22 @@ fn render_ghost_spatial_overlay(
                         .child(
                             div()
                                 .flex_none()
-                                .font_family(theme::MONO_FONT)
-                                .text_size(px(10.))
-                                .text_color(theme::text_muted())
-                                .child(source_tag),
+                                .max_w(px(110.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .when_some(agent_dot_col, |r, dot| {
+                                    r.child(div().flex_none().size(px(5.)).rounded_full().bg(dot))
+                                })
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(10.))
+                                        .text_color(theme::text_muted())
+                                        .child(source_tag.clone()),
+                                ),
                         ),
                 )
                 .when_some(guardrail_msg, |col, msg| {
@@ -1003,7 +1120,8 @@ fn render_ghost_spatial_overlay(
             layer = layer.child(render_spatial_semantic_badge(
                 action_tag,
                 coord_text,
-                source_tag,
+                &source_tag,
+                agent_dot_col,
                 (rx * scale_x).clamp(0.0, draw_w),
                 (ry * scale_y).clamp(0.0, draw_h),
                 draw_w,
@@ -1083,7 +1201,8 @@ fn render_ghost_spatial_overlay(
             layer = layer.child(render_spatial_semantic_badge(
                 action_tag,
                 coord_text,
-                source_tag,
+                &source_tag,
+                agent_dot_col,
                 (rx * scale_x).clamp(0.0, draw_w),
                 (ry * scale_y).clamp(0.0, draw_h),
                 draw_w,
@@ -1215,10 +1334,22 @@ fn render_ghost_spatial_overlay(
                             .child(
                                 div()
                                     .flex_none()
-                                    .font_family(theme::MONO_FONT)
-                                    .text_size(px(10.))
-                                    .text_color(theme::text_muted())
-                                    .child(source_tag),
+                                    .max_w(px(110.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .when_some(agent_dot_col, |r, dot| {
+                                        r.child(div().flex_none().size(px(5.)).rounded_full().bg(dot))
+                                    })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(10.))
+                                            .text_color(theme::text_muted())
+                                            .child(source_tag),
+                                    ),
                             ),
                     )
                     .when_some(guardrail_msg, |col, msg| {
@@ -1302,7 +1433,8 @@ fn paint_semantic_element_rect(
 fn render_spatial_semantic_badge(
     action_tag: &'static str,
     coord_text: String,
-    source_tag: &'static str,
+    source_tag: &str,
+    agent_dot_col: Option<gpui::Hsla>,
     cx_px: f32,
     cy_px: f32,
     draw_w: f32,
@@ -1367,10 +1499,22 @@ fn render_spatial_semantic_badge(
                 .child(
                     div()
                         .flex_none()
-                        .font_family(theme::MONO_FONT)
-                        .text_size(px(10.))
-                        .text_color(theme::text_muted())
-                        .child(source_tag),
+                        .max_w(px(110.))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .when_some(agent_dot_col, |r, dot| {
+                            r.child(div().flex_none().size(px(5.)).rounded_full().bg(dot))
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(10.))
+                                .text_color(theme::text_muted())
+                                .child(source_tag.to_string()),
+                        ),
                 ),
         )
         .when_some(guardrail_msg, |col, msg| {
@@ -1437,9 +1581,55 @@ fn render_ghost_non_spatial_card(
             theme::amber_200(),
         )
     };
-    let source_tag = preview.source.tag();
+    let source_tag = format_ghost_source_badge(preview.source, preview.agent_label.as_deref());
+    let agent_dot_col = preview
+        .agent_label
+        .as_deref()
+        .map(sanitize_ghost_inline_text)
+        .filter(|s| !s.is_empty())
+        .map(|_| theme::agent_color_hsla(preview.agent_color.as_deref(), 0xff));
     let submits = preview.meta.will_submit;
     let truncated_chars = preview.meta.truncated_text_chars;
+    let spawn_agents_preview: Option<Vec<String>> = match preview.action.as_ref() {
+        Some(DesktopAction::SpawnAgents { agents }) if !agents.is_empty() => Some(
+            agents
+                .iter()
+                .take(8)
+                .enumerate()
+                .map(|(ix, spec)| {
+                    let lbl = spec
+                        .label
+                        .as_deref()
+                        .map(sanitize_ghost_inline_text)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("Co-Agent {}", ix + 1));
+                    let goal = format_ghost_preview_text(&spec.goal, None);
+                    let scope = if let Some(ref rn) = spec.workspace_region_name {
+                        let clean = sanitize_ghost_inline_text(rn);
+                        if clean.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [Region: {clean}]")
+                        }
+                    } else if let Some(ref reg) = spec.workspace_region {
+                        format!(" [{}×{} @ {},{}]", reg.width, reg.height, reg.x, reg.y)
+                    } else if let Some(ref tw) = spec.target_window {
+                        let win_lbl = tw
+                            .title
+                            .as_deref()
+                            .map(sanitize_ghost_inline_text)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("HWND 0x{:X}", tw.hwnd));
+                        format!(" [Win: {win_lbl}]")
+                    } else {
+                        String::new()
+                    };
+                    format!("{}. {lbl}{scope}: {goal}", ix + 1)
+                })
+                .collect(),
+        ),
+        _ => None,
+    };
 
     let (kind_tag, keycaps, extra_keys, text_preview, is_empty_text) = match preview.action.as_ref()
     {
@@ -1544,6 +1734,39 @@ fn render_ghost_non_spatial_card(
         Some(DesktopAction::Wait { ms }) => {
             ("WAIT", Vec::new(), 0, Some(format!("{ms} ms")), false)
         }
+        Some(DesktopAction::SpawnAgents { agents }) => (
+            "SPAWN TEAM",
+            Vec::new(),
+            0,
+            if agents.is_empty() {
+                Some("No co-agents specified".to_string())
+            } else {
+                None
+            },
+            false,
+        ),
+        Some(DesktopAction::FocusWindow { hwnd, title }) => {
+            let desc = title
+                .as_deref()
+                .map(sanitize_ghost_inline_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("HWND 0x{hwnd:X}"));
+            ("FOCUS WIN", Vec::new(), 0, Some(desc), false)
+        }
+        Some(DesktopAction::PostNote {
+            target, message, ..
+        }) => {
+            let body = format_ghost_preview_text(message, truncated_chars);
+            let txt = match target
+                .as_deref()
+                .map(sanitize_ghost_inline_text)
+                .filter(|s| !s.is_empty())
+            {
+                Some(t) => format!("[{t}] {body}"),
+                None => body,
+            };
+            ("BOARD NOTE", Vec::new(), 0, Some(txt), false)
+        }
         _ => (
             "ACTION",
             Vec::new(),
@@ -1596,6 +1819,9 @@ fn render_ghost_non_spatial_card(
                                 .text_color(badge_fg)
                                 .child(kind_tag),
                         )
+                        .when_some(agent_dot_col, |row, dot| {
+                            row.child(div().flex_none().size(px(5.)).rounded_full().bg(dot))
+                        })
                         .child(
                             div()
                                 .min_w_0()
@@ -1668,7 +1894,32 @@ fn render_ghost_non_spatial_card(
         card = card.child(row);
     }
 
-    if let Some(txt) = text_preview {
+    if let Some(lines) = spawn_agents_preview {
+        card = card.child(
+            div()
+                .w_full()
+                .max_h(px(136.))
+                .overflow_hidden()
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(theme::bg_input())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .children(lines.into_iter().map(|line| {
+                    div()
+                        .w_full()
+                        .truncate()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(theme::TEXT_XS))
+                        .text_color(theme::text_primary())
+                        .child(line)
+                })),
+        );
+    } else if let Some(txt) = text_preview {
         card = card.child(
             div()
                 .w_full()
@@ -1730,6 +1981,326 @@ fn render_ghost_non_spatial_card(
     )
 }
 
+/// Renders color-coded dashed workspace boundary outlines for active region- or window-scoped
+/// runs on a monitor canvas (`draw_w × draw_h`). Shared across single-monitor and Side-by-Side.
+fn render_agent_workspace_overlays(
+    session_live_runs: &[&AgentRunState],
+    windows_cache: &[RemoteWindowInfo],
+    remote_w: u32,
+    remote_h: u32,
+    draw_w: f32,
+    draw_h: f32,
+) -> Option<AnyElement> {
+    if session_live_runs.is_empty() || remote_w == 0 || remote_h == 0 {
+        return None;
+    }
+    let scale_x = draw_w / remote_w as f32;
+    let scale_y = draw_h / remote_h as f32;
+    let mut agent_workspaces: Vec<(ScreenRegion, String, gpui::Hsla, gpui::Hsla)> = Vec::new();
+    for run in session_live_runs {
+        let run_lbl = run
+            .agent_label
+            .as_deref()
+            .map(sanitize_ghost_inline_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Agent".to_string());
+        let (raw_rect, scope_desc) = if let Some(reg) = run.workspace_region {
+            let desc = run
+                .workspace_region_name
+                .as_deref()
+                .map(sanitize_ghost_inline_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{}×{}", reg.width, reg.height));
+            (Some(reg), desc)
+        } else if let Some(ref tw) = run.target_window {
+            let found = windows_cache
+                .iter()
+                .find(|w| w.hwnd == tw.hwnd && !w.minimized);
+            let desc = found
+                .map(|w| sanitize_ghost_inline_text(&w.title))
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    tw.title
+                        .as_deref()
+                        .map(sanitize_ghost_inline_text)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| format!("HWND 0x{:X}", tw.hwnd));
+            (found.map(|w| w.rect), desc)
+        } else {
+            (None, String::new())
+        };
+
+        if let Some(r) = raw_rect
+            && let Some(vis) = clip_rect_to_desktop(
+                i64::from(r.x),
+                i64::from(r.y),
+                r.width,
+                r.height,
+                remote_w,
+                remote_h,
+            )
+        {
+            let stroke = theme::agent_color_hsla(run.agent_color.as_deref(), 0xd8);
+            let tint = theme::agent_color_hsla(run.agent_color.as_deref(), 0x16);
+            agent_workspaces.push((vis, format!("{run_lbl} · {scope_desc}"), stroke, tint));
+        }
+    }
+
+    if agent_workspaces.is_empty() {
+        return None;
+    }
+
+    let paint_items: Vec<(f32, f32, f32, f32, gpui::Hsla, gpui::Hsla)> = agent_workspaces
+        .iter()
+        .map(|(vis, _, stroke, tint)| {
+            (
+                vis.x as f32,
+                vis.y as f32,
+                vis.width as f32,
+                vis.height as f32,
+                *stroke,
+                *tint,
+            )
+        })
+        .collect();
+    let mut layer = div().absolute().inset_0().child(
+        canvas(
+            move |bounds, _, _| bounds,
+            move |bounds, _, window, _cx| {
+                let ox: f32 = bounds.origin.x.into();
+                let oy: f32 = bounds.origin.y.into();
+                let bw: f32 = bounds.size.width.into();
+                let bh: f32 = bounds.size.height.into();
+                let actual_sx = if bw > 1.0 { bw / remote_w as f32 } else { scale_x };
+                let actual_sy = if bh > 1.0 { bh / remote_h as f32 } else { scale_y };
+                for &(rx, ry, rw, rh, stroke, tint) in &paint_items {
+                    let x0 = (ox + rx * actual_sx).clamp(ox, ox + bw);
+                    let y0 = (oy + ry * actual_sy).clamp(oy, oy + bh);
+                    let x1 = (ox + (rx + rw) * actual_sx).clamp(ox, ox + bw);
+                    let y1 = (oy + (ry + rh) * actual_sy).clamp(oy, oy + bh);
+                    let w_px = x1 - x0;
+                    let h_px = y1 - y0;
+                    if w_px < 4.0 || h_px < 4.0 {
+                        continue;
+                    }
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(x0), px(y0)), size(px(w_px), px(h_px))),
+                        tint,
+                    ));
+                    paint_dashed_rect_outline(window, x0, y0, w_px, h_px, 1.75, stroke);
+                }
+            },
+        )
+        .absolute()
+        .inset_0(),
+    );
+
+    for (vis, tag, stroke, _) in agent_workspaces {
+        let left_px = (vis.x as f32 * scale_x + 5.0).clamp(4.0, (draw_w - 110.0).max(4.0));
+        let top_px = ((vis.y as f32 + vis.height as f32) * scale_y - 22.0)
+            .clamp(4.0, (draw_h - 24.0).max(4.0));
+        let max_w = (draw_w - left_px - 4.0).clamp(64.0, 220.0);
+        layer = layer.child(
+            div()
+                .absolute()
+                .left(px(left_px))
+                .top(px(top_px))
+                .max_w(px(max_w))
+                .px(px(6.))
+                .py(px(1.5))
+                .rounded(px(theme::RADIUS_XS))
+                .bg(rgba(0x0b0b0be8))
+                .border_1()
+                .border_color(stroke)
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(div().flex_none().size(px(5.5)).rounded_full().bg(stroke))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(theme::TEXT_2XS))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_primary())
+                        .child(tag),
+                ),
+        );
+    }
+
+    Some(layer.into_any_element())
+}
+
+/// Renders simultaneous 8-color agent cursor reticles and drag vectors onto a monitor canvas.
+/// Shared across single-monitor and Side-by-Side primary display tiles.
+fn render_multi_agent_cursor_overlays(
+    agent_cursors: &std::collections::HashMap<String, crate::state::CursorOverlay>,
+    ghost_preview: Option<&GhostActionPreview>,
+    remote_w: u32,
+    remote_h: u32,
+    draw_w: f32,
+    draw_h: f32,
+) -> Option<AnyElement> {
+    if agent_cursors.is_empty() || remote_w == 0 || remote_h == 0 {
+        return None;
+    }
+    let scale_x = draw_w / remote_w as f32;
+    let scale_y = draw_h / remote_h as f32;
+
+    let mut sorted_cursors: Vec<(&String, &crate::state::CursorOverlay)> =
+        agent_cursors.iter().collect();
+    sorted_cursors.sort_by_key(|(ka, _)| *ka);
+
+    let mut layer = div().absolute().inset_0();
+    let mut rendered_any = false;
+
+    for (key, cur) in sorted_cursors {
+        if cur.action == "preview" {
+            continue;
+        }
+        if let Some(preview) = ghost_preview
+            && should_suppress_cursor_for_preview(key, preview)
+        {
+            continue;
+        }
+        rendered_any = true;
+
+        let cx_px = cur.x as f32 * scale_x;
+        let cy_px = cur.y as f32 * scale_y;
+        let drag_from = cur
+            .from_x
+            .zip(cur.from_y)
+            .map(|(fx, fy)| (fx as f32 * scale_x, fy as f32 * scale_y));
+
+        let (reticle_bg, reticle_border, drag_stroke) = if cur.agent_color.is_some() {
+            (
+                theme::agent_color_hsla(cur.agent_color.as_deref(), 0x33),
+                theme::agent_color_hsla(cur.agent_color.as_deref(), 0xff),
+                theme::agent_color_hsla(cur.agent_color.as_deref(), 0xd8),
+            )
+        } else if cur.action == "right_click" {
+            (theme::amber_bg(), theme::amber_400(), theme::amber_300())
+        } else {
+            (
+                theme::signal_live_bg(),
+                theme::signal_live(),
+                rgba(0xecececcc).into(),
+            )
+        };
+
+        if let Some((fx_px, fy_px)) = drag_from {
+            layer = layer.child(
+                canvas(
+                    move |bounds, _, _| bounds,
+                    move |bounds, _, window, _cx| {
+                        let ox: f32 = bounds.origin.x.into();
+                        let oy: f32 = bounds.origin.y.into();
+                        let mut pb = PathBuilder::stroke(px(2.));
+                        pb.move_to(point(px(ox + fx_px), px(oy + fy_px)));
+                        pb.line_to(point(px(ox + cx_px), px(oy + cy_px)));
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, drag_stroke);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+
+        let action_lbl = sanitize_ghost_inline_text(if cur.label.is_empty() {
+            &cur.action
+        } else {
+            &cur.label
+        });
+        let agent_prefix = cur
+            .agent_label
+            .as_deref()
+            .map(sanitize_ghost_inline_text)
+            .filter(|s| !s.is_empty());
+        let label_text = match (agent_prefix, action_lbl.is_empty()) {
+            (Some(ag), false) => format!("{ag} · {action_lbl}"),
+            (Some(ag), true) => ag,
+            (None, false) => action_lbl,
+            (None, true) => String::new(),
+        };
+
+        let flip_left = cx_px > (draw_w - 170.0).max(160.0);
+        let top_clamped = (cy_px - 14.0).clamp(4.0, (draw_h - 32.0).max(4.0));
+        let left_clamped = (cx_px - 14.0).clamp(4.0, (draw_w - 32.0).max(4.0));
+        let right_clamped = (draw_w - cx_px - 14.0).clamp(4.0, (draw_w - 32.0).max(4.0));
+
+        let reticle_dot = div()
+            .size(px(28.))
+            .flex_none()
+            .rounded_full()
+            .bg(reticle_bg)
+            .border_2()
+            .border_color(reticle_border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().size(px(6.)).rounded_full().bg(theme::text_white()));
+
+        let reticle_lbl = (!label_text.is_empty()).then(|| {
+            div()
+                .max_w(px(176.))
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(rgba(0x0e0e0eef))
+                .border_1()
+                .border_color(reticle_border)
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(5.5))
+                        .rounded_full()
+                        .bg(reticle_border),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(theme::TEXT_2XS))
+                        .text_color(theme::text_primary())
+                        .child(label_text),
+                )
+        });
+
+        let reticle_row = if flip_left {
+            div()
+                .absolute()
+                .right(px(right_clamped))
+                .top(px(top_clamped))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .children(reticle_lbl)
+                .child(reticle_dot)
+        } else {
+            div()
+                .absolute()
+                .left(px(left_clamped))
+                .top(px(top_clamped))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(reticle_dot)
+                .children(reticle_lbl)
+        };
+        layer = layer.child(reticle_row);
+    }
+
+    rendered_any.then(|| layer.into_any_element())
+}
+
 /// Formats the live auto-reconnect countdown string for the Viewport HUD card.
 pub fn format_reconnect_countdown(next_retry_at_ms: i64, now_ms: i64, is_connecting: bool) -> String {
     if is_connecting {
@@ -1769,14 +2340,30 @@ pub fn render_viewport(
 
     let is_focused = wb.viewport_focus.is_focused(window);
 
-    let awaiting_agent = wb
-        .active_run
-        .as_ref()
-        .filter(|r| r.session_id == info.id && r.status == AgentRunStatus::AwaitingApproval);
+    let session_live_runs: Vec<&AgentRunState> = wb
+        .active_runs
+        .iter()
+        .filter(|r| r.session_id == info.id && r.status.is_live())
+        .collect();
+    let awaiting_agent = pick_awaiting_agent_for_preview(
+        &wb.active_runs,
+        &info.id,
+        wb.selected_agent_run_id.as_deref(),
+    );
+    let awaiting_agent_count = session_live_runs
+        .iter()
+        .filter(|r| r.status == AgentRunStatus::AwaitingApproval)
+        .count();
     let running_agent = wb
         .active_run
         .as_ref()
-        .filter(|r| r.session_id == info.id && r.status == AgentRunStatus::Running);
+        .filter(|r| r.session_id == info.id && r.status == AgentRunStatus::Running)
+        .or_else(|| {
+            session_live_runs
+                .iter()
+                .copied()
+                .find(|r| r.status == AgentRunStatus::Running)
+        });
     let pending_mcp = wb
         .mcp_activities
         .iter()
@@ -2735,6 +3322,20 @@ pub fn render_viewport(
         }
     }
 
+    // Color-coded dashed workspace outlines for active region/window-scoped agents
+    if !is_drawing
+        && let Some(ws_layer) = render_agent_workspace_overlays(
+            &session_live_runs,
+            &wb.session_windows_cache,
+            remote_w,
+            remote_h,
+            tf.draw_w,
+            tf.draw_h,
+        )
+    {
+        frame_box = frame_box.child(ws_layer);
+    }
+
     // Authoritative spatial Ghost Action Preview overlay (Co-Pilot or MCP Gate AwaitingApproval)
     if let Some(ref preview) = ghost_preview
         && let Some(spatial_el) =
@@ -2743,105 +3344,16 @@ pub fn render_viewport(
         frame_box = frame_box.child(spatial_el);
     }
 
-    // AI Cursor Reticle & Drag Path Overlay (suppressed while Ghost Action Preview is active and
-    // ignoring legacy `"preview"` events as defense-in-depth against Reject/Deny cursor flashes)
-    if ghost_preview.is_none()
-        && let Some(ref cur) = wb.agent_cursor
-        && cur.action != "preview"
-    {
-        let cx_px = cur.x as f32 * tf.scale_x;
-        let cy_px = cur.y as f32 * tf.scale_y;
-        let drag_from = cur
-            .from_x
-            .zip(cur.from_y)
-            .map(|(fx, fy)| (fx as f32 * tf.scale_x, fy as f32 * tf.scale_y));
-
-        if let Some((fx_px, fy_px)) = drag_from {
-            frame_box = frame_box.child(
-                canvas(
-                    move |bounds, _, _| bounds,
-                    move |bounds, _, window, _cx| {
-                        let ox: f32 = bounds.origin.x.into();
-                        let oy: f32 = bounds.origin.y.into();
-                        let mut pb = PathBuilder::stroke(px(2.));
-                        pb.move_to(point(px(ox + fx_px), px(oy + fy_px)));
-                        pb.line_to(point(px(ox + cx_px), px(oy + cy_px)));
-                        if let Ok(path) = pb.build() {
-                            window.paint_path(path, rgba(0xecececcc));
-                        }
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            );
-        }
-
-        let (reticle_bg, reticle_border) = if cur.action == "right_click" {
-            (theme::amber_bg(), theme::amber_400())
-        } else {
-            (theme::signal_live_bg(), theme::signal_live())
-        };
-        let label_text = if cur.label.is_empty() {
-            cur.action.clone()
-        } else {
-            cur.label.clone()
-        };
-
-        let flip_left = cx_px > (tf.draw_w - 150.0).max(160.0);
-        let top_clamped = (cy_px - 14.0).clamp(4.0, (tf.draw_h - 32.0).max(4.0));
-        let left_clamped = (cx_px - 14.0).clamp(4.0, (tf.draw_w - 32.0).max(4.0));
-        let right_clamped = (tf.draw_w - cx_px - 14.0).clamp(4.0, (tf.draw_w - 32.0).max(4.0));
-
-        let reticle_dot = div()
-            .size(px(28.))
-            .flex_none()
-            .rounded_full()
-            .bg(reticle_bg)
-            .border_2()
-            .border_color(reticle_border)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(div().size(px(6.)).rounded_full().bg(theme::text_white()));
-
-        let reticle_lbl = (!label_text.is_empty()).then(|| {
-            div()
-                .max_w(px(140.))
-                .truncate()
-                .px(px(6.))
-                .py(px(2.))
-                .rounded(px(theme::RADIUS_SM))
-                .bg(rgba(0x0e0e0eef))
-                .border_1()
-                .border_color(theme::border_strong())
-                .font_family(theme::MONO_FONT)
-                .text_size(px(theme::TEXT_2XS))
-                .text_color(theme::text_primary())
-                .child(label_text)
-        });
-
-        let reticle_row = if flip_left {
-            div()
-                .absolute()
-                .right(px(right_clamped))
-                .top(px(top_clamped))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .children(reticle_lbl)
-                .child(reticle_dot)
-        } else {
-            div()
-                .absolute()
-                .left(px(left_clamped))
-                .top(px(top_clamped))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(reticle_dot)
-                .children(reticle_lbl)
-        };
-        frame_box = frame_box.child(reticle_row);
+    // Simultaneous Multi-Agent Cursor Reticles & Drag Vectors (8-color palette + label pills).
+    if let Some(cursors_layer) = render_multi_agent_cursor_overlays(
+        &wb.agent_cursors,
+        ghost_preview.as_ref(),
+        remote_w,
+        remote_h,
+        tf.draw_w,
+        tf.draw_h,
+    ) {
+        frame_box = frame_box.child(cursors_layer);
     }
 
     // Isolated RemoteCursorView entity — renders custom/extended remote cursors (diagonal resize,
@@ -3646,7 +4158,39 @@ pub fn render_viewport(
                                 .child(focus_text),
                         ),
                 )
-                .child(wb.hover_coords_view.clone()),
+                .child(wb.hover_coords_view.clone())
+                // Compact Active Lease / Multi-Agent Team HUD badge (pure click-through, shown only when >= 2 agents active or waiters queued)
+                .when_some(
+                    format_viewport_lease_hud(
+                        session_live_runs.len(),
+                        wb.session_coop_snapshot.as_ref().map(|c| &c.lease),
+                    ),
+                    |row, (dot, txt)| {
+                        row.child(
+                            div()
+                                .max_w(px(260.))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(rgba(0x0e0e0ee8))
+                                .border_1()
+                                .border_color(theme::border_hairline())
+                                .child(div().flex_none().size(px(6.)).rounded_full().bg(dot))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_primary())
+                                        .child(txt),
+                                ),
+                        )
+                    },
+                ),
         )
         // ---------------- PRIORITY SINGLE BOTTOM-RIGHT/CENTER ACTION BANNER ----------------
         // Priority order: Co-Pilot Approval > External MCP Approval > AI Active (eliminates stacking
@@ -3681,12 +4225,21 @@ pub fn render_viewport(
                 let banner = if let Some(run) = awaiting_agent {
                     let pending_step_id = run.pending_approval_step_id.clone().unwrap_or_default();
                     let pending_step_id_rej = pending_step_id.clone();
-                    let pending_desc = run
-                        .steps
-                        .iter()
-                        .find(|s| s.id == pending_step_id)
-                        .and_then(|s| s.action_summary.clone().or_else(|| s.thought.clone()))
-                        .unwrap_or_else(|| "Pending desktop action".to_string());
+                    let pending_desc = sanitize_ghost_inline_text(
+                        &run.steps
+                            .iter()
+                            .find(|s| s.id == pending_step_id)
+                            .and_then(|s| s.action_summary.clone().or_else(|| s.thought.clone()))
+                            .unwrap_or_else(|| "Pending desktop action".to_string()),
+                    );
+                    let agent_pill_label = run
+                        .agent_label
+                        .as_deref()
+                        .map(sanitize_ghost_inline_text)
+                        .filter(|s| !s.is_empty());
+                    let agent_dot_col =
+                        theme::agent_color_hsla(run.agent_color.as_deref(), 0xff);
+                    let extra_awaiting = awaiting_agent_count.saturating_sub(1);
                     div()
                         .max_w(px(560.))
                         .px(px(12.))
@@ -3718,12 +4271,55 @@ pub fn render_viewport(
                                         .gap(px(6.))
                                         .child(
                                             div()
+                                                .flex_none()
                                                 .font_family(theme::MONO_FONT)
                                                 .text_size(px(theme::TEXT_2XS))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(banner_accent)
                                                 .child("CO-PILOT APPROVAL REQUIRED"),
                                         )
+                                        .when_some(agent_pill_label, |row, lbl| {
+                                            row.child(
+                                                div()
+                                                    .flex_none()
+                                                    .max_w(px(120.))
+                                                    .px(px(5.))
+                                                    .py(px(0.5))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::bg_elevated())
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .size(px(5.))
+                                                            .rounded_full()
+                                                            .bg(agent_dot_col),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .font_family(theme::MONO_FONT)
+                                                            .text_size(px(10.))
+                                                            .text_color(theme::text_primary())
+                                                            .child(lbl),
+                                                    ),
+                                            )
+                                        })
+                                        .when(extra_awaiting > 0, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_none()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(10.))
+                                                    .text_color(theme::text_muted())
+                                                    .child(format!("+{extra_awaiting} queued")),
+                                            )
+                                        })
                                         .when(ghost_guardrail_blocked, |row| {
                                             row.child(
                                                 div()
@@ -3792,7 +4388,14 @@ pub fn render_viewport(
                 } else if let Some(rec) = pending_mcp {
                     let aid = rec.id.clone();
                     let aid_deny = rec.id.clone();
-                    let desc = format!("{} — {}", rec.tool, rec.label);
+                    let desc = sanitize_ghost_inline_text(&format!("{} — {}", rec.tool, rec.label));
+                    let mcp_agent_label = rec
+                        .agent_label
+                        .as_deref()
+                        .map(sanitize_ghost_inline_text)
+                        .filter(|s| !s.is_empty());
+                    let mcp_agent_dot =
+                        theme::agent_color_hsla(rec.agent_color.as_deref(), 0xff);
                     div()
                         .max_w(px(560.))
                         .px(px(12.))
@@ -3818,12 +4421,45 @@ pub fn render_viewport(
                                         .gap(px(6.))
                                         .child(
                                             div()
+                                                .flex_none()
                                                 .font_family(theme::MONO_FONT)
                                                 .text_size(px(theme::TEXT_2XS))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(banner_accent)
                                                 .child("EXTERNAL MCP ACTION PENDING"),
                                         )
+                                        .when_some(mcp_agent_label, |row, lbl| {
+                                            row.child(
+                                                div()
+                                                    .flex_none()
+                                                    .max_w(px(120.))
+                                                    .px(px(5.))
+                                                    .py(px(0.5))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::bg_elevated())
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .size(px(5.))
+                                                            .rounded_full()
+                                                            .bg(mcp_agent_dot),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .font_family(theme::MONO_FONT)
+                                                            .text_size(px(10.))
+                                                            .text_color(theme::text_primary())
+                                                            .child(lbl),
+                                                    ),
+                                            )
+                                        })
                                         .when(ghost_guardrail_blocked, |row| {
                                             row.child(
                                                 div()
@@ -3894,7 +4530,21 @@ pub fn render_viewport(
                         .into_any_element()
                 } else {
                     let run = running_agent.expect("checked above");
-                    let step_txt = format!("AI Active · Step {}/{}", run.steps.len(), run.max_steps);
+                    let multi_n = session_live_runs.len();
+                    let step_txt = if multi_n >= 2 {
+                        format!(
+                            "{multi_n} Agents Active · Step {}/{}",
+                            run.steps.len(),
+                            run.max_steps
+                        )
+                    } else {
+                        format!("AI Active · Step {}/{}", run.steps.len(), run.max_steps)
+                    };
+                    let stop_lbl = if multi_n >= 2 {
+                        "Stop All (Esc)"
+                    } else {
+                        "Take Over (Esc)"
+                    };
                     div()
                         .px(px(10.))
                         .py(px(5.))
@@ -3933,7 +4583,7 @@ pub fn render_viewport(
                                         this.stop_agent_run_for_session(&takeover_sid, true, cx);
                                     })
                                 })
-                                .child("Take Over (Esc)"),
+                                .child(stop_lbl),
                         )
                         .into_any_element()
                 };
@@ -5022,6 +5672,11 @@ fn render_side_by_side_stage(
         gpui::CursorStyle::Arrow
     };
 
+    let session_live_runs_sbs: Vec<&AgentRunState> = wb
+        .active_runs
+        .iter()
+        .filter(|r| r.session_id == info.id && r.status.is_live())
+        .collect();
     let render_tile = |mon: MonitorInfo, cx: &mut Context<VersyxDeskWorkbench>| {
         let mon_idx = mon.index;
         let rw = mon.width.max(1);
@@ -5207,12 +5862,35 @@ fn render_side_by_side_stage(
                         box_div.child(div().absolute().inset_0().child(fv))
                     })
                     .when(is_primary, |box_div| {
-                        box_div.when_some(
-                            ghost_preview.and_then(|preview| {
-                                render_ghost_spatial_overlay(preview, rw, rh, draw_w, draw_h)
-                            }),
-                            |b, spatial| b.child(spatial),
-                        )
+                        box_div
+                            .when_some(
+                                render_agent_workspace_overlays(
+                                    &session_live_runs_sbs,
+                                    &wb.session_windows_cache,
+                                    rw,
+                                    rh,
+                                    draw_w,
+                                    draw_h,
+                                ),
+                                |b, ws| b.child(ws),
+                            )
+                            .when_some(
+                                ghost_preview.and_then(|preview| {
+                                    render_ghost_spatial_overlay(preview, rw, rh, draw_w, draw_h)
+                                }),
+                                |b, spatial| b.child(spatial),
+                            )
+                            .when_some(
+                                render_multi_agent_cursor_overlays(
+                                    &wb.agent_cursors,
+                                    ghost_preview,
+                                    rw,
+                                    rh,
+                                    draw_w,
+                                    draw_h,
+                                ),
+                                |b, cursors| b.child(cursors),
+                            )
                     })
                     .on_mouse_move(cx.listener(move |this, evt: &MouseMoveEvent, _, cx| {
                         let Some(cb) = cb_move.get() else {
@@ -6487,5 +7165,201 @@ mod tests {
         assert!((hy - 70.0).abs() < 0.01);
         assert!(hx + hw <= 10.0 + 960.0 + 0.01);
         assert!(hy + hh <= 20.0 + 540.0 + 0.01);
+    }
+
+    #[test]
+    fn ghost_action_preview_picks_selected_agent_and_formats_spawn_agents_and_focus_window() {
+        use versyxdesk_core::types::{
+            AgentStepRecord, AutonomyMode, ProviderId, SpawnCoAgentSpec,
+        };
+
+        let mk_awaiting_run = |id: &str, label: &str, color: &str, action: DesktopAction| {
+            AgentRunState {
+                run_id: id.into(),
+                session_id: "sess-1".into(),
+                goal: "Team task".into(),
+                provider: ProviderId::Anthropic,
+                model: "claude".into(),
+                autonomy_mode: AutonomyMode::Confirm,
+                status: AgentRunStatus::AwaitingApproval,
+                started_at: "2026-12-24T00:00:00Z".into(),
+                ended_at: None,
+                max_steps: 20,
+                steps: vec![AgentStepRecord {
+                    id: format!("step-{id}"),
+                    step_number: 1,
+                    timestamp: "2026-12-24T00:00:01Z".into(),
+                    status: AgentStepStatus::AwaitingApproval,
+                    thought: None,
+                    assistant_text: None,
+                    action: Some(action),
+                    action_summary: Some("Team action".into()),
+                    screenshot_data_url: None,
+                    duration_ms: None,
+                    error: None,
+                }],
+                pending_approval_step_id: Some(format!("step-{id}")),
+                final_summary: None,
+                error: None,
+                parent_run_id: None,
+                agent_label: Some(label.into()),
+                agent_color: Some(color.into()),
+                workspace_region: None,
+                workspace_region_name: None,
+                target_window: None,
+                stale_retries: 0,
+            }
+        };
+
+        let r1 = mk_awaiting_run(
+            "run-1",
+            "Lead Agent",
+            "#22c55e",
+            DesktopAction::SpawnAgents {
+                agents: vec![
+                    SpawnCoAgentSpec {
+                        label: Some("Sky Painter".into()),
+                        goal: "Paint blue sky".into(),
+                        workspace_region: None,
+                        workspace_region_name: Some("top_canvas".into()),
+                        target_window: None,
+                        max_steps: None,
+                    },
+                    SpawnCoAgentSpec {
+                        label: Some("House Painter".into()),
+                        goal: "Paint house".into(),
+                        workspace_region: None,
+                        workspace_region_name: None,
+                        target_window: None,
+                        max_steps: None,
+                    },
+                ],
+            },
+        );
+        let r2 = mk_awaiting_run(
+            "run-2",
+            "Window Worker",
+            "#38bdf8",
+            DesktopAction::FocusWindow {
+                hwnd: 0x1234,
+                title: Some("Notepad".into()),
+            },
+        );
+        let runs = vec![r1, r2];
+
+        // Prefers selected run when awaiting approval
+        let picked = pick_awaiting_agent_for_preview(&runs, "sess-1", Some("run-2")).unwrap();
+        assert_eq!(picked.run_id, "run-2");
+        let p2 = resolve_ghost_action_preview(
+            Some(picked),
+            None,
+            &HostGuardrails::default(),
+            1280,
+            720,
+        )
+        .unwrap();
+        assert_eq!(p2.agent_label.as_deref(), Some("Window Worker"));
+        assert_eq!(p2.agent_color.as_deref(), Some("#38bdf8"));
+        assert_eq!(
+            format_ghost_source_badge(p2.source, p2.agent_label.as_deref()),
+            "CO-PILOT · Window Worker"
+        );
+        assert!(!is_spatial_ghost_action(p2.action.as_ref()));
+
+        // Falls back to first awaiting run when selected run is missing
+        let fallback = pick_awaiting_agent_for_preview(&runs, "sess-1", Some("run-999")).unwrap();
+        assert_eq!(fallback.run_id, "run-1");
+        let p1 = resolve_ghost_action_preview(
+            Some(fallback),
+            None,
+            &HostGuardrails::default(),
+            1280,
+            720,
+        )
+        .unwrap();
+        assert_eq!(p1.run_id.as_deref(), Some("run-1"));
+        assert!(!is_spatial_ghost_action(p1.action.as_ref()));
+
+        // Cursor suppression matches Co-Pilot run_id, labeled MCP ("mcp:<label>"), and unlabeled MCP ("default")
+        // strictly for the previewed agent while keeping collaborating peers visible.
+        assert!(should_suppress_cursor_for_preview("run-2", &p2));
+        assert!(!should_suppress_cursor_for_preview("run-1", &p2));
+        assert!(!should_suppress_cursor_for_preview("mcp:Subagent A", &p2));
+
+        let labeled_mcp = GhostActionPreview {
+            source: GhostActionSource::ExternalMcp,
+            run_id: None,
+            agent_label: Some("Subagent A".into()),
+            agent_color: Some("#38bdf8".into()),
+            action: None,
+            meta: ActionPreviewMeta::default(),
+            label: "desktop_click".into(),
+            guardrail_violation: None,
+        };
+        assert!(should_suppress_cursor_for_preview("mcp:Subagent A", &labeled_mcp));
+        assert!(!should_suppress_cursor_for_preview("mcp:Subagent B", &labeled_mcp));
+        assert!(!should_suppress_cursor_for_preview("default", &labeled_mcp));
+        assert!(!should_suppress_cursor_for_preview("run-1", &labeled_mcp));
+
+        let unlabeled_mcp = GhostActionPreview {
+            source: GhostActionSource::ExternalMcp,
+            run_id: None,
+            agent_label: None,
+            agent_color: None,
+            action: None,
+            meta: ActionPreviewMeta::default(),
+            label: "desktop_click".into(),
+            guardrail_violation: None,
+        };
+        assert!(should_suppress_cursor_for_preview("default", &unlabeled_mcp));
+        assert!(!should_suppress_cursor_for_preview("mcp:Subagent A", &unlabeled_mcp));
+    }
+
+    #[test]
+    fn format_viewport_lease_hud_handles_builtin_mcp_contention_and_bidi_labels() {
+        use versyxdesk_core::types::{ActiveInputLease, LeaseWaiterInfo};
+
+        // Solo idle or single active without contention stays hidden
+        assert!(format_viewport_lease_hud(0, None).is_none());
+        assert!(format_viewport_lease_hud(1, None).is_none());
+
+        // Built-in 2-agent team thinking in parallel
+        let (_, txt_par) = format_viewport_lease_hud(2, None).unwrap();
+        assert_eq!(txt_par, "2 Agents · Parallel");
+
+        // External MCP-only contention (0 built-in runs, 1 holder + 1 waiter => "2 Agents", NOT "1 Agents")
+        let mcp_lease = SessionLeaseSnapshot {
+            input_epoch: 5,
+            active: Some(ActiveInputLease {
+                holder_id: "mcp:Subagent A".into(),
+                agent_label: "Subagent A".into(),
+                agent_color: "#38bdf8".into(),
+                action_summary: "Click".into(),
+                acquired_at_ms: 0,
+            }),
+            waiters: vec![LeaseWaiterInfo {
+                holder_id: "mcp:Subagent B".into(),
+                agent_label: "Subagent B".into(),
+                agent_color: "#f59e0b".into(),
+                action_summary: "Type".into(),
+            }],
+        };
+        let (_, txt_mcp) = format_viewport_lease_hud(0, Some(&mcp_lease)).unwrap();
+        assert_eq!(txt_mcp, "2 Agents · Subagent A [LEASE +1]");
+
+        // Empty/bidi-only holder label falls back cleanly to "Agent"
+        let bidi_lease = SessionLeaseSnapshot {
+            input_epoch: 6,
+            active: Some(ActiveInputLease {
+                holder_id: "run-1".into(),
+                agent_label: "\u{202E}\n".into(),
+                agent_color: "#22c55e".into(),
+                action_summary: "Click".into(),
+                acquired_at_ms: 0,
+            }),
+            waiters: vec![],
+        };
+        let (_, txt_bidi) = format_viewport_lease_hud(2, Some(&bidi_lease)).unwrap();
+        assert_eq!(txt_bidi, "2 Agents · Agent [LEASE]");
     }
 }

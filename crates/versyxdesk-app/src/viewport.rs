@@ -11,7 +11,7 @@ use versyxdesk_core::desktop::guardrails::check_action_guardrails;
 use versyxdesk_core::types::{
     ActionPreviewMeta, AgentRunState, AgentRunStatus, AgentStepStatus, ControlMode, DesktopAction,
     HostGuardrails, HostProtocol, McpActivityRecord, McpActivityStatus, MonitorInfo,
-    MouseButton as CoreMouseButton, ScreenRegion, SessionInfo, TypeMethod,
+    MouseButton as CoreMouseButton, RegionWatcherStatus, ScreenRegion, SessionInfo, TypeMethod,
 };
 use gpui::{
     AnyElement, Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
@@ -142,13 +142,22 @@ pub fn map_canvas_point_to_remote_clamped(
     Some((rx, ry))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverlayKind {
+    SavedRegion,
+    ProtectedZone,
+    WatcherArmed,
+    WatcherTriggered,
+    WatcherPaused,
+}
+
 #[derive(Clone)]
 struct OverlayPaintRect {
     x: f32,
     y: f32,
     w: f32,
     h: f32,
-    is_zone: bool,
+    kind: OverlayKind,
     highlighted: bool,
 }
 
@@ -159,7 +168,57 @@ struct DraftPaintRect {
     w: f32,
     h: f32,
     is_zone: bool,
+    is_watcher: bool,
     valid: bool,
+}
+
+fn paint_dashed_rect_outline(
+    window: &mut Window,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    thickness: f32,
+    color: gpui::Hsla,
+) {
+    let t = thickness.min(w * 0.5).min(h * 0.5).max(1.0);
+    let dash = 8.0_f32;
+    let gap = 5.0_f32;
+    let step = dash + gap;
+
+    // Top & bottom dashed horizontal edges
+    let mut cx_d = 0.0_f32;
+    while cx_d < w {
+        let seg_w = (w - cx_d).min(dash);
+        if seg_w > 0.5 {
+            window.paint_quad(fill(
+                Bounds::new(point(px(x + cx_d), px(y)), size(px(seg_w), px(t))),
+                color,
+            ));
+            window.paint_quad(fill(
+                Bounds::new(point(px(x + cx_d), px(y + h - t)), size(px(seg_w), px(t))),
+                color,
+            ));
+        }
+        cx_d += step;
+    }
+
+    // Left & right dashed vertical edges
+    let mut cy_d = 0.0_f32;
+    while cy_d < h {
+        let seg_h = (h - cy_d).min(dash);
+        if seg_h > 0.5 {
+            window.paint_quad(fill(
+                Bounds::new(point(px(x), px(y + cy_d)), size(px(t), px(seg_h))),
+                color,
+            ));
+            window.paint_quad(fill(
+                Bounds::new(point(px(x + w - t), px(y + cy_d)), size(px(t), px(seg_h))),
+                color,
+            ));
+        }
+        cy_d += step;
+    }
 }
 
 fn paint_rect_outline(
@@ -2227,91 +2286,140 @@ pub fn render_viewport(
         }
     }
 
-    // Saved Region & Protected No-Click Zone Overlays + Active Rubber-Band Draw Canvas
-    if wb.show_overlays || is_drawing {
+    // Saved Region, Protected No-Click Zone & Active Region Watcher Overlays + Rubber-Band Draw Canvas
+    let session_watchers: Vec<_> = wb
+        .all_watchers
+        .iter()
+        .filter(|w| w.session_id == info.id)
+        .collect();
+    if wb.show_overlays || is_drawing || !session_watchers.is_empty() {
         let editing_region_lower = draw_mode.and_then(|dm| match &dm.target {
             ViewportDrawTarget::SavedRegion { editing_name } => {
                 editing_name.as_deref().map(str::to_lowercase)
             }
-            ViewportDrawTarget::ProtectedZone { .. } => None,
+            ViewportDrawTarget::ProtectedZone { .. } | ViewportDrawTarget::RegionWatcher => None,
         });
         let editing_zone_index = draw_mode.and_then(|dm| match &dm.target {
             ViewportDrawTarget::ProtectedZone { editing_index, .. } => *editing_index,
-            ViewportDrawTarget::SavedRegion { .. } => None,
+            ViewportDrawTarget::SavedRegion { .. } | ViewportDrawTarget::RegionWatcher => None,
         });
 
         let mut overlay_rects: Vec<OverlayPaintRect> = Vec::new();
-        let mut label_items: Vec<(String, f32, f32, bool, bool)> = Vec::new();
+        let mut label_items: Vec<(String, f32, f32, OverlayKind, bool)> = Vec::new();
 
-        for reg in &wb.active_host_regions {
-            let reg_lower = reg.name.to_lowercase();
-            if editing_region_lower.as_deref() == Some(reg_lower.as_str()) {
-                continue;
+        if wb.show_overlays || is_drawing {
+            for reg in &wb.active_host_regions {
+                let reg_lower = reg.name.to_lowercase();
+                if editing_region_lower.as_deref() == Some(reg_lower.as_str()) {
+                    continue;
+                }
+                let Some(vis) = clip_rect_to_desktop(
+                    i64::from(reg.x),
+                    i64::from(reg.y),
+                    reg.width,
+                    reg.height,
+                    remote_w,
+                    remote_h,
+                ) else {
+                    continue;
+                };
+                let highlighted = wb.hovered_overlay.as_ref().is_some_and(|h| {
+                    matches!(h, OverlayHighlightTarget::Region(n) if n.to_lowercase() == reg_lower)
+                });
+                overlay_rects.push(OverlayPaintRect {
+                    x: vis.x as f32,
+                    y: vis.y as f32,
+                    w: vis.width as f32,
+                    h: vis.height as f32,
+                    kind: OverlayKind::SavedRegion,
+                    highlighted,
+                });
+                label_items.push((
+                    reg.name.clone(),
+                    vis.x as f32,
+                    vis.y as f32,
+                    OverlayKind::SavedRegion,
+                    highlighted,
+                ));
             }
+
+            for (ix, zone) in wb.active_host_guardrails.protected_zones.iter().enumerate() {
+                if editing_zone_index == Some(ix) {
+                    continue;
+                }
+                let Some(vis) = clip_rect_to_desktop(
+                    i64::from(zone.x),
+                    i64::from(zone.y),
+                    zone.width,
+                    zone.height,
+                    remote_w,
+                    remote_h,
+                ) else {
+                    continue;
+                };
+                let highlighted =
+                    wb.hovered_overlay == Some(OverlayHighlightTarget::ProtectedZone(ix));
+                overlay_rects.push(OverlayPaintRect {
+                    x: vis.x as f32,
+                    y: vis.y as f32,
+                    w: vis.width as f32,
+                    h: vis.height as f32,
+                    kind: OverlayKind::ProtectedZone,
+                    highlighted,
+                });
+                label_items.push((
+                    zone.name.clone(),
+                    vis.x as f32,
+                    vis.y as f32,
+                    OverlayKind::ProtectedZone,
+                    highlighted,
+                ));
+            }
+        }
+
+        // Active session Region Watchers render subtle emerald/amber dashed overlays even when
+        // generic Saved Region overlays are toggled off so armed watchers stay visible.
+        for watcher in &session_watchers {
             let Some(vis) = clip_rect_to_desktop(
-                i64::from(reg.x),
-                i64::from(reg.y),
-                reg.width,
-                reg.height,
+                i64::from(watcher.region.x),
+                i64::from(watcher.region.y),
+                watcher.region.width,
+                watcher.region.height,
                 remote_w,
                 remote_h,
             ) else {
                 continue;
             };
             let highlighted = wb.hovered_overlay.as_ref().is_some_and(|h| {
-                matches!(h, OverlayHighlightTarget::Region(n) if n.to_lowercase() == reg_lower)
+                matches!(h, OverlayHighlightTarget::RegionWatcher(id) if id == &watcher.id)
             });
-            overlay_rects.push(OverlayPaintRect {
-                x: vis.x as f32,
-                y: vis.y as f32,
-                w: vis.width as f32,
-                h: vis.height as f32,
-                is_zone: false,
-                highlighted,
-            });
-            label_items.push((
-                reg.name.clone(),
-                vis.x as f32,
-                vis.y as f32,
-                false,
-                highlighted,
-            ));
-        }
-
-        for (ix, zone) in wb.active_host_guardrails.protected_zones.iter().enumerate() {
-            if editing_zone_index == Some(ix) {
-                continue;
-            }
-            let Some(vis) = clip_rect_to_desktop(
-                i64::from(zone.x),
-                i64::from(zone.y),
-                zone.width,
-                zone.height,
-                remote_w,
-                remote_h,
-            ) else {
-                continue;
+            let kind = match watcher.status {
+                RegionWatcherStatus::Armed => OverlayKind::WatcherArmed,
+                RegionWatcherStatus::Triggered => OverlayKind::WatcherTriggered,
+                RegionWatcherStatus::Paused | RegionWatcherStatus::Error => {
+                    OverlayKind::WatcherPaused
+                }
             };
-            let highlighted = wb.hovered_overlay == Some(OverlayHighlightTarget::ProtectedZone(ix));
+            let tag = match watcher.status {
+                RegionWatcherStatus::Triggered => format!("[TRIGGERED] {}", watcher.name),
+                RegionWatcherStatus::Paused => format!("[PAUSED] {}", watcher.name),
+                RegionWatcherStatus::Error => format!("[ERR] {}", watcher.name),
+                RegionWatcherStatus::Armed => format!("[WATCH] {}", watcher.name),
+            };
             overlay_rects.push(OverlayPaintRect {
                 x: vis.x as f32,
                 y: vis.y as f32,
                 w: vis.width as f32,
                 h: vis.height as f32,
-                is_zone: true,
+                kind,
                 highlighted,
             });
-            label_items.push((
-                zone.name.clone(),
-                vis.x as f32,
-                vis.y as f32,
-                true,
-                highlighted,
-            ));
+            label_items.push((tag, vis.x as f32, vis.y as f32, kind, highlighted));
         }
 
         let live_draft: Option<(DraftPaintRect, ScreenRegion)> = draw_mode.and_then(|dm| {
             let is_zone = dm.target.is_protected_zone();
+            let is_watcher = dm.target.is_region_watcher();
             if let (Some(a), Some(b)) = (dm.drag_start, dm.drag_current) {
                 let max_x = i32::try_from(remote_w).unwrap_or(i32::MAX);
                 let max_y = i32::try_from(remote_h).unwrap_or(i32::MAX);
@@ -2335,6 +2443,7 @@ pub fn render_viewport(
                         w: reg.width as f32,
                         h: reg.height as f32,
                         is_zone,
+                        is_watcher,
                         valid,
                     },
                     reg,
@@ -2348,6 +2457,7 @@ pub fn render_viewport(
                             w: reg.width as f32,
                             h: reg.height as f32,
                             is_zone,
+                            is_watcher,
                             valid: true,
                         },
                         reg,
@@ -2382,22 +2492,48 @@ pub fn render_viewport(
                             if rw < 1.0 || rh < 1.0 {
                                 continue;
                             }
-                            let (fill_col, border_col, border_w) = if item.is_zone {
-                                if item.highlighted {
-                                    (rgba(0xf59e0b3d), theme::amber_300(), 2.5)
-                                } else {
-                                    (rgba(0xf59e0b22), theme::amber_400(), 1.5)
+                            let (fill_col, border_col, border_w, dashed) = match item.kind {
+                                OverlayKind::ProtectedZone => {
+                                    if item.highlighted {
+                                        (rgba(0xf59e0b3d), theme::amber_300(), 2.5, false)
+                                    } else {
+                                        (rgba(0xf59e0b22), theme::amber_400(), 1.5, false)
+                                    }
                                 }
-                            } else if item.highlighted {
-                                (rgba(0x38bdf838), theme::sky_300(), 2.5)
-                            } else {
-                                (rgba(0x38bdf820), theme::sky_border_strong(), 1.5)
+                                OverlayKind::SavedRegion => {
+                                    if item.highlighted {
+                                        (rgba(0x38bdf838), theme::sky_300(), 2.5, false)
+                                    } else {
+                                        (rgba(0x38bdf820), theme::sky_border_strong(), 1.5, false)
+                                    }
+                                }
+                                OverlayKind::WatcherArmed => {
+                                    if item.highlighted {
+                                        (rgba(0x22c55e28), theme::signal_live(), 2.5, true)
+                                    } else {
+                                        (rgba(0x22c55e14), theme::signal_live(), 1.5, true)
+                                    }
+                                }
+                                OverlayKind::WatcherTriggered => {
+                                    if item.highlighted {
+                                        (rgba(0xf59e0b34), theme::amber_300(), 2.5, true)
+                                    } else {
+                                        (rgba(0xf59e0b20), theme::amber_400(), 2.0, true)
+                                    }
+                                }
+                                OverlayKind::WatcherPaused => {
+                                    if item.highlighted {
+                                        (rgba(0xffffff1a), theme::text_secondary(), 2.0, true)
+                                    } else {
+                                        (rgba(0xffffff0d), theme::text_muted(), 1.5, true)
+                                    }
+                                }
                             };
                             window.paint_quad(fill(
                                 Bounds::new(point(px(x0), px(y0)), size(px(rw), px(rh))),
                                 fill_col,
                             ));
-                            if item.is_zone {
+                            if item.kind == OverlayKind::ProtectedZone {
                                 let hatch_col = if item.highlighted {
                                     rgba(0xfbbf2458).into()
                                 } else {
@@ -2405,7 +2541,11 @@ pub fn render_viewport(
                                 };
                                 paint_diagonal_hatch(window, x0, y0, x1, y1, 14.0, hatch_col);
                             }
-                            paint_rect_outline(window, x0, y0, rw, rh, border_w, border_col);
+                            if dashed {
+                                paint_dashed_rect_outline(window, x0, y0, rw, rh, border_w, border_col);
+                            } else {
+                                paint_rect_outline(window, x0, y0, rw, rh, border_w, border_col);
+                            }
                         }
 
                         if let Some(d) = draft_paint {
@@ -2419,6 +2559,8 @@ pub fn render_viewport(
                                 (rgba(0xef444424), theme::rose_400(), theme::rose_300())
                             } else if d.is_zone {
                                 (rgba(0xf59e0b33), theme::amber_400(), theme::amber_200())
+                            } else if d.is_watcher {
+                                (rgba(0x22c55e28), theme::signal_live(), theme::signal_live_text())
                             } else {
                                 (rgba(0x38bdf830), theme::sky_400(), theme::sky_200())
                             };
@@ -2437,7 +2579,11 @@ pub fn render_viewport(
                                     rgba(0xfbbf244a).into(),
                                 );
                             }
-                            paint_rect_outline(window, x0, y0, rw, rh, 2.0, border_col);
+                            if d.is_watcher {
+                                paint_dashed_rect_outline(window, x0, y0, rw, rh, 2.0, border_col);
+                            } else {
+                                paint_rect_outline(window, x0, y0, rw, rh, 2.0, border_col);
+                            }
                             // Crisp 6×6 corner handles on the active rubber-band / draft rectangle
                             if d.valid && rw >= 12.0 && rh >= 12.0 {
                                 let hs = 6.0;
@@ -2464,13 +2610,13 @@ pub fn render_viewport(
             );
         }
 
-        // Non-interactive clamped corner labels for saved regions & protected zones
-        for (name, rx, ry, is_zone, highlighted) in label_items {
+        // Non-interactive clamped corner labels for saved regions, protected zones & watchers
+        for (name, rx, ry, kind, highlighted) in label_items {
             let left_px = (rx * tf.scale_x + 4.0).clamp(4.0, (tf.draw_w - 96.0).max(4.0));
             let top_px = (ry * tf.scale_y + 4.0).clamp(4.0, (tf.draw_h - 24.0).max(4.0));
-            let label_max_w = (tf.draw_w - left_px - 4.0).clamp(48.0, 176.0);
-            let (bg_col, border_col, fg_col) = if is_zone {
-                (
+            let label_max_w = (tf.draw_w - left_px - 4.0).clamp(48.0, 210.0);
+            let (bg_col, border_col, fg_col) = match kind {
+                OverlayKind::ProtectedZone => (
                     theme::amber_bg_dark(),
                     if highlighted {
                         theme::amber_300()
@@ -2478,9 +2624,8 @@ pub fn render_viewport(
                         theme::amber_border()
                     },
                     theme::amber_200(),
-                )
-            } else {
-                (
+                ),
+                OverlayKind::SavedRegion => (
                     theme::sky_bg_dark(),
                     if highlighted {
                         theme::sky_300()
@@ -2488,9 +2633,36 @@ pub fn render_viewport(
                         theme::sky_border()
                     },
                     theme::sky_200(),
-                )
+                ),
+                OverlayKind::WatcherArmed => (
+                    rgba(0x08180ff0).into(),
+                    if highlighted {
+                        theme::signal_live()
+                    } else {
+                        theme::signal_live_border()
+                    },
+                    theme::signal_live_text(),
+                ),
+                OverlayKind::WatcherTriggered => (
+                    theme::amber_bg_dark(),
+                    if highlighted {
+                        theme::amber_300()
+                    } else {
+                        theme::amber_border_strong()
+                    },
+                    theme::amber_200(),
+                ),
+                OverlayKind::WatcherPaused => (
+                    rgba(0x141414ee).into(),
+                    if highlighted {
+                        theme::text_white()
+                    } else {
+                        theme::border_strong()
+                    },
+                    theme::text_secondary(),
+                ),
             };
-            let display_text = if is_zone {
+            let display_text = if kind == OverlayKind::ProtectedZone {
                 format!("⊘ {name}")
             } else {
                 name
@@ -2534,6 +2706,8 @@ pub fn render_viewport(
                 (rgba(0x1f0c0ff0).into(), theme::rose_border(), theme::rose_200())
             } else if d.is_zone {
                 (theme::amber_bg_dark(), theme::amber_border_strong(), theme::amber_200())
+            } else if d.is_watcher {
+                (rgba(0x08180ff0).into(), theme::signal_live_border(), theme::signal_live_text())
             } else {
                 (theme::sky_bg_dark(), theme::sky_border_strong(), theme::sky_200())
             };
@@ -3938,9 +4112,156 @@ pub fn render_viewport(
                 )
             },
         )
+        // ---------------- CLICKABLE SMART ALERT BANNER (REGION WATCHERS) ----------------
+        .when(!wb.watcher_alerts.is_empty() && draw_hud_state.is_none(), |stage| {
+            let alert = &wb.watcher_alerts[0];
+            let extra = wb.watcher_alerts.len().saturating_sub(1);
+            let is_other_session = alert.session_id != info.id;
+            let jump_sid = alert.session_id.clone();
+            let dismiss_id = alert.alert_id.clone();
+            let summary_txt = match alert.ocr_snippet.as_deref().filter(|s| !s.is_empty()) {
+                Some(snip) => format!("{} — {} ({snip})", alert.watcher_name, alert.summary),
+                None => format!("{} — {}", alert.watcher_name, alert.summary),
+            };
+            let host_txt = alert.host_name.clone();
+            let has_display_confirm = wb
+                .pending_display_confirm
+                .as_ref()
+                .is_some_and(|p| info.connected && p.session_id == info.id);
+            let has_rec_hud = wb.is_recording_active_session();
+            let has_sbs_bar = !wb.side_by_side_monitors.is_empty();
+            let top_offset = if window.is_fullscreen() && wb.is_fullscreen_pill_shown() {
+                50.
+            } else if has_sbs_bar {
+                36.
+            } else {
+                12.
+            } + if has_display_confirm { 46. } else { 0. }
+                + if has_rec_hud { 46. } else { 0. };
+
+            stage.child(
+                div()
+                    .absolute()
+                    .top(px(top_offset))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .px(px(12.))
+                    .child(
+                        div()
+                            .id("vp-watcher-alert-banner")
+                            .occlude()
+                            .cursor_default()
+                            .max_w(px((stage_w - 24.0).clamp(260.0, 680.0)))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(theme::RADIUS_MD))
+                            .bg(rgba(0x09160ef4))
+                            .border_1()
+                            .border_color(theme::signal_live_border())
+                            .shadow_lg()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    this.update_remote_cursor_local_pos(None, cx);
+                                }
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .child(div().flex_none().size(px(7.)).rounded_full().bg(theme::signal_live()))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::signal_live_bg())
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(9.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::signal_live_text())
+                                    .child(if extra > 0 {
+                                        format!("ALERT +{extra}")
+                                    } else {
+                                        "ALERT".to_string()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .max_w(px(120.))
+                                    .truncate()
+                                    .text_size(px(theme::TEXT_XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text_white())
+                                    .child(host_txt),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_XS))
+                                    .text_color(theme::text_secondary())
+                                    .child(summary_txt),
+                            )
+                            .when(is_other_session, |row| {
+                                row.child(
+                                    div()
+                                        .id("vp-alert-jump")
+                                        .flex_none()
+                                        .px(px(7.))
+                                        .py(px(2.5))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::signal_live_bg())
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::signal_live_text())
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba(0x22c55e33)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.jump_to_session(&jump_sid, false, window, cx);
+                                        }))
+                                        .child("Jump"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("vp-alert-dismiss")
+                                    .flex_none()
+                                    .size(px(20.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(theme::text_muted())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::bg_hover()).text_color(theme::text_white())
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.dismiss_watcher_alert(&dismiss_id, cx);
+                                    }))
+                                    .child(Icon::new(IconName::Close).size(px(11.))),
+                            ),
+                    ),
+            )
+        })
         // ---------------- FLOATING INTERACTIVE DRAW MODE HUD BAR ----------------
         .when_some(draw_hud_state, |stage, dm| {
             let is_zone = dm.target.is_protected_zone();
+            let is_watcher = dm.target.is_region_watcher();
             let is_editing = dm.target.is_editing();
             let is_dragging = dm.drag_start.is_some();
             let (accent_dot, badge_bg, badge_border, badge_fg, save_bg, save_hover, save_fg) =
@@ -3953,6 +4274,16 @@ pub fn render_viewport(
                         theme::amber_bg(),
                         rgba(0xf59e0b3a),
                         theme::amber_200(),
+                    )
+                } else if is_watcher {
+                    (
+                        theme::signal_live(),
+                        theme::signal_live_bg(),
+                        theme::signal_live_border(),
+                        theme::signal_live_text(),
+                        theme::signal_live_bg(),
+                        rgba(0x22c55e33),
+                        theme::signal_live_text(),
                     )
                 } else {
                     (
@@ -3972,11 +4303,15 @@ pub fn render_viewport(
                     .is_some_and(|r| (canvas_rel_top + r.y as f32 * tf.scale_y) < 84.0);
             let show_hud_coords = stage_w >= 580.0;
 
-            let badge_label = match (is_zone, is_editing) {
-                (false, false) => "DRAW REGION",
-                (false, true) => "EDIT REGION",
-                (true, false) => "DRAW ZONE",
-                (true, true) => "EDIT ZONE",
+            let badge_label = if is_watcher {
+                "WATCH REGION"
+            } else {
+                match (is_zone, is_editing) {
+                    (false, false) => "DRAW REGION",
+                    (false, true) => "EDIT REGION",
+                    (true, false) => "DRAW ZONE",
+                    (true, true) => "EDIT ZONE",
+                }
             };
 
             let hud_card = if !is_dragging && let Some(rect) = dm.draft_rect {
@@ -4067,7 +4402,7 @@ pub fn render_viewport(
                                 cx.stop_propagation();
                                 this.commit_viewport_draw(window, cx);
                             }))
-                            .child("Save"),
+                            .child(if is_watcher { "Use Region" } else { "Save" }),
                     )
                     .child(
                         div()
@@ -4115,6 +4450,8 @@ pub fn render_viewport(
             } else {
                 let prompt_text = if is_dragging {
                     "Release mouse to set bounds — Esc to cancel"
+                } else if is_watcher {
+                    "Click & drag on the desktop to define a Visual Region Watcher"
                 } else if is_zone {
                     "Click & drag on the desktop to define a Protected No-Click Zone"
                 } else {

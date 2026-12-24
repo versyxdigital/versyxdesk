@@ -155,7 +155,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 - `[~]` **Additional Native AI Providers (Google Gemini, OpenAI-Compatible Endpoints & Antigravity CLI `agy` Harness)** *(on `develop`)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Add first-class **Google Gemini** multimodal vision support (`x-goog-api-key` header + `functionDeclarations`), a generic **OpenAI-Compatible** provider profile (OpenRouter, LM Studio, vLLM, Azure OpenAI, LiteLLM, Custom), and a ToS-compliant MCP-only **Antigravity CLI (`agy`)** Local Harness preset alongside Anthropic, OpenAI/Codex, Ollama, and CLI harnesses.
-- `[ ]` **Visual Region Watchers & Smart Alerts ("Watch This Region")**
+- `[~]` **Visual Region Watchers & Smart Alerts ("Watch This Region")** *(on `develop`)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Reuse `desktop_wait_for_change` and local offline Windows OCR to watch a screen region on any live session (e.g., builds, renders, installers, dashboards) and fire a local Windows toast notification — or trigger a Playbook — when visuals settle or OCR text matches a configured pattern.
 

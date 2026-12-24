@@ -71,6 +71,7 @@ async fn main() -> anyhow::Result<()> {
 
     tokio::signal::ctrl_c().await?;
     tracing::info!("Shutting down VersyxDesk server and disposing active sessions...");
+    versyxdesk_core::desktop::watchers::REGION_WATCHER_MANAGER.clear_all();
     versyxdesk_core::fleet::FLEET_DISPATCHER.cancel_all();
     AGENT_RUNNER.stop_all_runs();
     SESSION_MANAGER.dispose_all();

@@ -11,6 +11,7 @@ mod launcher;
 mod markdown;
 mod mermaid;
 mod monitor_window;
+mod notifications;
 mod sidebar;
 mod state;
 mod theme;

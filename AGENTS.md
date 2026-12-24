@@ -41,7 +41,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   │   │                          # direct_native, direct_rdp (ironrdp + RDPSND audio), direct_vnc, sandbox,
     │   │   │                          # framebuffer, canvas, dvr_cache (two-tier 1920px cache),
     │   │   │                          # dvr_export (WebP/GIF/MP4/Markdown), keysyms, protocol, visual_diff,
-    │   │   │                          # guardrails, session_manager
+    │   │   │                          # watchers (Region Watchers & linear-time OCR alerts), guardrails, session_manager
     │   │   ├── agent/                 # runner, tools, providers/{anthropic,openai_sub,gemini,openai_compat,ollama,harness}
     │   │   ├── diagnostics.rs         # Zero-secret Markdown diagnostics builder, MCP setup snippets, local probe
     │   │   ├── fleet.rs               # Multi-host Fleet Playbook dispatcher (Prompt & ActionSequence fan-out, human-only)
@@ -64,6 +64,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
         └── src/                       # main, assets, audio (cpal), clipboard (auto-sync watcher),
                                        # keyboard_grab (WH_KEYBOARD_LL), monitor_window (pop-out GPUI windows),
+                                       # notifications (Win32 STA Shell_NotifyIconW toasts),
                                        # state, theme, topbar, viewport, launcher, host_modal, vault_modal,
                                        # help_drawer, update_modal, color_picker, markdown, mermaid,
                                        # sidebar/{agent_tab,dvr_tab,controls_tab,providers_tab}

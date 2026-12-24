@@ -20,3 +20,4 @@ pub mod ssh_tunnel;
 pub mod ui_tree;
 pub mod video_codec;
 pub mod visual_diff;
+pub mod watchers;

@@ -8535,6 +8535,7 @@ impl SessionManager {
             sess
         };
         if let Some(sess) = removed {
+            crate::desktop::watchers::REGION_WATCHER_MANAGER.remove_session_watchers(id);
             sess.dispose();
             self.bump_sessions_revision();
             true
@@ -8544,6 +8545,7 @@ impl SessionManager {
     }
 
     pub fn dispose_all(&self) {
+        crate::desktop::watchers::REGION_WATCHER_MANAGER.clear_all();
         crate::fleet::FLEET_DISPATCHER.cancel_all();
         crate::agent::runner::AGENT_RUNNER.stop_all_runs();
         let all: Vec<Arc<DesktopSession>> = {

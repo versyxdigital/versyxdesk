@@ -10,6 +10,7 @@ use crate::keyboard_grab::{
     GrabEvent, KeyboardGrabManager, MAX_GRAB_WINDOWS, extract_win32_hwnd,
 };
 use crate::monitor_window::MonitorWindowView;
+use crate::notifications::DesktopNotifier;
 use crate::theme::{
     ProvidersSubTab, ScaleMode, SidebarTab, data_url_to_render_image, image_bytes_to_render_image,
     keystroke_to_typed_char, keystroke_to_x11_keysym, rgba_bytes_to_render_image,
@@ -49,6 +50,10 @@ use versyxdesk_core::desktop::ssh_tunnel::{
     parse_and_normalize_ssh_host_key_pin, probe_ssh_host_key,
 };
 use versyxdesk_core::desktop::ui_tree::pick_best_point_hit_node;
+use versyxdesk_core::desktop::watchers::{
+    CreateRegionWatcherInput, DEFAULT_POLL_INTERVAL_MS, DEFAULT_QUIET_MS, REGION_WATCHER_MANAGER,
+    WatcherToggleAction,
+};
 use versyxdesk_core::diagnostics::{
     DiagnosticsBundle, DiagnosticsOptions, McpClientKind, build_diagnostics_bundle,
     detect_runtime_environment_with_ffmpeg, export_diagnostics_bundle_atomic,
@@ -75,10 +80,10 @@ use versyxdesk_core::types::{
     ControlMode, DesktopAction, DvrExportFormat, DvrExportOptions, FileTransferProgressInfo,
     FileTransferState, FleetDispatchRun, FleetDispatchStatus, HarnessMode, HarnessPreset,
     HostGuardrails, HostProtocol, HostPublicConfig, KeyboardGrabEscapeChord, McpActivityRecord,
-    MonitorInfo, MouseButton as CoreMouseButton, NewlineMode, OcrFallbackMode, OpenAISubMode,
-    PendingApprovalItem, PendingApprovalKind, Playbook, PlaybookKind, PlaybookParam,
-    ProtectedZone, ProviderId, RdpSecurity, RecordedAction, ResizeMethod, SanitizedConfig,
-    SavedRegion, ScreenRegion, SessionInfo, SessionStreamEvent, SshAuthMethod, SshTunnelConfig,
+    MonitorInfo, MouseButton as CoreMouseButton, NewlineMode, OcrFallbackMode, OcrMatchMode,
+    OpenAISubMode, PendingApprovalItem, PendingApprovalKind, Playbook, PlaybookKind, PlaybookParam,
+    ProtectedZone, ProviderId, RdpSecurity, RecordedAction, RegionWatcherAlert, RegionWatcherInfo,
+    RegionWatcherTrigger, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion, SessionInfo, SessionStreamEvent, SshAuthMethod, SshTunnelConfig,
     TimelineFrame, TransferredFileInfo, TypeMethod, UiInspectOptions, UiInspectScope,
     VaultLockMode, VaultPublicStatus, WindowsHelloAvailability,
 };
@@ -561,6 +566,14 @@ pub fn compute_match_window_target(
 pub enum OverlayHighlightTarget {
     Region(String),
     ProtectedZone(usize),
+    RegionWatcher(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionWatcherTriggerMode {
+    VisualSettle,
+    VisualChange,
+    OcrMatch,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -576,6 +589,8 @@ pub enum ViewportDrawTarget {
         /// silently overwrite a different zone.
         editing_original: Option<ProtectedZone>,
     },
+    /// Interactive drag-to-select rectangle for a new Visual Region Watcher.
+    RegionWatcher,
 }
 
 impl ViewportDrawTarget {
@@ -595,6 +610,10 @@ impl ViewportDrawTarget {
 
     pub fn is_protected_zone(&self) -> bool {
         matches!(self, Self::ProtectedZone { .. })
+    }
+
+    pub fn is_region_watcher(&self) -> bool {
+        matches!(self, Self::RegionWatcher)
     }
 
     pub fn is_editing(&self) -> bool {
@@ -854,6 +873,8 @@ pub struct ControlInputs {
     pub zone_w: Entity<InputState>,
     pub zone_h: Entity<InputState>,
     pub blocked_hotkey: Entity<InputState>,
+    pub watcher_name: Entity<InputState>,
+    pub watcher_ocr_pattern: Entity<InputState>,
 }
 
 pub struct ProviderInputs {
@@ -1091,6 +1112,25 @@ pub struct VersyxDeskWorkbench {
     /// Active and recent multi-host Fleet Playbook dispatches.
     pub fleet_runs: Vec<FleetDispatchRun>,
     pub fleet_drawer: Option<FleetDispatchUiState>,
+    /// Visual Region Watchers & Smart Alerts across all open sessions.
+    pub all_watchers: Vec<RegionWatcherInfo>,
+    pub watcher_alerts: Vec<RegionWatcherAlert>,
+    seen_toast_alert_ids: HashSet<String>,
+    pub desktop_notifier: DesktopNotifier,
+    _notify_click_task: Task<()>,
+    pub watcher_form_open: bool,
+    pub watcher_draft_region: Option<ScreenRegion>,
+    pub watcher_draft_region_name: Option<String>,
+    pub watcher_draft_mode: RegionWatcherTriggerMode,
+    pub watcher_draft_ocr_mode: OcrMatchMode,
+    pub watcher_draft_case_sensitive: bool,
+    pub watcher_draft_invert: bool,
+    pub watcher_draft_quiet_ms: u64,
+    pub watcher_draft_poll_ms: u64,
+    pub watcher_draft_repeating: bool,
+    pub watcher_draft_notify_toast: bool,
+    pub watcher_draft_playbook_id: Option<String>,
+    pub watcher_form_error: Option<String>,
     pub mcp_activities: Vec<McpActivityRecord>,
     pub timeline_frames: Vec<TimelineFrame>,
     pub transferred_files: Vec<TransferredFileInfo>,
@@ -1456,6 +1496,7 @@ pub struct VersyxDeskWorkbench {
     last_seen_agent_rev: u64,
     last_seen_approvals_rev: u64,
     last_seen_fleet_rev: u64,
+    last_seen_watchers_rev: u64,
     active_host_cache_id: Option<String>,
     last_rendered_countdown_secs: Option<u64>,
 
@@ -1549,6 +1590,14 @@ impl VersyxDeskWorkbench {
             zone_w: single_input("w", "120", false, window, cx),
             zone_h: single_input("h", "60", false, window, cx),
             blocked_hotkey: single_input("Block hotkey (e.g. win+x)", "", false, window, cx),
+            watcher_name: single_input("Watcher name (e.g. build_output)", "", false, window, cx),
+            watcher_ocr_pattern: single_input(
+                "Text or wildcard (e.g. Finished*|*error*)",
+                "",
+                false,
+                window,
+                cx,
+            ),
         };
 
         let p = &cfg.providers;
@@ -1800,6 +1849,27 @@ impl VersyxDeskWorkbench {
         let (remote_cursor_sync_tx, _) = tokio::sync::watch::channel(initial_remote_cursor_sync);
         let clipboard_watcher = ClientClipboardWatcher::new(initial_clipboard_auto_sync);
         let window_hwnd = extract_win32_hwnd(window);
+        let win_handle_for_notify = window.window_handle();
+        let (desktop_notifier, mut notify_click_rx) = DesktopNotifier::new(window_hwnd);
+        let notify_click_task = cx.spawn(async move |weak, cx| {
+            while let Some(session_id) = notify_click_rx.recv().await {
+                let alive = cx
+                    .update_window(win_handle_for_notify, |_, window, cx| {
+                        weak.update(cx, |this, cx| {
+                            // Fail closed when Security Vault is locked (never attach session behind lock screen)
+                            if !this.vault_status.locked {
+                                this.jump_to_session(&session_id, false, window, cx);
+                            }
+                            true
+                        })
+                        .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        });
         let (keyboard_grab, mut grab_rx) = KeyboardGrabManager::new(initial_escape_chord);
         let grab_event_task = cx.spawn(async move |weak, cx| {
             while let Some(ev) = grab_rx.recv().await {
@@ -1833,6 +1903,24 @@ impl VersyxDeskWorkbench {
             agent_runs_scope_all: false,
             fleet_runs: FLEET_DISPATCHER.list_dispatches(),
             fleet_drawer: None,
+            all_watchers: REGION_WATCHER_MANAGER.list_all_watchers(),
+            watcher_alerts: REGION_WATCHER_MANAGER.list_recent_alerts(),
+            seen_toast_alert_ids: HashSet::new(),
+            desktop_notifier,
+            _notify_click_task: notify_click_task,
+            watcher_form_open: false,
+            watcher_draft_region: None,
+            watcher_draft_region_name: None,
+            watcher_draft_mode: RegionWatcherTriggerMode::VisualSettle,
+            watcher_draft_ocr_mode: OcrMatchMode::Contains,
+            watcher_draft_case_sensitive: false,
+            watcher_draft_invert: false,
+            watcher_draft_quiet_ms: DEFAULT_QUIET_MS,
+            watcher_draft_poll_ms: DEFAULT_POLL_INTERVAL_MS,
+            watcher_draft_repeating: false,
+            watcher_draft_notify_toast: true,
+            watcher_draft_playbook_id: None,
+            watcher_form_error: None,
             mcp_activities: Vec::new(),
             timeline_frames: Vec::new(),
             transferred_files: Vec::new(),
@@ -2143,6 +2231,7 @@ impl VersyxDeskWorkbench {
             last_seen_agent_rev: AGENT_RUNNER.revision(),
             last_seen_approvals_rev: SESSION_MANAGER.approvals_revision(),
             last_seen_fleet_rev: FLEET_DISPATCHER.revision(),
+            last_seen_watchers_rev: REGION_WATCHER_MANAGER.revision(),
             active_host_cache_id: None,
             last_rendered_countdown_secs: None,
             event_rx: None,
@@ -4447,6 +4536,10 @@ impl VersyxDeskWorkbench {
                         });
                     }
                 }
+                SessionStreamEvent::RegionWatcherUpdate { .. }
+                | SessionStreamEvent::RegionWatcherTriggered { .. } => {
+                    // Handled uniformly across ALL open sessions via `REGION_WATCHER_MANAGER.revision()` below
+                }
             }
         }
         // Fallback reconciliation AFTER draining `collected` (handles broadcast `Lagged(_)` without
@@ -4533,6 +4626,9 @@ impl VersyxDeskWorkbench {
                 self.fleet_runs = next_fleet;
                 changed = true;
             }
+        }
+        if self.sync_watchers_and_dispatch_toasts() {
+            changed = true;
         }
         if need_history_refresh {
             let next_history = AGENT_RUNNER.get_run_history();
@@ -5075,6 +5171,7 @@ impl VersyxDeskWorkbench {
         self.all_pending_approvals = list_all_pending_approvals();
         self.last_seen_fleet_rev = FLEET_DISPATCHER.revision();
         self.fleet_runs = FLEET_DISPATCHER.list_dispatches();
+        self.sync_watchers_and_dispatch_toasts();
         self.refresh_active_host_cache();
         self.refresh_playbooks_cache();
         if let Some(ref s) = self.active_session {
@@ -5206,6 +5303,11 @@ impl VersyxDeskWorkbench {
         self.dvr_export_panel_open = false;
         self.dvr_export_region_name = None;
         self.playbook_runner = None;
+        self.watcher_form_open = false;
+        self.watcher_draft_region = None;
+        self.watcher_draft_region_name = None;
+        self.watcher_draft_playbook_id = None;
+        self.watcher_form_error = None;
         self.close_topbar_popovers();
         self.close_provider_dropdowns();
         self.pending_delete_host = None;
@@ -5614,6 +5716,11 @@ impl VersyxDeskWorkbench {
         self.dvr_export_panel_open = false;
         self.dvr_export_region_name = None;
         self.playbook_runner = None;
+        self.watcher_form_open = false;
+        self.watcher_draft_region = None;
+        self.watcher_draft_region_name = None;
+        self.watcher_draft_playbook_id = None;
+        self.watcher_form_error = None;
         if let Some(ref mut rec) = self.playbook_recording {
             rec.recorder.cancel_pending_mouse_press();
         }
@@ -5914,6 +6021,20 @@ impl VersyxDeskWorkbench {
                 }
                 return true;
             }
+        }
+        if self.show_sidebar
+            && self.sidebar_tab == SidebarTab::Controls
+            && self.watcher_form_open
+            && !self.viewport_focus.is_focused(window)
+        {
+            self.watcher_form_open = false;
+            self.watcher_form_error = None;
+            self.suppressed_keyups.insert("escape".to_string());
+            if self.active_session.is_some() {
+                self.focus_viewport(window, cx);
+            }
+            cx.notify();
+            return true;
         }
         false
     }
@@ -11745,6 +11866,32 @@ impl VersyxDeskWorkbench {
                     )
                 }
             }
+            ViewportDrawTarget::RegionWatcher => {
+                // Preserve any custom name the user already typed when redrawing from the open creator
+                let current_typed = self
+                    .control_inputs
+                    .watcher_name
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let initial = if self.watcher_form_open && !current_typed.is_empty() {
+                    current_typed
+                } else {
+                    let existing: Vec<String> = self
+                        .all_watchers
+                        .iter()
+                        .map(|w| w.name.clone())
+                        .collect();
+                    suggest_unique_overlay_name("watch", &existing)
+                };
+                (
+                    ViewportDrawTarget::RegionWatcher,
+                    initial,
+                    self.watcher_draft_region,
+                    "Watcher name (e.g. build_output)",
+                )
+            }
         };
 
         self.draw_name_input.update(cx, |st, cx| {
@@ -11827,6 +11974,11 @@ impl VersyxDeskWorkbench {
                     window,
                     cx,
                 );
+            }
+            ViewportDrawTarget::RegionWatcher => {
+                if let Some(n) = name {
+                    set(&self.control_inputs.watcher_name, n.to_string(), window, cx);
+                }
             }
         }
     }
@@ -12081,7 +12233,234 @@ impl VersyxDeskWorkbench {
                     Err(e) => self.show_toast(e, "warning", cx),
                 }
             }
+            ViewportDrawTarget::RegionWatcher => {
+                let clean = if name.is_empty() {
+                    let existing: Vec<String> =
+                        self.all_watchers.iter().map(|w| w.name.clone()).collect();
+                    suggest_unique_overlay_name("watch", &existing)
+                } else {
+                    name
+                };
+                self.watcher_draft_region = Some(rect);
+                self.watcher_draft_region_name = None;
+                self.watcher_form_error = None;
+                self.control_inputs
+                    .watcher_name
+                    .update(cx, |st, cx| st.set_value(clean.clone(), window, cx));
+                self.watcher_form_open = true;
+                self.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::Controls;
+                self.viewport_draw = None;
+                self.hovered_overlay = None;
+                self.show_toast(
+                    format!(
+                        "Watch region captured ({}×{} @ {},{}) — configure trigger & click Arm Watcher",
+                        rect.width, rect.height, rect.x, rect.y
+                    ),
+                    "info",
+                    cx,
+                );
+                cx.notify();
+            }
         }
+    }
+
+    // ==================== Visual Region Watchers & Smart Alerts ====================
+
+    /// Synchronizes cached Region Watchers & alerts using an O(1) lock-free revision check and
+    /// dispatches native Windows Action Center toasts in chronological (oldest-to-newest) order.
+    fn sync_watchers_and_dispatch_toasts(&mut self) -> bool {
+        let cur_watchers_rev = REGION_WATCHER_MANAGER.revision();
+        if cur_watchers_rev == self.last_seen_watchers_rev {
+            return false;
+        }
+        self.last_seen_watchers_rev = cur_watchers_rev;
+        let mut changed = false;
+
+        let next_watchers = REGION_WATCHER_MANAGER.list_all_watchers();
+        if next_watchers != self.all_watchers {
+            self.all_watchers = next_watchers;
+            changed = true;
+        }
+        let next_alerts = REGION_WATCHER_MANAGER.list_recent_alerts();
+        if next_alerts != self.watcher_alerts {
+            if !self.vault_status.locked {
+                // `next_alerts` is ordered newest-first; iterate `.rev()` so toasts fire oldest -> newest
+                // and `DesktopNotifier::last_session_id` points to the newest alert in the batch!
+                for alert in next_alerts.iter().rev() {
+                    if alert.notify_toast && self.seen_toast_alert_ids.insert(alert.alert_id.clone())
+                    {
+                        let title = format!("VersyxDesk · {}", alert.host_name);
+                        let body = match alert.ocr_snippet.as_deref().filter(|s| !s.is_empty()) {
+                            Some(snip) => {
+                                format!("{}: {} ({snip})", alert.watcher_name, alert.summary)
+                            }
+                            None => format!("{}: {}", alert.watcher_name, alert.summary),
+                        };
+                        self.desktop_notifier
+                            .notify(title, body, alert.session_id.clone());
+                    }
+                }
+            }
+            if self.seen_toast_alert_ids.len() > 128 {
+                let keep: HashSet<String> =
+                    next_alerts.iter().map(|a| a.alert_id.clone()).collect();
+                self.seen_toast_alert_ids = keep;
+            }
+            self.watcher_alerts = next_alerts;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn open_watcher_creator_from_saved_region(
+        &mut self,
+        reg: &SavedRegion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rect = ScreenRegion {
+            x: reg.x,
+            y: reg.y,
+            width: reg.width.max(1),
+            height: reg.height.max(1),
+        };
+        let suggested = format!("Watch {}", reg.name);
+        self.watcher_draft_region = Some(rect);
+        self.watcher_draft_region_name = Some(reg.name.clone());
+        self.watcher_form_error = None;
+        self.watcher_form_open = true;
+        self.control_inputs
+            .watcher_name
+            .update(cx, |st, cx| st.set_value(suggested, window, cx));
+        self.show_sidebar = true;
+        self.sidebar_tab = SidebarTab::Controls;
+        cx.notify();
+    }
+
+    pub fn submit_create_region_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _tokio_guard = self.tokio_rt.enter();
+        let Some(sid) = self.active_session_id.clone() else {
+            self.watcher_form_error = Some("Connect to a Windows target first.".into());
+            cx.notify();
+            return;
+        };
+        let Some(rect) = self.watcher_draft_region else {
+            self.watcher_form_error =
+                Some("Click \"Draw on Canvas\" or \"Watch\" on a Saved Region first.".into());
+            cx.notify();
+            return;
+        };
+        let raw_name = self.control_inputs.watcher_name.read(cx).value().trim().to_string();
+        let name = if raw_name.is_empty() {
+            let existing: Vec<String> = self.all_watchers.iter().map(|w| w.name.clone()).collect();
+            suggest_unique_overlay_name("watch", &existing)
+        } else {
+            raw_name
+        };
+
+        let trigger = match self.watcher_draft_mode {
+            RegionWatcherTriggerMode::VisualSettle => RegionWatcherTrigger::VisualSettle {
+                quiet_ms: self.watcher_draft_quiet_ms,
+                change_threshold: None,
+                require_change_first: true,
+            },
+            RegionWatcherTriggerMode::VisualChange => RegionWatcherTrigger::VisualChange {
+                change_threshold: None,
+            },
+            RegionWatcherTriggerMode::OcrMatch => {
+                let pat = self
+                    .control_inputs
+                    .watcher_ocr_pattern
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                RegionWatcherTrigger::OcrMatch {
+                    pattern: pat,
+                    match_mode: self.watcher_draft_ocr_mode,
+                    case_sensitive: self.watcher_draft_case_sensitive,
+                    invert: self.watcher_draft_invert,
+                }
+            }
+        };
+
+        match REGION_WATCHER_MANAGER.create_watcher(
+            &sid,
+            CreateRegionWatcherInput {
+                name,
+                region: Some(rect),
+                region_name: self.watcher_draft_region_name.clone(),
+                trigger,
+                poll_interval_ms: Some(self.watcher_draft_poll_ms),
+                cooldown_ms: None,
+                repeating: self.watcher_draft_repeating,
+                notify_toast: self.watcher_draft_notify_toast,
+                trigger_playbook_id: self.watcher_draft_playbook_id.clone(),
+                playbook_params: HashMap::new(),
+            },
+        ) {
+            Ok(w) => {
+                self.watcher_form_open = false;
+                self.watcher_form_error = None;
+                self.watcher_draft_region = None;
+                self.watcher_draft_region_name = None;
+                self.watcher_draft_playbook_id = None;
+                self.control_inputs
+                    .watcher_name
+                    .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                self.control_inputs
+                    .watcher_ocr_pattern
+                    .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                self.show_toast(format!("Armed Region Watcher \"{}\"", w.name), "info", cx);
+                self.refresh_all_snapshots(cx);
+            }
+            Err(err) => {
+                self.watcher_form_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn toggle_region_watcher(
+        &mut self,
+        session_id: &str,
+        watcher_id: &str,
+        action: WatcherToggleAction,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(updated) = REGION_WATCHER_MANAGER.toggle_watcher(session_id, watcher_id, action)
+        {
+            self.show_toast(
+                format!("Watcher \"{}\" → {:?}", updated.name, updated.status),
+                "info",
+                cx,
+            );
+            self.refresh_all_snapshots(cx);
+        }
+    }
+
+    pub fn delete_region_watcher(
+        &mut self,
+        session_id: &str,
+        watcher_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if REGION_WATCHER_MANAGER.delete_watcher(session_id, watcher_id) {
+            self.hovered_overlay = None;
+            self.refresh_all_snapshots(cx);
+        }
+    }
+
+    pub fn dismiss_watcher_alert(&mut self, alert_id: &str, cx: &mut Context<Self>) {
+        if REGION_WATCHER_MANAGER.dismiss_alert(alert_id) {
+            self.refresh_all_snapshots(cx);
+        }
+    }
+
+    pub fn clear_all_watcher_alerts(&mut self, cx: &mut Context<Self>) {
+        REGION_WATCHER_MANAGER.clear_alerts();
+        self.refresh_all_snapshots(cx);
     }
 
     pub fn delete_saved_region(&mut self, region_name: &str, cx: &mut Context<Self>) {
@@ -13158,6 +13537,12 @@ impl VersyxDeskWorkbench {
         self.viewport_draw = None;
         self.playbook_recording = None;
         self.fleet_drawer = None;
+        self.watcher_form_open = false;
+        self.watcher_draft_region = None;
+        self.watcher_draft_region_name = None;
+        self.watcher_draft_playbook_id = None;
+        self.watcher_form_error = None;
+        self.desktop_notifier.clear_last_session();
 
         // Lock the vault FIRST so `is_vault_locked()` flips fail-closed and cancels in-flight
         // Fleet dispatches & concurrent agent runs BEFORE disposing open sessions (eliminating
@@ -13179,9 +13564,13 @@ impl VersyxDeskWorkbench {
                 self.active_runs.clear();
                 self.all_pending_approvals.clear();
                 self.fleet_runs = FLEET_DISPATCHER.list_dispatches();
+                self.all_watchers.clear();
+                self.watcher_alerts.clear();
+                self.seen_toast_alert_ids.clear();
                 self.last_seen_agent_rev = AGENT_RUNNER.revision();
                 self.last_seen_approvals_rev = SESSION_MANAGER.approvals_revision();
                 self.last_seen_fleet_rev = FLEET_DISPATCHER.revision();
+                self.last_seen_watchers_rev = REGION_WATCHER_MANAGER.revision();
                 cx.notify();
             }
             Err(err) => {
@@ -13873,8 +14262,10 @@ impl VersyxDeskWorkbench {
             let teardown_ok = cx
                 .update_window(win_handle, |_, window, cx| {
                     let _ = weak.update(cx, |this, cx| {
+                        REGION_WATCHER_MANAGER.clear_all();
                         FLEET_DISPATCHER.cancel_all();
                         AGENT_RUNNER.stop_all_runs();
+                        this.desktop_notifier.shutdown();
                         let all_session_ids: Vec<String> = SESSION_MANAGER
                             .list_sessions()
                             .into_iter()

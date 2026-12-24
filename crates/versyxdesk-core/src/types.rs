@@ -1933,6 +1933,14 @@ pub enum SessionStreamEvent {
     VideoCodecStatus {
         status: VideoCodecStatusPayload,
     },
+    #[serde(rename = "region_watcher_update")]
+    RegionWatcherUpdate {
+        watcher: Box<RegionWatcherInfo>,
+    },
+    #[serde(rename = "region_watcher_triggered")]
+    RegionWatcherTriggered {
+        alert: Box<RegionWatcherAlert>,
+    },
 }
 
 /// Raw RGBA8888 frame buffer shared cheaply across framebuffer, Sandbox, and GPUI viewport.
@@ -2030,4 +2038,109 @@ pub struct FleetDispatchRun {
     pub ended_at: Option<String>,
     pub display_summary: String,
     pub targets: Vec<FleetTargetStatus>,
+}
+
+fn default_watcher_quiet_ms() -> u64 {
+    3_000
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrMatchMode {
+    #[default]
+    Contains,
+    Exact,
+    Wildcard,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RegionWatcherTrigger {
+    #[serde(rename_all = "camelCase")]
+    VisualSettle {
+        #[serde(default = "default_watcher_quiet_ms")]
+        quiet_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change_threshold: Option<f64>,
+        #[serde(default = "default_true")]
+        require_change_first: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    VisualChange {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change_threshold: Option<f64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    OcrMatch {
+        pattern: String,
+        #[serde(default)]
+        match_mode: OcrMatchMode,
+        #[serde(default)]
+        case_sensitive: bool,
+        #[serde(default)]
+        invert: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionWatcherStatus {
+    Armed,
+    Paused,
+    Triggered,
+    /// Reserved for fatal/unrecoverable watcher errors (transient OCR errors keep `Armed` + `last_error`).
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionWatcherInfo {
+    pub id: String,
+    pub session_id: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub name: String,
+    pub region: ScreenRegion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_name: Option<String>,
+    pub trigger: RegionWatcherTrigger,
+    pub poll_interval_ms: u64,
+    pub cooldown_ms: u64,
+    pub repeating: bool,
+    pub notify_toast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_playbook_id: Option<String>,
+    pub status: RegionWatcherStatus,
+    pub trigger_count: u32,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_triggered_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_diff_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ocr_snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionWatcherAlert {
+    pub alert_id: String,
+    pub watcher_id: String,
+    pub watcher_name: String,
+    pub session_id: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playbook_triggered: Option<String>,
+    pub notify_toast: bool,
+    pub timestamp: String,
 }

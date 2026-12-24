@@ -21777,6 +21777,581 @@ async fn milestone11_phase4_concurrent_agents_unified_approvals_and_fleet_dispat
     mock_server.abort();
 }
 
+#[tokio::test]
+async fn milestone11_phase5_region_watchers_visual_settle_change_playbook_and_rest() {
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use versyxdesk_core::desktop::watchers::{MAX_WATCHERS_PER_SESSION, REGION_WATCHER_MANAGER};
+    use versyxdesk_core::playbooks::UpsertPlaybookInput;
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::{CONFIG_STORE, SANDBOX_HOST_ID};
+    use versyxdesk_core::types::{ActionSequenceStepInput, PlaybookKind, PlaybookParam};
+
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_port = api_listener.local_addr().unwrap().port();
+    let api_base = format!("http://127.0.0.1:{api_port}");
+    let api_server = tokio::spawn(async move {
+        let _ = axum::serve(api_listener, build_router(None)).await;
+    });
+    let client = reqwest::Client::new();
+
+    // 1. Create a Sandbox session
+    let sess = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, None, None)
+        .expect("sandbox session");
+    let sid = sess.id.clone();
+
+    // 2. Create a VisualChange watcher over the main desktop area
+    let create_resp: Value = client
+        .post(format!("{api_base}/api/sessions/{sid}/watchers"))
+        .json(&json!({
+            "name": "Sandbox Change Watch",
+            "region": { "x": 40, "y": 40, "width": 900, "height": 560 },
+            "trigger": {
+                "type": "visual_change",
+                "changeThreshold": 0.002
+            },
+            "pollIntervalMs": 500,
+            "repeating": false,
+            "notifyToast": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(create_resp["ok"], true, "create watcher failed: {create_resp}");
+    let wid = create_resp["watcher"]["id"].as_str().unwrap().to_string();
+    assert_eq!(create_resp["watcher"]["status"], "armed");
+
+    // Wait briefly so watcher captures its initial baseline frame
+    tokio::time::sleep(Duration::from_millis(650)).await;
+
+    // Open Notepad inside Sandbox to produce a large visual change inside the watched rectangle
+    let _ = sess
+        .execute_action(
+            versyxdesk_core::types::DesktopAction::Hotkey {
+                keys: vec!["Win".into(), "r".into()],
+            },
+            versyxdesk_core::types::ActionSource::Human,
+        )
+        .await;
+    let _ = sess
+        .execute_action(
+            versyxdesk_core::types::DesktopAction::TypeText {
+                text: "notepad".into(),
+                submit: Some(true),
+                newline_mode: None,
+                method: None,
+                restore_clipboard: None,
+            },
+            versyxdesk_core::types::ActionSource::Human,
+        )
+        .await;
+
+    let mut triggered_change = false;
+    for _ in 0..40 {
+        let list: Value = client
+            .get(format!("{api_base}/api/sessions/{sid}/watchers"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(w) = list["watchers"]
+            .as_array()
+            .and_then(|a| a.iter().find(|w| w["id"] == wid))
+            && w["status"] == "triggered"
+            && w["triggerCount"].as_u64().unwrap_or(0) >= 1
+        {
+            triggered_change = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert!(triggered_change, "VisualChange watcher must fire after Sandbox window opens");
+
+    let all_resp: Value = client
+        .get(format!("{api_base}/api/watchers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        all_resp["alerts"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|al| al["watcherId"] == wid && al["sessionId"] == sid)),
+        "triggered watcher must record alert in GET /api/watchers: {all_resp}"
+    );
+
+    // 3. Toggle Re-arm / Pause / invalid action + Delete
+    let rearm: Value = client
+        .post(format!("{api_base}/api/sessions/{sid}/watchers/{wid}/toggle"))
+        .json(&json!({ "action": "rearm" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rearm["watcher"]["status"], "armed");
+
+    let pause: Value = client
+        .post(format!("{api_base}/api/sessions/{sid}/watchers/{wid}/toggle"))
+        .json(&json!({ "action": "pause" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pause["watcher"]["status"], "paused");
+
+    let bad_toggle = client
+        .post(format!("{api_base}/api/sessions/{sid}/watchers/{wid}/toggle"))
+        .json(&json!({ "action": "invalid_action" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_toggle.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let del_ok = client
+        .delete(format!("{api_base}/api/sessions/{sid}/watchers/{wid}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_ok.status(), reqwest::StatusCode::OK);
+    let del_404 = client
+        .delete(format!("{api_base}/api/sessions/{sid}/watchers/{wid}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_404.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 4. VisualSettle trigger + Auto-Trigger non-secret ActionSequence Playbook
+    let seq_steps: Vec<ActionSequenceStepInput> = serde_json::from_value(json!([
+        { "action": "clipboard_set", "args": { "text": "WATCHER-PLAYBOOK-FIRED" } }
+    ]))
+    .unwrap();
+    let auto_pb = CONFIG_STORE
+        .upsert_playbook(UpsertPlaybookInput {
+            id: None,
+            name: "Watcher Auto Clipboard Test".into(),
+            description: None,
+            host_id: None,
+            tags: vec![],
+            params: vec![],
+            kind: PlaybookKind::ActionSequence {
+                steps: seq_steps,
+                pause_before_submit: false,
+                settle_ms: Some(10),
+            },
+        })
+        .expect("create watcher playbook");
+
+    let settle_resp: Value = client
+        .post(format!("{api_base}/api/sessions/{sid}/watchers"))
+        .json(&json!({
+            "name": "Settle Auto Playbook",
+            "region": { "x": 10, "y": 10, "width": 200, "height": 120 },
+            "trigger": {
+                "type": "visual_settle",
+                "quietMs": 500,
+                "requireChangeFirst": false
+            },
+            "pollIntervalMs": 500,
+            "repeating": false,
+            "notifyToast": false,
+            "triggerPlaybookId": auto_pb.id
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(settle_resp["ok"], true, "create settle watcher failed: {settle_resp}");
+
+    let mut playbook_fired = false;
+    for _ in 0..40 {
+        if sess.clipboard_text() == "WATCHER-PLAYBOOK-FIRED" {
+            playbook_fired = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert!(
+        playbook_fired,
+        "VisualSettle watcher should auto-trigger non-secret ActionSequence playbook"
+    );
+
+    // 5. Reject binding Playbooks with secret: true parameters
+    let secret_pb = CONFIG_STORE
+        .upsert_playbook(UpsertPlaybookInput {
+            id: None,
+            name: "Watcher Secret Reject Test".into(),
+            description: None,
+            host_id: None,
+            tags: vec![],
+            params: vec![PlaybookParam {
+                name: "pw".into(),
+                label: None,
+                description: None,
+                default_value: None,
+                required: true,
+                secret: true,
+            }],
+            kind: PlaybookKind::Prompt {
+                prompt: "Use {{pw}}".into(),
+                autonomy_mode: None,
+                max_steps: None,
+            },
+        })
+        .expect("create secret playbook");
+
+    let secret_reject = client
+        .post(format!("{api_base}/api/sessions/{sid}/watchers"))
+        .json(&json!({
+            "name": "Should Reject Secret PB",
+            "region": { "x": 10, "y": 10, "width": 100, "height": 100 },
+            "trigger": { "type": "visual_change" },
+            "triggerPlaybookId": secret_pb.id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(secret_reject.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 5b. Reject binding Playbook scoped to a DIFFERENT host
+    let other_host_cfg = CONFIG_STORE.upsert_host(versyxdesk_core::store::config::UpsertHostInput {
+        id: Some(format!(
+            "watcher-other-host-{}",
+            &uuid::Uuid::new_v4().to_string()[..8]
+        )),
+        name: "Watcher Other Host".into(),
+        description: None,
+        protocol: Some(versyxdesk_core::types::HostProtocol::Sandbox),
+        hostname: "localhost".into(),
+        port: Some(0),
+        username: None,
+        password: None,
+        domain: None,
+        security: None,
+        ignore_cert: None,
+        pinned_cert_sha256: None,
+        mac_address: None,
+        wol_broadcast: None,
+        ssh_tunnel: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        tags: None,
+    });
+    let other_host_pb = CONFIG_STORE
+        .upsert_playbook(UpsertPlaybookInput {
+            id: None,
+            name: "Watcher Other Host Reject Test".into(),
+            description: None,
+            host_id: Some(other_host_cfg.id.clone()),
+            tags: vec![],
+            params: vec![],
+            kind: PlaybookKind::Prompt {
+                prompt: "Check".into(),
+                autonomy_mode: None,
+                max_steps: None,
+            },
+        })
+        .expect("create other-host playbook");
+    let other_host_reject = client
+        .post(format!("{api_base}/api/sessions/{sid}/watchers"))
+        .json(&json!({
+            "name": "Should Reject Other Host PB",
+            "region": { "x": 10, "y": 10, "width": 100, "height": 100 },
+            "trigger": { "type": "visual_change" },
+            "triggerPlaybookId": other_host_pb.id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_host_reject.status(), reqwest::StatusCode::BAD_REQUEST);
+    let _ = CONFIG_STORE.delete_playbook(&other_host_pb.id);
+    let _ = CONFIG_STORE.delete_host(&other_host_cfg.id);
+
+    // 5c. VisualSettle with `requireChangeFirst: true` stays Armed while static, then fires after
+    //     a visual change + quiet period!
+    let rcf_resp: Value = client
+        .post(format!("{api_base}/api/sessions/{sid}/watchers"))
+        .json(&json!({
+            "name": "Settle After Change",
+            "region": { "x": 40, "y": 40, "width": 900, "height": 560 },
+            "trigger": {
+                "type": "visual_settle",
+                "quietMs": 500,
+                "changeThreshold": 0.002,
+                "requireChangeFirst": true
+            },
+            "pollIntervalMs": 500,
+            "repeating": false,
+            "notifyToast": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rcf_wid = rcf_resp["watcher"]["id"].as_str().unwrap().to_string();
+    // Stay quiet for 1.1s (> quietMs) -> MUST remain `armed` because no change occurred yet!
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let rcf_check: Value = client
+        .get(format!("{api_base}/api/sessions/{sid}/watchers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rcf_state = rcf_check["watchers"]
+        .as_array()
+        .and_then(|a| a.iter().find(|w| w["id"] == rcf_wid))
+        .and_then(|w| w["status"].as_str());
+    assert_eq!(
+        rcf_state,
+        Some("armed"),
+        "VisualSettle(requireChangeFirst=true) must NOT trigger while pixels stay static"
+    );
+    // Now cause a change (open Calculator inside Sandbox) and let it settle -> MUST trigger!
+    let _ = sess
+        .execute_action(
+            versyxdesk_core::types::DesktopAction::Hotkey {
+                keys: vec!["Win".into(), "r".into()],
+            },
+            versyxdesk_core::types::ActionSource::Human,
+        )
+        .await;
+    let _ = sess
+        .execute_action(
+            versyxdesk_core::types::DesktopAction::TypeText {
+                text: "calc".into(),
+                submit: Some(true),
+                newline_mode: None,
+                method: None,
+                restore_clipboard: None,
+            },
+            versyxdesk_core::types::ActionSource::Human,
+        )
+        .await;
+    let mut rcf_triggered = false;
+    for _ in 0..40 {
+        let cur: Value = client
+            .get(format!("{api_base}/api/sessions/{sid}/watchers"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if cur["watchers"]
+            .as_array()
+            .and_then(|a| a.iter().find(|w| w["id"] == rcf_wid))
+            .is_some_and(|w| w["status"] == "triggered")
+        {
+            rcf_triggered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        rcf_triggered,
+        "VisualSettle(requireChangeFirst=true) must trigger after change + quiet period"
+    );
+
+    // 5d. Verify bodyless toggle (Content-Type omitted) works via `parse_optional_json_body`
+    let bodyless_toggle = client
+        .post(format!("{api_base}/api/sessions/{sid}/watchers/{rcf_wid}/toggle"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bodyless_toggle.status(), reqwest::StatusCode::OK);
+
+    // 6. Per-session watcher cap (MAX_WATCHERS_PER_SESSION = 8) + global MAX_TOTAL_WATCHERS (24) + disposal cleanup
+    let mut cap_sids = Vec::new();
+    for _ in 0..4 {
+        let cs = SESSION_MANAGER
+            .create_session(SANDBOX_HOST_ID, None, None)
+            .expect("cap session");
+        cap_sids.push(cs.id.clone());
+    }
+    let cap_sid = cap_sids[0].clone();
+    for i in 0..MAX_WATCHERS_PER_SESSION {
+        let r = client
+            .post(format!("{api_base}/api/sessions/{cap_sid}/watchers"))
+            .json(&json!({
+                "name": format!("Cap Watch {i}"),
+                "region": { "x": 0, "y": 0, "width": 64, "height": 64 },
+                "trigger": { "type": "visual_change" },
+                "pollIntervalMs": 5000,
+                "notifyToast": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::CREATED);
+    }
+    let over_cap = client
+        .post(format!("{api_base}/api/sessions/{cap_sid}/watchers"))
+        .json(&json!({
+            "name": "Cap Watch Overflow",
+            "region": { "x": 0, "y": 0, "width": 64, "height": 64 },
+            "trigger": { "type": "visual_change" },
+            "notifyToast": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_cap.status(), reqwest::StatusCode::CONFLICT);
+
+    // Fill remaining global slots across the other cap sessions until MAX_TOTAL_WATCHERS (24) triggers 409
+    let mut hit_global_cap = false;
+    'outer: for extra_sid in &cap_sids[1..] {
+        for i in 0..MAX_WATCHERS_PER_SESSION {
+            let r = client
+                .post(format!("{api_base}/api/sessions/{extra_sid}/watchers"))
+                .json(&json!({
+                    "name": format!("Global Cap {i}"),
+                    "region": { "x": 0, "y": 0, "width": 64, "height": 64 },
+                    "trigger": { "type": "visual_change" },
+                    "pollIntervalMs": 5000,
+                    "notifyToast": false
+                }))
+                .send()
+                .await
+                .unwrap();
+            if r.status() == reqwest::StatusCode::CONFLICT {
+                hit_global_cap = true;
+                break 'outer;
+            }
+            assert_eq!(r.status(), reqwest::StatusCode::CREATED);
+        }
+    }
+    assert!(hit_global_cap, "MAX_TOTAL_WATCHERS (24) must reject with 409 Conflict");
+
+    // Deleting sessions immediately cleans up all their watchers
+    for s in &cap_sids {
+        SESSION_MANAGER.delete_session(s);
+        assert!(
+            REGION_WATCHER_MANAGER.list_session_watchers(s).is_empty(),
+            "deleting session must remove all its Region Watchers immediately"
+        );
+    }
+
+    // 7. Verify `seq == 0` 1×1 placeholder frames on connecting non-Sandbox sessions are skipped
+    //    (must never false-trigger VisualSettle or fail OCR on the 1×1 placeholder!)
+    let unreach_host = CONFIG_STORE.upsert_host(versyxdesk_core::store::config::UpsertHostInput {
+        id: Some(format!(
+            "watcher-seq0-{}",
+            &uuid::Uuid::new_v4().to_string()[..8]
+        )),
+        name: "Watcher Seq0 Test Host".into(),
+        description: None,
+        protocol: Some(versyxdesk_core::types::HostProtocol::Native),
+        hostname: "192.0.2.199".into(),
+        port: Some(14689),
+        username: None,
+        password: Some("VXD-DEMO-SEQ0".into()),
+        domain: None,
+        security: None,
+        ignore_cert: None,
+        pinned_cert_sha256: None,
+        mac_address: None,
+        wol_broadcast: None,
+        ssh_tunnel: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        tags: None,
+    });
+    let seq0_sess = SESSION_MANAGER
+        .create_session(&unreach_host.id, None, None)
+        .expect("create connecting native session");
+    let seq0_sid = seq0_sess.id.clone();
+    let seq0_resp: Value = client
+        .post(format!("{api_base}/api/sessions/{seq0_sid}/watchers"))
+        .json(&json!({
+            "name": "Seq0 Placeholder Guard",
+            "region": { "x": 10, "y": 10, "width": 100, "height": 100 },
+            "trigger": {
+                "type": "visual_settle",
+                "quietMs": 500,
+                "requireChangeFirst": false
+            },
+            "pollIntervalMs": 500,
+            "notifyToast": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let seq0_wid = seq0_resp["watcher"]["id"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(850)).await;
+    let seq0_list = REGION_WATCHER_MANAGER.list_session_watchers(&seq0_sid);
+    let seq0_w = seq0_list.iter().find(|w| w.id == seq0_wid).unwrap();
+    assert_eq!(
+        seq0_w.status,
+        versyxdesk_core::types::RegionWatcherStatus::Armed,
+        "seq == 0 placeholder must never trigger VisualSettle"
+    );
+    assert_eq!(seq0_w.trigger_count, 0);
+    assert!(seq0_w.last_checked_at.is_none());
+    SESSION_MANAGER.delete_session(&seq0_sid);
+    let _ = CONFIG_STORE.delete_host(&unreach_host.id);
+
+    // 8. Verify Region Watchers are strictly human-only (never exposed on MCP)
+    let mcp_tools: Value = client
+        .post(format!("{api_base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 101, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tool_names: Vec<&str> = mcp_tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(tool_names.len(), 22);
+    assert!(tool_names.iter().all(|n| !n.contains("watch")));
+
+    // Cleanup
+    SESSION_MANAGER.delete_session(&sid);
+    let _ = CONFIG_STORE.delete_playbook(&auto_pb.id);
+    let _ = CONFIG_STORE.delete_playbook(&secret_pb.id);
+    api_server.abort();
+}
+
 
 
 

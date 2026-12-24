@@ -176,7 +176,7 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `GET` | `/api/approvals` | List the unified cross-session pending approvals queue (`agent_step` Co-Pilot + `mcp_call` MCP gate items across all open sessions) |
 | `POST` | `/api/approvals/resolve` | Approve or deny any unified pending approval item (`{ kind: "agent_step" \| "mcp_call", sessionId?, itemId, approved }`, max `4 KiB` body) |
 | `GET` / `POST` / `DELETE` | `/mcp` | MCP discovery JSON (`GET`), Streamable HTTP SSE resource notifications (`GET` with `Accept: text/event-stream` + `Mcp-Session-Id`), JSON-RPC 2.0 (`POST` — 22 tools, Prompts & Resources), and SSE session teardown (`DELETE`) |
-| `GET` (WS) | `/ws/events` | Real-time JSON event stream (`session_update`, `telemetry_update`, `host_update_status`, `clipboard_update` / `clipboard_image_update` with `fromRemote`, AI cursor reticle, DVR frames, MCP gate requests, agent step updates) |
+| `GET` (WS) | `/ws/events` | Real-time JSON event stream (`session_update`, `telemetry_update`, `host_update_status`, `clipboard_update` / `clipboard_image_update` with `fromRemote`, AI cursor reticle, DVR frames, MCP gate requests, agent step updates, `region_watcher_update`, `region_watcher_triggered`) |
 | `GET` (WS) | `/ws/stream` | Binary/protocol session stream endpoint |
 
 ### Hosts, Regions & Guardrails
@@ -226,6 +226,10 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `GET` | `/api/sessions/{id}/transfers` | List active and recent chunked bidirectional file transfers (`FileTransferProgressInfo[]`; live updates also broadcast over `/ws/events?sessionId={id}` as `file_transfer_progress` events) |
 | `POST` | `/api/sessions/{id}/transfers/{transferId}/cancel` | Cancel an active chunked upload or download and immediately clean up temporary `.vxd-part-*.tmp` files |
 | `GET` | `/api/sessions/{id}/files/{filename}` | Download a locally staged file |
+| `GET` | `/api/watchers` | List all active Visual Region Watchers and recent triggered Smart Alerts across open sessions. Strictly **human-only** (intentionally excluded from MCP). |
+| `GET` / `POST` | `/api/sessions/{id}/watchers` | List or create a Visual Region Watcher (`{ name, region? \| regionName?, trigger: visual_settle \| visual_change \| ocr_match, pollIntervalMs?, cooldownMs?, repeating?, notifyToast?, triggerPlaybookId?, playbookParams? }`, max `8 KiB` body, cap `8`/session & `24` total; OCR matching uses linear-time `contains` / `exact` / `wildcard` `*`/`?`/`\|`; rejects Playbooks with `secret: true` params). Strictly **human-only** (excluded from MCP). |
+| `DELETE` | `/api/sessions/{id}/watchers/{watcherId}` | Delete and stop a Region Watcher (strictly human-only). |
+| `POST` | `/api/sessions/{id}/watchers/{watcherId}/toggle` | Pause, resume, toggle, or re-arm a Region Watcher (`{ action?: "toggle" \| "pause" \| "resume" \| "rearm" }`, max `4 KiB` body; strictly human-only). |
 
 ### Playbooks & Reusable Workflows
 

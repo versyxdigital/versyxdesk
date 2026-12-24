@@ -1056,6 +1056,8 @@ mod vault_gate_tests {
             "/api/playbooks/builtin-inspect-desktop/fleet-run",
             "/api/approvals",
             "/api/approvals/resolve",
+            "/api/watchers",
+            "/api/sessions/sess-1/watchers",
             "/api/agent/run",
             "/api/agent/stop",
             "/mcp",

@@ -1388,6 +1388,7 @@ impl ConfigStore {
         drop(vstate);
         drop(cfg);
         if std::ptr::eq(self, &*CONFIG_STORE) {
+            crate::desktop::watchers::REGION_WATCHER_MANAGER.clear_all();
             crate::fleet::FLEET_DISPATCHER.cancel_all();
             crate::agent::runner::AGENT_RUNNER.stop_all_runs();
         }

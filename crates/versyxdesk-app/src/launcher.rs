@@ -270,6 +270,228 @@ pub fn render_launcher(
                                             ),
                                     )
                                 })
+                                // Smart Alerts Banner (Region Watcher notifications across open sessions)
+                                .when(!wb.watcher_alerts.is_empty(), |col| {
+                                    let count = wb.watcher_alerts.len();
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .rounded(px(theme::RADIUS_MD))
+                                            .bg(rgba(0x09160ef2))
+                                            .border_1()
+                                            .border_color(theme::signal_live_border())
+                                            .p(px(10.))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.))
+                                                            .child(
+                                                                div()
+                                                                    .size(px(6.5))
+                                                                    .rounded_full()
+                                                                    .bg(theme::signal_live()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_family(theme::MONO_FONT)
+                                                                    .text_size(px(theme::TEXT_2XS))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(
+                                                                        theme::signal_live_text(),
+                                                                    )
+                                                                    .child(format!(
+                                                                        "REGION WATCHER ALERTS ({count})"
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("mc-alerts-clear")
+                                                            .text_size(px(10.))
+                                                            .text_color(theme::text_muted())
+                                                            .cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.text_color(theme::text_white())
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.clear_all_watcher_alerts(
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("Clear All"),
+                                                    ),
+                                            )
+                                            .children(wb.watcher_alerts.iter().take(3).enumerate().map(
+                                                |(ix, alert)| {
+                                                    let sid_jump = alert.session_id.clone();
+                                                    let aid_dismiss = alert.alert_id.clone();
+                                                    let host_name = alert.host_name.clone();
+                                                    let summary = match alert
+                                                        .ocr_snippet
+                                                        .as_deref()
+                                                        .filter(|s| !s.is_empty())
+                                                    {
+                                                        Some(snip) => format!(
+                                                            "{}: {} ({snip})",
+                                                            alert.watcher_name, alert.summary
+                                                        ),
+                                                        None => format!(
+                                                            "{}: {}",
+                                                            alert.watcher_name, alert.summary
+                                                        ),
+                                                    };
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .px(px(8.))
+                                                        .py(px(5.))
+                                                        .rounded(px(theme::RADIUS_SM))
+                                                        .bg(theme::bg_card())
+                                                        .border_1()
+                                                        .border_color(theme::border_subtle())
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(8.))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(6.))
+                                                                .child(
+                                                                    div()
+                                                                        .flex_none()
+                                                                        .max_w(px(140.))
+                                                                        .truncate()
+                                                                        .text_size(px(
+                                                                            theme::TEXT_XS,
+                                                                        ))
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(
+                                                                            theme::text_white(),
+                                                                        )
+                                                                        .child(host_name),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .truncate()
+                                                                        .font_family(
+                                                                            theme::MONO_FONT,
+                                                                        )
+                                                                        .text_size(px(
+                                                                            theme::TEXT_XS,
+                                                                        ))
+                                                                        .text_color(
+                                                                            theme::text_secondary(),
+                                                                        )
+                                                                        .child(summary),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_none()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(5.))
+                                                                .child(
+                                                                    div()
+                                                                        .id(("mc-alert-jump", ix))
+                                                                        .px(px(7.))
+                                                                        .py(px(2.))
+                                                                        .rounded(px(
+                                                                            theme::RADIUS_XS,
+                                                                        ))
+                                                                        .bg(theme::signal_live_bg())
+                                                                        .text_size(px(10.))
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(
+                                                                            theme::signal_live_text(
+                                                                            ),
+                                                                        )
+                                                                        .cursor_pointer()
+                                                                        .hover(|s| {
+                                                                            s.bg(rgba(0x22c55e33))
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            move |this,
+                                                                                  _,
+                                                                                  window,
+                                                                                  cx| {
+                                                                                this.jump_to_session(
+                                                                                    &sid_jump,
+                                                                                    false,
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .child("Jump"),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id(("mc-alert-del", ix))
+                                                                        .size(px(18.))
+                                                                        .rounded(px(
+                                                                            theme::RADIUS_XS,
+                                                                        ))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .text_color(
+                                                                            theme::text_dim(),
+                                                                        )
+                                                                        .cursor_pointer()
+                                                                        .hover(|s| {
+                                                                            s.bg(
+                                                                                theme::bg_pill_hover(
+                                                                                ),
+                                                                            )
+                                                                            .text_color(
+                                                                                theme::text_white(),
+                                                                            )
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.dismiss_watcher_alert(
+                                                                                    &aid_dismiss,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .child(
+                                                                            Icon::new(
+                                                                                IconName::Close,
+                                                                            )
+                                                                            .size(px(10.)),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                },
+                                            )),
+                                    )
+                                })
                                 // Unified Cross-Session Pending Approvals Queue (visible even while on Mission Control)
                                 .when(!wb.all_pending_approvals.is_empty(), |col| {
                                     col.child(

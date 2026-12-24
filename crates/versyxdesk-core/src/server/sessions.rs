@@ -5,20 +5,24 @@ use crate::desktop::native_proto::PowerActionKind;
 use crate::desktop::session_manager::{
     SESSION_MANAGER, TriggerHostUpdateError, TriggerPowerActionError,
 };
+use crate::desktop::watchers::{
+    CreateRegionWatcherInput, REGION_WATCHER_MANAGER, RegionWatcherError, WatcherToggleAction,
+};
 use crate::types::{
     ActionSequenceStepInput, ActionSource, ControlMode, DesktopAction, DvrExportFormat,
-    DvrExportOptions, McpApprovalMode, MonitorPreset, OcrFallbackMode, ScreenRegion,
-    UiInspectOptions, UiInspectScope, VisualWaitOptions,
+    DvrExportOptions, McpApprovalMode, MonitorPreset, OcrFallbackMode, RegionWatcherTrigger,
+    ScreenRegion, UiInspectOptions, UiInspectScope, VisualWaitOptions,
 };
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Semaphore;
 
@@ -101,6 +105,22 @@ pub fn router() -> Router<()> {
         .route(
             "/api/sessions/{id}/power",
             post(trigger_power_action).layer(DefaultBodyLimit::max(1024)),
+        )
+        // Human-only Visual Region Watchers & Smart Alerts (never exposed on MCP)
+        .route("/api/watchers", get(list_all_watchers))
+        .route(
+            "/api/sessions/{id}/watchers",
+            get(list_session_watchers)
+                .post(create_session_watcher)
+                .layer(DefaultBodyLimit::max(8192)),
+        )
+        .route(
+            "/api/sessions/{id}/watchers/{watcherId}",
+            delete(delete_session_watcher),
+        )
+        .route(
+            "/api/sessions/{id}/watchers/{watcherId}/toggle",
+            post(toggle_session_watcher).layer(DefaultBodyLimit::max(4096)),
         )
 }
 
@@ -1260,6 +1280,157 @@ async fn trigger_power_action(
             };
             (status, Json(json!({ "error": err.to_string() })))
         }
+    }
+}
+
+async fn list_all_watchers() -> impl IntoResponse {
+    Json(json!({
+        "watchers": REGION_WATCHER_MANAGER.list_all_watchers(),
+        "alerts": REGION_WATCHER_MANAGER.list_recent_alerts(),
+    }))
+}
+
+async fn list_session_watchers(Path(id): Path<String>) -> impl IntoResponse {
+    if SESSION_MANAGER.get_session(&id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "watchers": REGION_WATCHER_MANAGER.list_session_watchers(&id),
+        })),
+    )
+}
+
+fn default_notify_toast() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateRegionWatcherBody {
+    name: String,
+    #[serde(default)]
+    region: Option<ScreenRegion>,
+    #[serde(default)]
+    region_name: Option<String>,
+    trigger: RegionWatcherTrigger,
+    #[serde(default)]
+    poll_interval_ms: Option<u64>,
+    #[serde(default)]
+    cooldown_ms: Option<u64>,
+    #[serde(default)]
+    repeating: bool,
+    #[serde(default = "default_notify_toast")]
+    notify_toast: bool,
+    #[serde(default)]
+    trigger_playbook_id: Option<String>,
+    #[serde(default)]
+    playbook_params: HashMap<String, String>,
+}
+
+async fn create_session_watcher(
+    Path(id): Path<String>,
+    Json(body): Json<CreateRegionWatcherBody>,
+) -> impl IntoResponse {
+    match REGION_WATCHER_MANAGER.create_watcher(
+        &id,
+        CreateRegionWatcherInput {
+            name: body.name,
+            region: body.region,
+            region_name: body.region_name,
+            trigger: body.trigger,
+            poll_interval_ms: body.poll_interval_ms,
+            cooldown_ms: body.cooldown_ms,
+            repeating: body.repeating,
+            notify_toast: body.notify_toast,
+            trigger_playbook_id: body.trigger_playbook_id,
+            playbook_params: body.playbook_params,
+        },
+    ) {
+        Ok(watcher) => (
+            StatusCode::CREATED,
+            Json(json!({ "ok": true, "watcher": watcher })),
+        ),
+        Err(err) => {
+            let status = match err {
+                RegionWatcherError::Locked(_) => StatusCode::LOCKED,
+                RegionWatcherError::NotFound(_) => StatusCode::NOT_FOUND,
+                RegionWatcherError::LimitReached(_) => StatusCode::CONFLICT,
+                RegionWatcherError::Invalid(_) => StatusCode::BAD_REQUEST,
+            };
+            (status, Json(json!({ "error": err.to_string() })))
+        }
+    }
+}
+
+async fn delete_session_watcher(
+    Path((id, watcher_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if REGION_WATCHER_MANAGER.delete_watcher(&id, &watcher_id) {
+        (StatusCode::OK, Json(json!({ "ok": true })))
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Region watcher not found." })),
+        )
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToggleWatcherBody {
+    #[serde(default)]
+    action: Option<String>,
+}
+
+async fn toggle_session_watcher(
+    Path((id, watcher_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Result<Json<ToggleWatcherBody>, JsonRejection>,
+) -> Response {
+    let parsed = match crate::server::parse_optional_json_body(
+        &headers,
+        body,
+        "Invalid watcher toggle body",
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let action = match parsed
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None | Some("toggle") => WatcherToggleAction::Toggle,
+        Some("pause") => WatcherToggleAction::Pause,
+        Some("resume") => WatcherToggleAction::Resume,
+        Some("rearm") => WatcherToggleAction::Rearm,
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!("Unsupported action \"{other}\" (expected toggle, pause, resume, or rearm).")
+                })),
+            )
+                .into_response();
+        }
+    };
+    match REGION_WATCHER_MANAGER.toggle_watcher(&id, &watcher_id, action) {
+        Some(watcher) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "watcher": watcher })),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Region watcher not found." })),
+        )
+            .into_response(),
     }
 }
 

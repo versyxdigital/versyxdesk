@@ -161,7 +161,24 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 12. HDR Capture, Zero-Copy GPU Video & Precision Input *(Planned)*
+## 12. Multi-Agent Cooperative Desktop Collaboration *(Planned)*
+
+- `[ ]` **Multi-Agent Per-Session Runtime, Configurable Cap (`1..=8`), Lead Delegation & Cooperative Input Lease**
+  - **Target crates:** `versyxdesk-core`
+  - **Scope:** Upgrade `AgentRunner` from one active run per `session_id` to multiple concurrent collaborative runs on the same `DesktopSession` (keyed by `run_id`, configurable `agent.maxAgentsPerSession` `1..=8`, default `4`, global cap `24`) with a fair FIFO per-session **Cooperative Input Lease** that serializes only brief atomic input/clipboard bursts while all agents run LLM inference in parallel, built-in depth-1 lead-agent `spawn_agents` delegation (Co-Pilot approval gated in `Confirm` mode, inherits autonomy without escalation), automatic modifier hygiene between leases, Unicode typing to avoid clipboard races, and immediate human input / `Esc` preemption.
+- `[ ]` **Fresh-Frame Turn Barrier & Optimistic Frame-Epoch Verification (Screenshot Freshness)**
+  - **Target crates:** `versyxdesk-core`
+  - **Scope:** Track a monotonic per-session `input_epoch` and `frame_seq` across every completed leased action, enforce a bounded post-action frame-settle barrier before handing the lease to the next queued agent so peers always observe completed mutations, verify freshness before executing any leased action (`input_epoch` plus off-thread `visual_diff` inside the target window/region) to cleanly defer and re-ground stale built-in turns with a fresh screenshot + UIA snapshot, and return `inputEpoch` / `frameSeq` on MCP `desktop_screenshot` with optional `expectedInputEpoch` stale-frame guards on MCP mutations.
+- `[ ]` **Window-Scoped & Region-Scoped Workspaces, Shared Coordination Board & Cooperative MCP Tools**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
+  - **Scope:** Allow each agent on a shared desktop to bind to an optional **Saved Region / spatial workspace** or a **target Win32 window** (`0x35`/`0x46` Versyx Native v2 Window Control + Sandbox support, atomically focused inside each input lease before acting), paired with a bounded ephemeral per-session **Shared Coordination Board** (claimed controls/regions, peer notes, redacted peer action log, and `post_note` tool) and 3 cooperative MCP tools (`desktop_list_windows`, `desktop_focus_window`, `desktop_coop_board` — 25 MCP tools total, with Local Harness multi-subagent prompt hints while keeping built-in paid agent spawning strictly excluded from MCP).
+- `[ ]` **Multi-Agent Viewport Overlays, Max-Agent Slider & Team Roster UX**
+  - **Target crates:** `versyxdesk-app`, `versyxdesk-core`
+  - **Scope:** Render distinct 8-color live agent cursor reticles, workspace boundary overlays, and active-lease pills on the remote viewport; add a configurable `1..=8` max-agents-per-session slider/stepper, a multi-agent **Team Roster & Shared Board** view inside the Agent sidebar (spawn co-agents with role/region/window presets, switch live transcripts, stop individual agents or **Stop All**, steer via operator notes, and review per-agent Ghost Action Previews in the Unified Approvals Queue); and extend REST/WebSocket events with multi-run and input-lease telemetry.
+
+---
+
+## 13. HDR Capture, Zero-Copy GPU Video & Precision Input *(Planned)*
 
 - `[ ]` **HDR-to-SDR Tone Mapping in DXGI Capture**
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`
@@ -178,7 +195,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 13. Mission Control Scale, Command Palette & Live Recording *(Planned)*
+## 14. Mission Control Scale, Command Palette & Live Recording *(Planned)*
 
 - `[ ]` **Mission Control Organization (Search, Tag Groups, Reachability) & `Ctrl+K` Command Palette**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
@@ -195,7 +212,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 14. Integrated Remote Shell & Advanced File Management *(Planned)*
+## 15. Integrated Remote Shell & Advanced File Management *(Planned)*
 
 - `[ ]` **Opt-In Integrated Remote Shell (ConPTY over Native v2 TLS 1.3)**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
@@ -206,7 +223,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 15. Low-Latency QUIC Transport & Direct RDP Parity *(Planned)*
+## 16. Low-Latency QUIC Transport & Direct RDP Parity *(Planned)*
 
 - `[ ]` **Optional QUIC (UDP + TLS 1.3) Transport**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
@@ -217,7 +234,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 16. Windows Installer, Code Signing & Distribution *(Backlog)*
+## 17. Windows Installer, Code Signing & Distribution *(Backlog)*
 
 - `[ ]` **Unified Windows Installer (`VersyxDesk-Setup.exe`) & OS Integration**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`, `.github/workflows/`
@@ -231,7 +248,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 17. Cross-Platform Reach *(Backlog)*
+## 18. Cross-Platform Reach *(Backlog)*
 
 - `[ ]` **macOS & Linux Desktop Client (`versyxdesk`)**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `.github/workflows/`

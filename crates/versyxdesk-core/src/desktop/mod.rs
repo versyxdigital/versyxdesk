@@ -10,6 +10,7 @@ pub mod dvr_cache;
 pub mod dvr_export;
 pub mod framebuffer;
 pub mod guardrails;
+pub mod hdr;
 pub mod keysyms;
 pub mod native_proto;
 pub mod ocr;

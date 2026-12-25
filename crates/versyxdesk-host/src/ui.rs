@@ -8686,6 +8686,7 @@ mod tests {
             width: 1920,
             height: 1080,
             primary: true,
+            hdr: false,
         };
         let secondary = MonitorInfo {
             index: 1,
@@ -8695,6 +8696,7 @@ mod tests {
             width: 2560,
             height: 1440,
             primary: false,
+            hdr: false,
         };
         assert_eq!(
             format_display_summary(std::slice::from_ref(&primary)),

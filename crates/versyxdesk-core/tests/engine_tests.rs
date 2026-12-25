@@ -1988,6 +1988,7 @@ async fn direct_native_tls_end_to_end_live_session() {
                     x: 0,
                     y: 0,
                     primary: true,
+                    hdr: false,
                 },
                 MonitorInfo {
                     index: 1,
@@ -1997,6 +1998,7 @@ async fn direct_native_tls_end_to_end_live_session() {
                     x: 64,
                     y: 0,
                     primary: false,
+                    hdr: false,
                 },
             ];
 
@@ -2441,6 +2443,7 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
                     x: 0,
                     y: 0,
                     primary: true,
+                    hdr: false,
                 }],
                 active_monitor: 0,
                 width: w,
@@ -2479,6 +2482,7 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
                     x: 0,
                     y: 0,
                     primary: true,
+                    hdr: false,
                 }],
                 active_monitor: 0,
                 width: w,
@@ -4101,6 +4105,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
             auto_grab_in_fullscreen: true,
             fullscreen_pill_pinned: false,
+            relative_mouse_sensitivity_pct: 100,
+            pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
         }
     );
     assert_eq!(
@@ -4115,6 +4121,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
             auto_grab_in_fullscreen: true,
             fullscreen_pill_pinned: false,
+            relative_mouse_sensitivity_pct: 100,
+            pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
         }
     );
 
@@ -4132,6 +4140,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
             auto_grab_in_fullscreen: true,
             fullscreen_pill_pinned: false,
+            relative_mouse_sensitivity_pct: 100,
+            pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
         }
     );
 
@@ -4148,6 +4158,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
             auto_grab_in_fullscreen: true,
             fullscreen_pill_pinned: false,
+            relative_mouse_sensitivity_pct: 100,
+            pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
         }
     );
     assert_eq!(
@@ -4162,6 +4174,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
             auto_grab_in_fullscreen: true,
             fullscreen_pill_pinned: false,
+            relative_mouse_sensitivity_pct: 100,
+            pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
         }
     );
     assert!(
@@ -4186,6 +4200,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
             auto_grab_in_fullscreen: true,
             fullscreen_pill_pinned: false,
+            relative_mouse_sensitivity_pct: 100,
+            pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
         }
     );
     let reloaded2 = ConfigStore::new_at(tmp_dir.clone());
@@ -4201,6 +4217,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
             auto_grab_in_fullscreen: true,
             fullscreen_pill_pinned: false,
+            relative_mouse_sensitivity_pct: 100,
+            pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
         }
     );
 
@@ -4225,6 +4243,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
             auto_grab_in_fullscreen: true,
             fullscreen_pill_pinned: false,
+            relative_mouse_sensitivity_pct: 100,
+            pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
         }
     );
 
@@ -4248,6 +4268,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
             auto_grab_in_fullscreen: true,
             fullscreen_pill_pinned: false,
+            relative_mouse_sensitivity_pct: 100,
+            pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
         }
     );
 
@@ -4276,6 +4298,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
             auto_grab_in_fullscreen: true,
             fullscreen_pill_pinned: false,
+            relative_mouse_sensitivity_pct: 100,
+            pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
         }
     );
     assert!(!malformed_ui_store.get_update_preferences().check_on_launch);
@@ -4303,6 +4327,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
             auto_grab_in_fullscreen: true,
             fullscreen_pill_pinned: false,
+            relative_mouse_sensitivity_pct: 100,
+            pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
         }
     );
     let sandbox_count = restore_store
@@ -4554,6 +4580,9 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         ui_automation_supported: true,
         ui_automation_allowed: true,
         window_control_supported: false,
+        relative_mouse_supported: false,
+        pen_input_supported: false,
+        precision_gesture_supported: false,
         remote_update_supported: false,
         remote_update_allowed: false,
         host_install_mode: None,
@@ -4636,6 +4665,9 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         ui_automation_supported: false,
         ui_automation_allowed: false,
         window_control_supported: false,
+        relative_mouse_supported: false,
+        pen_input_supported: false,
+        precision_gesture_supported: false,
         remote_update_supported: false,
         remote_update_allowed: false,
         host_install_mode: None,
@@ -4772,6 +4804,7 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
                         x: 0,
                         y: 0,
                         primary: true,
+                        hdr: false,
                     }],
                     active_monitor: 0,
                     width: 64,
@@ -5272,6 +5305,7 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
                         x: 0,
                         y: 0,
                         primary: true,
+                        hdr: false,
                     }],
                     active_monitor: 0,
                     width: 64,
@@ -5588,6 +5622,7 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
                         x: 0,
                         y: 0,
                         primary: true,
+                        hdr: false,
                     }],
                     active_monitor: 0,
                     width: 64,
@@ -6199,6 +6234,7 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
                         x: 0,
                         y: 0,
                         primary: true,
+                        hdr: false,
                     }],
                     active_monitor: 0,
                     width: 64,
@@ -6637,6 +6673,7 @@ async fn auto_reconnect_skips_initial_failure_halts_on_disconnect_notice_and_exh
                         x: 0,
                         y: 0,
                         primary: true,
+                        hdr: false,
                     }],
                     active_monitor: 0,
                     width: 64,
@@ -6898,6 +6935,9 @@ fn milestone2_json_camel_case_wire_contract() {
         ui_automation_supported: true,
         ui_automation_allowed: true,
         window_control_supported: false,
+        relative_mouse_supported: false,
+        pen_input_supported: false,
+        precision_gesture_supported: false,
         remote_update_supported: false,
         remote_update_allowed: false,
         host_install_mode: None,
@@ -7227,6 +7267,7 @@ async fn milestone3_direct_native_ui_tree_roundtrip_and_legacy_gating() {
                         x: 0,
                         y: 0,
                         primary: true,
+                        hdr: false,
                     }],
                     active_monitor: 0,
                     width: 640,
@@ -7828,6 +7869,7 @@ async fn milestone3_reconnect_resets_uia_and_handle_inflight_limits_and_disconne
                         x: 0,
                         y: 0,
                         primary: true,
+                        hdr: false,
                     }],
                     active_monitor: 0,
                     width: 640,
@@ -10821,6 +10863,7 @@ async fn desktop_session_multi_monitor_subscribe_frames_mouse_and_legacy_gating(
             x: 0,
             y: 0,
             primary: true,
+            hdr: false,
         },
         MonitorInfo {
             index: 1,
@@ -10830,6 +10873,7 @@ async fn desktop_session_multi_monitor_subscribe_frames_mouse_and_legacy_gating(
             x: 16,
             y: 0,
             primary: false,
+            hdr: false,
         },
     ];
 
@@ -11105,6 +11149,7 @@ async fn desktop_session_multi_monitor_auto_resubscribe_and_disconnect_unsubscri
             x: 0,
             y: 0,
             primary: true,
+            hdr: false,
         },
         MonitorInfo {
             index: 1,
@@ -11114,6 +11159,7 @@ async fn desktop_session_multi_monitor_auto_resubscribe_and_disconnect_unsubscri
             x: 16,
             y: 0,
             primary: false,
+            hdr: false,
         },
     ];
 
@@ -11522,6 +11568,7 @@ async fn single_monitor_non_zero_primary_sends_no_subscribe_and_exit_sends_empty
                         x: 0,
                         y: 0,
                         primary: true,
+                        hdr: false,
                     },
                     MonitorInfo {
                         index: 1,
@@ -11531,6 +11578,7 @@ async fn single_monitor_non_zero_primary_sends_no_subscribe_and_exit_sends_empty
                         x: 1920,
                         y: 0,
                         primary: false,
+                        hdr: false,
                     },
                 ],
                 active_monitor: 1,
@@ -13633,6 +13681,7 @@ async fn native_v2_chunked_upload_pull_cancel_collision_and_rest_e2e() {
                     x: 0,
                     y: 0,
                     primary: true,
+                    hdr: false,
                 }],
                 active_monitor: 0,
                 width: 1280,
@@ -14161,6 +14210,7 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
                     x: 0,
                     y: 0,
                     primary: true,
+                    hdr: false,
                 }],
                 active_monitor: 0,
                 width: 1280,
@@ -14576,6 +14626,7 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
                     x: 0,
                     y: 0,
                     primary: true,
+                    hdr: false,
                 }],
                 active_monitor: 0,
                 width: 1280,
@@ -15472,6 +15523,7 @@ async fn test_m8_p2_remote_power_rest_e2e_and_mcp_exclusion() {
                             width: 1280,
                             height: 720,
                             primary: true,
+                            hdr: false,
                         }],
                         active_monitor: 0,
                         width: 1280,
@@ -16568,6 +16620,7 @@ async fn desktop_session_display_mode_roundtrip_auto_revert_and_legacy_gating() 
                     x: 0,
                     y: 0,
                     primary: true,
+                    hdr: false,
                 }],
                 active_monitor: 0,
                 width: 1920,
@@ -17106,6 +17159,7 @@ async fn knock_to_connect_approve_deny_cancel_and_privacy_curtain_e2e() {
                     x: 0,
                     y: 0,
                     primary: true,
+                    hdr: false,
                 }],
                 active_monitor: 0,
                 width: 1920,
@@ -17429,6 +17483,7 @@ async fn video_codec_wire_codec_bounds_sanitization_and_legacy_compat() {
         mode: VideoCodecMode::H264,
         max_bitrate_kbps: 10_000,
         lossless_text_refinement: true,
+        ..Default::default()
     };
     let mut cfg_wire = Vec::new();
     write_native_message(&mut cfg_wire, &NativeMessage::VideoCodecConfig(cfg))
@@ -17446,6 +17501,7 @@ async fn video_codec_wire_codec_bounds_sanitization_and_legacy_compat() {
             mode: VideoCodecMode::Auto,
             max_bitrate_kbps: 100,
             lossless_text_refinement: false,
+            ..Default::default()
         }
         .sanitized()
         .max_bitrate_kbps,
@@ -17456,6 +17512,7 @@ async fn video_codec_wire_codec_bounds_sanitization_and_legacy_compat() {
             mode: VideoCodecMode::Auto,
             max_bitrate_kbps: 999_999,
             lossless_text_refinement: true,
+            ..Default::default()
         }
         .sanitized()
         .max_bitrate_kbps,
@@ -17529,6 +17586,7 @@ async fn video_codec_wire_codec_bounds_sanitization_and_legacy_compat() {
         h264_supported: true,
         hevc_supported: false,
         message: Some("Switched to H.264 HW".into()),
+        ..Default::default()
     };
     let mut st_wire = Vec::new();
     write_native_message(&mut st_wire, &NativeMessage::VideoCodecStatus(status.clone()))
@@ -17550,6 +17608,7 @@ async fn video_codec_wire_codec_bounds_sanitization_and_legacy_compat() {
         h264_supported: false,
         hevc_supported: false,
         message: None,
+        ..Default::default()
     }
     .sanitized();
     assert!(!clean_tiles.hardware_accelerated);
@@ -17669,6 +17728,7 @@ async fn desktop_session_video_codec_config_status_and_legacy_gating_e2e() {
                     x: 0,
                     y: 0,
                     primary: true,
+                    hdr: false,
                 }],
                 active_monitor: 0,
                 width: 1920,
@@ -17734,7 +17794,9 @@ async fn desktop_session_video_codec_config_status_and_legacy_gating_e2e() {
                             lossless_text_refinement: cfg.lossless_text_refinement,
                             h264_supported: true,
                             hevc_supported: false,
+                            hdr_tone_map: cfg.hdr_tone_map,
                             message: None,
+                            ..Default::default()
                         }),
                     )
                     .await;
@@ -17791,6 +17853,7 @@ async fn desktop_session_video_codec_config_status_and_legacy_gating_e2e() {
             mode: VideoCodecMode::H264,
             max_bitrate_kbps: 10_000,
             lossless_text_refinement: true,
+            ..Default::default()
         })
         .expect("send VideoCodecConfig");
 
@@ -18159,6 +18222,7 @@ async fn live_power_policy_broadcast_updates_session_info_and_hevc_stepdown_reac
                     x: 0,
                     y: 0,
                     primary: true,
+                    hdr: false,
                 }],
                 active_monitor: 0,
                 width: 640,
@@ -18225,6 +18289,7 @@ async fn live_power_policy_broadcast_updates_session_info_and_hevc_stepdown_reac
                 h264_supported: true,
                 hevc_supported: true,
                 message: None,
+                ..Default::default()
             }),
         )
         .await;
@@ -18653,6 +18718,7 @@ async fn m10_p2_scoped_token_ready_forces_watch_mode_and_expiry_halts_reconnect(
                     x: 0,
                     y: 0,
                     primary: true,
+                    hdr: false,
                 }],
                 active_monitor: 0,
                 width: 1280,
@@ -19080,6 +19146,7 @@ async fn m10_p4_ssh_bastion_end_to_end_native_tls_pin_and_secret_sealing() {
                             x: 0,
                             y: 0,
                             primary: true,
+                            hdr: false,
                         }],
                         active_monitor: 0,
                         width: 1280,
@@ -24450,6 +24517,7 @@ async fn milestone12_phase2_review_hardening_and_stale_races() {
                     x: 0,
                     y: 0,
                     primary: true,
+                    hdr: false,
                 }],
                 active_monitor: 0,
                 width: 64,
@@ -25035,6 +25103,7 @@ async fn milestone12_phase3_windows_coop_board_and_25_mcp_tools() {
                         x: 0,
                         y: 0,
                         primary: true,
+                        hdr: false,
                     }],
                     active_monitor: 0,
                     width: 1280,
@@ -27934,7 +28003,1463 @@ async fn milestone12_local_harness_desktop_spawn_agents_grants_and_security() {
     api_server.abort();
 }
 
+#[tokio::test]
+async fn hdr_video_codec_payloads_and_monitor_info_are_backward_compatible() {
+    use versyxdesk_core::desktop::hdr::HdrToneMapOperator;
+    use versyxdesk_core::desktop::native_proto::{
+        ActiveVideoCodec, NativeMessage, VideoCodecConfigPayload, VideoCodecMode,
+        VideoCodecStatusPayload, read_native_message, write_native_message,
+    };
+    use versyxdesk_core::types::MonitorInfo;
+
+    // 1. Legacy <= v0.1.25 JSON omitting `hdr`, `hdrToneMap`, and `hdrActive` deserializes cleanly
+    let legacy_mon: MonitorInfo = serde_json::from_value(serde_json::json!({
+        "index": 0,
+        "name": "Display 1 (Primary)",
+        "width": 3840,
+        "height": 2160,
+        "x": 0,
+        "y": 0,
+        "primary": true
+    }))
+    .expect("legacy MonitorInfo deserializes");
+    assert!(!legacy_mon.hdr);
+
+    let legacy_cfg: VideoCodecConfigPayload = serde_json::from_value(serde_json::json!({
+        "mode": "auto",
+        "maxBitrateKbps": 15000,
+        "losslessTextRefinement": true
+    }))
+    .expect("legacy VideoCodecConfigPayload deserializes");
+    assert_eq!(legacy_cfg.hdr_tone_map, HdrToneMapOperator::Aces);
+
+    let legacy_status: VideoCodecStatusPayload = serde_json::from_value(serde_json::json!({
+        "activeCodec": "h264",
+        "hardwareAccelerated": true,
+        "targetBitrateKbps": 12000,
+        "losslessTextRefinement": true,
+        "h264Supported": true,
+        "hevcSupported": false
+    }))
+    .expect("legacy VideoCodecStatusPayload deserializes");
+    assert!(!legacy_status.hdr_active);
+    assert_eq!(legacy_status.hdr_tone_map, HdrToneMapOperator::Aces);
+
+    // 2. Modern HDR fields round-trip on the native wire (0x34 / 0x45)
+    let hdr_cfg = VideoCodecConfigPayload {
+        mode: VideoCodecMode::Hevc,
+        max_bitrate_kbps: 25_000,
+        lossless_text_refinement: true,
+        hdr_tone_map: HdrToneMapOperator::Reinhard,
+    };
+    let mut buf = Vec::new();
+    write_native_message(&mut buf, &NativeMessage::VideoCodecConfig(hdr_cfg))
+        .await
+        .expect("write hdr config");
+    let mut cur = std::io::Cursor::new(buf);
+    match read_native_message(&mut cur).await.expect("read hdr config") {
+        NativeMessage::VideoCodecConfig(dec) => assert_eq!(dec, hdr_cfg),
+        other => panic!("expected VideoCodecConfig, got {other:?}"),
+    }
+
+    let hdr_status = VideoCodecStatusPayload {
+        active_codec: ActiveVideoCodec::Hevc,
+        hardware_accelerated: true,
+        encoder_name: Some("GPU HEVC".into()),
+        zero_copy_gpu: true,
+        active_video_monitors: 2,
+        target_bitrate_kbps: 18_000,
+        lossless_text_refinement: true,
+        h264_supported: true,
+        hevc_supported: true,
+        hdr_active: true,
+        hdr_tone_map: HdrToneMapOperator::Reinhard,
+        message: None,
+    };
+    let mut st_buf = Vec::new();
+    write_native_message(
+        &mut st_buf,
+        &NativeMessage::VideoCodecStatus(hdr_status.clone()),
+    )
+    .await
+    .expect("write hdr status");
+    let mut st_cur = std::io::Cursor::new(st_buf);
+    match read_native_message(&mut st_cur)
+        .await
+        .expect("read hdr status")
+    {
+        NativeMessage::VideoCodecStatus(dec) => {
+            assert_eq!(dec, hdr_status);
+            assert!(dec.hdr_active);
+            assert_eq!(dec.hdr_tone_map, HdrToneMapOperator::Reinhard);
+        }
+        other => panic!("expected VideoCodecStatus, got {other:?}"),
+    }
+}
 
 
+#[tokio::test]
+async fn phase2_zero_copy_and_multi_monitor_video_capability_backward_compat_and_sanitization() {
+    use versyxdesk_core::desktop::native_proto::{
+        ActiveVideoCodec, AuthResultPayload, ClientAuthPayload, MAX_SUBSCRIBED_MONITORS,
+        VideoCodecStatusPayload,
+    };
 
+    // 1. Legacy <= v0.1.25 ClientAuth / AuthResult omit Phase 2 fields and deserialize cleanly.
+    let legacy_auth: ClientAuthPayload = serde_json::from_value(serde_json::json!({
+        "hmacSha256": vec![1u8; 32],
+        "clientNonce": vec![2u8; 32],
+        "clientName": "VersyxDesk-0.1.25",
+        "preferredQuality": 82,
+        "multiMonitorCapable": true,
+        "videoH264Capable": true
+    }))
+    .expect("legacy client auth");
+    assert!(!legacy_auth.multi_monitor_video_capable);
 
+    let modern_auth_val = serde_json::to_value(&ClientAuthPayload {
+        multi_monitor_video_capable: true,
+        ..legacy_auth
+    })
+    .expect("serialize modern client auth");
+    assert_eq!(modern_auth_val["multiMonitorVideoCapable"], true);
+    assert!(modern_auth_val.get("multi_monitor_video_capable").is_none());
+
+    let legacy_res: AuthResultPayload = serde_json::from_value(serde_json::json!({
+        "ok": true,
+        "message": "OK",
+        "serverHmac": vec![3u8; 32],
+        "hostName": "Host",
+        "monitors": [],
+        "activeMonitor": 0,
+        "width": 1920,
+        "height": 1080,
+        "multiMonitorSupported": true,
+        "videoH264Supported": true
+    }))
+    .expect("legacy auth result");
+    assert!(!legacy_res.multi_monitor_video_supported);
+
+    let modern_res_val = serde_json::to_value(&AuthResultPayload {
+        multi_monitor_video_supported: true,
+        ..legacy_res
+    })
+    .expect("serialize modern auth result");
+    assert_eq!(modern_res_val["multiMonitorVideoSupported"], true);
+
+    // 2. Sanitization clamps bogus `active_video_monitors` and strips `zero_copy_gpu` when not HW.
+    let bogus_sw = VideoCodecStatusPayload {
+        active_codec: ActiveVideoCodec::H264,
+        hardware_accelerated: false,
+        zero_copy_gpu: true,
+        active_video_monitors: 99,
+        ..Default::default()
+    }
+    .sanitized();
+    assert!(!bogus_sw.zero_copy_gpu);
+    assert_eq!(bogus_sw.active_video_monitors, MAX_SUBSCRIBED_MONITORS as u32);
+
+    let bogus_tiles = VideoCodecStatusPayload {
+        active_codec: ActiveVideoCodec::Tiles,
+        hardware_accelerated: true,
+        zero_copy_gpu: true,
+        active_video_monitors: 3,
+        ..Default::default()
+    }
+    .sanitized();
+    assert!(!bogus_tiles.hardware_accelerated);
+    assert!(!bogus_tiles.zero_copy_gpu);
+    assert_eq!(bogus_tiles.active_video_monitors, 0);
+
+    // 3. Sanitization strictly fits worst-case multi-byte UTF-8 encoderName + message within
+    //    `MAX_VIDEO_CODEC_STATUS_BYTES` (512 B) so `write_native_message` never drops sessions.
+    let huge_utf8 = VideoCodecStatusPayload {
+        active_codec: ActiveVideoCodec::Hevc,
+        hardware_accelerated: true,
+        encoder_name: Some("日本語エンコーダ🚀".repeat(20)),
+        target_bitrate_kbps: 50_000,
+        lossless_text_refinement: true,
+        h264_supported: true,
+        hevc_supported: true,
+        hdr_active: true,
+        hdr_tone_map: versyxdesk_core::desktop::hdr::HdrToneMapOperator::Reinhard,
+        zero_copy_gpu: true,
+        active_video_monitors: 4,
+        message: Some("警告メッセージ⚠️".repeat(40)),
+    }
+    .sanitized();
+    let json_bytes = serde_json::to_vec(&huge_utf8).expect("serialize fitted VideoCodecStatus");
+    assert!(
+        json_bytes.len() <= versyxdesk_core::desktop::native_proto::MAX_VIDEO_CODEC_STATUS_BYTES,
+        "VideoCodecStatusPayload::sanitized() must fit <= {} B (got {} B)",
+        versyxdesk_core::desktop::native_proto::MAX_VIDEO_CODEC_STATUS_BYTES,
+        json_bytes.len()
+    );
+    let mut wire = Vec::new();
+    versyxdesk_core::desktop::native_proto::write_native_message(
+        &mut wire,
+        &versyxdesk_core::desktop::native_proto::NativeMessage::VideoCodecStatus(huge_utf8.clone()),
+    )
+    .await
+    .expect("fitted VideoCodecStatus must serialize cleanly on the wire");
+    let mut cur = std::io::Cursor::new(wire);
+    match versyxdesk_core::desktop::native_proto::read_native_message(&mut cur)
+        .await
+        .expect("read fitted VideoCodecStatus")
+    {
+        versyxdesk_core::desktop::native_proto::NativeMessage::VideoCodecStatus(roundtrip) => {
+            assert_eq!(roundtrip, huge_utf8);
+        }
+        other => panic!("expected VideoCodecStatus, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn direct_native_multi_monitor_video_frames_route_only_when_negotiated_and_subscribed() {
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::direct_native::{DirectNativeEvent, connect_direct_native};
+    use versyxdesk_core::desktop::native_proto::{
+        ActiveVideoCodec, AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeMessage,
+        NativeVideoFrame, ServerHelloPayload, VideoCodecStatusPayload, build_server_tls_config,
+        cert_sha256_bytes, compute_server_auth_hmac, load_or_generate_host_cert,
+        read_native_message, verify_client_auth_hmac, write_native_message,
+    };
+    use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-phase2-mm-video-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp_dir).unwrap();
+    let cert_sha = cert_sha256_bytes(&cert_der);
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = "VXD-DEMO-MM-VIDEO".to_string();
+    let token_srv = token.clone();
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(stream).await.unwrap();
+        let nonce = [0x42u8; 32];
+        write_native_message(
+            &mut tls,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce,
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let client_auth = match read_native_message(&mut tls).await.unwrap() {
+            NativeMessage::ClientAuth(a) => a,
+            other => panic!("expected ClientAuth, got {other:?}"),
+        };
+        assert!(verify_client_auth_hmac(
+            &token_srv,
+            &cert_sha,
+            &nonce,
+            &client_auth.client_nonce,
+            &client_auth.hmac_sha256,
+        ));
+        let expect_mm_vid = client_auth.video_h264_capable || client_auth.video_hevc_capable;
+        assert_eq!(client_auth.multi_monitor_video_capable, expect_mm_vid);
+
+        let server_hmac = compute_server_auth_hmac(
+            &token_srv,
+            &cert_sha,
+            &nonce,
+            &client_auth.client_nonce,
+        );
+        let mons = vec![
+            MonitorInfo {
+                index: 0,
+                name: "Display 1 (Primary)".into(),
+                width: 320,
+                height: 180,
+                x: 0,
+                y: 0,
+                primary: true,
+                hdr: false,
+            },
+            MonitorInfo {
+                index: 1,
+                name: "Display 2".into(),
+                width: 320,
+                height: 180,
+                x: 320,
+                y: 0,
+                primary: false,
+                hdr: false,
+            },
+        ];
+        write_native_message(
+            &mut tls,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "OK".into(),
+                server_hmac,
+                host_name: "Demo-Host".into(),
+                host_version: env!("CARGO_PKG_VERSION").into(),
+                monitors: mons,
+                active_monitor: 0,
+                width: 320,
+                height: 180,
+                multi_monitor_supported: true,
+                video_h264_supported: true,
+                video_hevc_supported: false,
+                multi_monitor_video_supported: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        write_native_message(
+            &mut tls,
+            &NativeMessage::VideoCodecStatus(VideoCodecStatusPayload {
+                active_codec: ActiveVideoCodec::H264,
+                hardware_accelerated: true,
+                encoder_name: Some("Mock Zero-Copy GPU".into()),
+                target_bitrate_kbps: 10_000,
+                lossless_text_refinement: true,
+                h264_supported: true,
+                hevc_supported: false,
+                hdr_active: false,
+                hdr_tone_map: Default::default(),
+                zero_copy_gpu: true,
+                active_video_monitors: 2,
+                message: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Unsolicited secondary VideoFrame before client subscribes MUST be silently dropped.
+        write_native_message(
+            &mut tls,
+            &NativeMessage::VideoFrame(NativeVideoFrame {
+                seq: 1,
+                monitor_index: 1,
+                width: 320,
+                height: 180,
+                codec: ActiveVideoCodec::H264,
+                is_keyframe: true,
+                bitrate_kbps: 4_000,
+                data: vec![0, 0, 0, 1, 0x67, 0x42],
+            }),
+        )
+        .await
+        .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    });
+
+    let host = HostConfig {
+        id: "p2-mm-test".into(),
+        name: "Demo".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(token),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: Some(320),
+        height: Some(180),
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        mac_address: None,
+        wol_broadcast: None,
+        ssh_tunnel: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let (handle, mut ev_rx) = connect_direct_native(host);
+
+    let mut saw_ready = false;
+    let mut saw_status = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !(saw_ready && saw_status) {
+        match tokio::time::timeout(std::time::Duration::from_millis(400), ev_rx.recv()).await {
+            Ok(Some(DirectNativeEvent::Ready { .. })) => saw_ready = true,
+            Ok(Some(DirectNativeEvent::VideoCodecStatus(st))) => {
+                assert!(st.zero_copy_gpu);
+                assert_eq!(st.active_video_monitors, 2);
+                saw_status = true;
+            }
+            Ok(Some(DirectNativeEvent::MonitorFrame { monitor_index, .. })) => {
+                panic!("Unsubscribed monitor #{monitor_index} must NOT emit MonitorFrame");
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    assert!(saw_ready, "expected Ready event");
+    if versyxdesk_core::desktop::video_codec::probe_client_video_capabilities().h264_decoder {
+        assert!(
+            saw_status,
+            "expected VideoCodecStatus with zero_copy_gpu & active_video_monitors"
+        );
+    }
+    handle.close();
+    let _ = server_task.await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn phase3_relative_mouse_protocol_coalescing_legacy_gating_and_human_only_surface() {
+    use versyxdesk_core::desktop::direct_native::{DirectNativeEvent, connect_direct_native};
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeMessage, RELATIVE_MOUSE_BUTTON_MASK,
+        RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_EVENT_PAYLOAD_BYTES, ServerHelloPayload,
+        build_server_tls_config, cert_sha256_bytes, coalesce_relative_mouse_deltas,
+        compute_server_auth_hmac, decode_native_payload, encode_native_payload,
+        load_or_generate_host_cert, read_native_message, verify_client_auth_hmac,
+        write_native_message,
+    };
+    use versyxdesk_core::types::{
+        ControlMode, HostConfig, HostProtocol, MonitorInfo, RELATIVE_MOUSE_SENSITIVITY_DEFAULT_PCT,
+        RELATIVE_MOUSE_SENSITIVITY_MAX_PCT, RELATIVE_MOUSE_SENSITIVITY_MIN_PCT, UiPreferences,
+    };
+
+    // 1. Exact 13-byte wire round-trip, clamping, 5-button mask & strict length rejection
+    let (tag, wire) = encode_native_payload(&NativeMessage::RelativeMouseEvent {
+        dx: -420,
+        dy: 1337,
+        button_mask: 0xFF, // reserved top 3 bits must mask to 0x1F (L/M/R/X1/X2)
+        wheel_delta_y: 120,
+        wheel_delta_x: -60,
+    })
+    .expect("encode RelativeMouseEvent");
+    assert_eq!(tag, 0x36);
+    assert_eq!(wire.len(), RELATIVE_MOUSE_EVENT_PAYLOAD_BYTES);
+    match decode_native_payload(tag, &wire).expect("decode RelativeMouseEvent") {
+        NativeMessage::RelativeMouseEvent {
+            dx,
+            dy,
+            button_mask,
+            wheel_delta_y,
+            wheel_delta_x,
+        } => {
+            assert_eq!(dx, -420);
+            assert_eq!(dy, 1337);
+            assert_eq!(button_mask, RELATIVE_MOUSE_BUTTON_MASK);
+            assert_eq!(wheel_delta_y, 120);
+            assert_eq!(wheel_delta_x, -60);
+        }
+        other => panic!("expected RelativeMouseEvent, got {other:?}"),
+    }
+
+    // Clamping extreme deltas on both encode and raw decode
+    let mut extreme_raw = Vec::with_capacity(13);
+    extreme_raw.extend_from_slice(&i32::MAX.to_be_bytes());
+    extreme_raw.extend_from_slice(&i32::MIN.to_be_bytes());
+    extreme_raw.push(0xE8); // X1 (0x08) + reserved high bits
+    extreme_raw.extend_from_slice(&0i16.to_be_bytes());
+    extreme_raw.extend_from_slice(&0i16.to_be_bytes());
+    match decode_native_payload(0x36, &extreme_raw).expect("decode clamped RelativeMouseEvent") {
+        NativeMessage::RelativeMouseEvent {
+            dx,
+            dy,
+            button_mask,
+            ..
+        } => {
+            assert_eq!(dx, RELATIVE_MOUSE_DELTA_MAX);
+            assert_eq!(dy, -RELATIVE_MOUSE_DELTA_MAX);
+            assert_eq!(button_mask, 0x08);
+        }
+        other => panic!("expected RelativeMouseEvent, got {other:?}"),
+    }
+    assert!(decode_native_payload(0x36, &wire[..12]).is_err());
+    let mut oversized = wire.clone();
+    oversized.push(0);
+    assert!(decode_native_payload(0x36, &oversized).is_err());
+
+    // 2. Coalescing helper saturates & clamps without overflow
+    assert_eq!(coalesce_relative_mouse_deltas(10, -5, 7, -3), (17, -8));
+    assert_eq!(
+        coalesce_relative_mouse_deltas(30_000, -30_000, 10_000, -10_000),
+        (RELATIVE_MOUSE_DELTA_MAX, -RELATIVE_MOUSE_DELTA_MAX)
+    );
+
+    // 3. UiPreferences legacy default & ConfigStore clamping/persistence
+    let legacy_ui: UiPreferences = serde_json::from_str("{}").expect("legacy UiPreferences");
+    assert_eq!(
+        legacy_ui.relative_mouse_sensitivity_pct,
+        RELATIVE_MOUSE_SENSITIVITY_DEFAULT_PCT
+    );
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-p3-relmouse-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let store = ConfigStore::new_at(tmp_dir.clone());
+    assert_eq!(
+        store.set_relative_mouse_sensitivity_pct(1).relative_mouse_sensitivity_pct,
+        RELATIVE_MOUSE_SENSITIVITY_MIN_PCT
+    );
+    assert_eq!(
+        store.set_relative_mouse_sensitivity_pct(999).relative_mouse_sensitivity_pct,
+        RELATIVE_MOUSE_SENSITIVITY_MAX_PCT
+    );
+    assert_eq!(
+        store.set_relative_mouse_sensitivity_pct(150).relative_mouse_sensitivity_pct,
+        150
+    );
+    let reloaded = ConfigStore::new_at(tmp_dir.clone());
+    assert_eq!(reloaded.get_ui_preferences().relative_mouse_sensitivity_pct, 150);
+
+    // 4. Loopback Native v2 TLS test:
+    //    Conn 0 = legacy host (relative_mouse_supported = false): client MUST NOT send 0x36
+    //    Conn 1 = modern host (relative_mouse_supported = true): client advertises capability,
+    //             coalesces pure-motion bursts, and preserves button/wheel edges atomically.
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp_dir).unwrap();
+    let cert_sha = cert_sha256_bytes(&cert_der);
+    let server_tls = build_server_tls_config(cert_der, key_der).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = "VXD-DEMO-REL-MOUSE-0001".to_string();
+    let server_token = token.clone();
+
+    let server_task = tokio::spawn(async move {
+        let mut received_modern: Vec<(i32, i32, u8, i16, i16)> = Vec::new();
+        for conn_idx in 0..2 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_tls.clone());
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let server_nonce = [0x36u8; 32];
+            write_native_message(
+                &mut tls,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: String::new(),
+                    nonce: server_nonce,
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+            let client_auth = match read_native_message(&mut tls).await.unwrap() {
+                NativeMessage::ClientAuth(c) => c,
+                other => panic!("expected ClientAuth, got {other:?}"),
+            };
+            assert!(
+                client_auth.relative_mouse_capable,
+                "modern client must advertise relative_mouse_capable"
+            );
+            assert!(verify_client_auth_hmac(
+                &server_token,
+                &cert_sha,
+                &server_nonce,
+                &client_auth.client_nonce,
+                &client_auth.hmac_sha256,
+            ));
+            let server_hmac = compute_server_auth_hmac(
+                &server_token,
+                &cert_sha,
+                &server_nonce,
+                &client_auth.client_nonce,
+            );
+            write_native_message(
+                &mut tls,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "Authenticated".into(),
+                    server_hmac,
+                    host_name: "REL-TEST".into(),
+                    host_version: "0.1.26".into(),
+                    monitors: vec![MonitorInfo {
+                        index: 0,
+                        name: "DISPLAY1".into(),
+                        width: 1280,
+                        height: 720,
+                        x: 0,
+                        y: 0,
+                        primary: true,
+                        hdr: false,
+                    }],
+                    active_monitor: 0,
+                    width: 1280,
+                    height: 720,
+                    relative_mouse_supported: conn_idx == 1,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while tokio::time::Instant::now() < deadline {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    read_native_message(&mut tls),
+                )
+                .await
+                {
+                    Ok(Ok(NativeMessage::RelativeMouseEvent {
+                        dx,
+                        dy,
+                        button_mask,
+                        wheel_delta_y,
+                        wheel_delta_x,
+                    })) => {
+                        assert_eq!(
+                            conn_idx, 1,
+                            "legacy host (conn 0) must NEVER receive 0x36 RelativeMouseEvent"
+                        );
+                        received_modern.push((dx, dy, button_mask, wheel_delta_y, wheel_delta_x));
+                        if received_modern.iter().any(|e| e.3 == -120) {
+                            break;
+                        }
+                    }
+                    Ok(Ok(NativeMessage::Ping(ts))) => {
+                        let _ = write_native_message(&mut tls, &NativeMessage::Pong(ts)).await;
+                        if conn_idx == 0 {
+                            break;
+                        }
+                    }
+                    Ok(Ok(_)) => {}
+                    _ => break,
+                }
+            }
+        }
+        received_modern
+    });
+
+    let make_host = || HostConfig {
+        id: "p3-rel-test".into(),
+        name: "Demo".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(token.clone()),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: Some(1280),
+        height: Some(720),
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        mac_address: None,
+        wol_broadcast: None,
+        ssh_tunnel: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // Conn 0: legacy host
+    let (legacy_handle, mut legacy_rx) = connect_direct_native(make_host());
+    let mut legacy_ready = false;
+    while let Ok(Some(ev)) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), legacy_rx.recv()).await
+    {
+        if let DirectNativeEvent::Ready {
+            relative_mouse_supported,
+            ..
+        } = ev
+        {
+            assert!(!relative_mouse_supported);
+            legacy_ready = true;
+            break;
+        }
+    }
+    assert!(legacy_ready);
+    assert!(!legacy_handle.send_relative_mouse(15, -10, 0x01, 0, 0));
+    tokio::time::sleep(std::time::Duration::from_millis(320)).await;
+    legacy_handle.close();
+
+    // Conn 1: modern host
+    let (modern_handle, mut modern_rx) = connect_direct_native(make_host());
+    let mut modern_ready = false;
+    while let Ok(Some(ev)) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), modern_rx.recv()).await
+    {
+        if let DirectNativeEvent::Ready {
+            relative_mouse_supported,
+            ..
+        } = ev
+        {
+            assert!(relative_mouse_supported);
+            modern_ready = true;
+            break;
+        }
+    }
+    assert!(modern_ready);
+    assert!(modern_handle.send_relative_mouse(10, -4, 0x00, 0, 0));
+    assert!(modern_handle.send_relative_mouse(5, -6, 0x00, 0, 0));
+    assert!(modern_handle.send_relative_mouse(0, 0, 0x09, 0, 0)); // Left + X1 press
+    assert!(modern_handle.send_relative_mouse(0, 0, 0x00, -120, 0)); // Release + wheel
+
+    let received = server_task.await.unwrap();
+    modern_handle.close();
+    let sum_dx: i32 = received.iter().map(|e| e.0).sum();
+    let sum_dy: i32 = received.iter().map(|e| e.1).sum();
+    assert_eq!((sum_dx, sum_dy), (15, -10));
+    assert!(
+        received.iter().any(|e| e.2 == 0x09),
+        "Left+X1 button edge must arrive intact: {received:?}"
+    );
+    assert!(
+        received.iter().any(|e| e.2 == 0x00 && e.3 == -120),
+        "Button release + wheel must arrive intact: {received:?}"
+    );
+
+    // 5. Strictly human-only: zero MCP tools expose relative mouse
+    let mcp_tools = versyxdesk_core::mcp::mcp_tool_definitions();
+    assert!(
+        !mcp_tools
+            .as_array()
+            .expect("MCP tools array")
+            .iter()
+            .any(|t| t["name"].as_str().unwrap_or("").contains("relative_mouse")),
+        "relative mouse must remain strictly human-only and never appear on MCP"
+    );
+
+    // 6. DesktopSession safety gates: Sandbox rejects; Native accepts in Human/Copilot, rejects in
+    //    Watch/Autonomous/input_allowed=false/disposed, while `release_human_relative_mouse_buttons`
+    //    still sends a zero-button release immediately after Watch/Autonomous switch so buttons
+    //    can never stick held on the host.
+    let sandbox_sess = DesktopSession::new(
+        HostConfig {
+            id: "p3-sandbox".into(),
+            name: "Sandbox".into(),
+            description: None,
+            protocol: HostProtocol::Sandbox,
+            hostname: "sandbox.local".into(),
+            port: 3389,
+            username: None,
+            password: None,
+            domain: None,
+            security: None,
+            ignore_cert: None,
+            pinned_cert_sha256: None,
+            width: Some(1280),
+            height: Some(720),
+            dpi: None,
+            resize_method: None,
+            monitor_preset: None,
+            enable_wallpaper: None,
+            enable_font_smoothing: None,
+            enable_desktop_composition: None,
+            enable_audio: Some(false),
+            color_depth: None,
+            saved_regions: None,
+            guardrails: None,
+            tags: None,
+            mac_address: None,
+            wol_broadcast: None,
+            ssh_tunnel: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        },
+        None,
+        None,
+    );
+    assert!(!sandbox_sess.send_human_relative_mouse(10, 10, 0x01, 0, 0));
+    assert!(!sandbox_sess.release_human_relative_mouse_buttons());
+    sandbox_sess.dispose();
+
+    // Two DesktopSession loopback runs: Conn 0 = allow_input=true (Watch/Autonomous/release test),
+    // Conn 1 = allow_input=false (server-enforced read-only scoped token).
+    let sess_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sess_port = sess_listener.local_addr().unwrap().port();
+    let sess_tls = build_server_tls_config(
+        std::fs::read(tmp_dir.join("host-cert.der")).unwrap(),
+        std::fs::read(tmp_dir.join("host-key.der")).unwrap(),
+    )
+    .unwrap();
+    let sess_cert_sha = cert_sha256_bytes(&std::fs::read(tmp_dir.join("host-cert.der")).unwrap());
+    let sess_token = token.clone();
+    let sess_server_task = tokio::spawn(async move {
+        let mut conn0_events: Vec<(i32, i32, u8)> = Vec::new();
+        let mut conn1_events: Vec<(i32, i32, u8)> = Vec::new();
+        for conn_idx in 0..2 {
+            let (tcp, _) = sess_listener.accept().await.unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(sess_tls.clone());
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let server_nonce = [0x63u8; 32];
+            write_native_message(
+                &mut tls,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: String::new(),
+                    nonce: server_nonce,
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+            let client_auth = match read_native_message(&mut tls).await.unwrap() {
+                NativeMessage::ClientAuth(c) => c,
+                other => panic!("expected ClientAuth, got {other:?}"),
+            };
+            let server_hmac = compute_server_auth_hmac(
+                &sess_token,
+                &sess_cert_sha,
+                &server_nonce,
+                &client_auth.client_nonce,
+            );
+            write_native_message(
+                &mut tls,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "Authenticated".into(),
+                    server_hmac,
+                    host_name: "REL-SESS".into(),
+                    host_version: "0.1.26".into(),
+                    monitors: vec![MonitorInfo {
+                        index: 0,
+                        name: "DISPLAY1".into(),
+                        width: 1280,
+                        height: 720,
+                        x: 0,
+                        y: 0,
+                        primary: true,
+                        hdr: false,
+                    }],
+                    active_monitor: 0,
+                    width: 1280,
+                    height: 720,
+                    relative_mouse_supported: true,
+                    input_allowed: Some(conn_idx == 0),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while tokio::time::Instant::now() < deadline {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    read_native_message(&mut tls),
+                )
+                .await
+                {
+                    Ok(Ok(NativeMessage::RelativeMouseEvent {
+                        dx,
+                        dy,
+                        button_mask,
+                        ..
+                    })) => {
+                        if conn_idx == 0 {
+                            conn0_events.push((dx, dy, button_mask));
+                        } else {
+                            conn1_events.push((dx, dy, button_mask));
+                        }
+                    }
+                    Ok(Ok(NativeMessage::Ping(ts))) => {
+                        let _ = write_native_message(&mut tls, &NativeMessage::Pong(ts)).await;
+                    }
+                    Ok(Ok(_)) => {}
+                    _ => break,
+                }
+            }
+        }
+        (conn0_events, conn1_events)
+    });
+
+    let make_sess_host = |id: &str| HostConfig {
+        id: id.into(),
+        name: "Demo".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port: sess_port,
+        username: None,
+        password: Some(token.clone()),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: Some(1280),
+        height: Some(720),
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        mac_address: None,
+        wol_broadcast: None,
+        ssh_tunnel: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    let sess0 = DesktopSession::new(make_sess_host("p3-sess-0"), None, None);
+    let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < wait_deadline && !sess0.get_info().connected {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(sess0.get_info().connected);
+    assert!(sess0.get_info().relative_mouse_supported);
+
+    // Human mode accepts
+    assert!(sess0.send_human_relative_mouse(7, -3, 0x01, 0, 0));
+    // Copilot mode accepts
+    sess0.set_control_mode(ControlMode::Copilot);
+    assert!(sess0.send_human_relative_mouse(4, 2, 0x09, 0, 0));
+    // Watch mode blocks motion/presses, while explicit zero-button release still succeeds
+    sess0.set_control_mode(ControlMode::Watch);
+    assert!(!sess0.send_human_relative_mouse(99, 99, 0x01, 0, 0));
+    assert!(sess0.release_human_relative_mouse_buttons());
+    // Autonomous mode also blocks motion/presses while permitting zero-button release
+    sess0.set_control_mode(ControlMode::Human);
+    sess0.enter_autonomous_control_mode();
+    assert!(!sess0.send_human_relative_mouse(88, 88, 0x04, 0, 0));
+    assert!(sess0.release_human_relative_mouse_buttons());
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    sess0.dispose();
+    // Disposed session always rejects both
+    assert!(!sess0.send_human_relative_mouse(1, 1, 0, 0, 0));
+    assert!(!sess0.release_human_relative_mouse_buttons());
+
+    // Conn 1: input_allowed == false must reject both normal relative mouse and release
+    let sess1 = DesktopSession::new(make_sess_host("p3-sess-1"), None, None);
+    let wait_deadline1 = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < wait_deadline1 && !sess1.get_info().connected {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(sess1.get_info().connected);
+    assert!(!sess1.get_info().input_allowed);
+    assert!(!sess1.send_human_relative_mouse(12, 12, 0x01, 0, 0));
+    assert!(!sess1.release_human_relative_mouse_buttons());
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    sess1.dispose();
+
+    let (conn0_events, conn1_events) = sess_server_task.await.unwrap();
+    assert!(
+        !conn0_events.iter().any(|e| e.0 == 99 || e.0 == 88),
+        "Watch/Autonomous relative mouse events must never hit the wire: {conn0_events:?}"
+    );
+    assert!(
+        conn0_events.contains(&(0, 0, 0)),
+        "release_human_relative_mouse_buttons must transmit (0,0,0) after Watch/Autonomous switch: {conn0_events:?}"
+    );
+    assert!(
+        conn1_events.is_empty(),
+        "input_allowed=false session must never emit 0x36 events: {conn1_events:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn phase4_pen_pinch_precision_scroll_legacy_gating_and_human_only_surface() {
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::direct_native::{DirectNativeEvent, connect_direct_native};
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeMessage, NativePenEvent,
+        NativePinchGestureEvent, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED,
+        PEN_PRESSURE_MAX, PEN_ROTATION_MAX, PEN_TILT_MAX, PINCH_FLAG_PREFER_TOUCH,
+        PINCH_SCALE_DELTA_PPM_MAX, PenPhase, PinchPhase, PinchWheelAccumulator,
+        PrecisionScrollAccumulator, ServerHelloPayload, build_server_tls_config, cert_sha256_bytes,
+        coalesce_pinch_scale_ppm, compute_server_auth_hmac, load_or_generate_host_cert,
+        read_native_message, verify_client_auth_hmac, write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::mcp::mcp_tool_definitions;
+    use versyxdesk_core::types::{
+        ControlMode, HostConfig, HostProtocol, MonitorInfo, PinchGestureMode, UiPreferences,
+    };
+
+    // 1. Exact binary wire framing & sanitization for 0x37 PenEvent (20 B) and 0x38 PinchGestureEvent (18 B).
+    let pen_in = NativePenEvent {
+        monitor_index: 2,
+        x: 1920,
+        y: 1080,
+        phase: PenPhase::Move,
+        pen_flags: 0xFF, // masked to 0x07
+        pressure: 9999,  // clamped to 1024
+        tilt_x: -120,    // clamped to -90
+        tilt_y: 120,     // clamped to +90
+        rotation: 500,   // clamped to 359
+    };
+    let mut pen_wire = Vec::new();
+    write_native_message(&mut pen_wire, &NativeMessage::PenEvent(pen_in))
+        .await
+        .unwrap();
+    assert_eq!(u32::from_be_bytes(pen_wire[0..4].try_into().unwrap()), 21);
+    assert_eq!(pen_wire[4], 0x37);
+    assert_eq!(pen_wire.len(), 25);
+    match read_native_message(&mut &pen_wire[..]).await.unwrap() {
+        NativeMessage::PenEvent(ev) => {
+            assert_eq!(ev.monitor_index, 2);
+            assert_eq!(ev.x, 1920);
+            assert_eq!(ev.y, 1080);
+            assert_eq!(ev.phase, PenPhase::Move);
+            assert_eq!(ev.pen_flags, PEN_FLAG_BARREL | PEN_FLAG_INVERTED | PEN_FLAG_ERASER);
+            assert_eq!(ev.pressure, PEN_PRESSURE_MAX);
+            assert_eq!(ev.tilt_x, -PEN_TILT_MAX);
+            assert_eq!(ev.tilt_y, PEN_TILT_MAX);
+            assert_eq!(ev.rotation, PEN_ROTATION_MAX);
+        }
+        other => panic!("expected PenEvent, got {other:?}"),
+    }
+
+    // Wrong length or invalid phase on 0x37 must fail closed.
+    let bad_pen_len = [0u8, 0, 0, 20, 0x37, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert!(read_native_message(&mut &bad_pen_len[..]).await.is_err());
+    let mut bad_pen_phase = pen_wire.clone();
+    bad_pen_phase[5 + 12] = 99;
+    assert!(read_native_message(&mut &bad_pen_phase[..]).await.is_err());
+
+    let pinch_in = NativePinchGestureEvent {
+        monitor_index: 1,
+        x: 640,
+        y: 360,
+        phase: PinchPhase::Update,
+        flags: 0xFF, // masked to 0x01
+        scale_delta_ppm: 900_000, // clamped to +500_000
+    };
+    let mut pinch_wire = Vec::new();
+    write_native_message(&mut pinch_wire, &NativeMessage::PinchGestureEvent(pinch_in))
+        .await
+        .unwrap();
+    assert_eq!(u32::from_be_bytes(pinch_wire[0..4].try_into().unwrap()), 19);
+    assert_eq!(pinch_wire[4], 0x38);
+    assert_eq!(pinch_wire.len(), 23);
+    match read_native_message(&mut &pinch_wire[..]).await.unwrap() {
+        NativeMessage::PinchGestureEvent(ev) => {
+            assert_eq!(ev.monitor_index, 1);
+            assert_eq!(ev.x, 640);
+            assert_eq!(ev.y, 360);
+            assert_eq!(ev.phase, PinchPhase::Update);
+            assert_eq!(ev.flags, PINCH_FLAG_PREFER_TOUCH);
+            assert!(ev.prefer_touch_pinch());
+            assert_eq!(ev.scale_delta_ppm, PINCH_SCALE_DELTA_PPM_MAX);
+        }
+        other => panic!("expected PinchGestureEvent, got {other:?}"),
+    }
+
+    // Non-Update pinch phases force scale_delta_ppm == 0; wrong length / bad phase rejected.
+    let start_clean = NativePinchGestureEvent {
+        monitor_index: 0,
+        x: 100,
+        y: 100,
+        phase: PinchPhase::Start,
+        flags: 0,
+        scale_delta_ppm: 123_456,
+    }
+    .sanitized();
+    assert_eq!(start_clean.scale_delta_ppm, 0);
+    let bad_pinch_len = [0u8, 0, 0, 18, 0x38, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert!(read_native_message(&mut &bad_pinch_len[..]).await.is_err());
+    let mut bad_pinch_phase = pinch_wire.clone();
+    bad_pinch_phase[5 + 12] = 42;
+    assert!(read_native_message(&mut &bad_pinch_phase[..]).await.is_err());
+    assert_eq!(coalesce_pinch_scale_ppm(300_000, 300_000), PINCH_SCALE_DELTA_PPM_MAX);
+    assert_eq!(coalesce_pinch_scale_ppm(-300_000, -300_000), -PINCH_SCALE_DELTA_PPM_MAX);
+
+    // 2. PrecisionScrollAccumulator & PinchWheelAccumulator fidelity + sign contract.
+    let mut scroll = PrecisionScrollAccumulator::new();
+    // Standard 3-line Windows mouse wheel detent -> exact 120 wheel units (not 360).
+    assert_eq!(scroll.accumulate_lines(0.0, 3.0), (120, 0));
+    assert_eq!(scroll.accumulate_lines(0.0, -3.0), (-120, 0));
+    // Horizontal GPUI sign contract: +dx (content moves right / scroll left) -> -wheel_x (HWHEEL left).
+    assert_eq!(scroll.accumulate_lines(3.0, 0.0), (0, -120));
+    assert_eq!(scroll.accumulate_lines(-3.0, 0.0), (0, 120));
+    // Sub-pixel trackpad pan: 5 * 0.25 px * 2.0 units/px = 2.5 units -> emits 0, 1, 0, 1, 0 (sum=2, rem=0.5).
+    let mut total_y = 0i32;
+    for _ in 0..4 {
+        let (wy, wx) = scroll.accumulate_pixels(0.0, 0.25);
+        assert_eq!(wx, 0);
+        total_y += i32::from(wy);
+    }
+    assert_eq!(total_y, 2);
+    // NaN/Inf safe & reset drops remainder cleanly.
+    assert_eq!(scroll.accumulate_pixels(f32::NAN, f32::INFINITY), (0, 0));
+    scroll.reset();
+    assert_eq!(scroll.accumulate_pixels(-60.0, 60.0), (120, 120));
+
+    let mut pinch_acc = PinchWheelAccumulator::new();
+    // +10% (+100_000 ppm) over 4 steps of +25_000 ppm = 4 * 30 = +120 wheel units.
+    let mut sum_wheel = 0i32;
+    for _ in 0..4 {
+        sum_wheel += i32::from(pinch_acc.accumulate_ppm(25_000));
+    }
+    assert_eq!(sum_wheel, 120);
+    pinch_acc.reset();
+    assert_eq!(pinch_acc.accumulate_ppm(-100_000), -120);
+
+    // 3. UiPreferences.pinch_gesture_mode defaults, tolerant deserialization, and ConfigStore persistence.
+    let legacy_ui: UiPreferences = serde_json::from_str(r#"{"showSandbox":true}"#).unwrap();
+    assert_eq!(legacy_ui.pinch_gesture_mode, PinchGestureMode::CtrlWheel);
+    let unknown_ui: UiPreferences =
+        serde_json::from_str(r#"{"pinchGestureMode":"future_magic"}"#).unwrap();
+    assert_eq!(unknown_ui.pinch_gesture_mode, PinchGestureMode::CtrlWheel);
+
+    let tmp_dir = std::env::temp_dir().join(format!("versyxdesk-p4-test-{}", uuid::Uuid::new_v4()));
+    let store = ConfigStore::new_at(tmp_dir.clone());
+    assert_eq!(store.get_ui_preferences().pinch_gesture_mode, PinchGestureMode::CtrlWheel);
+    assert_eq!(
+        store.set_pinch_gesture_mode(PinchGestureMode::TouchPinch).pinch_gesture_mode,
+        PinchGestureMode::TouchPinch
+    );
+    let reloaded = ConfigStore::new_at(tmp_dir.clone());
+    assert_eq!(
+        reloaded.get_ui_preferences().pinch_gesture_mode,
+        PinchGestureMode::TouchPinch
+    );
+
+    // 4. Loopback Native v2 TLS capability negotiation + legacy suppression + coalescing + DesktopSession gating.
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp_dir).unwrap();
+    let cert_sha = cert_sha256_bytes(&cert_der);
+    let tls_cfg = build_server_tls_config(cert_der, key_der).unwrap();
+    let acceptor = TlsAcceptor::from(tls_cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = "VXD-DEMO-PHASE4-PEN-PINCH".to_string();
+
+    let srv_token = token.clone();
+    let srv_cert_sha = cert_sha;
+    let server_task = tokio::spawn(async move {
+        let mut legacy_got_pen_or_pinch = false;
+        let mut modern_pens: Vec<NativePenEvent> = Vec::new();
+        let mut modern_pinches: Vec<NativePinchGestureEvent> = Vec::new();
+
+        // Conn 0 = legacy host (pen/gesture false); Conn 1 = modern host (true, input_allowed=true);
+        // Conn 2 = modern host (true, input_allowed=false).
+        for conn_idx in 0..3usize {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let server_nonce = [0x61u8.wrapping_add(conn_idx as u8); 32];
+            write_native_message(
+                &mut tls,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: String::new(),
+                    nonce: server_nonce,
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+
+            let NativeMessage::ClientAuth(client_auth) = read_native_message(&mut tls).await.unwrap()
+            else {
+                panic!("expected ClientAuth");
+            };
+            assert!(client_auth.pen_input_capable);
+            assert!(client_auth.precision_gesture_capable);
+            assert!(verify_client_auth_hmac(
+                &srv_token,
+                &srv_cert_sha,
+                &server_nonce,
+                &client_auth.client_nonce,
+                &client_auth.hmac_sha256,
+            ));
+            let server_hmac = compute_server_auth_hmac(
+                &srv_token,
+                &srv_cert_sha,
+                &server_nonce,
+                &client_auth.client_nonce,
+            );
+            let is_modern = conn_idx >= 1;
+            write_native_message(
+                &mut tls,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "OK".into(),
+                    server_hmac,
+                    host_name: format!("P4-HOST-{conn_idx}"),
+                    host_version: if is_modern { "0.1.26" } else { "0.1.25" }.into(),
+                    monitors: vec![MonitorInfo {
+                        index: 0,
+                        name: "DISPLAY1".into(),
+                        width: 1280,
+                        height: 720,
+                        x: 0,
+                        y: 0,
+                        primary: true,
+                        hdr: false,
+                    }],
+                    active_monitor: 0,
+                    width: 1280,
+                    height: 720,
+                    pen_input_supported: is_modern,
+                    precision_gesture_supported: is_modern,
+                    input_allowed: Some(conn_idx != 2),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while tokio::time::Instant::now() < deadline {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(220),
+                    read_native_message(&mut tls),
+                )
+                .await
+                {
+                    Ok(Ok(NativeMessage::PenEvent(ev))) => {
+                        if !is_modern || conn_idx == 2 {
+                            legacy_got_pen_or_pinch = true;
+                        } else {
+                            modern_pens.push(ev);
+                        }
+                    }
+                    Ok(Ok(NativeMessage::PinchGestureEvent(ev))) => {
+                        if !is_modern || conn_idx == 2 {
+                            legacy_got_pen_or_pinch = true;
+                        } else {
+                            modern_pinches.push(ev);
+                        }
+                    }
+                    Ok(Ok(NativeMessage::Ping(ts))) => {
+                        let _ = write_native_message(&mut tls, &NativeMessage::Pong(ts)).await;
+                    }
+                    Ok(Ok(_)) => {}
+                    _ => break,
+                }
+            }
+        }
+        (legacy_got_pen_or_pinch, modern_pens, modern_pinches)
+    });
+
+    // Helper host config for direct_native + DesktopSession checks (Conn 0..=2).
+    let make_host = |id: &str| HostConfig {
+        id: id.into(),
+        name: "Phase4 Mock".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(token.clone()),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: Some(1280),
+        height: Some(720),
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        mac_address: None,
+        wol_broadcast: None,
+        ssh_tunnel: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // Conn 0: direct_native against legacy host must suppress 0x37 & 0x38 completely.
+    let (h_legacy, mut rx_legacy) = connect_direct_native(make_host("p4-legacy-0"));
+    let mut ready_legacy = false;
+    while let Some(ev) = rx_legacy.recv().await {
+        if let DirectNativeEvent::Ready {
+            pen_input_supported,
+            precision_gesture_supported,
+            ..
+        } = ev
+        {
+            assert!(!pen_input_supported);
+            assert!(!precision_gesture_supported);
+            ready_legacy = true;
+            break;
+        }
+    }
+    assert!(ready_legacy);
+    assert!(!h_legacy.send_pen_event(pen_in));
+    assert!(!h_legacy.send_pinch_gesture(pinch_in));
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    h_legacy.close();
+
+    // Conn 1: modern DesktopSession (input_allowed=true)
+    let sess1 = DesktopSession::new(make_host("p4-sess-1"), None, None);
+    let dl1 = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < dl1 && !sess1.get_info().connected {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let info1 = sess1.get_info();
+    assert!(info1.connected);
+    assert!(info1.pen_input_supported);
+    assert!(info1.precision_gesture_supported);
+
+    // Human mode accepts pen stroke + pinch gesture
+    assert!(sess1.send_human_pen(NativePenEvent {
+        monitor_index: 0,
+        x: 200,
+        y: 150,
+        phase: PenPhase::Down,
+        pen_flags: PEN_FLAG_BARREL,
+        pressure: 640,
+        tilt_x: 15,
+        tilt_y: -10,
+        rotation: 90,
+    }));
+    assert!(sess1.send_human_pen(NativePenEvent {
+        monitor_index: 0,
+        x: 260,
+        y: 180,
+        phase: PenPhase::Move,
+        pen_flags: PEN_FLAG_BARREL,
+        pressure: 800,
+        tilt_x: 20,
+        tilt_y: -5,
+        rotation: 95,
+    }));
+    assert!(sess1.send_human_pinch(NativePinchGestureEvent {
+        monitor_index: 0,
+        x: 640,
+        y: 360,
+        phase: PinchPhase::Start,
+        flags: 0,
+        scale_delta_ppm: 0,
+    }));
+    assert!(sess1.send_human_pinch(NativePinchGestureEvent {
+        monitor_index: 0,
+        x: 640,
+        y: 360,
+        phase: PinchPhase::Update,
+        flags: 0,
+        scale_delta_ppm: 75_000,
+    }));
+
+    // Watch / Autonomous mode blocks normal pen/pinch while permitting teardown release_human_*!
+    sess1.set_control_mode(ControlMode::Watch);
+    assert!(!sess1.send_human_pen(NativePenEvent {
+        monitor_index: 0,
+        x: 999,
+        y: 999,
+        phase: PenPhase::Move,
+        pen_flags: 0,
+        pressure: 500,
+        tilt_x: 0,
+        tilt_y: 0,
+        rotation: 0,
+    }));
+    assert!(!sess1.send_human_pinch(NativePinchGestureEvent {
+        monitor_index: 0,
+        x: 999,
+        y: 999,
+        phase: PinchPhase::Update,
+        flags: 0,
+        scale_delta_ppm: 100_000,
+    }));
+    assert!(sess1.release_human_pen(0, 260, 180));
+    assert!(sess1.release_human_pinch(0, 640, 360, 0));
+    assert!(sess1.release_human_key(versyxdesk_core::desktop::keysyms::keysym::CTRL));
+    sess1.set_control_mode(ControlMode::Human);
+    sess1.enter_autonomous_control_mode();
+    assert!(sess1.release_human_key(versyxdesk_core::desktop::keysyms::keysym::CTRL));
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    sess1.dispose();
+    assert!(!sess1.send_human_pen(pen_in));
+    assert!(!sess1.release_human_pen(0, 0, 0));
+    assert!(!sess1.send_human_pinch(pinch_in));
+    assert!(!sess1.release_human_pinch(0, 0, 0, 0));
+    assert!(!sess1.release_human_key(versyxdesk_core::desktop::keysyms::keysym::CTRL));
+
+    // Conn 2: input_allowed=false must block both normal and release pen/pinch/key calls.
+    let sess2 = DesktopSession::new(make_host("p4-sess-2"), None, None);
+    let dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < dl2 && !sess2.get_info().connected {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(sess2.get_info().connected);
+    assert!(!sess2.get_info().input_allowed);
+    assert!(!sess2.send_human_pen(pen_in));
+    assert!(!sess2.release_human_pen(0, 10, 10));
+    assert!(!sess2.send_human_pinch(pinch_in));
+    assert!(!sess2.release_human_pinch(0, 10, 10, 0));
+    assert!(!sess2.release_human_key(versyxdesk_core::desktop::keysyms::keysym::CTRL));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    sess2.dispose();
+
+    let (legacy_or_denied_got_evt, modern_pens, modern_pinches) = server_task.await.unwrap();
+    assert!(
+        !legacy_or_denied_got_evt,
+        "Legacy host or input_allowed=false session must NEVER receive 0x37 or 0x38"
+    );
+    assert!(modern_pens.iter().any(|e| e.phase == PenPhase::Down && e.pressure == 640));
+    assert!(modern_pens.iter().any(|e| e.phase == PenPhase::Move && e.pressure == 800));
+    assert!(modern_pens.iter().any(|e| e.phase == PenPhase::Cancel));
+    assert!(
+        !modern_pens.iter().any(|e| e.x == 999),
+        "Watch-mode pen events must not reach wire: {modern_pens:?}"
+    );
+    assert!(modern_pinches.iter().any(|e| e.phase == PinchPhase::Start));
+    assert!(
+        modern_pinches
+            .iter()
+            .any(|e| e.phase == PinchPhase::Update && e.scale_delta_ppm == 75_000)
+    );
+    assert!(modern_pinches.iter().any(|e| e.phase == PinchPhase::Cancel));
+    assert!(
+        !modern_pinches.iter().any(|e| e.x == 999),
+        "Watch-mode pinch events must not reach wire: {modern_pinches:?}"
+    );
+
+    // 5. Strictly human-only: zero MCP tools expose pen, stylus, or pinch gestures.
+    for tool in mcp_tool_definitions().as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap_or("");
+        assert!(
+            !name.contains("pen") && !name.contains("stylus") && !name.contains("pinch"),
+            "Pen/stylus/pinch must stay human-only, found MCP tool: {name}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

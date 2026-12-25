@@ -1,4 +1,8 @@
 use std::time::{Duration, Instant};
+use versyxdesk_core::desktop::hdr::{
+    HdrDisplayMetadata, HdrSurfaceKind, HdrToneMapOperator, tonemap_r10g10b10a2_rect_to_bgra8,
+    tonemap_scrgb_fp16_rect_to_bgra8_ex,
+};
 use versyxdesk_core::desktop::native_proto::{
     MoveRect, NativeCursorShapeUpdate, NativeFrameUpdate, StandardCursorKind, TileEncodeScratch,
     build_standard_cursor_update, clamp_cursor_rgba_dimensions, decode_dxgi_pointer_shape_to_rgba,
@@ -12,18 +16,22 @@ use windows::Win32::Foundation::{HMODULE, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 #[cfg(target_os = "windows")]
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+};
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND,
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
-    DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1,
-    IDXGIOutputDuplication, IDXGIResource,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIAdapter, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
+    IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Gdi::{
@@ -45,6 +53,16 @@ use windows::core::{Interface, PCWSTR};
 pub struct CaptureOutput {
     pub frame: Option<(NativeFrameUpdate, bool)>,
     pub cursor: Option<NativeCursorShapeUpdate>,
+}
+
+/// Frame payload yielded by [`DesktopCapturer::capture_for_video_gpu`].
+#[cfg(target_os = "windows")]
+pub enum VideoCaptureFrame<'a> {
+    /// VRAM `B8G8R8A8_UNORM` texture (zero CPU staging readback). Callback returns `true` when
+    /// handled on GPU, or `false` to request an automatic CPU staging fallback for this frame.
+    GpuTexture(&'a ID3D11Texture2D),
+    /// CPU-mapped BGRA8888 slice (GDI bootstrap, SW H.264, CPU HDR fallback, or GPU step-down).
+    CpuBgra { bgra: &'a [u8], row_pitch: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +127,7 @@ pub fn enumerate_monitors() -> Vec<EnumeratedMonitor> {
                             .position(|&c| c == 0)
                             .unwrap_or(desc.DeviceName.len());
                         let device_name = String::from_utf16_lossy(&desc.DeviceName[..device_name_len]);
+                        let hdr = crate::hdr_gpu::is_dxgi_output_hdr(&output);
                         monitors.push(EnumeratedMonitor {
                             info: MonitorInfo {
                                 index: monitors.len() as u32,
@@ -118,6 +137,7 @@ pub fn enumerate_monitors() -> Vec<EnumeratedMonitor> {
                                 x: r.left,
                                 y: r.top,
                                 primary,
+                                hdr,
                             },
                             device_name,
                             adapter_index: adapter_idx,
@@ -156,6 +176,7 @@ pub fn enumerate_monitors() -> Vec<EnumeratedMonitor> {
                 x: 0,
                 y: 0,
                 primary: true,
+                hdr: false,
             },
             device_name: r"\\.\DISPLAY1".into(),
             adapter_index: 0,
@@ -174,6 +195,7 @@ pub fn enumerate_monitors() -> Vec<EnumeratedMonitor> {
                 x: 0,
                 y: 0,
                 primary: true,
+                hdr: false,
             },
             device_name: r"\\.\DISPLAY1".into(),
             adapter_index: 0,
@@ -184,8 +206,8 @@ pub fn enumerate_monitors() -> Vec<EnumeratedMonitor> {
 
 pub enum DesktopCapturer {
     #[cfg(target_os = "windows")]
-    Dxgi(DxgiCapturer),
-    Gdi(GdiCapturer),
+    Dxgi(Box<DxgiCapturer>),
+    Gdi(Box<GdiCapturer>),
 }
 
 impl DesktopCapturer {
@@ -194,7 +216,7 @@ impl DesktopCapturer {
     }
 
     pub fn open_gdi(target: &EnumeratedMonitor) -> Self {
-        DesktopCapturer::Gdi(GdiCapturer::new(target.info.clone()))
+        DesktopCapturer::Gdi(Box::new(GdiCapturer::new(target.info.clone())))
     }
 
     pub fn open_quiet(target: &EnumeratedMonitor) -> Self {
@@ -207,14 +229,25 @@ impl DesktopCapturer {
             match DxgiCapturer::new(target) {
                 Ok(dxgi) => {
                     if log_events {
-                        tracing::info!(
-                            "DXGI Desktop Duplication active on {} ({}×{})",
-                            target.info.name,
-                            target.info.width,
-                            target.info.height
-                        );
+                        if dxgi.is_hdr_active() {
+                            tracing::info!(
+                                "DXGI Desktop Duplication active on {} ({}×{}, HDR→SDR enabled; SDR white={:.0} nits, peak={:.0} nits)",
+                                target.info.name,
+                                target.info.width,
+                                target.info.height,
+                                dxgi.hdr_meta.sdr_white_nits,
+                                dxgi.hdr_meta.max_luminance_nits,
+                            );
+                        } else {
+                            tracing::info!(
+                                "DXGI Desktop Duplication active on {} ({}×{})",
+                                target.info.name,
+                                target.info.width,
+                                target.info.height
+                            );
+                        }
                     }
-                    return DesktopCapturer::Dxgi(dxgi);
+                    return DesktopCapturer::Dxgi(Box::new(dxgi));
                 }
                 Err(err) => {
                     if log_events {
@@ -226,7 +259,7 @@ impl DesktopCapturer {
                 }
             }
         }
-        DesktopCapturer::Gdi(GdiCapturer::new(target.info.clone()))
+        DesktopCapturer::Gdi(Box::new(GdiCapturer::new(target.info.clone())))
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -234,6 +267,32 @@ impl DesktopCapturer {
             #[cfg(target_os = "windows")]
             DesktopCapturer::Dxgi(_) => "DXGI",
             DesktopCapturer::Gdi(_) => "GDI",
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn d3d11_device(&self) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+        match self {
+            DesktopCapturer::Dxgi(d) => d.d3d11_device(),
+            DesktopCapturer::Gdi(_) => None,
+        }
+    }
+
+    pub fn is_hdr_active(&self) -> bool {
+        match self {
+            #[cfg(target_os = "windows")]
+            DesktopCapturer::Dxgi(d) => d.is_hdr_active(),
+            DesktopCapturer::Gdi(_) => false,
+        }
+    }
+
+    /// Updates the active HDR-to-SDR tone-mapping operator. Returns `true` if the operator changed
+    /// while streaming an HDR monitor (caller should force a fresh keyframe).
+    pub fn set_hdr_tone_map(&mut self, op: HdrToneMapOperator) -> bool {
+        match self {
+            #[cfg(target_os = "windows")]
+            DesktopCapturer::Dxgi(d) => d.set_hdr_tone_map(op),
+            DesktopCapturer::Gdi(_) => false,
         }
     }
 
@@ -274,6 +333,7 @@ impl DesktopCapturer {
     /// lossless LZ4 is `<= 512 KiB`), only the changed blocks are encoded as strictly lossless
     /// LZ4 RGB444 tiles *without* invoking `on_bgra`, so 4:2:0 video never washes out static
     /// syntax-highlighted text or colored UI icons elsewhere on screen.
+    #[cfg(not(target_os = "windows"))]
     pub fn capture_for_video<F>(
         &mut self,
         timeout_ms: u32,
@@ -303,6 +363,50 @@ impl DesktopCapturer {
                 lossless_dirty_seq,
                 track_hybrid_baseline,
                 on_bgra,
+            ),
+        }
+    }
+
+    /// Zero-copy GPU variant of [`Self::capture_for_video`]. When `try_zero_copy_gpu` is `true`
+    /// and DXGI owns a video-capable D3D11 device, full-motion frames stay entirely in VRAM
+    /// (bypassing CPU staging `CopyResource` + `Map`) and invoke
+    /// `on_frame(VideoCaptureFrame::GpuTexture(tex), w, h, is_kf)`. If `on_frame` returns `false`
+    /// (e.g. hardware encoder declined D3D11 or fell back to CPU / Tiles), the exact same frame is
+    /// seamlessly staged to CPU and passed to `on_frame(VideoCaptureFrame::CpuBgra { .. }, ...)`.
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_for_video_gpu<F>(
+        &mut self,
+        timeout_ms: u32,
+        force_keyframe: bool,
+        want_cursor: bool,
+        lossless_dirty_seq: Option<u64>,
+        track_hybrid_baseline: bool,
+        try_zero_copy_gpu: bool,
+        mut on_frame: F,
+    ) -> Result<(Option<NativeCursorShapeUpdate>, Option<NativeFrameUpdate>), CaptureError>
+    where
+        F: FnMut(VideoCaptureFrame<'_>, u32, u32, bool) -> bool,
+    {
+        match self {
+            DesktopCapturer::Dxgi(d) => d.capture_for_video_gpu(
+                timeout_ms,
+                force_keyframe,
+                want_cursor,
+                lossless_dirty_seq,
+                track_hybrid_baseline,
+                try_zero_copy_gpu,
+                on_frame,
+            ),
+            DesktopCapturer::Gdi(g) => g.capture_for_video(
+                timeout_ms,
+                force_keyframe,
+                want_cursor,
+                lossless_dirty_seq,
+                track_hybrid_baseline,
+                |bgra, row_pitch, w, h, is_kf| {
+                    let _ = on_frame(VideoCaptureFrame::CpuBgra { bgra, row_pitch }, w, h, is_kf);
+                },
             ),
         }
     }
@@ -839,10 +943,10 @@ impl CursorShapeTracker {
 }
 
 #[cfg(target_os = "windows")]
-struct FrameReleaseGuard<'a>(&'a IDXGIOutputDuplication);
+struct FrameReleaseGuard(IDXGIOutputDuplication);
 
 #[cfg(target_os = "windows")]
-impl Drop for FrameReleaseGuard<'_> {
+impl Drop for FrameReleaseGuard {
     fn drop(&mut self) {
         unsafe {
             let _ = self.0.ReleaseFrame();
@@ -1012,18 +1116,45 @@ where
 }
 
 #[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagingSource {
+    None,
+    DxgiStaging,
+    CpuHdrBuffer,
+    GpuVideoTexture,
+}
+
+#[cfg(target_os = "windows")]
 pub struct DxgiCapturer {
     pub monitor: MonitorInfo,
-    _device: ID3D11Device,
+    device_name: String,
+    output: IDXGIOutput,
+    device: ID3D11Device,
     context: ID3D11DeviceContext,
+    video_support_enabled: bool,
     duplication: IDXGIOutputDuplication,
     staging: ID3D11Texture2D,
+    /// Persistent VRAM copy of the latest full BGRA8 SDR frame captured on the zero-copy GPU
+    /// video path so 750 ms post-motion lossless LZ4 polish reads back from VRAM lazily once!
+    last_gpu_video_tex: Option<ID3D11Texture2D>,
+    hdr_meta: HdrDisplayMetadata,
+    last_hdr_meta_refresh: Instant,
+    last_tex_format: Option<DXGI_FORMAT>,
+    hdr_tone_map: HdrToneMapOperator,
+    hdr_active: bool,
+    gpu_hdr: Option<crate::hdr_gpu::GpuHdrToneMapper>,
+    gpu_hdr_failed: bool,
+    cpu_hdr_staging: Option<(DXGI_FORMAT, HdrSurfaceKind, ID3D11Texture2D)>,
+    cpu_hdr_has_full_src: bool,
+    cpu_hdr_bgra: Vec<u8>,
+    staging_source: StagingSource,
     move_buf: Vec<DXGI_OUTDUPL_MOVE_RECT>,
     dirty_buf: Vec<RECT>,
     encode_scratch: TileEncodeScratch,
     cursor_tracker: CursorShapeTracker,
     last_cursor_fallback_poll: Instant,
     has_captured_once: bool,
+    has_dxgi_present: bool,
     has_full_staging: bool,
     last_gdi_bootstrap_bgra: Option<Vec<u8>>,
     hybrid_prev_bgra: Vec<u8>,
@@ -1045,34 +1176,80 @@ impl DxgiCapturer {
             let output = adapter
                 .EnumOutputs(target.output_index)
                 .map_err(|e| format!("EnumOutputs({}) failed: {e}", target.output_index))?;
-            let output1: IDXGIOutput1 = output
-                .cast()
-                .map_err(|e| format!("QI IDXGIOutput1 failed: {e}"))?;
+            let hdr_meta = crate::hdr_gpu::query_hdr_display_metadata(&output, &target.device_name);
             let adapter_base: IDXGIAdapter = adapter
                 .cast()
                 .map_err(|e| format!("QI IDXGIAdapter failed: {e}"))?;
 
             let mut device_opt: Option<ID3D11Device> = None;
             let mut context_opt: Option<ID3D11DeviceContext> = None;
-            D3D11CreateDevice(
+            let mut video_support_enabled = true;
+            if D3D11CreateDevice(
                 Some(&adapter_base),
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 None,
                 D3D11_SDK_VERSION,
                 Some(&mut device_opt),
                 None,
                 Some(&mut context_opt),
             )
-            .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
+            .is_err()
+            {
+                video_support_enabled = false;
+                device_opt = None;
+                context_opt = None;
+                D3D11CreateDevice(
+                    Some(&adapter_base),
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device_opt),
+                    None,
+                    Some(&mut context_opt),
+                )
+                .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
+            }
 
             let device = device_opt.ok_or("D3D11CreateDevice returned null device")?;
             let context = context_opt.ok_or("D3D11CreateDevice returned null context")?;
+            if video_support_enabled {
+                crate::d3d11_video::enable_d3d11_multithread(&device, &context);
+            }
 
-            let duplication = output1
-                .DuplicateOutput(&device)
-                .map_err(|e| format!("DuplicateOutput failed: {e}"))?;
+            // Prefer `IDXGIOutput5::DuplicateOutput1` with FP16 scRGB + BGRA8 + 10-bit formats
+            // so Windows 11 HDR monitors duplicate natively via DXGI without falling back to GDI.
+            let supported_formats = [
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+            ];
+            let duplication = if let Ok(output5) = output.cast::<IDXGIOutput5>() {
+                match output5.DuplicateOutput1(&device, 0, &supported_formats) {
+                    Ok(dup) => dup,
+                    Err(e5) => {
+                        tracing::debug!(
+                            "IDXGIOutput5::DuplicateOutput1 failed ({e5}); falling back to IDXGIOutput1::DuplicateOutput"
+                        );
+                        let output1: IDXGIOutput1 = output
+                            .cast()
+                            .map_err(|e| format!("QI IDXGIOutput1 failed: {e}"))?;
+                        output1
+                            .DuplicateOutput(&device)
+                            .map_err(|e| format!("DuplicateOutput failed: {e}"))?
+                    }
+                }
+            } else {
+                let output1: IDXGIOutput1 = output
+                    .cast()
+                    .map_err(|e| format!("QI IDXGIOutput1 failed: {e}"))?;
+                output1
+                    .DuplicateOutput(&device)
+                    .map_err(|e| format!("DuplicateOutput failed: {e}"))?
+            };
 
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: target.info.width,
@@ -1097,16 +1274,32 @@ impl DxgiCapturer {
 
             Ok(Self {
                 monitor: target.info.clone(),
-                _device: device,
+                device_name: target.device_name.clone(),
+                output,
+                device,
                 context,
+                video_support_enabled,
                 duplication,
                 staging,
+                last_gpu_video_tex: None,
+                hdr_meta,
+                last_hdr_meta_refresh: Instant::now(),
+                last_tex_format: None,
+                hdr_tone_map: HdrToneMapOperator::default(),
+                hdr_active: hdr_meta.is_hdr,
+                gpu_hdr: None,
+                gpu_hdr_failed: false,
+                cpu_hdr_staging: None,
+                cpu_hdr_has_full_src: false,
+                cpu_hdr_bgra: Vec::new(),
+                staging_source: StagingSource::None,
                 move_buf: Vec::with_capacity(16),
                 dirty_buf: Vec::with_capacity(64),
                 encode_scratch: TileEncodeScratch::default(),
                 cursor_tracker: CursorShapeTracker::new(),
                 last_cursor_fallback_poll: Instant::now(),
                 has_captured_once: false,
+                has_dxgi_present: false,
                 has_full_staging: false,
                 last_gdi_bootstrap_bgra: None,
                 hybrid_prev_bgra: Vec::new(),
@@ -1118,6 +1311,497 @@ impl DxgiCapturer {
         }
     }
 
+    pub fn is_hdr_active(&self) -> bool {
+        self.hdr_active
+    }
+
+    pub fn d3d11_device(&self) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+        self.video_support_enabled
+            .then(|| (self.device.clone(), self.context.clone()))
+    }
+
+    fn copy_to_last_gpu_video_tex(
+        &mut self,
+        src_tex: &ID3D11Texture2D,
+        partial_rects: Option<&[(u32, u32, u32, u32)]>,
+    ) -> bool {
+        let w = self.monitor.width;
+        let h = self.monitor.height;
+        if self.last_gpu_video_tex.is_none() {
+            // Cannot initialize a new full-screen VRAM cache from partial rects alone.
+            if partial_rects.is_some() {
+                return false;
+            }
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: 0,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex_opt = None;
+            if unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }.is_err() {
+                return false;
+            }
+            self.last_gpu_video_tex = tex_opt;
+        }
+        let Some(ref dst_tex) = self.last_gpu_video_tex else {
+            return false;
+        };
+        if let Some(rects) = partial_rects {
+            Self::copy_clamped_rects(&self.context, dst_tex, src_tex, w, h, rects);
+        } else {
+            unsafe {
+                self.context.CopyResource(dst_tex, src_tex);
+            }
+        }
+        true
+    }
+
+    pub fn set_hdr_tone_map(&mut self, op: HdrToneMapOperator) -> bool {
+        if self.hdr_tone_map == op {
+            return false;
+        }
+        self.hdr_tone_map = op;
+        if self.hdr_active {
+            self.need_keyframe = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn refresh_hdr_metadata_if_due(&mut self, tex_format: DXGI_FORMAT) -> bool {
+        let format_changed = self.last_tex_format != Some(tex_format);
+        let periodic_due = (self.hdr_active || tex_format != DXGI_FORMAT_B8G8R8A8_UNORM)
+            && self.last_hdr_meta_refresh.elapsed() >= Duration::from_secs(3);
+        if !format_changed && !periodic_due {
+            return false;
+        }
+        self.last_tex_format = Some(tex_format);
+        self.last_hdr_meta_refresh = Instant::now();
+        let next = crate::hdr_gpu::query_hdr_display_metadata(&self.output, &self.device_name);
+        let changed = next.is_hdr != self.hdr_meta.is_hdr
+            || (next.sdr_white_nits - self.hdr_meta.sdr_white_nits).abs() > 0.5
+            || (next.max_luminance_nits - self.hdr_meta.max_luminance_nits).abs() > 1.0;
+        if changed {
+            self.hdr_meta = next;
+            self.need_keyframe = true;
+            return true;
+        }
+        false
+    }
+
+    fn copy_clamped_rects(
+        context: &ID3D11DeviceContext,
+        dst: &ID3D11Texture2D,
+        src: &ID3D11Texture2D,
+        w: u32,
+        h: u32,
+        rects: &[(u32, u32, u32, u32)],
+    ) {
+        for &(rx, ry, rw, rh) in rects {
+            let left = rx.min(w);
+            let top = ry.min(h);
+            let right = rx.saturating_add(rw).min(w);
+            let bottom = ry.saturating_add(rh).min(h);
+            if right <= left || bottom <= top {
+                continue;
+            }
+            let src_box = D3D11_BOX {
+                left,
+                top,
+                front: 0,
+                right,
+                bottom,
+                back: 1,
+            };
+            unsafe {
+                context.CopySubresourceRegion(dst, 0, left, top, 0, src, 0, Some(&src_box));
+            }
+        }
+    }
+
+    /// Re-tone-maps the cached full HDR frame (GPU VRAM copy or CPU HDR staging) using the
+    /// latest `self.hdr_tone_map` / `self.hdr_meta` so toggling ACES ↔ Reinhard on a completely
+    /// static HDR desktop updates instantaneously without ever falling back to clipped GDI!
+    fn retonemap_cached_full_hdr(&mut self) -> Option<StagingSource> {
+        let w = self.monitor.width;
+        let h = self.monitor.height;
+        if let Some(ref mapper) = self.gpu_hdr
+            && let Some(sdr_tex) =
+                mapper.rerender_cached_full(&self.context, self.hdr_meta, self.hdr_tone_map)
+        {
+            unsafe {
+                self.context.CopyResource(&self.staging, sdr_tex);
+            }
+            self.has_full_staging = true;
+            self.staging_source = StagingSource::DxgiStaging;
+            return Some(StagingSource::DxgiStaging);
+        }
+        if !self.cpu_hdr_has_full_src {
+            return None;
+        }
+        let (_, surface_kind, hdr_staging) = self.cpu_hdr_staging.as_ref()?;
+        let surface_kind = *surface_kind;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.context
+                .Map(hdr_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .ok()?;
+        }
+        let _unmap_guard = StagingUnmapGuard {
+            ctx: &self.context,
+            tex: hdr_staging,
+        };
+        let bpp = if matches!(
+            surface_kind,
+            HdrSurfaceKind::ScRgbFp16 | HdrSurfaceKind::ScRgbSdr
+        ) {
+            8usize
+        } else {
+            4usize
+        };
+        let src_pitch = mapped.RowPitch as usize;
+        let min_src_pitch = (w as usize).saturating_mul(bpp);
+        if mapped.pData.is_null() || src_pitch < min_src_pitch {
+            return None;
+        }
+        let total_src = src_pitch.checked_mul(h as usize)?;
+        let src_slice =
+            unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_src) };
+        let dst_pitch = (w as usize).checked_mul(4)?;
+        let dst_len = dst_pitch.checked_mul(h as usize)?;
+        if self.cpu_hdr_bgra.len() != dst_len {
+            self.cpu_hdr_bgra.resize(dst_len, 0);
+        }
+        let res = match surface_kind {
+            HdrSurfaceKind::ScRgbFp16 | HdrSurfaceKind::ScRgbSdr => {
+                tonemap_scrgb_fp16_rect_to_bgra8_ex(
+                    src_slice,
+                    src_pitch,
+                    &mut self.cpu_hdr_bgra,
+                    dst_pitch,
+                    0,
+                    0,
+                    w,
+                    h,
+                    surface_kind == HdrSurfaceKind::ScRgbFp16,
+                    self.hdr_meta,
+                    self.hdr_tone_map,
+                )
+            }
+            HdrSurfaceKind::Hdr10Pq10 | HdrSurfaceKind::Sdr10Bit => {
+                tonemap_r10g10b10a2_rect_to_bgra8(
+                    src_slice,
+                    src_pitch,
+                    &mut self.cpu_hdr_bgra,
+                    dst_pitch,
+                    0,
+                    0,
+                    w,
+                    h,
+                    surface_kind == HdrSurfaceKind::Hdr10Pq10,
+                    self.hdr_meta,
+                    self.hdr_tone_map,
+                )
+            }
+            HdrSurfaceKind::SdrBgra8 => return None,
+        };
+        if res.is_err() {
+            return None;
+        }
+        self.has_full_staging = true;
+        self.staging_source = StagingSource::CpuHdrBuffer;
+        Some(StagingSource::CpuHdrBuffer)
+    }
+
+    /// Transfers `desktop_tex` (BGRA8 SDR, scRGB FP16 HDR/ACM, or 10-bit PQ/SDR) into either the
+    /// GPU `self.staging` BGRA8 texture or the CPU tone-mapped `self.cpu_hdr_bgra` buffer.
+    fn stage_desktop_surface_to_sdr(
+        &mut self,
+        desktop_tex: &ID3D11Texture2D,
+        tex_format: DXGI_FORMAT,
+        partial_rects: Option<&[(u32, u32, u32, u32)]>,
+    ) -> Result<StagingSource, CaptureError> {
+        let meta_changed = self.refresh_hdr_metadata_if_due(tex_format);
+        // If SDR white level or HDR metadata just changed, force a full-frame conversion so partial
+        // dirty rects cannot create mismatched brightness patches!
+        let partial_rects = if meta_changed { None } else { partial_rects };
+
+        let Some(surface_kind) =
+            crate::hdr_gpu::classify_dxgi_surface_format(tex_format, self.hdr_meta)
+        else {
+            return Err(CaptureError::FallbackToGdi(format!(
+                "DXGI output surface format {:?} is unsupported; using GDI capture",
+                tex_format
+            )));
+        };
+
+        let w = self.monitor.width;
+        let h = self.monitor.height;
+
+        if surface_kind == HdrSurfaceKind::SdrBgra8 {
+            self.hdr_active = false;
+            if let Some(rects) = partial_rects {
+                self.has_full_staging = false;
+                Self::copy_clamped_rects(&self.context, &self.staging, desktop_tex, w, h, rects);
+            } else {
+                unsafe {
+                    self.context.CopyResource(&self.staging, desktop_tex);
+                }
+                self.has_full_staging = true;
+            }
+            self.staging_source = StagingSource::DxgiStaging;
+            return Ok(StagingSource::DxgiStaging);
+        }
+
+        self.hdr_active = surface_kind.is_hdr_tonemapped();
+
+        // Fast GPU HDR->SDR / 10-bit / ACM-scRGB pixel shader pass (zero FP16 CPU staging readback!)
+        if !self.gpu_hdr_failed {
+            let need_init = self
+                .gpu_hdr
+                .as_ref()
+                .is_none_or(|g| g.dimensions() != (w, h));
+            if need_init {
+                match crate::hdr_gpu::GpuHdrToneMapper::new(&self.device, w, h) {
+                    Ok(mapper) => {
+                        if surface_kind.is_hdr_tonemapped() {
+                            tracing::info!(
+                                "Initialized GPU D3D11 HDR→SDR tone mapper ({:?}, {}×{}, SDR white={:.0} nits, peak={:.0} nits)",
+                                surface_kind,
+                                w,
+                                h,
+                                self.hdr_meta.sdr_white_nits,
+                                self.hdr_meta.max_luminance_nits,
+                            );
+                        } else {
+                            tracing::info!(
+                                "Initialized GPU D3D11 wide-color SDR converter ({:?}, {}×{})",
+                                surface_kind,
+                                w,
+                                h,
+                            );
+                        }
+                        self.gpu_hdr = Some(mapper);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "GPU D3D11 HDR/wide-color shader unavailable ({err}); using pure-Rust CPU fallback"
+                        );
+                        self.gpu_hdr = None;
+                        self.gpu_hdr_failed = true;
+                    }
+                }
+            }
+            if let Some(ref mut mapper) = self.gpu_hdr {
+                match mapper.render(
+                    &self.device,
+                    &self.context,
+                    desktop_tex,
+                    tex_format,
+                    surface_kind,
+                    self.hdr_meta,
+                    self.hdr_tone_map,
+                    partial_rects,
+                ) {
+                    Ok(sdr_tex) => {
+                        if let Some(rects) = partial_rects {
+                            self.has_full_staging = false;
+                            Self::copy_clamped_rects(
+                                &self.context,
+                                &self.staging,
+                                sdr_tex,
+                                w,
+                                h,
+                                rects,
+                            );
+                        } else {
+                            unsafe {
+                                self.context.CopyResource(&self.staging, sdr_tex);
+                            }
+                            self.has_full_staging = true;
+                        }
+                        self.staging_source = StagingSource::DxgiStaging;
+                        return Ok(StagingSource::DxgiStaging);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "GPU D3D11 HDR/wide-color pass failed ({err}); switching to CPU fallback"
+                        );
+                        self.gpu_hdr = None;
+                        self.gpu_hdr_failed = true;
+                    }
+                }
+            }
+        }
+
+        // Pure-Rust CPU fallback (bit-exact LUT parity, still zero GDI fallback)
+        let need_cpu_staging = self
+            .cpu_hdr_staging
+            .as_ref()
+            .is_none_or(|(fmt, _, _)| *fmt != tex_format);
+        if need_cpu_staging {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: tex_format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut st_opt = None;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut st_opt))
+                    .map_err(|e| {
+                        CaptureError::ReinitRequired(format!(
+                            "CreateTexture2D(CPU HDR staging) failed: {e}"
+                        ))
+                    })?;
+            }
+            let st_tex = st_opt.ok_or_else(|| {
+                CaptureError::ReinitRequired("CPU HDR staging texture null".into())
+            })?;
+            self.cpu_hdr_staging = Some((tex_format, surface_kind, st_tex));
+            self.cpu_hdr_has_full_src = false;
+        } else if let Some((_, ref mut kind, _)) = self.cpu_hdr_staging {
+            *kind = surface_kind;
+        }
+
+        let Some((_, _, ref hdr_staging)) = self.cpu_hdr_staging else {
+            return Err(CaptureError::ReinitRequired(
+                "CPU HDR staging texture missing".into(),
+            ));
+        };
+
+        if let Some(rects) = partial_rects {
+            self.has_full_staging = false;
+            // Preserve `cpu_hdr_has_full_src` when patching dirty rects into an already-full
+            // matching `hdr_staging` texture (format/dimension changes above already cleared it).
+            Self::copy_clamped_rects(&self.context, hdr_staging, desktop_tex, w, h, rects);
+        } else {
+            unsafe {
+                self.context.CopyResource(hdr_staging, desktop_tex);
+            }
+        }
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.context
+                .Map(hdr_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| {
+                    CaptureError::ReinitRequired(format!("CPU HDR staging Map failed: {e}"))
+                })?;
+        }
+        let _unmap_guard = StagingUnmapGuard {
+            ctx: &self.context,
+            tex: hdr_staging,
+        };
+
+        let bpp = if matches!(
+            surface_kind,
+            HdrSurfaceKind::ScRgbFp16 | HdrSurfaceKind::ScRgbSdr
+        ) {
+            8usize
+        } else {
+            4usize
+        };
+        let src_pitch = mapped.RowPitch as usize;
+        let min_src_pitch = (w as usize).saturating_mul(bpp);
+        if mapped.pData.is_null() || src_pitch < min_src_pitch {
+            return Err(CaptureError::ReinitRequired(
+                "Invalid CPU HDR staging map".into(),
+            ));
+        }
+        let Some(total_src) = src_pitch.checked_mul(h as usize) else {
+            return Err(CaptureError::ReinitRequired(
+                "CPU HDR staging buffer size overflow".into(),
+            ));
+        };
+        let src_slice =
+            unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_src) };
+
+        let dst_pitch = (w as usize)
+            .checked_mul(4)
+            .ok_or_else(|| CaptureError::ReinitRequired("HDR BGRA stride overflow".into()))?;
+        let dst_len = dst_pitch
+            .checked_mul(h as usize)
+            .ok_or_else(|| CaptureError::ReinitRequired("HDR BGRA size overflow".into()))?;
+        if self.cpu_hdr_bgra.len() != dst_len {
+            self.cpu_hdr_bgra.resize(dst_len, 0);
+        }
+
+        let full_rect = [(0u32, 0u32, w, h)];
+        let target_rects = partial_rects.unwrap_or(&full_rect);
+        for &(rx, ry, rw, rh) in target_rects {
+            let left = rx.min(w);
+            let top = ry.min(h);
+            let cw = rx.saturating_add(rw).min(w).saturating_sub(left);
+            let ch = ry.saturating_add(rh).min(h).saturating_sub(top);
+            if cw == 0 || ch == 0 {
+                continue;
+            }
+            let res = match surface_kind {
+                HdrSurfaceKind::ScRgbFp16 | HdrSurfaceKind::ScRgbSdr => {
+                    tonemap_scrgb_fp16_rect_to_bgra8_ex(
+                        src_slice,
+                        src_pitch,
+                        &mut self.cpu_hdr_bgra,
+                        dst_pitch,
+                        left,
+                        top,
+                        cw,
+                        ch,
+                        surface_kind == HdrSurfaceKind::ScRgbFp16,
+                        self.hdr_meta,
+                        self.hdr_tone_map,
+                    )
+                }
+                HdrSurfaceKind::Hdr10Pq10 | HdrSurfaceKind::Sdr10Bit => {
+                    tonemap_r10g10b10a2_rect_to_bgra8(
+                        src_slice,
+                        src_pitch,
+                        &mut self.cpu_hdr_bgra,
+                        dst_pitch,
+                        left,
+                        top,
+                        cw,
+                        ch,
+                        surface_kind == HdrSurfaceKind::Hdr10Pq10,
+                        self.hdr_meta,
+                        self.hdr_tone_map,
+                    )
+                }
+                HdrSurfaceKind::SdrBgra8 => Ok(()),
+            };
+            res.map_err(CaptureError::ReinitRequired)?;
+        }
+
+        if partial_rects.is_none() {
+            self.has_full_staging = true;
+            self.cpu_hdr_has_full_src = true;
+        }
+        self.staging_source = StagingSource::CpuHdrBuffer;
+        Ok(StagingSource::CpuHdrBuffer)
+    }
+
     pub fn capture_frame(
         &mut self,
         seq: u64,
@@ -1126,7 +1810,14 @@ impl DxgiCapturer {
         force_keyframe: bool,
         want_cursor: bool,
     ) -> Result<CaptureOutput, CaptureError> {
-        // Reclaim 8–33 MB hybrid video baseline immediately when streaming in Tile mode.
+        // Reclaim 8–33 MB hybrid video baseline & VRAM polish copy immediately in Tile mode.
+        if self.last_gpu_video_tex.is_some() {
+            self.last_gpu_video_tex = None;
+            if self.staging_source == StagingSource::GpuVideoTexture {
+                self.staging_source = StagingSource::None;
+                self.has_full_staging = false;
+            }
+        }
         if !self.hybrid_prev_bgra.is_empty() {
             self.hybrid_prev_bgra = Vec::new();
             self.hybrid_baseline_stale = false;
@@ -1151,6 +1842,84 @@ impl DxgiCapturer {
                 } else {
                     None
                 };
+                // If an HDR monitor already captured at least once and needs a forced keyframe on
+                // WAIT_TIMEOUT (e.g. toggling ACES <-> Reinhard on a static desktop), re-tone-map
+                // the cached HDR source instead of overwriting with clipped Win32 GDI BitBlt!
+                if self.hdr_active && self.has_captured_once && force_keyframe {
+                    let w = self.monitor.width;
+                    let h = self.monitor.height;
+                    if let Some(src) = self.retonemap_cached_full_hdr() {
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        let _unmap = if src == StagingSource::DxgiStaging {
+                            unsafe {
+                                self.context
+                                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                                    .ok()
+                                    .map(|()| StagingUnmapGuard {
+                                        ctx: &self.context,
+                                        tex: &self.staging,
+                                    })
+                            }
+                        } else {
+                            None
+                        };
+                        let compact_stride = (w as usize) * 4;
+                        let bgra_opt: Option<(&[u8], usize)> = if src == StagingSource::DxgiStaging
+                        {
+                            let rp = mapped.RowPitch as usize;
+                            if _unmap.is_some() && !mapped.pData.is_null() && rp >= compact_stride {
+                                rp.checked_mul(h as usize).map(|len| {
+                                    (
+                                        unsafe {
+                                            std::slice::from_raw_parts(
+                                                mapped.pData as *const u8,
+                                                len,
+                                            )
+                                        },
+                                        rp,
+                                    )
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            Some((self.cpu_hdr_bgra.as_slice(), compact_stride))
+                        };
+                        if let Some((bgra_slice, rp)) = bgra_opt
+                            && let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
+                                bgra_slice,
+                                rp,
+                                w,
+                                h,
+                                0,
+                                0,
+                                w,
+                                h,
+                                quality,
+                                &mut self.encode_scratch,
+                            )
+                        {
+                            self.need_keyframe = false;
+                            return Ok(CaptureOutput {
+                                frame: Some((
+                                    NativeFrameUpdate {
+                                        seq,
+                                        width: w,
+                                        height: h,
+                                        monitor_index: self.monitor.index,
+                                        moves: Vec::new(),
+                                        tiles: vec![tile],
+                                    },
+                                    true,
+                                )),
+                                cursor,
+                            });
+                        }
+                    }
+                    // No cached full HDR source yet; keep `need_keyframe = true` for next DXGI Present.
+                    self.need_keyframe = true;
+                    return Ok(CaptureOutput { frame: None, cursor });
+                }
                 // If we need an initial or requested keyframe on a completely static desktop, grab
                 // a one-shot GDI snapshot so the client never waits on a black screen.
                 if (force_keyframe || !self.has_captured_once)
@@ -1173,7 +1942,11 @@ impl DxgiCapturer {
                         return Ok(CaptureOutput { frame: None, cursor });
                     };
                     self.has_captured_once = true;
-                    self.need_keyframe = false;
+                    // On HDR monitors, keep `need_keyframe = true` so the first real DXGI Present
+                    // replaces this one-shot GDI bootstrap with a full GPU-tone-mapped HDR frame!
+                    if !self.hdr_active {
+                        self.need_keyframe = false;
+                    }
                     return Ok(CaptureOutput {
                         frame: Some((
                             NativeFrameUpdate {
@@ -1199,7 +1972,7 @@ impl DxgiCapturer {
             )));
         }
 
-        let _release_guard = FrameReleaseGuard(&self.duplication);
+        let _release_guard = FrameReleaseGuard(self.duplication.clone());
         let fallback_poll_due =
             self.last_cursor_fallback_poll.elapsed() >= Duration::from_millis(80);
         let cursor = if want_cursor
@@ -1394,12 +2167,6 @@ impl DxgiCapturer {
         unsafe {
             desktop_tex.GetDesc(&mut tex_desc);
         }
-        if tex_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
-            return Err(CaptureError::FallbackToGdi(format!(
-                "DXGI output surface format {:?} is non-BGRA8 (e.g. HDR); using tone-mapped GDI capture",
-                tex_desc.Format
-            )));
-        }
         if tex_desc.Width != w || tex_desc.Height != h {
             return Err(CaptureError::ReinitRequired(format!(
                 "DXGI desktop size changed ({}×{} -> {}×{})",
@@ -1432,64 +2199,58 @@ impl DxgiCapturer {
             && rects_to_encode.len() <= 24
             && copy_area * 100 / screen_area < 30;
 
-        unsafe {
+        let stage_src = self.stage_desktop_surface_to_sdr(
+            &desktop_tex,
+            tex_desc.Format,
             if use_partial_copy {
-                self.has_full_staging = false;
-                for &(rx, ry, rw, rh) in &rects_to_encode {
-                    let src_box = D3D11_BOX {
-                        left: rx,
-                        top: ry,
-                        front: 0,
-                        right: rx + rw,
-                        bottom: ry + rh,
-                        back: 1,
-                    };
-                    self.context.CopySubresourceRegion(
-                        &self.staging,
-                        0,
-                        rx,
-                        ry,
-                        0,
-                        &desktop_tex,
-                        0,
-                        Some(&src_box),
-                    );
-                }
+                Some(&rects_to_encode)
             } else {
-                self.context.CopyResource(&self.staging, &desktop_tex);
-                self.has_full_staging = true;
-            }
-        }
+                None
+            },
+        )?;
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe {
-            self.context
-                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| CaptureError::ReinitRequired(format!("Staging Map failed: {e}")))?;
-        }
-        let _unmap_guard = StagingUnmapGuard {
-            ctx: &self.context,
-            tex: &self.staging,
+        let _unmap_guard = if stage_src == StagingSource::DxgiStaging {
+            unsafe {
+                self.context
+                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|e| CaptureError::ReinitRequired(format!("Staging Map failed: {e}")))?;
+            }
+            Some(StagingUnmapGuard {
+                ctx: &self.context,
+                tex: &self.staging,
+            })
+        } else {
+            None
         };
 
-        let row_pitch = mapped.RowPitch as usize;
         let compact_stride = (w as usize) * 4;
-        if mapped.pData.is_null() || row_pitch < compact_stride {
-            return Err(CaptureError::ReinitRequired(format!(
-                "Invalid DXGI staging map (null={}, pitch={}, stride={})",
-                mapped.pData.is_null(),
-                row_pitch,
-                compact_stride
-            )));
-        }
-        let Some(total_mapped) = row_pitch.checked_mul(h as usize) else {
-            return Err(CaptureError::ReinitRequired(
-                "DXGI mapped buffer size overflow".into(),
-            ));
+        let (bgra_slice, row_pitch): (&[u8], usize) = if stage_src == StagingSource::DxgiStaging {
+            let rp = mapped.RowPitch as usize;
+            if mapped.pData.is_null() || rp < compact_stride {
+                return Err(CaptureError::ReinitRequired(format!(
+                    "Invalid DXGI staging map (null={}, pitch={}, stride={})",
+                    mapped.pData.is_null(),
+                    rp,
+                    compact_stride
+                )));
+            }
+            let Some(total_mapped) = rp.checked_mul(h as usize) else {
+                return Err(CaptureError::ReinitRequired(
+                    "DXGI mapped buffer size overflow".into(),
+                ));
+            };
+            (
+                unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_mapped) },
+                rp,
+            )
+        } else {
+            (self.cpu_hdr_bgra.as_slice(), compact_stride)
         };
-        let bgra_slice =
-            unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_mapped) };
 
+        if self.need_keyframe {
+            send_keyframe = true;
+        }
         self.has_captured_once = true;
         self.need_keyframe = false;
 
@@ -1596,12 +2357,73 @@ impl DxgiCapturer {
                 } else {
                     None
                 };
+                if self.hdr_active && self.has_captured_once && force_keyframe {
+                    let w = self.monitor.width;
+                    let h = self.monitor.height;
+                    if let Some(src) = self.retonemap_cached_full_hdr() {
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        let _unmap = if src == StagingSource::DxgiStaging {
+                            unsafe {
+                                self.context
+                                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                                    .ok()
+                                    .map(|()| StagingUnmapGuard {
+                                        ctx: &self.context,
+                                        tex: &self.staging,
+                                    })
+                            }
+                        } else {
+                            None
+                        };
+                        let compact_stride = (w as usize) * 4;
+                        let bgra_opt: Option<(&[u8], usize)> = if src == StagingSource::DxgiStaging
+                        {
+                            let rp = mapped.RowPitch as usize;
+                            if _unmap.is_some() && !mapped.pData.is_null() && rp >= compact_stride {
+                                rp.checked_mul(h as usize).map(|len| {
+                                    (
+                                        unsafe {
+                                            std::slice::from_raw_parts(
+                                                mapped.pData as *const u8,
+                                                len,
+                                            )
+                                        },
+                                        rp,
+                                    )
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            Some((self.cpu_hdr_bgra.as_slice(), compact_stride))
+                        };
+                        if let Some((bgra_slice, rp)) = bgra_opt {
+                            self.need_keyframe = false;
+                            self.last_gdi_bootstrap_bgra = None;
+                            self.hybrid_diff_cooldown_until = None;
+                            self.hybrid_baseline_stale = false;
+                            if track_hybrid_baseline {
+                                copy_bgra_compact(&mut self.hybrid_prev_bgra, bgra_slice, rp, w, h);
+                            } else {
+                                self.hybrid_prev_bgra = Vec::new();
+                            }
+                            on_bgra(bgra_slice, rp, w, h, true);
+                            return Ok((cursor, None));
+                        }
+                    }
+                    self.need_keyframe = true;
+                    return Ok((cursor, None));
+                }
                 if !self.has_captured_once || force_keyframe {
                     let w = self.monitor.width;
                     let h = self.monitor.height;
                     if let Ok(bgra) = capture_gdi_bgra(&self.monitor) {
                         self.has_captured_once = true;
-                        self.need_keyframe = false;
+                        // Preserve `need_keyframe = true` on HDR displays so the first real DXGI
+                        // Present replaces the one-shot GDI bootstrap cleanly!
+                        if !self.hdr_active {
+                            self.need_keyframe = false;
+                        }
                         self.hybrid_diff_cooldown_until = None;
                         self.hybrid_baseline_stale = false;
                         if track_hybrid_baseline {
@@ -1623,7 +2445,7 @@ impl DxgiCapturer {
             return Err(CaptureError::ReinitRequired(format!("AcquireNextFrame: {e}")));
         }
 
-        let _release_guard = FrameReleaseGuard(&self.duplication);
+        let _release_guard = FrameReleaseGuard(self.duplication.clone());
         let fallback_poll_due =
             self.last_cursor_fallback_poll.elapsed() >= Duration::from_millis(80);
         let cursor = if want_cursor
@@ -1659,14 +2481,16 @@ impl DxgiCapturer {
 
         // Never CopyResource an unpresented DXGI texture (LastPresentTime == 0 before any DXGI
         // present produces an all-black surface on mouse-only updates); bootstrap via GDI instead.
-        if frame_info.LastPresentTime == 0 && !self.has_full_staging {
+        if frame_info.LastPresentTime == 0 && !self.has_dxgi_present {
             drop(_release_guard);
             self.empty_present_skips = self.empty_present_skips.saturating_add(1);
             if (force_keyframe || self.empty_present_skips >= 3)
                 && let Ok(bgra) = capture_gdi_bgra(&self.monitor)
             {
                 self.has_captured_once = true;
-                self.need_keyframe = false;
+                if !self.hdr_active {
+                    self.need_keyframe = false;
+                }
                 self.hybrid_diff_cooldown_until = None;
                 self.hybrid_baseline_stale = false;
                 if track_hybrid_baseline {
@@ -1679,6 +2503,9 @@ impl DxgiCapturer {
                 self.last_gdi_bootstrap_bgra = Some(bgra);
             }
             return Ok((cursor, None));
+        }
+        if frame_info.LastPresentTime != 0 {
+            self.has_dxgi_present = true;
         }
 
         // DXGI dirty-rect metadata is intentionally ignored on the hybrid video/lossless path:
@@ -1693,12 +2520,6 @@ impl DxgiCapturer {
         unsafe {
             desktop_tex.GetDesc(&mut tex_desc);
         }
-        if tex_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
-            return Err(CaptureError::FallbackToGdi(format!(
-                "DXGI output surface format {:?} is non-BGRA8 (e.g. HDR); using tone-mapped GDI capture",
-                tex_desc.Format
-            )));
-        }
         if tex_desc.Width != w || tex_desc.Height != h {
             return Err(CaptureError::ReinitRequired(format!(
                 "DXGI desktop size changed ({}×{} -> {}×{})",
@@ -1706,41 +2527,49 @@ impl DxgiCapturer {
             )));
         }
 
-        unsafe {
-            self.context.CopyResource(&self.staging, &desktop_tex);
-        }
-        self.has_full_staging = true;
+        let stage_src = self.stage_desktop_surface_to_sdr(&desktop_tex, tex_desc.Format, None)?;
         self.last_gdi_bootstrap_bgra = None;
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe {
-            self.context
-                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| CaptureError::ReinitRequired(format!("Staging Map failed: {e}")))?;
-        }
-        let _unmap_guard = StagingUnmapGuard {
-            ctx: &self.context,
-            tex: &self.staging,
+        let _unmap_guard = if stage_src == StagingSource::DxgiStaging {
+            unsafe {
+                self.context
+                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|e| CaptureError::ReinitRequired(format!("Staging Map failed: {e}")))?;
+            }
+            Some(StagingUnmapGuard {
+                ctx: &self.context,
+                tex: &self.staging,
+            })
+        } else {
+            None
         };
 
-        let row_pitch = mapped.RowPitch as usize;
         let compact_stride = (w as usize) * 4;
-        if mapped.pData.is_null() || row_pitch < compact_stride {
-            return Err(CaptureError::ReinitRequired(format!(
-                "Invalid DXGI staging map (null={}, pitch={}, stride={})",
-                mapped.pData.is_null(),
-                row_pitch,
-                compact_stride
-            )));
-        }
-        let Some(total_mapped) = row_pitch.checked_mul(h as usize) else {
-            return Err(CaptureError::ReinitRequired(
-                "DXGI mapped buffer size overflow".into(),
-            ));
+        let (bgra_slice, row_pitch): (&[u8], usize) = if stage_src == StagingSource::DxgiStaging {
+            let rp = mapped.RowPitch as usize;
+            if mapped.pData.is_null() || rp < compact_stride {
+                return Err(CaptureError::ReinitRequired(format!(
+                    "Invalid DXGI staging map (null={}, pitch={}, stride={})",
+                    mapped.pData.is_null(),
+                    rp,
+                    compact_stride
+                )));
+            }
+            let Some(total_mapped) = rp.checked_mul(h as usize) else {
+                return Err(CaptureError::ReinitRequired(
+                    "DXGI mapped buffer size overflow".into(),
+                ));
+            };
+            (
+                unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_mapped) },
+                rp,
+            )
+        } else {
+            (self.cpu_hdr_bgra.as_slice(), compact_stride)
         };
-        let bgra_slice =
-            unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_mapped) };
 
+        let send_keyframe = send_keyframe || self.need_keyframe;
         self.has_captured_once = true;
         self.need_keyframe = false;
 
@@ -1819,6 +2648,613 @@ impl DxgiCapturer {
         Ok((cursor, None))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_for_video_gpu<F>(
+        &mut self,
+        timeout_ms: u32,
+        force_keyframe: bool,
+        want_cursor: bool,
+        lossless_dirty_seq: Option<u64>,
+        track_hybrid_baseline: bool,
+        try_zero_copy_gpu: bool,
+        mut on_frame: F,
+    ) -> Result<(Option<NativeCursorShapeUpdate>, Option<NativeFrameUpdate>), CaptureError>
+    where
+        F: FnMut(VideoCaptureFrame<'_>, u32, u32, bool) -> bool,
+    {
+        if !try_zero_copy_gpu || !self.video_support_enabled {
+            if self.last_gpu_video_tex.is_some() {
+                self.last_gpu_video_tex = None;
+                if self.staging_source == StagingSource::GpuVideoTexture {
+                    self.staging_source = StagingSource::None;
+                    self.has_full_staging = false;
+                }
+            }
+            return self.capture_for_video(
+                timeout_ms,
+                force_keyframe,
+                want_cursor,
+                lossless_dirty_seq,
+                track_hybrid_baseline,
+                |bgra, row_pitch, w, h, is_kf| {
+                    let _ = on_frame(VideoCaptureFrame::CpuBgra { bgra, row_pitch }, w, h, is_kf);
+                },
+            );
+        }
+
+        self.encode_scratch.shrink_for_video_mode();
+        if !track_hybrid_baseline {
+            self.hybrid_diff_cooldown_until = None;
+            self.hybrid_baseline_stale = false;
+            if !self.hybrid_prev_bgra.is_empty() {
+                self.hybrid_prev_bgra = Vec::new();
+            }
+            if self.last_gpu_video_tex.is_some() {
+                self.last_gpu_video_tex = None;
+                if self.staging_source == StagingSource::GpuVideoTexture {
+                    self.staging_source = StagingSource::None;
+                    self.has_full_staging = false;
+                }
+            }
+        }
+
+        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut desktop_resource: Option<IDXGIResource> = None;
+
+        let acq = unsafe {
+            self.duplication
+                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_resource)
+        };
+        if let Err(e) = acq {
+            if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                let cursor = if want_cursor {
+                    self.cursor_tracker.poll_cursor_win32(
+                        &self.monitor,
+                        None,
+                        !self.cursor_tracker.has_sent_once() || force_keyframe,
+                    )
+                } else {
+                    None
+                };
+                if self.hdr_active && self.has_captured_once && force_keyframe {
+                    let w = self.monitor.width;
+                    let h = self.monitor.height;
+                    // Fast zero-copy GPU re-tonemap on static HDR ACES <-> Reinhard switches!
+                    let rerendered_tex = self.gpu_hdr.as_ref().and_then(|mapper| {
+                        mapper
+                            .rerender_cached_full(&self.context, self.hdr_meta, self.hdr_tone_map)
+                            .cloned()
+                    });
+                    if let Some(sdr_tex) = rerendered_tex
+                        && on_frame(VideoCaptureFrame::GpuTexture(&sdr_tex), w, h, true)
+                    {
+                        self.need_keyframe = false;
+                        self.last_gdi_bootstrap_bgra = None;
+                        self.hybrid_diff_cooldown_until = None;
+                        self.hybrid_baseline_stale = false;
+                        if track_hybrid_baseline && self.copy_to_last_gpu_video_tex(&sdr_tex, None)
+                        {
+                            self.has_full_staging = true;
+                            self.staging_source = StagingSource::GpuVideoTexture;
+                        } else {
+                            self.has_full_staging = false;
+                            self.staging_source = StagingSource::None;
+                        }
+                        return Ok((cursor, None));
+                    }
+                    // Fallback to CPU staging if GPU encoder declined or CPU HDR path is active.
+                    if let Some(src) = self.retonemap_cached_full_hdr() {
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        let _unmap = if src == StagingSource::DxgiStaging {
+                            unsafe {
+                                self.context
+                                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                                    .ok()
+                                    .map(|()| StagingUnmapGuard {
+                                        ctx: &self.context,
+                                        tex: &self.staging,
+                                    })
+                            }
+                        } else {
+                            None
+                        };
+                        let compact_stride = (w as usize) * 4;
+                        let bgra_opt: Option<(&[u8], usize)> = if src == StagingSource::DxgiStaging
+                        {
+                            let rp = mapped.RowPitch as usize;
+                            if _unmap.is_some() && !mapped.pData.is_null() && rp >= compact_stride {
+                                rp.checked_mul(h as usize).map(|len| {
+                                    (
+                                        unsafe {
+                                            std::slice::from_raw_parts(
+                                                mapped.pData as *const u8,
+                                                len,
+                                            )
+                                        },
+                                        rp,
+                                    )
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            Some((self.cpu_hdr_bgra.as_slice(), compact_stride))
+                        };
+                        if let Some((bgra_slice, rp)) = bgra_opt {
+                            self.need_keyframe = false;
+                            self.last_gdi_bootstrap_bgra = None;
+                            self.hybrid_diff_cooldown_until = None;
+                            self.hybrid_baseline_stale = false;
+                            let _ = on_frame(
+                                VideoCaptureFrame::CpuBgra {
+                                    bgra: bgra_slice,
+                                    row_pitch: rp,
+                                },
+                                w,
+                                h,
+                                true,
+                            );
+                            return Ok((cursor, None));
+                        }
+                    }
+                    self.need_keyframe = true;
+                    return Ok((cursor, None));
+                }
+                if !self.has_captured_once || force_keyframe {
+                    let w = self.monitor.width;
+                    let h = self.monitor.height;
+                    if let Ok(bgra) = capture_gdi_bgra(&self.monitor) {
+                        self.has_captured_once = true;
+                        if !self.hdr_active {
+                            self.need_keyframe = false;
+                        }
+                        self.hybrid_diff_cooldown_until = None;
+                        self.hybrid_baseline_stale = false;
+                        let _ = on_frame(
+                            VideoCaptureFrame::CpuBgra {
+                                bgra: &bgra,
+                                row_pitch: (w as usize) * 4,
+                            },
+                            w,
+                            h,
+                            true,
+                        );
+                        self.has_full_staging = false;
+                        self.staging_source = StagingSource::None;
+                        self.last_gdi_bootstrap_bgra = Some(bgra);
+                    }
+                }
+                return Ok((cursor, None));
+            }
+            if e.code() == DXGI_ERROR_ACCESS_LOST {
+                return Err(CaptureError::ReinitRequired("DXGI_ERROR_ACCESS_LOST".into()));
+            }
+            return Err(CaptureError::ReinitRequired(format!("AcquireNextFrame: {e}")));
+        }
+
+        let _release_guard = FrameReleaseGuard(self.duplication.clone());
+        let fallback_poll_due =
+            self.last_cursor_fallback_poll.elapsed() >= Duration::from_millis(80);
+        let cursor = if want_cursor
+            && (frame_info.PointerShapeBufferSize > 0
+                || frame_info.LastMouseUpdateTime != 0
+                || !self.cursor_tracker.has_sent_once()
+                || force_keyframe
+                || fallback_poll_due)
+        {
+            self.last_cursor_fallback_poll = Instant::now();
+            self.cursor_tracker.poll_cursor_win32(
+                &self.monitor,
+                Some((&self.duplication, &frame_info)),
+                !self.cursor_tracker.has_sent_once() || force_keyframe,
+            )
+        } else {
+            None
+        };
+
+        let Some(resource) = desktop_resource else {
+            return Ok((cursor, None));
+        };
+
+        let w = self.monitor.width;
+        let h = self.monitor.height;
+        let mut send_keyframe = force_keyframe || self.need_keyframe || !self.has_captured_once;
+
+        if !send_keyframe
+            && (frame_info.LastPresentTime == 0 || frame_info.AccumulatedFrames == 0)
+        {
+            return Ok((cursor, None));
+        }
+
+        if frame_info.LastPresentTime == 0 && !self.has_dxgi_present {
+            drop(_release_guard);
+            self.empty_present_skips = self.empty_present_skips.saturating_add(1);
+            if (force_keyframe || self.empty_present_skips >= 3)
+                && let Ok(bgra) = capture_gdi_bgra(&self.monitor)
+            {
+                self.has_captured_once = true;
+                if !self.hdr_active {
+                    self.need_keyframe = false;
+                }
+                self.hybrid_diff_cooldown_until = None;
+                self.hybrid_baseline_stale = false;
+                let _ = on_frame(
+                    VideoCaptureFrame::CpuBgra {
+                        bgra: &bgra,
+                        row_pitch: (w as usize) * 4,
+                    },
+                    w,
+                    h,
+                    true,
+                );
+                self.has_full_staging = false;
+                self.staging_source = StagingSource::None;
+                self.last_gdi_bootstrap_bgra = Some(bgra);
+            }
+            return Ok((cursor, None));
+        }
+        if frame_info.LastPresentTime != 0 {
+            self.has_dxgi_present = true;
+        }
+
+        // Inspect DXGI metadata BEFORE any GPU->CPU staging copy:
+        // - If `lossless_text_refinement` is enabled and DXGI reports 0 moves + small dirty rects
+        //   (<= 35% screen area) outside cooldown, we only stage those small rects via partial
+        //   `CopySubresourceRegion` and emit lossless LZ4 RGB444 tiles!
+        // - Otherwise (large motion, MoveRects, cooldown, keyframe, or refinement disabled), we
+        //   skip `CopyResource(&staging)` and `Map(&staging)` completely (true zero-copy GPU!).
+        let mut small_dirty_rects: Option<Vec<(u32, u32, u32, u32)>> = None;
+        let in_cooldown = self
+            .hybrid_diff_cooldown_until
+            .is_some_and(|until| Instant::now() < until);
+        if track_hybrid_baseline
+            && lossless_dirty_seq.is_some()
+            && !send_keyframe
+            && !in_cooldown
+            && frame_info.TotalMetadataBufferSize > 0
+        {
+            let mut move_bytes = 0u32;
+            let move_item_sz = std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+            let move_cap = (frame_info.TotalMetadataBufferSize as usize / move_item_sz).max(1);
+            if self.move_buf.len() < move_cap {
+                self.move_buf
+                    .resize(move_cap, DXGI_OUTDUPL_MOVE_RECT::default());
+            }
+            let mut move_res = unsafe {
+                self.duplication.GetFrameMoveRects(
+                    (self.move_buf.len() * move_item_sz) as u32,
+                    self.move_buf.as_mut_ptr(),
+                    &mut move_bytes,
+                )
+            };
+            if let Err(ref err) = move_res
+                && err.code() == DXGI_ERROR_MORE_DATA
+                && move_bytes > 0
+            {
+                let needed = (move_bytes as usize).div_ceil(move_item_sz);
+                self.move_buf
+                    .resize(needed, DXGI_OUTDUPL_MOVE_RECT::default());
+                move_res = unsafe {
+                    self.duplication.GetFrameMoveRects(
+                        (self.move_buf.len() * move_item_sz) as u32,
+                        self.move_buf.as_mut_ptr(),
+                        &mut move_bytes,
+                    )
+                };
+            }
+            let move_count = if move_res.is_ok() {
+                (move_bytes as usize) / move_item_sz
+            } else {
+                1
+            };
+            if move_count == 0 {
+                let mut raw_dirty = Vec::new();
+                if collect_dxgi_dirty_rects(
+                    &self.duplication,
+                    frame_info.TotalMetadataBufferSize,
+                    w,
+                    h,
+                    &mut self.dirty_buf,
+                    None,
+                    |x, y, rw, rh| raw_dirty.push((x, y, rw, rh)),
+                ) {
+                    if raw_dirty.is_empty() {
+                        // Pure empty-rect Present (zero pixels changed) -> zero GPU work!
+                        return Ok((cursor, None));
+                    }
+                    let coalesced =
+                        coalesce_dirty_rects(raw_dirty, HYBRID_SMALL_DIRTY_MAX_RECTS, w, h);
+                    let screen_area = (w as u64).saturating_mul(h as u64).max(1);
+                    let dirty_area: u64 = coalesced
+                        .iter()
+                        .map(|&(_, _, rw, rh)| (rw as u64).saturating_mul(rh as u64))
+                        .sum();
+                    if dirty_area * 100 / screen_area <= HYBRID_SMALL_DIRTY_MAX_AREA_PCT {
+                        small_dirty_rects = Some(coalesced);
+                    } else {
+                        self.hybrid_diff_cooldown_until =
+                            Some(Instant::now() + HYBRID_LARGE_MOTION_COOLDOWN);
+                    }
+                }
+            } else {
+                // Smooth window scrolling / drag (MoveRects present) -> zero-copy GPU video!
+                self.hybrid_diff_cooldown_until =
+                    Some(Instant::now() + HYBRID_LARGE_MOTION_COOLDOWN);
+            }
+        }
+
+        let desktop_tex: ID3D11Texture2D = resource
+            .cast()
+            .map_err(|e| CaptureError::ReinitRequired(format!("Cast ID3D11Texture2D failed: {e}")))?;
+
+        let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            desktop_tex.GetDesc(&mut tex_desc);
+        }
+        if tex_desc.Width != w || tex_desc.Height != h {
+            return Err(CaptureError::ReinitRequired(format!(
+                "DXGI desktop size changed ({}×{} -> {}×{})",
+                w, h, tex_desc.Width, tex_desc.Height
+            )));
+        }
+
+        let meta_changed = self.refresh_hdr_metadata_if_due(tex_desc.Format);
+        if meta_changed {
+            send_keyframe = true;
+            small_dirty_rects = None;
+        }
+
+        let Some(surface_kind) =
+            crate::hdr_gpu::classify_dxgi_surface_format(tex_desc.Format, self.hdr_meta)
+        else {
+            return Err(CaptureError::FallbackToGdi(format!(
+                "DXGI output surface format {:?} is unsupported; using GDI capture",
+                tex_desc.Format
+            )));
+        };
+
+        // Resolve the VRAM BGRA8 texture (zero CPU staging readback for both SDR and GPU-HDR!).
+        let gpu_bgra_tex: Option<ID3D11Texture2D> = if surface_kind == HdrSurfaceKind::SdrBgra8 {
+            self.hdr_active = false;
+            Some(desktop_tex.clone())
+        } else {
+            self.hdr_active = surface_kind.is_hdr_tonemapped();
+            if !self.gpu_hdr_failed {
+                let need_init = self
+                    .gpu_hdr
+                    .as_ref()
+                    .is_none_or(|g| g.dimensions() != (w, h));
+                if need_init {
+                    match crate::hdr_gpu::GpuHdrToneMapper::new(&self.device, w, h) {
+                        Ok(mapper) => {
+                            if surface_kind.is_hdr_tonemapped() {
+                                tracing::info!(
+                                    "Initialized GPU D3D11 HDR→SDR tone mapper ({:?}, {}×{}, SDR white={:.0} nits, peak={:.0} nits)",
+                                    surface_kind,
+                                    w,
+                                    h,
+                                    self.hdr_meta.sdr_white_nits,
+                                    self.hdr_meta.max_luminance_nits,
+                                );
+                            } else {
+                                tracing::info!(
+                                    "Initialized GPU D3D11 wide-color SDR converter ({:?}, {}×{})",
+                                    surface_kind,
+                                    w,
+                                    h,
+                                );
+                            }
+                            self.gpu_hdr = Some(mapper);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "GPU D3D11 HDR/wide-color shader unavailable ({err}); using pure-Rust CPU fallback"
+                            );
+                            self.gpu_hdr = None;
+                            self.gpu_hdr_failed = true;
+                        }
+                    }
+                }
+                if let Some(ref mut mapper) = self.gpu_hdr {
+                    match mapper.render(
+                        &self.device,
+                        &self.context,
+                        &desktop_tex,
+                        tex_desc.Format,
+                        surface_kind,
+                        self.hdr_meta,
+                        self.hdr_tone_map,
+                        None,
+                    ) {
+                        Ok(sdr_tex) => Some(sdr_tex.clone()),
+                        Err(err) => {
+                            tracing::warn!(
+                                "GPU D3D11 HDR/wide-color pass failed ({err}); switching to CPU fallback"
+                            );
+                            self.gpu_hdr = None;
+                            self.gpu_hdr_failed = true;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        // If GPU HDR tone-mapping failed on this adapter, fall back cleanly to CPU HDR staging.
+        let Some(gpu_tex) = gpu_bgra_tex else {
+            let stage_src = self.stage_desktop_surface_to_sdr(&desktop_tex, tex_desc.Format, None)?;
+            self.last_gdi_bootstrap_bgra = None;
+            let compact_stride = (w as usize) * 4;
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            let _unmap = if stage_src == StagingSource::DxgiStaging {
+                unsafe {
+                    self.context
+                        .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        .map_err(|e| CaptureError::ReinitRequired(format!("Staging Map failed: {e}")))?;
+                }
+                Some(StagingUnmapGuard {
+                    ctx: &self.context,
+                    tex: &self.staging,
+                })
+            } else {
+                None
+            };
+            let (bgra_slice, row_pitch): (&[u8], usize) = if stage_src == StagingSource::DxgiStaging
+            {
+                let rp = mapped.RowPitch as usize;
+                if mapped.pData.is_null() || rp < compact_stride {
+                    return Err(CaptureError::ReinitRequired("Invalid DXGI staging map".into()));
+                }
+                let total = rp
+                    .checked_mul(h as usize)
+                    .ok_or_else(|| CaptureError::ReinitRequired("DXGI map overflow".into()))?;
+                (
+                    unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total) },
+                    rp,
+                )
+            } else {
+                (self.cpu_hdr_bgra.as_slice(), compact_stride)
+            };
+            let kf = send_keyframe || self.need_keyframe;
+            self.has_captured_once = true;
+            self.need_keyframe = false;
+            let _ = on_frame(
+                VideoCaptureFrame::CpuBgra {
+                    bgra: bgra_slice,
+                    row_pitch,
+                },
+                w,
+                h,
+                kf,
+            );
+            return Ok((cursor, None));
+        };
+
+        // Small lossless dirty-rect fast path: partial GPU->CPU `CopySubresourceRegion` of ONLY
+        // the small changed rects (no full-screen readback!), preserving razor-sharp 4:4:4 text.
+        if let (Some(rects), Some(seq)) = (small_dirty_rects, lossless_dirty_seq)
+            && !send_keyframe
+        {
+            Self::copy_clamped_rects(&self.context, &self.staging, &gpu_tex, w, h, &rects);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                self.context
+                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|e| {
+                        CaptureError::ReinitRequired(format!("Partial staging Map failed: {e}"))
+                    })?;
+            }
+            let _unmap_guard = StagingUnmapGuard {
+                ctx: &self.context,
+                tex: &self.staging,
+            };
+            let compact_stride = (w as usize) * 4;
+            let row_pitch = mapped.RowPitch as usize;
+            if !mapped.pData.is_null()
+                && row_pitch >= compact_stride
+                && let Some(total_mapped) = row_pitch.checked_mul(h as usize)
+            {
+                let bgra_slice =
+                    unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_mapped) };
+                if let Some(update) = try_encode_small_dirty_lossless_lz4(
+                    seq,
+                    self.monitor.index,
+                    bgra_slice,
+                    row_pitch,
+                    w,
+                    h,
+                    &rects,
+                    &mut self.encode_scratch,
+                ) {
+                    drop(_unmap_guard);
+                    self.has_captured_once = true;
+                    self.need_keyframe = false;
+                    self.last_gdi_bootstrap_bgra = None;
+                    // Keep VRAM polish cache up to date in pure VRAM (< 0.05 ms) so a pending
+                    // 750 ms post-motion polish never overwrites this newer small UI edit!
+                    // If the VRAM copy fails (e.g. GPU OOM), invalidate `has_full_staging` because
+                    // `self.staging` was partially mutated by `copy_clamped_rects`.
+                    if track_hybrid_baseline && self.copy_to_last_gpu_video_tex(&gpu_tex, None) {
+                        self.has_full_staging = true;
+                        self.staging_source = StagingSource::GpuVideoTexture;
+                    } else {
+                        self.has_full_staging = false;
+                        self.staging_source = StagingSource::None;
+                    }
+                    return Ok((cursor, Some(update)));
+                }
+            }
+            drop(_unmap_guard);
+            // Small noisy area exceeded 512 KiB LZ4 cap; arm cooldown and encode zero-copy GPU!
+            self.hybrid_diff_cooldown_until = Some(Instant::now() + HYBRID_LARGE_MOTION_COOLDOWN);
+        }
+
+        // True Zero-Copy GPU Video Path: ZERO `CopyResource(&staging)` and ZERO `Map(&staging)`!
+        let kf = send_keyframe || self.need_keyframe;
+        self.has_captured_once = true;
+        self.need_keyframe = false;
+        self.last_gdi_bootstrap_bgra = None;
+        if !self.hybrid_prev_bgra.is_empty() {
+            self.hybrid_prev_bgra = Vec::new();
+        }
+
+        if on_frame(VideoCaptureFrame::GpuTexture(&gpu_tex), w, h, kf) {
+            if track_hybrid_baseline && self.copy_to_last_gpu_video_tex(&gpu_tex, None) {
+                self.has_full_staging = true;
+                self.staging_source = StagingSource::GpuVideoTexture;
+            } else {
+                self.has_full_staging = false;
+                self.staging_source = StagingSource::None;
+            }
+            return Ok((cursor, None));
+        }
+
+        // Fallback for this exact frame if GPU encoder declined D3D11 or stepped down to CPU/Tiles.
+        unsafe {
+            self.context.CopyResource(&self.staging, &gpu_tex);
+        }
+        self.has_full_staging = true;
+        self.staging_source = StagingSource::DxgiStaging;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.context
+                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| CaptureError::ReinitRequired(format!("Staging Map failed: {e}")))?;
+        }
+        let _unmap_guard = StagingUnmapGuard {
+            ctx: &self.context,
+            tex: &self.staging,
+        };
+        let compact_stride = (w as usize) * 4;
+        let row_pitch = mapped.RowPitch as usize;
+        if mapped.pData.is_null() || row_pitch < compact_stride {
+            return Err(CaptureError::ReinitRequired("Invalid DXGI staging map".into()));
+        }
+        let total_mapped = row_pitch
+            .checked_mul(h as usize)
+            .ok_or_else(|| CaptureError::ReinitRequired("DXGI map overflow".into()))?;
+        let bgra_slice =
+            unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_mapped) };
+        if track_hybrid_baseline {
+            copy_bgra_compact(&mut self.hybrid_prev_bgra, bgra_slice, row_pitch, w, h);
+            self.hybrid_baseline_stale = false;
+        }
+        let _ = on_frame(
+            VideoCaptureFrame::CpuBgra {
+                bgra: bgra_slice,
+                row_pitch,
+            },
+            w,
+            h,
+            kf,
+        );
+        Ok((cursor, None))
+    }
+
     pub fn encode_last_frame_lossless_lz4(&mut self, seq: u64) -> Option<NativeFrameUpdate> {
         let w = self.monitor.width;
         let h = self.monitor.height;
@@ -1842,6 +3278,34 @@ impl DxgiCapturer {
                 h,
                 &mut self.encode_scratch,
             );
+        }
+        if self.staging_source == StagingSource::CpuHdrBuffer {
+            let stride = (w as usize) * 4;
+            if self.cpu_hdr_bgra.len() < stride.saturating_mul(h as usize) {
+                return None;
+            }
+            if self.hybrid_baseline_stale {
+                copy_bgra_compact(&mut self.hybrid_prev_bgra, &self.cpu_hdr_bgra, stride, w, h);
+                self.hybrid_baseline_stale = false;
+                self.hybrid_diff_cooldown_until = None;
+            }
+            return encode_lossless_lz4_strips(
+                seq,
+                self.monitor.index,
+                &self.cpu_hdr_bgra,
+                stride,
+                w,
+                h,
+                &mut self.encode_scratch,
+            );
+        }
+        if self.staging_source == StagingSource::GpuVideoTexture {
+            let gpu_tex = self.last_gpu_video_tex.as_ref()?;
+            // Single lazy VRAM -> CPU staging transfer ONLY after 750 ms of motion idle!
+            unsafe {
+                self.context.CopyResource(&self.staging, gpu_tex);
+            }
+            self.staging_source = StagingSource::DxgiStaging;
         }
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
@@ -2818,6 +4282,7 @@ mod tests {
             x: -1920,
             y: -120,
             primary: false,
+            hdr: false,
         };
         assert!(point_on_monitor(POINT { x: -1920, y: -120 }, &left_mon));
         assert!(point_on_monitor(POINT { x: -1, y: 959 }, &left_mon));

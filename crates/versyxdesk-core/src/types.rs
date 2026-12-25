@@ -2,12 +2,14 @@ pub use crate::store::vault::{
     VaultConfig, VaultKdfParams, VaultLockMode, VaultPublicStatus, WindowsHelloAvailability,
 };
 pub use crate::desktop::discovery::{DiscoveredHost, DiscoverySource, PairingUri};
+pub use crate::desktop::hdr::HdrToneMapOperator;
 pub use crate::desktop::native_proto::{
     ActiveVideoCodec, AuthPendingPayload, DisplayModeEntry, DisplayModeErrorCode, DisplayModeOp,
     DisplayModeRequestPayload, DisplayModeResponsePayload, HeadlessDisplayStatus, HostInstallMode,
-    HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload, NativeVideoFrame,
-    PrivacyCurtainRequestPayload, PrivacyCurtainStatusPayload, TokenPermissions, TokenRole,
-    VideoCodecConfigPayload, VideoCodecMode, VideoCodecStatusPayload,
+    HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload, NativePenEvent,
+    NativePinchGestureEvent, NativeVideoFrame, PenPhase, PinchPhase, PrivacyCurtainRequestPayload,
+    PrivacyCurtainStatusPayload, TokenPermissions, TokenRole, VideoCodecConfigPayload,
+    VideoCodecMode, VideoCodecStatusPayload,
 };
 pub use crate::desktop::ui_tree::{
     OcrFallbackMode, OcrLine, OcrWord, ResolvedUiTarget, UiElementNode, UiElementSelector,
@@ -36,6 +38,8 @@ pub struct MonitorInfo {
     pub x: i32,
     pub y: i32,
     pub primary: bool,
+    #[serde(default)]
+    pub hdr: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -583,6 +587,14 @@ fn default_audio_volume_percent() -> u8 {
     100
 }
 
+pub const RELATIVE_MOUSE_SENSITIVITY_MIN_PCT: u16 = 25;
+pub const RELATIVE_MOUSE_SENSITIVITY_MAX_PCT: u16 = 300;
+pub const RELATIVE_MOUSE_SENSITIVITY_DEFAULT_PCT: u16 = 100;
+
+fn default_relative_mouse_sensitivity_pct() -> u16 {
+    RELATIVE_MOUSE_SENSITIVITY_DEFAULT_PCT
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdatePreferences {
@@ -666,6 +678,47 @@ where
     Ok(serde_json::from_value(val).unwrap_or_default())
 }
 
+/// Host-side injection strategy for trackpad pinch-to-zoom (`0x38 PinchGestureEvent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinchGestureMode {
+    /// Universal smooth `Ctrl + High-Res Wheel` (default — works across Chrome, VS Code,
+    /// Blender, CAD, Photoshop, and Office without triggering Windows Tablet Touch Mode).
+    #[default]
+    CtrlWheel,
+    /// Native 2-finger synthetic touch (`CreateSyntheticPointerDevice(PT_TOUCH, 2)`) for Direct
+    /// Manipulation apps like Photos, OneNote, and Paint (falls back to `Ctrl+Wheel` on Secure Desktop).
+    TouchPinch,
+}
+
+impl PinchGestureMode {
+    pub const ALL: [Self; 2] = [Self::CtrlWheel, Self::TouchPinch];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CtrlWheel => "Ctrl + Wheel",
+            Self::TouchPinch => "Touch Pinch",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::CtrlWheel => "Ctrl+Wheel",
+            Self::TouchPinch => "Touch",
+        }
+    }
+}
+
+fn deserialize_pinch_gesture_mode_or_default<'de, D>(
+    deserializer: D,
+) -> Result<PinchGestureMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(val).unwrap_or_default())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiPreferences {
@@ -687,6 +740,10 @@ pub struct UiPreferences {
     pub auto_grab_in_fullscreen: bool,
     #[serde(default)]
     pub fullscreen_pill_pinned: bool,
+    #[serde(default = "default_relative_mouse_sensitivity_pct")]
+    pub relative_mouse_sensitivity_pct: u16,
+    #[serde(default, deserialize_with = "deserialize_pinch_gesture_mode_or_default")]
+    pub pinch_gesture_mode: PinchGestureMode,
 }
 
 impl Default for UiPreferences {
@@ -701,6 +758,8 @@ impl Default for UiPreferences {
             keyboard_grab_escape_chord: KeyboardGrabEscapeChord::default(),
             auto_grab_in_fullscreen: true,
             fullscreen_pill_pinned: false,
+            relative_mouse_sensitivity_pct: RELATIVE_MOUSE_SENSITIVITY_DEFAULT_PCT,
+            pinch_gesture_mode: PinchGestureMode::default(),
         }
     }
 }
@@ -2061,6 +2120,12 @@ pub struct SessionInfo {
     pub ui_automation_allowed: bool,
     #[serde(default)]
     pub window_control_supported: bool,
+    #[serde(default)]
+    pub relative_mouse_supported: bool,
+    #[serde(default)]
+    pub pen_input_supported: bool,
+    #[serde(default)]
+    pub precision_gesture_supported: bool,
     #[serde(default)]
     pub remote_update_supported: bool,
     #[serde(default)]

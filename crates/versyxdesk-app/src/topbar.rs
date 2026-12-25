@@ -4,7 +4,8 @@ use crate::state::{UpdateUiState, VersyxDeskWorkbench, ViewportDrawTarget};
 use crate::theme::{self, ScaleMode, SidebarTab};
 use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
 use versyxdesk_core::types::{
-    ControlMode, HostProtocol, KeyboardGrabEscapeChord, SessionInfo, VaultLockMode,
+    ControlMode, HostProtocol, KeyboardGrabEscapeChord, PinchGestureMode, SessionInfo,
+    VaultLockMode,
 };
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
@@ -4643,6 +4644,240 @@ pub fn render_topbar_popovers(
                             ),
                     )
                 })
+                .when(is_native_sess, |col| {
+                    let rel_locked = wb.relative_mouse_locked;
+                    let rel_supported = active_info
+                        .map(|i| i.relative_mouse_supported)
+                        .unwrap_or(false);
+                    let is_connected_now = active_info.map(|i| i.connected).unwrap_or(false);
+                    let esc_lbl = wb.keyboard_grab_escape_chord.label();
+                    let cur_sens = wb.relative_mouse_sensitivity_pct;
+                    let status_text = if rel_locked {
+                        "Locked"
+                    } else if is_connected_now && !rel_supported {
+                        "Host < v0.1.26"
+                    } else {
+                        "Off"
+                    };
+                    col.child(
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(theme::TEXT_XS))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::text_primary())
+                                                    .child("Relative Mouse Lock"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .truncate()
+                                                    .text_size(px(theme::TEXT_2XS))
+                                                    .text_color(theme::text_dim())
+                                                    .child(if is_connected_now && !rel_supported {
+                                                        "Requires VersyxDesk-Host v0.1.26+".to_string()
+                                                    } else {
+                                                        format!("Raw 3D/CAD deltas · Esc: {esc_lbl}")
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("disp-rel-mouse")
+                                            .flex_none()
+                                            .px(px(8.))
+                                            .py(px(3.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(if rel_locked {
+                                                theme::signal_live_bg()
+                                            } else {
+                                                theme::bg_pill()
+                                            })
+                                            .border_1()
+                                            .border_color(if rel_locked {
+                                                theme::signal_live_border()
+                                            } else {
+                                                theme::border_subtle()
+                                            })
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(if rel_locked {
+                                                theme::signal_live_text()
+                                            } else {
+                                                theme::text_muted()
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::bg_pill_hover()))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_relative_mouse_lock(window, cx);
+                                            }))
+                                            .child(status_text),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::text_muted())
+                                            .child(format!("Sensitivity ({cur_sens}%)")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .children(
+                                                crate::relative_mouse::RELATIVE_MOUSE_SENSITIVITY_PRESETS
+                                                    .into_iter()
+                                                    .enumerate()
+                                                    .map(|(idx, (pct, lbl))| {
+                                                        let selected = cur_sens == pct;
+                                                        div()
+                                                            .id(("disp-rel-sens", idx))
+                                                            .px(px(6.))
+                                                            .py(px(2.))
+                                                            .rounded(px(theme::RADIUS_SM))
+                                                            .bg(if selected {
+                                                                theme::bg_selected()
+                                                            } else {
+                                                                theme::bg_pill()
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if selected {
+                                                                theme::border_strong()
+                                                            } else {
+                                                                theme::border_subtle()
+                                                            })
+                                                            .font_family(theme::MONO_FONT)
+                                                            .text_size(px(theme::TEXT_2XS))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(if selected {
+                                                                theme::text_white()
+                                                            } else {
+                                                                theme::text_secondary()
+                                                            })
+                                                            .cursor_pointer()
+                                                            .hover(|s| {
+                                                                if selected {
+                                                                    s
+                                                                } else {
+                                                                    s.bg(theme::bg_pill_hover())
+                                                                        .text_color(theme::text_white())
+                                                                }
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.set_relative_mouse_sensitivity_pct(
+                                                                        pct, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(lbl)
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .child({
+                                let cur_pinch = wb.pinch_gesture_mode;
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::text_muted())
+                                            .child("Pinch Zoom"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .children(
+                                                [
+                                                    (PinchGestureMode::CtrlWheel, "Ctrl+Wheel"),
+                                                    (PinchGestureMode::TouchPinch, "Touch"),
+                                                ]
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(idx, (mode, lbl))| {
+                                                    let selected = cur_pinch == mode;
+                                                    div()
+                                                        .id(("disp-pinch-mode", idx))
+                                                        .px(px(6.))
+                                                        .py(px(2.))
+                                                        .rounded(px(theme::RADIUS_SM))
+                                                        .bg(if selected {
+                                                            theme::bg_selected()
+                                                        } else {
+                                                            theme::bg_pill()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if selected {
+                                                            theme::border_strong()
+                                                        } else {
+                                                            theme::border_subtle()
+                                                        })
+                                                        .font_family(theme::MONO_FONT)
+                                                        .text_size(px(theme::TEXT_2XS))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(if selected {
+                                                            theme::text_white()
+                                                        } else {
+                                                            theme::text_secondary()
+                                                        })
+                                                        .cursor_pointer()
+                                                        .hover(|s| {
+                                                            if selected {
+                                                                s
+                                                            } else {
+                                                                s.bg(theme::bg_pill_hover())
+                                                                    .text_color(theme::text_white())
+                                                            }
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.set_pinch_gesture_mode(
+                                                                    mode, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(lbl)
+                                                }),
+                                            ),
+                                    )
+                            }),
+                    )
+                })
                 .child({
                     let auto_grab = wb.auto_grab_in_fullscreen;
                     let active_chord = wb.keyboard_grab_escape_chord;
@@ -5324,6 +5559,9 @@ mod tests {
             ui_automation_supported: false,
             ui_automation_allowed: false,
             window_control_supported: false,
+            relative_mouse_supported: false,
+            pen_input_supported: false,
+            precision_gesture_supported: false,
             remote_update_supported: false,
             remote_update_allowed: false,
             host_install_mode: None,

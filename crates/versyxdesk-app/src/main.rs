@@ -12,6 +12,8 @@ mod markdown;
 mod mermaid;
 mod monitor_window;
 mod notifications;
+mod pen_input;
+mod relative_mouse;
 mod sidebar;
 mod state;
 mod theme;

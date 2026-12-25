@@ -8,11 +8,13 @@ use crate::desktop::native_proto::{
     MAX_CONCURRENT_FILE_TRANSFERS, MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH,
     MAX_NATIVE_PACKET_BYTES, MAX_PREAUTH_PACKET_BYTES, MAX_SUBSCRIBED_MONITORS,
     NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeClipboardImage, NativeMessage,
-    PowerActionKind, PowerActionRequestPayload, PowerActionResultPayload,
-    PrivacyCurtainRequestPayload, PrivacyCurtainStatusPayload, RemoteCursorShape,
-    SubscribeMonitorsPayload, TokenRole, VideoCodecConfigPayload, VideoCodecMode,
-    VideoCodecStatusPayload, WindowControlRequestPayload, WindowControlResponsePayload,
-    apply_frame_update_to_rgba_with_scratch, build_client_tls_config, cert_sha256_bytes,
+    NativePenEvent, NativePinchGestureEvent, PenPhase, PinchPhase, PowerActionKind,
+    PowerActionRequestPayload, PowerActionResultPayload, PrivacyCurtainRequestPayload,
+    PrivacyCurtainStatusPayload, RELATIVE_MOUSE_BUTTON_MASK, RELATIVE_MOUSE_DELTA_MAX,
+    RemoteCursorShape, SubscribeMonitorsPayload, TokenRole, VideoCodecConfigPayload,
+    VideoCodecMode, VideoCodecStatusPayload, WindowControlRequestPayload,
+    WindowControlResponsePayload, apply_frame_update_to_rgba_with_scratch, build_client_tls_config,
+    cert_sha256_bytes, coalesce_pinch_scale_ppm, coalesce_relative_mouse_deltas,
     compute_client_auth_hmac, decode_cursor_shape_update, read_native_message_or_eof_with_size,
     read_native_message_with_limit, verify_server_auth_hmac, write_clipboard_image_set,
     write_native_message,
@@ -27,7 +29,7 @@ use crate::desktop::video_codec::{
 use crate::types::{HostConfig, MonitorInfo, RgbaFrame, SessionTelemetry};
 use rand::RngCore;
 use rustls::pki_types::ServerName;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -240,6 +242,9 @@ pub enum DirectNativeEvent {
         clipboard_allowed: bool,
         files_allowed: bool,
         window_control_supported: bool,
+        relative_mouse_supported: bool,
+        pen_input_supported: bool,
+        precision_gesture_supported: bool,
     },
     Frame(Arc<RgbaFrame>),
     MonitorFrame {
@@ -304,6 +309,15 @@ enum NativeOutbound {
         wheel_delta_y: i16,
         wheel_delta_x: i16,
     },
+    RelativeMouse {
+        dx: i32,
+        dy: i32,
+        button_mask: u8,
+        wheel_delta_y: i16,
+        wheel_delta_x: i16,
+    },
+    PenEvent(NativePenEvent),
+    PinchGesture(NativePinchGestureEvent),
     RequestKeyframe,
     FileUpload {
         filename: String,
@@ -446,6 +460,9 @@ pub struct DirectNativeHandle {
     privacy_curtain_supported: Arc<AtomicBool>,
     video_codec_supported: Arc<AtomicBool>,
     window_control_supported: Arc<AtomicBool>,
+    relative_mouse_supported: Arc<AtomicBool>,
+    pen_input_supported: Arc<AtomicBool>,
+    precision_gesture_supported: Arc<AtomicBool>,
     next_ui_req_id: Arc<AtomicU64>,
     pending_ui_reqs: PendingUiReqMap,
     next_window_control_req_id: Arc<AtomicU64>,
@@ -518,6 +535,52 @@ impl DirectNativeHandle {
             wheel_delta_y: delta_y,
             wheel_delta_x: delta_x,
         });
+    }
+
+    /// Sends a raw relative mouse delta (`0x36 RelativeMouseEvent`) when supported by the host.
+    /// Never transmits `0x36` to legacy `<= v0.1.25` hosts (`!relative_mouse_supported`).
+    pub fn send_relative_mouse(
+        &self,
+        dx: i32,
+        dy: i32,
+        button_mask: u8,
+        delta_y: i16,
+        delta_x: i16,
+    ) -> bool {
+        if !self.relative_mouse_supported.load(Ordering::Acquire) {
+            return false;
+        }
+        self.tx
+            .send(NativeOutbound::RelativeMouse {
+                dx: dx.clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX),
+                dy: dy.clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX),
+                button_mask: button_mask & RELATIVE_MOUSE_BUTTON_MASK,
+                wheel_delta_y: delta_y,
+                wheel_delta_x: delta_x,
+            })
+            .is_ok()
+    }
+
+    /// Sends a Windows Ink stylus event (`0x37 PenEvent`) when supported by the host.
+    /// Never transmits `0x37` to legacy `<= v0.1.25` hosts (`!pen_input_supported`).
+    pub fn send_pen_event(&self, event: NativePenEvent) -> bool {
+        if !self.pen_input_supported.load(Ordering::Acquire) {
+            return false;
+        }
+        self.tx
+            .send(NativeOutbound::PenEvent(event.sanitized()))
+            .is_ok()
+    }
+
+    /// Sends a Direct Manipulation pinch gesture (`0x38 PinchGestureEvent`) when supported.
+    /// Never transmits `0x38` to legacy `<= v0.1.25` hosts (`!precision_gesture_supported`).
+    pub fn send_pinch_gesture(&self, event: NativePinchGestureEvent) -> bool {
+        if !self.precision_gesture_supported.load(Ordering::Acquire) {
+            return false;
+        }
+        self.tx
+            .send(NativeOutbound::PinchGesture(event.sanitized()))
+            .is_ok()
     }
 
     pub fn request_keyframe(&self) {
@@ -929,6 +992,9 @@ pub fn connect_direct_native_with_sinks(
     let privacy_curtain_supported = Arc::new(AtomicBool::new(false));
     let video_codec_supported = Arc::new(AtomicBool::new(false));
     let window_control_supported = Arc::new(AtomicBool::new(false));
+    let relative_mouse_supported = Arc::new(AtomicBool::new(false));
+    let pen_input_supported = Arc::new(AtomicBool::new(false));
+    let precision_gesture_supported = Arc::new(AtomicBool::new(false));
     let next_ui_req_id = Arc::new(AtomicU64::new(1));
     let pending_ui_reqs: PendingUiReqMap = Arc::new(Mutex::new(HashMap::new()));
     let next_window_control_req_id = Arc::new(AtomicU64::new(1));
@@ -951,6 +1017,9 @@ pub fn connect_direct_native_with_sinks(
     let loop_curtain_supported = privacy_curtain_supported.clone();
     let loop_video_supported = video_codec_supported.clone();
     let loop_window_control_supported = window_control_supported.clone();
+    let loop_relative_mouse_supported = relative_mouse_supported.clone();
+    let loop_pen_input_supported = pen_input_supported.clone();
+    let loop_precision_gesture_supported = precision_gesture_supported.clone();
     let loop_out_tx = out_tx.clone();
     let loop_pending_ui = pending_ui_reqs.clone();
     let loop_pending_window_control = pending_window_control_reqs.clone();
@@ -977,6 +1046,9 @@ pub fn connect_direct_native_with_sinks(
             loop_curtain_supported.clone(),
             loop_video_supported.clone(),
             loop_window_control_supported.clone(),
+            loop_relative_mouse_supported.clone(),
+            loop_pen_input_supported.clone(),
+            loop_precision_gesture_supported.clone(),
             loop_out_tx.clone(),
             loop_pending_ui.clone(),
             loop_pending_window_control.clone(),
@@ -999,6 +1071,9 @@ pub fn connect_direct_native_with_sinks(
         loop_curtain_supported.store(false, Ordering::Release);
         loop_video_supported.store(false, Ordering::Release);
         loop_window_control_supported.store(false, Ordering::Release);
+        loop_relative_mouse_supported.store(false, Ordering::Release);
+        loop_pen_input_supported.store(false, Ordering::Release);
+        loop_precision_gesture_supported.store(false, Ordering::Release);
         loop_pending_ui
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1040,6 +1115,9 @@ pub fn connect_direct_native_with_sinks(
             privacy_curtain_supported,
             video_codec_supported,
             window_control_supported,
+            relative_mouse_supported,
+            pen_input_supported,
+            precision_gesture_supported,
             next_ui_req_id,
             pending_ui_reqs,
             next_window_control_req_id,
@@ -1075,6 +1153,9 @@ async fn run_direct_native_loop(
     privacy_curtain_supported_flag: Arc<AtomicBool>,
     video_codec_supported_flag: Arc<AtomicBool>,
     window_control_supported_flag: Arc<AtomicBool>,
+    relative_mouse_supported_flag: Arc<AtomicBool>,
+    pen_input_supported_flag: Arc<AtomicBool>,
+    precision_gesture_supported_flag: Arc<AtomicBool>,
     internal_out_tx: mpsc::UnboundedSender<NativeOutbound>,
     pending_ui_reqs: PendingUiReqMap,
     pending_window_control_reqs: PendingWindowControlReqMap,
@@ -1203,6 +1284,11 @@ async fn run_direct_native_loop(
             auth_pending_capable: true,
             video_h264_capable: client_video_caps.h264_decoder,
             video_hevc_capable: client_video_caps.hevc_decoder,
+            multi_monitor_video_capable: client_video_caps.h264_decoder
+                || client_video_caps.hevc_decoder,
+            relative_mouse_capable: true,
+            pen_input_capable: true,
+            precision_gesture_capable: true,
         }),
     )
     .await?;
@@ -1317,6 +1403,9 @@ async fn run_direct_native_loop(
     let host_video_h264_supported = auth.video_h264_supported && client_video_caps.h264_decoder;
     let host_video_hevc_supported = auth.video_hevc_supported && client_video_caps.hevc_decoder;
     let host_video_codec_supported = host_video_h264_supported || host_video_hevc_supported;
+    let host_multi_monitor_video_supported = auth.multi_monitor_video_supported
+        && host_multi_monitor_supported
+        && host_video_codec_supported;
     let host_video_encoder_name = auth.video_encoder_name.as_deref().and_then(|s| {
         let cleaned: String = s
             .chars()
@@ -1367,6 +1456,9 @@ async fn run_direct_native_loop(
     let host_clipboard_allowed = auth.clipboard_allowed.unwrap_or(true);
     let host_files_allowed = auth.files_allowed.unwrap_or(true);
     let host_window_control_supported = auth.window_control_supported;
+    let host_relative_mouse_supported = auth.relative_mouse_supported;
+    let host_pen_input_supported = auth.pen_input_supported;
+    let host_precision_gesture_supported = auth.precision_gesture_supported;
     ui_automation_supported_flag.store(host_ui_automation_supported, Ordering::Release);
     remote_update_supported_flag.store(host_remote_update_supported, Ordering::Release);
     file_transfer_v2_supported_flag.store(host_file_transfer_v2_supported, Ordering::Release);
@@ -1376,6 +1468,9 @@ async fn run_direct_native_loop(
     privacy_curtain_supported_flag.store(host_privacy_curtain_supported, Ordering::Release);
     video_codec_supported_flag.store(host_video_codec_supported, Ordering::Release);
     window_control_supported_flag.store(host_window_control_supported, Ordering::Release);
+    relative_mouse_supported_flag.store(host_relative_mouse_supported, Ordering::Release);
+    pen_input_supported_flag.store(host_pen_input_supported, Ordering::Release);
+    precision_gesture_supported_flag.store(host_precision_gesture_supported, Ordering::Release);
 
     // Prefer post-auth metadata from AuthResult (falls back to ServerHello for mock servers).
     let (init_w, init_h, init_name, init_monitors, init_active_mon) =
@@ -1461,19 +1556,26 @@ async fn run_direct_native_loop(
             clipboard_allowed: host_clipboard_allowed,
             files_allowed: host_files_allowed,
             window_control_supported: host_window_control_supported,
+            relative_mouse_supported: host_relative_mouse_supported,
+            pen_input_supported: host_pen_input_supported,
+            precision_gesture_supported: host_precision_gesture_supported,
         })
         .await;
 
     let conn_epoch = Instant::now();
     let last_ping_us = Arc::new(AtomicU64::new(0));
     let active_primary_mon = Arc::new(AtomicU32::new(init_active_mon));
-    let subscribed_monitors_set: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
+    let subscribed_monitors_list: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+    let subscribed_monitors_gen = Arc::new(AtomicU64::new(0));
+    let last_configured_max_bitrate_kbps = Arc::new(AtomicU32::new(0));
 
     // Dedicated writer task (never shares select! with read_native_message so large multi-chunk
     // TLS frames can NEVER be cancelled mid-packet by keepalives or mouse input!).
     let mut writer_shutdown = shutdown_rx.clone();
     let writer_last_ping_us = last_ping_us.clone();
-    let writer_subscribed_set = subscribed_monitors_set.clone();
+    let writer_subscribed_list = subscribed_monitors_list.clone();
+    let writer_subscribed_gen = subscribed_monitors_gen.clone();
+    let writer_max_bitrate_kbps = last_configured_max_bitrate_kbps.clone();
     let writer_task = tokio::spawn(async move {
         // Send an initial ping quickly (~250ms) so live RTT populates immediately, then every 2s.
         let first_tick = tokio::time::Instant::now() + Duration::from_millis(250);
@@ -1481,6 +1583,7 @@ async fn run_direct_native_loop(
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         let mut bulk_closed = false;
+        let mut last_rel_button_mask: u8 = 0;
 
         loop {
             tokio::select! {
@@ -1537,6 +1640,79 @@ async fn run_direct_native_loop(
                             trailing_cmd = Some(next_cmd);
                             break;
                         }
+                    } else if let NativeOutbound::RelativeMouse {
+                        dx: mut acc_dx,
+                        dy: mut acc_dy,
+                        button_mask: mask0,
+                        wheel_delta_y: 0,
+                        wheel_delta_x: 0,
+                    } = cmd
+                        && mask0 == last_rel_button_mask
+                    {
+                        while let Ok(next_cmd) = out_rx.try_recv() {
+                            if let NativeOutbound::RelativeMouse {
+                                dx: dx2,
+                                dy: dy2,
+                                button_mask: m2,
+                                wheel_delta_y: 0,
+                                wheel_delta_x: 0,
+                            } = next_cmd
+                                && m2 == mask0
+                            {
+                                let (nx, ny) =
+                                    coalesce_relative_mouse_deltas(acc_dx, acc_dy, dx2, dy2);
+                                acc_dx = nx;
+                                acc_dy = ny;
+                                continue;
+                            }
+                            trailing_cmd = Some(next_cmd);
+                            break;
+                        }
+                        cmd = NativeOutbound::RelativeMouse {
+                            dx: acc_dx,
+                            dy: acc_dy,
+                            button_mask: mask0,
+                            wheel_delta_y: 0,
+                            wheel_delta_x: 0,
+                        };
+                    } else if let NativeOutbound::PenEvent(ref pe0) = cmd
+                        && pe0.phase == PenPhase::HoverMove
+                    {
+                        let mon0 = pe0.monitor_index;
+                        let flags0 = pe0.pen_flags;
+                        while let Ok(next_cmd) = out_rx.try_recv() {
+                            if let NativeOutbound::PenEvent(pe2) = next_cmd
+                                && pe2.phase == PenPhase::HoverMove
+                                && pe2.monitor_index == mon0
+                                && pe2.pen_flags == flags0
+                            {
+                                cmd = NativeOutbound::PenEvent(pe2);
+                                continue;
+                            }
+                            trailing_cmd = Some(next_cmd);
+                            break;
+                        }
+                    } else if let NativeOutbound::PinchGesture(mut pg0) = cmd
+                        && pg0.phase == PinchPhase::Update
+                    {
+                        while let Ok(next_cmd) = out_rx.try_recv() {
+                            if let NativeOutbound::PinchGesture(pg2) = next_cmd
+                                && pg2.phase == PinchPhase::Update
+                                && pg2.monitor_index == pg0.monitor_index
+                                && pg2.flags == pg0.flags
+                            {
+                                pg0.x = pg2.x;
+                                pg0.y = pg2.y;
+                                pg0.scale_delta_ppm = coalesce_pinch_scale_ppm(
+                                    pg0.scale_delta_ppm,
+                                    pg2.scale_delta_ppm,
+                                );
+                                continue;
+                            }
+                            trailing_cmd = Some(next_cmd);
+                            break;
+                        }
+                        cmd = NativeOutbound::PinchGesture(pg0);
                     }
                     let mut pending = [Some(cmd), trailing_cmd];
                     for slot in &mut pending {
@@ -1566,6 +1742,41 @@ async fn run_direct_native_loop(
                                     wheel_delta_x,
                                 }
                             }
+                            NativeOutbound::RelativeMouse {
+                                dx,
+                                dy,
+                                button_mask,
+                                wheel_delta_y,
+                                wheel_delta_x,
+                            } => {
+                                // Never send 0x36 RelativeMouseEvent to legacy <= v0.1.25 hosts.
+                                if !host_relative_mouse_supported {
+                                    continue;
+                                }
+                                let clean_mask = button_mask & RELATIVE_MOUSE_BUTTON_MASK;
+                                last_rel_button_mask = clean_mask;
+                                NativeMessage::RelativeMouseEvent {
+                                    dx: dx.clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX),
+                                    dy: dy.clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX),
+                                    button_mask: clean_mask,
+                                    wheel_delta_y,
+                                    wheel_delta_x,
+                                }
+                            }
+                            NativeOutbound::PenEvent(ev) => {
+                                // Never send 0x37 PenEvent to legacy <= v0.1.25 hosts.
+                                if !host_pen_input_supported {
+                                    continue;
+                                }
+                                NativeMessage::PenEvent(ev.sanitized())
+                            }
+                            NativeOutbound::PinchGesture(ev) => {
+                                // Never send 0x38 PinchGestureEvent to legacy <= v0.1.25 hosts.
+                                if !host_precision_gesture_supported {
+                                    continue;
+                                }
+                                NativeMessage::PinchGestureEvent(ev.sanitized())
+                            }
                             NativeOutbound::Key { keysym, pressed } => NativeMessage::KeyEvent { keysym, pressed },
                             NativeOutbound::Clipboard(text) => NativeMessage::ClipboardSet(text),
                             NativeOutbound::ClipboardImage(img) => {
@@ -1583,14 +1794,12 @@ async fn run_direct_native_loop(
                                 }
                                 let payload = SubscribeMonitorsPayload::new(monitors);
                                 {
-                                    let mut guard = writer_subscribed_set
+                                    let mut guard = writer_subscribed_list
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner());
-                                    guard.clear();
-                                    for &m in &payload.monitors {
-                                        guard.insert(m);
-                                    }
+                                    *guard = payload.monitors.clone();
                                 }
+                                writer_subscribed_gen.fetch_add(1, Ordering::Release);
                                 NativeMessage::SubscribeMonitors(payload)
                             }
                             NativeOutbound::RequestKeyframe => NativeMessage::RequestKeyframe,
@@ -1657,6 +1866,8 @@ async fn run_direct_native_loop(
                                 if !host_video_codec_supported {
                                     continue;
                                 }
+                                writer_max_bitrate_kbps
+                                    .store(cfg.max_bitrate_kbps, Ordering::Release);
                                 NativeMessage::VideoCodecConfig(cfg)
                             }
                             NativeOutbound::WindowControlRequest(req) => {
@@ -1713,12 +1924,43 @@ async fn run_direct_native_loop(
     let reader_pending_display = pending_display_reqs.clone();
     let reader_transfer_sinks = active_transfer_sinks.clone();
     let reader_primary_mon = active_primary_mon.clone();
-    let reader_subscribed_set = subscribed_monitors_set.clone();
+    let reader_subscribed_list = subscribed_monitors_list.clone();
+    let reader_subscribed_gen = subscribed_monitors_gen.clone();
+    let reader_max_bitrate_kbps = last_configured_max_bitrate_kbps.clone();
     let reader_task = tokio::spawn(async move {
+        struct SecondaryMonitorState {
+            rgba_buf: Arc<Vec<u8>>,
+            spare_video_buf: Option<Arc<Vec<u8>>>,
+            width: u32,
+            height: u32,
+            seq: u64,
+            consecutive_video_errs: u32,
+            awaiting_keyframe_until: Option<Instant>,
+            force_decoder_reinit: bool,
+        }
+
+        const MAX_SECONDARY_MONITORS: usize = MAX_SUBSCRIBED_MONITORS.saturating_sub(1);
+        let compute_allowed_secondaries =
+            |list_lock: &Arc<Mutex<Vec<u32>>>, primary_mon: u32| -> Vec<u32> {
+                let guard = list_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut out = Vec::with_capacity(MAX_SECONDARY_MONITORS);
+                for &m in guard.iter() {
+                    if m != primary_mon && !out.contains(&m) {
+                        out.push(m);
+                        if out.len() >= MAX_SECONDARY_MONITORS {
+                            break;
+                        }
+                    }
+                }
+                out
+            };
+
         let mut decode_scratch = FrameDecodeScratch::default();
-        // Per-monitor secondary RGBA framebuffers (only allocated while subscribed, pruned
-        // immediately on unsubscribe so 8-33 MB buffers are never retained!).
-        let mut secondary_bufs: HashMap<u32, (Vec<u8>, u32, u32, u64)> = HashMap::new();
+        // Per-monitor secondary RGBA framebuffers & video decode states (only allocated while
+        // subscribed, deterministically capped at MAX_SUBSCRIBED_MONITORS - 1 = 3 so the primary
+        // monitor can never be starved of a decoder slot, and pruned promptly on unsubscribe!).
+        let mut secondary_states: HashMap<u32, SecondaryMonitorState> = HashMap::new();
+        let mut seen_subscribed_gen: u64 = 0;
         let mut win_start = Instant::now();
         let mut win_frames: u32 = 0;
         let mut win_rx_bytes: u64 = 0;
@@ -1738,6 +1980,8 @@ async fn run_direct_native_loop(
         let mut last_active_video_codec: Option<ActiveVideoCodec> = None;
         let mut last_video_hw: Option<bool> = None;
         let mut last_video_encoder_name: Option<String> = None;
+        let mut last_lossless_refinement = true;
+        let mut last_hdr_tone_map = crate::desktop::hdr::HdrToneMapOperator::default();
         let mut force_decoder_reinit = false;
         let mut awaiting_video_keyframe_until: Option<Instant> = None;
         let mut last_decoder_base_diag: Option<String> = None;
@@ -1779,14 +2023,30 @@ async fn run_direct_native_loop(
             win_rx_bytes = win_rx_bytes.saturating_add(wire_bytes as u64);
             let mut force_telemetry_emit = false;
 
+            // Prune unsubscribed secondary buffers & MF decoder slots promptly whenever
+            // SubscribeMonitors updates (bounded by the 2s Pong keepalive even on idle streams).
+            let cur_sub_gen = reader_subscribed_gen.load(Ordering::Acquire);
+            if cur_sub_gen != seen_subscribed_gen {
+                seen_subscribed_gen = cur_sub_gen;
+                let primary_mon_now = reader_primary_mon.load(Ordering::SeqCst);
+                let allowed_secondaries =
+                    compute_allowed_secondaries(&reader_subscribed_list, primary_mon_now);
+                secondary_states.retain(|m, _| allowed_secondaries.contains(m));
+                if let Some(ref worker) = video_decoder_worker {
+                    let mut keep_monitors = Vec::with_capacity(1 + allowed_secondaries.len());
+                    keep_monitors.push(primary_mon_now);
+                    keep_monitors.extend(allowed_secondaries);
+                    worker.prune_monitors(keep_monitors).await;
+                }
+            }
+
             match msg {
                 NativeMessage::FrameUpdate(update) => {
                     let primary_mon = reader_primary_mon.load(Ordering::SeqCst);
-                    if !secondary_bufs.is_empty() {
-                        let allowed = reader_subscribed_set
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        secondary_bufs.retain(|m, _| *m != primary_mon && allowed.contains(m));
+                    if !secondary_states.is_empty() {
+                        let allowed_secondaries =
+                            compute_allowed_secondaries(&reader_subscribed_list, primary_mon);
+                        secondary_states.retain(|m, _| allowed_secondaries.contains(m));
                     }
                     if !host_multi_monitor_supported || update.monitor_index == primary_mon {
                         let dst_buf = Arc::make_mut(&mut rgba_buf);
@@ -1834,33 +2094,39 @@ async fn run_direct_native_loop(
                         }
                     } else {
                         let mon_idx = update.monitor_index;
-                        let is_allowed = {
-                            let allowed = reader_subscribed_set
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            allowed.contains(&mon_idx)
-                        };
-                        if is_allowed
-                            && (secondary_bufs.contains_key(&mon_idx)
-                                || secondary_bufs.len() < MAX_SUBSCRIBED_MONITORS)
+                        let allowed_secondaries =
+                            compute_allowed_secondaries(&reader_subscribed_list, primary_mon);
+                        if allowed_secondaries.contains(&mon_idx)
+                            && (secondary_states.contains_key(&mon_idx)
+                                || secondary_states.len() < MAX_SECONDARY_MONITORS)
                         {
-                            let entry = secondary_bufs
+                            let entry = secondary_states
                                 .entry(mon_idx)
-                                .or_insert_with(|| (Vec::new(), 0, 0, 0));
+                                .or_insert_with(|| SecondaryMonitorState {
+                                    rgba_buf: Arc::new(Vec::new()),
+                                    spare_video_buf: None,
+                                    width: 0,
+                                    height: 0,
+                                    seq: 0,
+                                    consecutive_video_errs: 0,
+                                    awaiting_keyframe_until: None,
+                                    force_decoder_reinit: false,
+                                });
+                            let dst_buf = Arc::make_mut(&mut entry.rgba_buf);
                             apply_frame_update_to_rgba_with_scratch(
-                                &mut entry.0,
-                                &mut entry.1,
-                                &mut entry.2,
+                                dst_buf,
+                                &mut entry.width,
+                                &mut entry.height,
                                 &update,
                                 &mut decode_scratch,
                             )?;
-                            entry.3 = entry.3.wrapping_add(1);
+                            entry.seq = entry.seq.wrapping_add(1);
                             if let Ok(permit) = reader_ev_tx.try_reserve() {
                                 let frame = Arc::new(RgbaFrame {
-                                    width: entry.1,
-                                    height: entry.2,
-                                    data: Arc::new(entry.0.clone()),
-                                    seq: entry.3,
+                                    width: entry.width,
+                                    height: entry.height,
+                                    data: Arc::clone(&entry.rgba_buf),
+                                    seq: entry.seq,
                                 });
                                 permit.send(DirectNativeEvent::MonitorFrame {
                                     monitor_index: mon_idx,
@@ -1871,14 +2137,34 @@ async fn run_direct_native_loop(
                     }
                 }
                 NativeMessage::MonitorsChanged(mc) => {
-                    reader_primary_mon.store(mc.active_monitor, Ordering::SeqCst);
-                    secondary_bufs.remove(&mc.active_monitor);
+                    let prev_primary =
+                        reader_primary_mon.swap(mc.active_monitor, Ordering::SeqCst);
+                    let primary_swapped = prev_primary != mc.active_monitor;
+                    let allowed_secondaries =
+                        compute_allowed_secondaries(&reader_subscribed_list, mc.active_monitor);
+                    secondary_states.retain(|m, _| allowed_secondaries.contains(m));
+                    if primary_swapped {
+                        secondary_states.remove(&prev_primary);
+                    }
                     // Switching monitors (even between identical resolutions, e.g. dual 1080p)
-                    // starts a fresh Annex-B bitstream; flush/reinit the decoder and drop stale
-                    // polish luma from the previous monitor.
+                    // starts a fresh Annex-B bitstream on BOTH the new primary AND the old primary
+                    // if it transitions to a new secondary capture thread! Drop both swapped slots
+                    // immediately so neither can ingest a new encoder's stream into stale DPB state.
                     force_decoder_reinit = true;
                     awaiting_video_keyframe_until = None;
                     last_video_luma = None;
+                    if let Some(ref worker) = video_decoder_worker {
+                        let mut keep = Vec::with_capacity(allowed_secondaries.len() + 1);
+                        if !primary_swapped {
+                            keep.push(mc.active_monitor);
+                        }
+                        for m in allowed_secondaries {
+                            if !primary_swapped || m != prev_primary {
+                                keep.push(m);
+                            }
+                        }
+                        worker.prune_monitors(keep).await;
+                    }
                     let mw = mc.width.clamp(1, MAX_NATIVE_FB_WIDTH);
                     let mh = mc.height.clamp(1, MAX_NATIVE_FB_HEIGHT);
                     let _ = reader_ev_tx
@@ -2101,12 +2387,20 @@ async fn run_direct_native_loop(
                         last_active_video_codec = Some(clean.active_codec);
                         last_video_hw = Some(clean.hardware_accelerated);
                         last_video_encoder_name = clean.encoder_name.clone();
+                        last_lossless_refinement = clean.lossless_text_refinement;
+                        last_hdr_tone_map = clean.hdr_tone_map;
 
                         if clean.active_codec == ActiveVideoCodec::Tiles {
                             // Zero-thread-in-Tile-mode invariant: immediately release decoder
-                            // worker thread and DPB memory when switching back to Tiles.
+                            // worker thread, per-monitor spare buffers, and DPB memory.
                             video_decoder_worker = None;
                             spare_video_buf = None;
+                            for st in secondary_states.values_mut() {
+                                st.spare_video_buf = None;
+                                st.consecutive_video_errs = 0;
+                                st.awaiting_keyframe_until = None;
+                                st.force_decoder_reinit = false;
+                            }
                             force_decoder_reinit = false;
                             awaiting_video_keyframe_until = None;
                             hevc_stepdown_requested = false;
@@ -2122,6 +2416,10 @@ async fn run_direct_native_loop(
                                 video_fallback_requested = false;
                                 consecutive_video_decode_errs = 0;
                                 awaiting_video_keyframe_until = None;
+                                for st in secondary_states.values_mut() {
+                                    st.consecutive_video_errs = 0;
+                                    st.awaiting_keyframe_until = None;
+                                }
                                 if clean.active_codec != ActiveVideoCodec::Hevc {
                                     hevc_stepdown_requested = false;
                                     ignore_hevc_until = None;
@@ -2129,6 +2427,14 @@ async fn run_direct_native_loop(
                             }
                             if encoder_changed {
                                 force_decoder_reinit = true;
+                            }
+                            // Only force secondary decoder reinit when the codec itself changed;
+                            // primary-only HW/SW encoder swaps must not interrupt healthy mid-GOP
+                            // secondary streams (`VideoDecodeWorker` auto-reinits on codec/dim delta).
+                            if codec_changed {
+                                for st in secondary_states.values_mut() {
+                                    st.force_decoder_reinit = true;
+                                }
                             }
                         }
                         let _ = reader_ev_tx
@@ -2143,11 +2449,23 @@ async fn run_direct_native_loop(
                         ActiveVideoCodec::Hevc => host_video_hevc_supported,
                         ActiveVideoCodec::Tiles => false,
                     };
-                    if !host_video_codec_supported
-                        || !codec_allowed
-                        || (host_multi_monitor_supported && vf.monitor_index != primary_mon)
-                    {
+                    let is_primary = !host_multi_monitor_supported || vf.monitor_index == primary_mon;
+                    if !host_video_codec_supported || !codec_allowed {
                         continue;
+                    }
+                    if !is_primary {
+                        if !host_multi_monitor_video_supported {
+                            continue;
+                        }
+                        let allowed_secondaries =
+                            compute_allowed_secondaries(&reader_subscribed_list, primary_mon);
+                        secondary_states.retain(|m, _| allowed_secondaries.contains(m));
+                        if !allowed_secondaries.contains(&vf.monitor_index)
+                            || (!secondary_states.contains_key(&vf.monitor_index)
+                                && secondary_states.len() >= MAX_SECONDARY_MONITORS)
+                        {
+                            continue;
+                        }
                     }
                     // After requesting an HEVC -> H.264 step-down, drop in-flight HEVC packets
                     // briefly so WAN buffers don't respawn a doomed HEVC decoder thread before the
@@ -2160,6 +2478,190 @@ async fn run_direct_native_loop(
                             continue;
                         }
                     }
+
+                    if !is_primary {
+                        // Secondary monitor hardware/OS video decode with isolated DPB slot &
+                        // independent error tracking (never disturbs primary monitor 0).
+                        let mon_idx = vf.monitor_index;
+                        let entry = secondary_states
+                            .entry(mon_idx)
+                            .or_insert_with(|| SecondaryMonitorState {
+                                rgba_buf: Arc::new(Vec::new()),
+                                spare_video_buf: None,
+                                width: 0,
+                                height: 0,
+                                seq: 0,
+                                consecutive_video_errs: 0,
+                                awaiting_keyframe_until: None,
+                                force_decoder_reinit: false,
+                            });
+                        if let Some(until) = entry.awaiting_keyframe_until {
+                            if vf.is_keyframe {
+                                entry.awaiting_keyframe_until = None;
+                            } else if Instant::now() < until {
+                                continue;
+                            } else {
+                                entry.awaiting_keyframe_until = None;
+                            }
+                        }
+                        let worker = match video_decoder_worker.as_ref() {
+                            Some(w) => w,
+                            None => match VideoDecodeWorker::spawn() {
+                                Ok(w) => video_decoder_worker.insert(w),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "Failed spawning video decoder worker (monitor #{mon_idx}): {err}"
+                                    );
+                                    if !video_fallback_requested {
+                                        video_fallback_requested = true;
+                                        let _ = internal_out_tx.send(
+                                            NativeOutbound::VideoCodecConfig(
+                                                VideoCodecConfigPayload {
+                                                    mode: VideoCodecMode::Tiles,
+                                                    max_bitrate_kbps: reader_max_bitrate_kbps
+                                                        .load(Ordering::Acquire),
+                                                    lossless_text_refinement:
+                                                        last_lossless_refinement,
+                                                    hdr_tone_map: last_hdr_tone_map,
+                                                },
+                                            ),
+                                        );
+                                        let _ = internal_out_tx
+                                            .send(NativeOutbound::RequestKeyframe);
+                                    }
+                                    continue;
+                                }
+                            },
+                        };
+                        let rgba_in: Vec<u8> = if let Some(spare) = entry.spare_video_buf.take() {
+                            Arc::try_unwrap(spare).unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        let reinit_this = std::mem::take(&mut entry.force_decoder_reinit);
+                        let (decode_res, returned_buf, _diag_opt, worker_died) = worker
+                            .decode_frame(
+                                mon_idx,
+                                vf.codec,
+                                vf.width,
+                                vf.height,
+                                vf.data,
+                                rgba_in,
+                                reinit_this,
+                            )
+                            .await;
+                        if worker_died {
+                            video_decoder_worker = None;
+                            force_decoder_reinit = false;
+                        }
+                        match decode_res {
+                            Ok(Some(meta)) => {
+                                let mut returned_buf = returned_buf;
+                                if returned_buf.capacity() > returned_buf.len().saturating_mul(2) {
+                                    returned_buf.shrink_to_fit();
+                                }
+                                let prev_buf =
+                                    std::mem::replace(&mut entry.rgba_buf, Arc::new(returned_buf));
+                                entry.spare_video_buf = Some(prev_buf);
+                                entry.consecutive_video_errs = 0;
+                                entry.width = meta.width;
+                                entry.height = meta.height;
+                                entry.seq = entry.seq.wrapping_add(1);
+                                if let Ok(permit) = reader_ev_tx.try_reserve() {
+                                    let frame = Arc::new(RgbaFrame {
+                                        width: entry.width,
+                                        height: entry.height,
+                                        data: Arc::clone(&entry.rgba_buf),
+                                        seq: entry.seq,
+                                    });
+                                    permit.send(DirectNativeEvent::MonitorFrame {
+                                        monitor_index: mon_idx,
+                                        frame,
+                                    });
+                                }
+                            }
+                            Ok(None) => {
+                                if !returned_buf.is_empty() {
+                                    entry.spare_video_buf = Some(Arc::new(returned_buf));
+                                }
+                            }
+                            Err(err) => {
+                                if !returned_buf.is_empty() {
+                                    entry.spare_video_buf = Some(Arc::new(returned_buf));
+                                }
+                                entry.consecutive_video_errs =
+                                    entry.consecutive_video_errs.saturating_add(1);
+                                tracing::warn!(
+                                    "Secondary monitor #{mon_idx} video decode error (#{}): {err}",
+                                    entry.consecutive_video_errs
+                                );
+                                if entry.consecutive_video_errs == 1 {
+                                    entry.awaiting_keyframe_until =
+                                        Some(Instant::now() + Duration::from_millis(1500));
+                                    let _ = internal_out_tx.send(NativeOutbound::RequestKeyframe);
+                                } else if entry.consecutive_video_errs >= 5
+                                    && !video_fallback_requested
+                                {
+                                    entry.consecutive_video_errs = 0;
+                                    let saved_max_bitrate =
+                                        reader_max_bitrate_kbps.load(Ordering::Acquire);
+                                    if vf.codec == ActiveVideoCodec::Hevc
+                                        && host_video_h264_supported
+                                        && !hevc_stepdown_requested
+                                    {
+                                        hevc_stepdown_requested = true;
+                                        entry.awaiting_keyframe_until = None;
+                                        ignore_hevc_until =
+                                            Some(Instant::now() + Duration::from_millis(1500));
+                                        let _ = internal_out_tx.send(
+                                            NativeOutbound::VideoCodecConfig(
+                                                VideoCodecConfigPayload {
+                                                    mode: VideoCodecMode::H264,
+                                                    max_bitrate_kbps: saved_max_bitrate,
+                                                    lossless_text_refinement:
+                                                        last_lossless_refinement,
+                                                    hdr_tone_map: last_hdr_tone_map,
+                                                },
+                                            ),
+                                        );
+                                        let _ = internal_out_tx
+                                            .send(NativeOutbound::RequestKeyframe);
+                                    } else if last_active_video_codec
+                                        .is_none_or(|c| c == vf.codec)
+                                    {
+                                        video_fallback_requested = true;
+                                        entry.awaiting_keyframe_until = None;
+                                        ignore_hevc_until = None;
+                                        let _ = internal_out_tx.send(
+                                            NativeOutbound::VideoCodecConfig(
+                                                VideoCodecConfigPayload {
+                                                    mode: VideoCodecMode::Tiles,
+                                                    max_bitrate_kbps: saved_max_bitrate,
+                                                    lossless_text_refinement:
+                                                        last_lossless_refinement,
+                                                    hdr_tone_map: last_hdr_tone_map,
+                                                },
+                                            ),
+                                        );
+                                        let _ = internal_out_tx
+                                            .send(NativeOutbound::RequestKeyframe);
+                                    } else {
+                                        // Secondary is streaming a different codec than healthy
+                                        // primary (e.g. secondary SW H.264 while primary is HEVC):
+                                        // recover this secondary monitor with a fresh IDR without
+                                        // degrading the healthy primary display to Tiles.
+                                        entry.force_decoder_reinit = true;
+                                        entry.awaiting_keyframe_until =
+                                            Some(Instant::now() + Duration::from_millis(1500));
+                                        let _ = internal_out_tx
+                                            .send(NativeOutbound::RequestKeyframe);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
                     // After requesting a recovery keyframe over WAN/Tailscale, skip in-flight
                     // P-frames until the IDR arrives (or 1.5s elapses) so transient decode hiccups
                     // don't trip the 5-error permanent fallback before the IDR crosses the link.
@@ -2183,8 +2685,10 @@ async fn run_direct_native_loop(
                                     let _ = internal_out_tx.send(NativeOutbound::VideoCodecConfig(
                                         VideoCodecConfigPayload {
                                             mode: VideoCodecMode::Tiles,
-                                            max_bitrate_kbps: 0,
-                                            lossless_text_refinement: true,
+                                            max_bitrate_kbps: reader_max_bitrate_kbps
+                                                .load(Ordering::Acquire),
+                                            lossless_text_refinement: last_lossless_refinement,
+                                            hdr_tone_map: last_hdr_tone_map,
                                         },
                                     ));
                                 }
@@ -2202,6 +2706,7 @@ async fn run_direct_native_loop(
                     let reinit_this_frame = std::mem::take(&mut force_decoder_reinit);
                     let (decode_res, returned_buf, diag_opt, worker_died) = worker
                         .decode_frame(
+                            vf.monitor_index,
                             vf.codec,
                             vf.width,
                             vf.height,
@@ -2303,8 +2808,10 @@ async fn run_direct_native_loop(
                                     let _ = internal_out_tx.send(NativeOutbound::VideoCodecConfig(
                                         VideoCodecConfigPayload {
                                             mode: VideoCodecMode::H264,
-                                            max_bitrate_kbps: 0,
-                                            lossless_text_refinement: true,
+                                            max_bitrate_kbps: reader_max_bitrate_kbps
+                                                .load(Ordering::Acquire),
+                                            lossless_text_refinement: last_lossless_refinement,
+                                            hdr_tone_map: last_hdr_tone_map,
                                         },
                                     ));
                                 } else {
@@ -2316,8 +2823,10 @@ async fn run_direct_native_loop(
                                     let _ = internal_out_tx.send(NativeOutbound::VideoCodecConfig(
                                         VideoCodecConfigPayload {
                                             mode: VideoCodecMode::Tiles,
-                                            max_bitrate_kbps: 0,
-                                            lossless_text_refinement: true,
+                                            max_bitrate_kbps: reader_max_bitrate_kbps
+                                                .load(Ordering::Acquire),
+                                            lossless_text_refinement: last_lossless_refinement,
+                                            hdr_tone_map: last_hdr_tone_map,
                                         },
                                     ));
                                 }
@@ -2431,77 +2940,127 @@ type VideoDecodeReply = (
     Option<String>,
 );
 
-struct VideoDecodeJob {
-    codec: ActiveVideoCodec,
-    width: u32,
-    height: u32,
-    annex_b: Vec<u8>,
-    rgba_buf: Vec<u8>,
-    force_reinit: bool,
-    reply: oneshot::Sender<VideoDecodeReply>,
+enum VideoDecodeCommand {
+    Decode {
+        monitor_index: u32,
+        codec: ActiveVideoCodec,
+        width: u32,
+        height: u32,
+        annex_b: Vec<u8>,
+        rgba_buf: Vec<u8>,
+        force_reinit: bool,
+        reply: oneshot::Sender<VideoDecodeReply>,
+    },
+    PruneMonitors {
+        keep: Vec<u32>,
+    },
 }
 
-/// Dedicated OS thread owning a Media Foundation `MfVideoDecoder` so COM/MF thread affinity is
-/// preserved, Tokio async workers never block on video decoding, and zero threads exist in Tile
-/// mode or at idle. Dropping the sender terminates the worker thread cleanly without blocking.
+struct MonitorDecoderSlot {
+    decoder: MfVideoDecoder,
+    dims: (u32, u32),
+}
+
+/// Dedicated OS thread owning bounded per-monitor Media Foundation `MfVideoDecoder` slots (capped
+/// at [`MAX_SUBSCRIBED_MONITORS`] = 4) so COM/MF thread affinity is preserved, Tokio async workers
+/// never block on video decoding, DPB memory stays isolated per display, and zero threads exist in
+/// Tile mode or at idle. Dropping the sender terminates the worker thread cleanly without blocking.
 struct VideoDecodeWorker {
-    tx: mpsc::Sender<VideoDecodeJob>,
+    tx: mpsc::Sender<VideoDecodeCommand>,
 }
 
 impl VideoDecodeWorker {
     fn spawn() -> Result<Self, String> {
-        let (tx, mut rx) = mpsc::channel::<VideoDecodeJob>(1);
+        let (tx, mut rx) = mpsc::channel::<VideoDecodeCommand>(4);
         std::thread::Builder::new()
             .name("versyxdesk-mf-video-dec".into())
             .spawn(move || {
-                let mut decoder: Option<MfVideoDecoder> = None;
-                let mut active_dims: (u32, u32) = (0, 0);
-                while let Some(mut job) = rx.blocking_recv() {
-                    let need_reinit = job.force_reinit
-                        || match decoder.as_ref() {
-                            Some(d) => {
-                                d.codec() != job.codec || active_dims != (job.width, job.height)
-                            }
-                            None => true,
-                        };
-                    if need_reinit {
-                        decoder = None;
-                        match MfVideoDecoder::new(job.codec, job.width, job.height) {
-                            Ok(d) => {
-                                active_dims = (job.width, job.height);
-                                decoder = Some(d);
-                            }
-                            Err(err) => {
-                                let _ = job.reply.send((Err(err), job.rgba_buf, None));
+                let mut slots: HashMap<u32, MonitorDecoderSlot> = HashMap::new();
+                while let Some(cmd) = rx.blocking_recv() {
+                    match cmd {
+                        VideoDecodeCommand::PruneMonitors { keep } => {
+                            slots.retain(|mon, _| keep.contains(mon));
+                        }
+                        VideoDecodeCommand::Decode {
+                            monitor_index,
+                            codec,
+                            width,
+                            height,
+                            annex_b,
+                            mut rgba_buf,
+                            force_reinit,
+                            reply,
+                        } => {
+                            if !slots.contains_key(&monitor_index)
+                                && slots.len() >= MAX_SUBSCRIBED_MONITORS
+                            {
+                                let _ = reply.send((
+                                    Err(format!(
+                                        "Exceeded maximum concurrent video decoder slots ({MAX_SUBSCRIBED_MONITORS})"
+                                    )),
+                                    rgba_buf,
+                                    None,
+                                ));
                                 continue;
                             }
+                            let need_reinit = force_reinit
+                                || match slots.get(&monitor_index) {
+                                    Some(slot) => {
+                                        slot.decoder.codec() != codec
+                                            || slot.dims != (width, height)
+                                    }
+                                    None => true,
+                                };
+                            if need_reinit {
+                                slots.remove(&monitor_index);
+                                match MfVideoDecoder::new(codec, width, height) {
+                                    Ok(d) => {
+                                        slots.insert(
+                                            monitor_index,
+                                            MonitorDecoderSlot {
+                                                decoder: d,
+                                                dims: (width, height),
+                                            },
+                                        );
+                                    }
+                                    Err(err) => {
+                                        let _ = reply.send((Err(err), rgba_buf, None));
+                                        continue;
+                                    }
+                                }
+                            }
+                            let (res, diag) = if let Some(slot) = slots.get_mut(&monitor_index) {
+                                let r = slot.decoder.decode_access_unit(
+                                    &annex_b,
+                                    width,
+                                    height,
+                                    &mut rgba_buf,
+                                );
+                                (r, slot.decoder.take_diag_if_changed())
+                            } else {
+                                (Err("Video decoder unavailable".into()), None)
+                            };
+                            if res.is_err() {
+                                // Drop ONLY this monitor's broken MFT so sibling monitors stay live!
+                                slots.remove(&monitor_index);
+                            }
+                            let _ = reply.send((res, rgba_buf, diag));
                         }
                     }
-                    let (res, diag) = if let Some(ref mut d) = decoder {
-                        let r = d.decode_access_unit(
-                            &job.annex_b,
-                            job.width,
-                            job.height,
-                            &mut job.rgba_buf,
-                        );
-                        (r, d.take_diag_if_changed())
-                    } else {
-                        (Err("Video decoder unavailable".into()), None)
-                    };
-                    if res.is_err() {
-                        // Drop broken MFT so the next keyframe re-initializes cleanly.
-                        decoder = None;
-                        active_dims = (0, 0);
-                    }
-                    let _ = job.reply.send((res, job.rgba_buf, diag));
                 }
             })
             .map_err(|e| format!("Failed spawning video decoder thread: {e}"))?;
         Ok(Self { tx })
     }
 
+    async fn prune_monitors(&self, keep: Vec<u32>) {
+        let _ = self.tx.send(VideoDecodeCommand::PruneMonitors { keep }).await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn decode_frame(
         &self,
+        monitor_index: u32,
         codec: ActiveVideoCodec,
         width: u32,
         height: u32,
@@ -2515,7 +3074,8 @@ impl VideoDecodeWorker {
         bool,
     ) {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let job = VideoDecodeJob {
+        let cmd = VideoDecodeCommand::Decode {
+            monitor_index,
             codec,
             width,
             height,
@@ -2524,10 +3084,14 @@ impl VideoDecodeWorker {
             force_reinit,
             reply: reply_tx,
         };
-        if let Err(err) = self.tx.send(job).await {
+        if let Err(err) = self.tx.send(cmd).await {
+            let returned = match err.0 {
+                VideoDecodeCommand::Decode { rgba_buf, .. } => rgba_buf,
+                VideoDecodeCommand::PruneMonitors { .. } => Vec::new(),
+            };
             return (
                 Err("Video decoder worker channel closed".into()),
-                err.0.rgba_buf,
+                returned,
                 None,
                 true,
             );
@@ -2719,5 +3283,74 @@ mod tests {
             (0, 768, 1920, 256),
             (0, 1024, 1920, 56),
         ])));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn video_decode_worker_isolates_per_monitor_slots_caps_at_max_and_prunes_cleanly() {
+        use super::{ActiveVideoCodec, MAX_SUBSCRIBED_MONITORS, VideoDecodeWorker};
+        use crate::desktop::video_codec::probe_client_video_capabilities;
+
+        if !probe_client_video_capabilities().h264_decoder {
+            return;
+        }
+        let worker = VideoDecodeWorker::spawn().expect("spawn VideoDecodeWorker");
+        // Empty valid-length dummy NAL (won't emit output yet, initializes decoder slot cleanly).
+        let dummy_nal = vec![0u8, 0, 0, 1, 0x09, 0x10];
+        for mon in 0..(MAX_SUBSCRIBED_MONITORS as u32) {
+            let (res, _buf, _diag, died) = worker
+                .decode_frame(
+                    mon,
+                    ActiveVideoCodec::H264,
+                    320,
+                    180,
+                    dummy_nal.clone(),
+                    Vec::new(),
+                    false,
+                )
+                .await;
+            assert!(!died, "worker must stay alive for slot {mon}");
+            assert!(
+                res.is_ok(),
+                "slot {mon} should initialize cleanly within MAX_SUBSCRIBED_MONITORS (got {res:?})"
+            );
+        }
+
+        // Adding a 5th concurrent monitor slot must fail cleanly without exceeding the cap.
+        let (over_cap, _, _, died) = worker
+            .decode_frame(
+                MAX_SUBSCRIBED_MONITORS as u32,
+                ActiveVideoCodec::H264,
+                320,
+                180,
+                dummy_nal.clone(),
+                Vec::new(),
+                false,
+            )
+            .await;
+        assert!(!died);
+        assert!(
+            over_cap.is_err(),
+            "worker must enforce MAX_SUBSCRIBED_MONITORS cap"
+        );
+
+        // Pruning down to [0] frees slots 1..4 immediately so a new monitor index succeeds.
+        worker.prune_monitors(vec![0]).await;
+        let (after_prune, _, _, died) = worker
+            .decode_frame(
+                MAX_SUBSCRIBED_MONITORS as u32,
+                ActiveVideoCodec::H264,
+                320,
+                180,
+                dummy_nal,
+                Vec::new(),
+                false,
+            )
+            .await;
+        assert!(!died);
+        assert!(
+            after_prune.is_ok(),
+            "after prune_monitors([0]), a new monitor slot must succeed cleanly (got {after_prune:?})"
+        );
     }
 }

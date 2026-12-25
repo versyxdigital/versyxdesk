@@ -1824,7 +1824,12 @@ impl ConfigStore {
                 cfg.agent = defaults;
                 preferences_imported = true;
             }
-            if let Some(ui) = payload.ui {
+            if let Some(mut ui) = payload.ui {
+                ui.audio_volume_percent = ui.audio_volume_percent.min(100);
+                ui.relative_mouse_sensitivity_pct = ui.relative_mouse_sensitivity_pct.clamp(
+                    crate::types::RELATIVE_MOUSE_SENSITIVITY_MIN_PCT,
+                    crate::types::RELATIVE_MOUSE_SENSITIVITY_MAX_PCT,
+                );
                 cfg.ui = ui;
                 preferences_imported = true;
             }
@@ -1955,6 +1960,11 @@ impl ConfigStore {
             .agent
             .max_agents_per_session
             .clamp(1, crate::desktop::coop::MAX_AGENTS_PER_SESSION_HARD_CAP);
+        parsed.ui.audio_volume_percent = parsed.ui.audio_volume_percent.min(100);
+        parsed.ui.relative_mouse_sensitivity_pct = parsed.ui.relative_mouse_sensitivity_pct.clamp(
+            crate::types::RELATIVE_MOUSE_SENSITIVITY_MIN_PCT,
+            crate::types::RELATIVE_MOUSE_SENSITIVITY_MAX_PCT,
+        );
         parsed.playbooks = sanitize_loaded_playbooks(parsed.playbooks, &parsed.hosts);
         parsed
     }
@@ -2023,6 +2033,12 @@ impl ConfigStore {
             && let Ok(mut ui_prefs) = serde_json::from_value::<UiPreferences>(ui.clone())
         {
             ui_prefs.audio_volume_percent = ui_prefs.audio_volume_percent.min(100);
+            ui_prefs.relative_mouse_sensitivity_pct = ui_prefs
+                .relative_mouse_sensitivity_pct
+                .clamp(
+                    crate::types::RELATIVE_MOUSE_SENSITIVITY_MIN_PCT,
+                    crate::types::RELATIVE_MOUSE_SENSITIVITY_MAX_PCT,
+                );
             defaults.ui = ui_prefs;
         }
         if let Some(v) = val.get("vault")
@@ -3336,6 +3352,25 @@ impl ConfigStore {
     pub fn set_fullscreen_pill_pinned(&self, pinned: bool) -> UiPreferences {
         let mut cfg = self.inner.write().expect("config rwlock");
         cfg.ui.fullscreen_pill_pinned = pinned;
+        let out = cfg.ui.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
+    pub fn set_relative_mouse_sensitivity_pct(&self, pct: u16) -> UiPreferences {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.ui.relative_mouse_sensitivity_pct = pct.clamp(
+            crate::types::RELATIVE_MOUSE_SENSITIVITY_MIN_PCT,
+            crate::types::RELATIVE_MOUSE_SENSITIVITY_MAX_PCT,
+        );
+        let out = cfg.ui.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
+    pub fn set_pinch_gesture_mode(&self, mode: crate::types::PinchGestureMode) -> UiPreferences {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.ui.pinch_gesture_mode = mode;
         let out = cfg.ui.clone();
         self.save_locked(&cfg);
         out

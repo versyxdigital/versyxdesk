@@ -9,6 +9,10 @@ use crate::color_picker::{
 use crate::keyboard_grab::{
     GrabEvent, KeyboardGrabManager, MAX_GRAB_WINDOWS, extract_win32_hwnd,
 };
+use crate::pen_input::{PenCanvasTarget, PenInputHandle, PenInputManager};
+use crate::relative_mouse::{
+    RelativeMouseManager, RelativeMouseReleaseReason, RelativeMouseUiEvent,
+};
 use crate::monitor_window::MonitorWindowView;
 use crate::notifications::DesktopNotifier;
 use crate::theme::{
@@ -40,8 +44,10 @@ use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
 use versyxdesk_core::desktop::keysyms::{hotkey_to_key_events, keysym};
 use versyxdesk_core::desktop::native_proto::{
     DisplayModeEntry, DisplayModeResponsePayload, FileTransferDirection, HostUpdatePhase,
-    HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES, MAX_SUBSCRIBED_MONITORS, PowerActionKind,
-    RemoteFileEntry, StandardCursorKind, pick_closest_display_mode,
+    HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES, MAX_SUBSCRIBED_MONITORS,
+    NativePinchGestureEvent, PINCH_FLAG_PREFER_TOUCH, PINCH_SCALE_DELTA_PPM_MAX, PinchPhase,
+    PinchWheelAccumulator, PowerActionKind, PrecisionScrollAccumulator, RemoteFileEntry,
+    StandardCursorKind, pick_closest_display_mode,
 };
 use versyxdesk_core::desktop::power::{
     parse_and_normalize_mac, send_wol_magic_packet, validate_wol_broadcast,
@@ -85,7 +91,8 @@ use versyxdesk_core::types::{
     HarnessMode, HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig,
     KeyboardGrabEscapeChord, McpActivityRecord, MonitorInfo, MouseButton as CoreMouseButton,
     NewlineMode, OcrFallbackMode, OcrMatchMode, OpenAISubMode, PendingApprovalItem,
-    PendingApprovalKind, Playbook, PlaybookKind, PlaybookParam, ProtectedZone, ProviderId,
+    PendingApprovalKind, PinchGestureMode, Playbook, PlaybookKind, PlaybookParam, ProtectedZone,
+    ProviderId,
     RdpSecurity, RecordedAction, RegionWatcherAlert, RegionWatcherInfo, RegionWatcherTrigger,
     RemoteWindowInfo, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion,
     SessionCoopSnapshot, SessionInfo, SessionStreamEvent, SshAuthMethod, SshTunnelConfig,
@@ -1288,6 +1295,19 @@ pub struct VersyxDeskWorkbench {
     keyboard_grab: KeyboardGrabManager,
     _grab_event_task: Task<()>,
     grab_drain_task: Option<Task<()>>,
+    pub relative_mouse_locked: bool,
+    relative_mouse_auto_engaged_grab: bool,
+    pub relative_mouse_sensitivity_pct: u16,
+    relative_mouse: RelativeMouseManager,
+    _rel_mouse_event_task: Task<()>,
+    pub pinch_gesture_mode: PinchGestureMode,
+    pen_input: PenInputManager,
+    last_stylus_detected: bool,
+    pub scroll_acc: PrecisionScrollAccumulator,
+    scroll_acc_monitor: Option<u32>,
+    pub pinch_wheel_acc: PinchWheelAccumulator,
+    pinch_active: Option<(u32, i32, i32, u8)>,
+    pinch_legacy_ctrl_held: bool,
     pub f11_key_held: bool,
     last_f11_event: Option<Instant>,
     pub grabbed_pressed_keys: HashSet<u32>,
@@ -1964,6 +1984,8 @@ impl VersyxDeskWorkbench {
         let initial_escape_chord = cfg.ui.keyboard_grab_escape_chord;
         let initial_auto_grab = cfg.ui.auto_grab_in_fullscreen;
         let initial_pill_pinned = cfg.ui.fullscreen_pill_pinned;
+        let initial_rel_mouse_sens = cfg.ui.relative_mouse_sensitivity_pct;
+        let initial_pinch_mode = cfg.ui.pinch_gesture_mode;
         let (remote_cursor_sync_tx, _) = tokio::sync::watch::channel(initial_remote_cursor_sync);
         let clipboard_watcher = ClientClipboardWatcher::new(initial_clipboard_auto_sync);
         let window_hwnd = extract_win32_hwnd(window);
@@ -1994,6 +2016,22 @@ impl VersyxDeskWorkbench {
                 let alive = weak
                     .update(cx, |this, cx| {
                         this.handle_grab_event(ev, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        });
+        let (relative_mouse, mut rel_mouse_rx) =
+            RelativeMouseManager::new(initial_rel_mouse_sens, &tokio_rt);
+        let pen_input = PenInputManager::new(&tokio_rt);
+        let rel_mouse_event_task = cx.spawn(async move |weak, cx| {
+            while let Some(ev) = rel_mouse_rx.recv().await {
+                let alive = weak
+                    .update(cx, |this, cx| {
+                        this.handle_relative_mouse_ui_event(ev, cx);
                         true
                     })
                     .unwrap_or(false);
@@ -2091,6 +2129,19 @@ impl VersyxDeskWorkbench {
             keyboard_grab,
             _grab_event_task: grab_event_task,
             grab_drain_task: None,
+            relative_mouse_locked: false,
+            relative_mouse_auto_engaged_grab: false,
+            relative_mouse_sensitivity_pct: initial_rel_mouse_sens,
+            relative_mouse,
+            _rel_mouse_event_task: rel_mouse_event_task,
+            pinch_gesture_mode: initial_pinch_mode,
+            pen_input,
+            last_stylus_detected: false,
+            scroll_acc: PrecisionScrollAccumulator::new(),
+            scroll_acc_monitor: None,
+            pinch_wheel_acc: PinchWheelAccumulator::new(),
+            pinch_active: None,
+            pinch_legacy_ctrl_held: false,
             f11_key_held: false,
             last_f11_event: None,
             grabbed_pressed_keys: HashSet::new(),
@@ -2370,6 +2421,9 @@ impl VersyxDeskWorkbench {
 
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.unlock_relative_mouse(true, cx);
+                this.cancel_active_pinch();
+                this.pen_input.clear_window(this.window_hwnd);
                 this.keyboard_grab.set_window_armed(0, this.window_hwnd, false);
                 this.keyboard_grab.note_window_deactivated();
                 this.f11_key_held = false;
@@ -2394,6 +2448,7 @@ impl VersyxDeskWorkbench {
                 this.prev_capslock = window.capslock().on;
                 this.keyboard_grab.note_window_activated();
                 this.sync_keyboard_grab_arming(window);
+                this.sync_pen_input_targets(window);
             }
         })
         .detach();
@@ -2410,6 +2465,8 @@ impl VersyxDeskWorkbench {
         .detach();
 
         cx.on_blur(&wb.viewport_focus, window, |this, window, cx| {
+            this.unlock_relative_mouse(true, cx);
+            this.cancel_active_pinch();
             this.sync_keyboard_grab_arming(window);
             this.release_held_modifiers(cx);
         })
@@ -3008,7 +3065,7 @@ impl VersyxDeskWorkbench {
                             this.remote_cursor_hide_os = false;
                             crate::keyboard_grab::set_window_os_cursor_hidden(
                                 this.window_hwnd,
-                                false,
+                                this.is_relative_mouse_effectively_locked(),
                             );
                             return true;
                         }
@@ -3047,11 +3104,12 @@ impl VersyxDeskWorkbench {
                             this.remote_cursor_style = next_style;
                             this.remote_cursor_has_custom_image = next_custom;
                             this.remote_cursor_hide_os = next_hide_os;
-                            let should_hide = this.viewport_canvas_hovered
-                                && next_hide_os
-                                && this.side_by_side_monitors.is_empty()
-                                && this.viewport_draw.is_none()
-                                && this.remote_cursor_render_ctx.get().0;
+                            let should_hide = this.is_relative_mouse_effectively_locked()
+                                || (this.viewport_canvas_hovered
+                                    && next_hide_os
+                                    && this.side_by_side_monitors.is_empty()
+                                    && this.viewport_draw.is_none()
+                                    && this.remote_cursor_render_ctx.get().0);
                             crate::keyboard_grab::set_window_os_cursor_hidden(
                                 this.window_hwnd,
                                 should_hide,
@@ -3071,7 +3129,8 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn should_apply_remote_cursor(&self, info: &SessionInfo) -> bool {
-        self.remote_cursor_sync
+        !self.relative_mouse_locked
+            && self.remote_cursor_sync
             && info.connected
             && info.headless_ready
             && info.cursor_shape_supported
@@ -3106,7 +3165,10 @@ impl VersyxDeskWorkbench {
             self.remote_cursor_style = CursorStyle::Arrow;
             self.remote_cursor_has_custom_image = false;
             self.remote_cursor_hide_os = false;
-            crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
+            crate::keyboard_grab::set_window_os_cursor_hidden(
+                self.window_hwnd,
+                self.is_relative_mouse_effectively_locked(),
+            );
             self.remote_cursor_view
                 .update(cx, |cv, cx| cv.clear_custom_shape(cx));
         }
@@ -3130,8 +3192,18 @@ impl VersyxDeskWorkbench {
     }
 
     /// True when the top-center fullscreen floating pill should be painted.
+    /// Hidden while Relative Mouse Lock is active (even when pinned) so the hidden clipped cursor
+    /// cannot overlap or obscure the 3D/CAD viewport.
     pub fn is_fullscreen_pill_shown(&self) -> bool {
-        self.is_fullscreen && (self.fullscreen_pill_pinned || self.fullscreen_pill_visible)
+        !self.is_relative_mouse_effectively_locked()
+            && self.is_fullscreen
+            && (self.fullscreen_pill_pinned || self.fullscreen_pill_visible)
+    }
+
+    /// True ONLY when GPUI believes Relative Mouse Lock is active AND the Win32 subclass lock
+    /// is still live on `self.window_hwnd` (prevents stale re-hiding after Win32 auto-release).
+    pub fn is_relative_mouse_effectively_locked(&self) -> bool {
+        self.relative_mouse_locked && self.relative_mouse.is_window_locked(self.window_hwnd)
     }
 
     /// True when Keyboard Grab is actively armed for this window (foreground, viewport focused,
@@ -3159,6 +3231,9 @@ impl VersyxDeskWorkbench {
     /// Disarms the hook slot immediately and releases any remote held modifiers/keys (used when
     /// switching to `Watch`/`Autonomous` or losing transport connection).
     pub fn disarm_keyboard_grab_and_release(&mut self, cx: &mut Context<Self>) {
+        self.unlock_relative_mouse(false, cx);
+        self.cancel_active_pinch();
+        self.pen_input.clear_window(self.window_hwnd);
         self.keyboard_grab.set_window_armed(0, self.window_hwnd, false);
         if !self.held_modifier_syms.is_empty()
             || !self.grabbed_pressed_keys.is_empty()
@@ -3168,11 +3243,690 @@ impl VersyxDeskWorkbench {
         }
     }
 
+    fn is_relative_mouse_eligible(&self, window: &Window) -> bool {
+        self.window_hwnd != 0
+            && window.is_window_active()
+            && self.viewport_focus.is_focused(window)
+            && !self.has_blocking_modal_or_popover()
+            && self.viewport_draw.is_none()
+            && self.active_session.as_ref().is_some_and(|s| {
+                let info = s.get_info();
+                info.protocol == HostProtocol::Native
+                    && info.connected
+                    && info.input_allowed
+                    && info.relative_mouse_supported
+                    && Self::is_human_input_mode(info.control_mode)
+            })
+    }
+
+    fn relative_mouse_target_bounds(&self) -> Option<Bounds<Pixels>> {
+        if self.side_by_side_monitors.is_empty() {
+            self.viewport_canvas_bounds
+                .get()
+                .or_else(|| self.viewport_bounds.get())
+        } else {
+            self.viewport_bounds.get()
+        }
+    }
+
+    pub fn toggle_relative_mouse_lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.relative_mouse_locked {
+            self.unlock_relative_mouse(true, cx);
+            self.show_toast("Relative Mouse Lock OFF", "info", cx);
+            return;
+        }
+        self.close_topbar_popovers();
+        let Some(sess) = self.active_session.clone() else {
+            self.show_toast("Connect to a Versyx Native session first", "warning", cx);
+            return;
+        };
+        let info = sess.get_info();
+        if info.protocol != HostProtocol::Native {
+            self.show_toast(
+                "Relative Mouse Lock requires a Versyx Native session",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        if !info.connected {
+            self.show_toast("Connect to the remote host first", "warning", cx);
+            return;
+        }
+        if !info.relative_mouse_supported {
+            self.show_toast(
+                "Upgrade VersyxDesk-Host to v0.1.26+ for Relative Mouse Lock",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        if !info.input_allowed || !Self::is_human_input_mode(info.control_mode) {
+            self.show_toast(
+                "Switch to Human or Co-Pilot mode with input allowed to lock relative mouse",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        if self.viewport_draw.is_some() || self.has_blocking_modal_or_popover() {
+            self.show_toast(
+                "Close overlays or exit Draw Mode before locking relative mouse",
+                "warning",
+                cx,
+            );
+            return;
+        }
+
+        // Pair Relative Mouse Lock with Grab All Keys so the configured Escape Chord always works.
+        let mut auto_engaged_grab = false;
+        if !self.keyboard_grab_enabled {
+            if let Err(err) = self.set_keyboard_grab_inner(true, false, Some(window), cx) {
+                self.show_toast(err, "error", cx);
+                return;
+            }
+            auto_engaged_grab = true;
+        } else {
+            self.restore_viewport_focus_if_unblocked(window, cx);
+            self.sync_keyboard_grab_arming(window);
+        }
+
+        // Flush any GPUI-tracked absolute mouse buttons before switching to raw WM_INPUT deltas.
+        if self.pressed_mouse_mask != 0 {
+            let (rx, ry) = self.hover_coords.unwrap_or((0, 0));
+            if let Some(mon_idx) = self.hovered_monitor_index {
+                sess.send_human_mouse_on_monitor(mon_idx, rx, ry, 0);
+            } else {
+                sess.send_human_mouse(rx, ry, 0);
+            }
+            self.pressed_mouse_mask = 0;
+        }
+
+        let bounds = self.relative_mouse_target_bounds();
+        let scale_factor = window.scale_factor();
+        if let Err(err) = self
+            .relative_mouse
+            .lock_window(self.window_hwnd, sess, bounds, scale_factor)
+        {
+            if auto_engaged_grab {
+                let _ = self.set_keyboard_grab_inner(false, false, Some(window), cx);
+            }
+            self.show_toast(err, "error", cx);
+            return;
+        }
+
+        self.relative_mouse_locked = true;
+        self.relative_mouse_auto_engaged_grab = auto_engaged_grab;
+        self.cancel_active_pinch();
+        self.pen_input.clear_window(self.window_hwnd);
+        self.update_remote_cursor_local_pos(None, cx);
+        if self.is_fullscreen && !self.fullscreen_pill_pinned {
+            self.fullscreen_pill_visible = false;
+            self.fullscreen_pill_hovered = false;
+            self.fullscreen_pill_hide_at = None;
+        }
+        self.show_toast(
+            format!(
+                "Relative Mouse Lock ON — Press {} to release",
+                self.keyboard_grab_escape_chord.label()
+            ),
+            "info",
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn unlock_relative_mouse(&mut self, restore_grab: bool, cx: &mut Context<Self>) {
+        let was_locked = self.relative_mouse_locked;
+        self.relative_mouse_locked = false;
+        self.relative_mouse.unlock_window(self.window_hwnd);
+        if was_locked {
+            crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
+        }
+        let auto_grab = std::mem::take(&mut self.relative_mouse_auto_engaged_grab);
+        if restore_grab && auto_grab && self.keyboard_grab_enabled {
+            let _ = self.set_keyboard_grab_inner(false, false, None, cx);
+        }
+        if was_locked {
+            cx.notify();
+        }
+    }
+
+    pub fn set_relative_mouse_sensitivity_pct(&mut self, pct: u16, cx: &mut Context<Self>) {
+        let updated = CONFIG_STORE.set_relative_mouse_sensitivity_pct(pct);
+        self.relative_mouse_sensitivity_pct = updated.relative_mouse_sensitivity_pct;
+        self.sanitized_config.ui = updated;
+        self.relative_mouse
+            .set_sensitivity_pct(self.relative_mouse_sensitivity_pct);
+        cx.notify();
+    }
+
+    pub fn set_pinch_gesture_mode(&mut self, mode: PinchGestureMode, cx: &mut Context<Self>) {
+        let updated = CONFIG_STORE.set_pinch_gesture_mode(mode);
+        self.pinch_gesture_mode = updated.pinch_gesture_mode;
+        self.sanitized_config.ui = updated;
+        self.sync_popout_preferences(cx);
+        cx.notify();
+    }
+
+    pub fn stylus_detected(&self) -> bool {
+        self.pen_input.stylus_detected()
+    }
+
+    pub fn pen_input_handle(&self) -> PenInputHandle {
+        self.pen_input.handle()
+    }
+
+    pub fn cancel_active_pinch(&mut self) {
+        self.pinch_wheel_acc.reset();
+        self.scroll_acc.reset();
+        self.scroll_acc_monitor = None;
+        if let Some((mon, x, y, flags)) = self.pinch_active.take()
+            && let Some(ref s) = self.active_session
+        {
+            let _ = s.release_human_pinch(mon, x, y, flags);
+        }
+        if self.pinch_legacy_ctrl_held {
+            self.pinch_legacy_ctrl_held = false;
+            if let Some(ref s) = self.active_session
+                && !self.held_modifier_syms.contains(&keysym::CTRL)
+            {
+                let _ = s.release_human_key(keysym::CTRL);
+            }
+        }
+    }
+
+    /// True when a confirmation-critical floating HUD banner (15s Display Mode Keep/Revert or
+    /// Co-Pilot / MCP Approve/Deny gate) is overlaid on the active session viewport so stylus taps
+    /// always click GPUI confirmation buttons rather than leaking ink strokes onto the remote PC.
+    pub fn has_blocking_viewport_hud(&self) -> bool {
+        let Some(active_sid) = self.active_session_id.as_deref() else {
+            return false;
+        };
+        if self
+            .pending_display_confirm
+            .as_ref()
+            .is_some_and(|p| p.session_id == active_sid)
+        {
+            return true;
+        }
+        self.all_pending_approvals
+            .iter()
+            .any(|a| a.session_id == active_sid)
+    }
+
+    /// Returns logical-pixel exclusion rects covering interactive floating viewport chrome
+    /// (pinned or auto-shown fullscreen pill, top-stacked Record-to-Playbook Stop/Cancel pill and
+    /// Region Watcher alert banner, or bottom HUD toast) so Windows Ink stylus taps on those
+    /// controls fall through to GPUI natively.
+    pub fn viewport_pen_exclusion_rects(&self) -> [Option<(f32, f32, f32, f32)>; 2] {
+        let Some(vb) = self.viewport_bounds.get() else {
+            return [None, None];
+        };
+        let ox: f32 = vb.origin.x.into();
+        let oy: f32 = vb.origin.y.into();
+        let w: f32 = vb.size.width.into();
+        let h: f32 = vb.size.height.into();
+        let cx = ox + w * 0.5;
+        let show_pill = self.is_fullscreen_pill_shown();
+        let has_rec_hud = self.is_recording_active_session();
+        let has_watcher_alert = !self.watcher_alerts.is_empty();
+        let has_sbs_bar = !self.side_by_side_monitors.is_empty();
+        let top_hud = if show_pill || has_rec_hud || has_watcher_alert {
+            let mut bottom_off = if show_pill {
+                52.0
+            } else if has_sbs_bar {
+                36.0
+            } else {
+                12.0
+            };
+            if has_rec_hud {
+                bottom_off += 46.0;
+            }
+            if has_watcher_alert {
+                bottom_off += 46.0;
+            }
+            let top_off = if show_pill {
+                0.0
+            } else if has_sbs_bar {
+                32.0
+            } else {
+                8.0
+            };
+            let half_w = (w * 0.45).min(360.0);
+            Some((
+                cx - half_w,
+                oy + top_off,
+                cx + half_w,
+                (oy + bottom_off).min(oy + h),
+            ))
+        } else {
+            None
+        };
+        let bottom_hud = if self.hud_toast.is_some() {
+            let half_w = (w * 0.45).min(320.0);
+            Some((cx - half_w, (oy + h - 64.0).max(oy), cx + half_w, oy + h))
+        } else {
+            None
+        };
+        [top_hud, bottom_hud]
+    }
+
+    /// Processes a GPUI `ScrollEvent` over the primary (`monitor_index == None`) or a specific
+    /// Side-by-Side monitor canvas using drift-free `PrecisionScrollAccumulator`.
+    /// Returns `true` when consumed (caller should stop propagation).
+    pub fn handle_canvas_scroll(
+        &mut self,
+        monitor_index: Option<u32>,
+        rx: i32,
+        ry: i32,
+        evt: &gpui::ScrollEvent,
+    ) -> bool {
+        let Some(s) = self.active_session.clone() else {
+            return false;
+        };
+        if self.scroll_acc_monitor != monitor_index {
+            self.scroll_acc.reset();
+            self.scroll_acc_monitor = monitor_index;
+        }
+        if evt.touch_phase == gpui::TouchPhase::Started {
+            self.scroll_acc.reset();
+        }
+        let (wy, wx, is_pixels) = match evt.delta {
+            gpui::ScrollDelta::Lines(pt) => {
+                let (wy, wx) = self.scroll_acc.accumulate_lines(pt.x, pt.y);
+                (wy, wx, false)
+            }
+            gpui::ScrollDelta::Pixels(pt) => {
+                let dx: f32 = pt.x.into();
+                let dy: f32 = pt.y.into();
+                let (wy, wx) = self.scroll_acc.accumulate_pixels(dx, dy);
+                (wy, wx, true)
+            }
+        };
+        if matches!(
+            evt.touch_phase,
+            gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled
+        ) {
+            self.scroll_acc.reset();
+        }
+        if wy != 0 || wx != 0 {
+            self.note_user_activity();
+            let base = i32::from(self.pressed_mouse_mask);
+            if let Some(mon_idx) = monitor_index {
+                s.send_human_wheel_on_monitor(mon_idx, rx, ry, base, wy, wx);
+            } else {
+                s.send_human_wheel(rx, ry, base, wy, wx);
+            }
+            true
+        } else if is_pixels {
+            self.note_user_activity();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Processes a GPUI `PinchEvent` over a remote canvas, routing to `0x38 PinchGestureEvent`
+    /// on modern Native hosts or smooth client-side `Ctrl + High-Res Wheel` on legacy / RDP / VNC
+    /// / Sandbox peers.
+    pub fn handle_canvas_pinch(
+        &mut self,
+        monitor_index: u32,
+        is_primary_single: bool,
+        rx: i32,
+        ry: i32,
+        evt: &gpui::PinchEvent,
+    ) -> bool {
+        let Some(s) = self.active_session.clone() else {
+            return false;
+        };
+        self.note_user_activity();
+        let info = s.get_info();
+        let ppm = if evt.delta.is_finite() {
+            (f64::from(evt.delta) * 1_000_000.0)
+                .round()
+                .clamp(
+                    -f64::from(PINCH_SCALE_DELTA_PPM_MAX),
+                    f64::from(PINCH_SCALE_DELTA_PPM_MAX),
+                ) as i32
+        } else {
+            0
+        };
+        let flags = if self.pinch_gesture_mode == PinchGestureMode::TouchPinch {
+            PINCH_FLAG_PREFER_TOUCH
+        } else {
+            0
+        };
+
+        if info.protocol == HostProtocol::Native && info.precision_gesture_supported {
+            match evt.phase {
+                gpui::TouchPhase::Started => {
+                    if let Some((prev_m, prev_x, prev_y, prev_f)) = self.pinch_active.take() {
+                        let _ = s.release_human_pinch(prev_m, prev_x, prev_y, prev_f);
+                    }
+                    if !s.send_human_pinch(NativePinchGestureEvent {
+                        monitor_index,
+                        x: rx,
+                        y: ry,
+                        phase: PinchPhase::Start,
+                        flags,
+                        scale_delta_ppm: 0,
+                    }) {
+                        return false;
+                    }
+                    self.pinch_active = Some((monitor_index, rx, ry, flags));
+                    if ppm != 0 {
+                        let _ = s.send_human_pinch(NativePinchGestureEvent {
+                            monitor_index,
+                            x: rx,
+                            y: ry,
+                            phase: PinchPhase::Update,
+                            flags,
+                            scale_delta_ppm: ppm,
+                        });
+                    }
+                }
+                gpui::TouchPhase::Moved => {
+                    let prev_flags = if let Some((prev_m, prev_x, prev_y, prev_f)) = self.pinch_active {
+                        if prev_m != monitor_index {
+                            let _ = s.release_human_pinch(prev_m, prev_x, prev_y, prev_f);
+                            self.pinch_active = None;
+                            if !s.send_human_pinch(NativePinchGestureEvent {
+                                monitor_index,
+                                x: rx,
+                                y: ry,
+                                phase: PinchPhase::Start,
+                                flags,
+                                scale_delta_ppm: 0,
+                            }) {
+                                return false;
+                            }
+                            flags
+                        } else {
+                            prev_f
+                        }
+                    } else {
+                        if !s.send_human_pinch(NativePinchGestureEvent {
+                            monitor_index,
+                            x: rx,
+                            y: ry,
+                            phase: PinchPhase::Start,
+                            flags,
+                            scale_delta_ppm: 0,
+                        }) {
+                            return false;
+                        }
+                        flags
+                    };
+                    self.pinch_active = Some((monitor_index, rx, ry, prev_flags));
+                    if ppm != 0 {
+                        let _ = s.send_human_pinch(NativePinchGestureEvent {
+                            monitor_index,
+                            x: rx,
+                            y: ry,
+                            phase: PinchPhase::Update,
+                            flags: prev_flags,
+                            scale_delta_ppm: ppm,
+                        });
+                    }
+                }
+                gpui::TouchPhase::Ended => {
+                    let Some((m, _, _, f)) = self.pinch_active.take() else {
+                        return false;
+                    };
+                    if ppm != 0 {
+                        let _ = s.send_human_pinch(NativePinchGestureEvent {
+                            monitor_index: m,
+                            x: rx,
+                            y: ry,
+                            phase: PinchPhase::Update,
+                            flags: f,
+                            scale_delta_ppm: ppm,
+                        });
+                    }
+                    if !s.send_human_pinch(NativePinchGestureEvent {
+                        monitor_index: m,
+                        x: rx,
+                        y: ry,
+                        phase: PinchPhase::End,
+                        flags: f,
+                        scale_delta_ppm: 0,
+                    }) {
+                        let _ = s.release_human_pinch(m, rx, ry, f);
+                    }
+                }
+                gpui::TouchPhase::Cancelled => {
+                    let Some((m, prev_x, prev_y, f)) = self.pinch_active.take() else {
+                        return false;
+                    };
+                    let _ = s.release_human_pinch(m, prev_x, prev_y, f);
+                }
+            }
+            return true;
+        }
+
+        // Legacy Native (<= v0.1.25), RDP, VNC, or Sandbox fallback: smooth Ctrl + High-Res Wheel
+        // with lazy virtual Ctrl press (only once wy != 0) and Watch/Autonomous-safe key release.
+        let can_send = info.connected
+            && info.input_allowed
+            && Self::is_human_input_mode(info.control_mode);
+        let emit_wheel = |wy: i16| {
+            let base = i32::from(self.pressed_mouse_mask);
+            if is_primary_single {
+                s.send_human_wheel(rx, ry, base, wy, 0);
+            } else {
+                s.send_human_wheel_on_monitor(monitor_index, rx, ry, base, wy, 0);
+            }
+        };
+        match evt.phase {
+            gpui::TouchPhase::Started => {
+                if !can_send {
+                    return false;
+                }
+                self.pinch_wheel_acc.reset();
+                let wy = self.pinch_wheel_acc.accumulate_ppm(ppm);
+                if wy != 0 {
+                    if !self.held_modifier_syms.contains(&keysym::CTRL)
+                        && !evt.modifiers.control
+                        && !self.pinch_legacy_ctrl_held
+                    {
+                        s.send_human_key(true, keysym::CTRL);
+                        self.pinch_legacy_ctrl_held = true;
+                    }
+                    emit_wheel(wy);
+                }
+                true
+            }
+            gpui::TouchPhase::Moved => {
+                if !can_send {
+                    self.cancel_active_pinch();
+                    return false;
+                }
+                let wy = self.pinch_wheel_acc.accumulate_ppm(ppm);
+                if wy != 0 {
+                    if !self.held_modifier_syms.contains(&keysym::CTRL)
+                        && !evt.modifiers.control
+                        && !self.pinch_legacy_ctrl_held
+                    {
+                        s.send_human_key(true, keysym::CTRL);
+                        self.pinch_legacy_ctrl_held = true;
+                    }
+                    emit_wheel(wy);
+                }
+                true
+            }
+            gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled => {
+                if evt.phase == gpui::TouchPhase::Ended && can_send && ppm != 0 {
+                    let wy = self.pinch_wheel_acc.accumulate_ppm(ppm);
+                    if wy != 0 {
+                        if !self.held_modifier_syms.contains(&keysym::CTRL)
+                            && !evt.modifiers.control
+                            && !self.pinch_legacy_ctrl_held
+                        {
+                            s.send_human_key(true, keysym::CTRL);
+                            self.pinch_legacy_ctrl_held = true;
+                        }
+                        emit_wheel(wy);
+                    }
+                }
+                self.pinch_wheel_acc.reset();
+                if self.pinch_legacy_ctrl_held {
+                    self.pinch_legacy_ctrl_held = false;
+                    if !self.held_modifier_syms.contains(&keysym::CTRL) {
+                        let _ = s.release_human_key(keysym::CTRL);
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn sync_pen_input_targets(&self, window: &Window) {
+        if self.window_hwnd == 0
+            || !window.is_window_active()
+            || self.relative_mouse_locked
+            || self.viewport_draw.is_some()
+            || self.has_blocking_modal_or_popover()
+            || self.has_blocking_viewport_hud()
+            || self.vault_status.locked
+        {
+            self.pen_input.clear_window(self.window_hwnd);
+            return;
+        }
+        let Some(sess) = self.active_session.as_ref() else {
+            self.pen_input.clear_window(self.window_hwnd);
+            return;
+        };
+        let info = sess.get_info();
+        if info.protocol != HostProtocol::Native
+            || !info.connected
+            || !info.input_allowed
+            || !info.pen_input_supported
+            || !Self::is_human_input_mode(info.control_mode)
+        {
+            self.pen_input.clear_window(self.window_hwnd);
+            return;
+        }
+
+        let clip_bounds = self.viewport_bounds.get();
+        let hud_excls = self.viewport_pen_exclusion_rects();
+        let mut allowed_monitors: Vec<u32> = Vec::with_capacity(4);
+        let mut targets: Vec<PenCanvasTarget> = Vec::with_capacity(4);
+        if self.side_by_side_monitors.is_empty() {
+            allowed_monitors.push(info.active_monitor_index);
+            if let Some(cb) = self.viewport_canvas_bounds.get()
+                && let Some(t) = PenCanvasTarget::from_gpui_bounds_clipped(
+                    info.active_monitor_index,
+                    cb,
+                    clip_bounds,
+                    hud_excls,
+                    info.width,
+                    info.height,
+                )
+            {
+                targets.push(t);
+            }
+        } else {
+            for &mon_idx in &self.side_by_side_monitors {
+                allowed_monitors.push(mon_idx);
+                let (rw, rh) = info
+                    .remote_monitors
+                    .iter()
+                    .find(|m| m.index == mon_idx)
+                    .map(|m| (m.width, m.height))
+                    .unwrap_or((info.width, info.height));
+                let bounds = if mon_idx == info.active_monitor_index {
+                    self.viewport_canvas_bounds.get()
+                } else {
+                    self.secondary_canvas_bounds
+                        .get(&mon_idx)
+                        .and_then(|c| c.get())
+                };
+                if let Some(cb) = bounds
+                    && let Some(t) = PenCanvasTarget::from_gpui_bounds_clipped(
+                        mon_idx,
+                        cb,
+                        clip_bounds,
+                        hud_excls,
+                        rw,
+                        rh,
+                    )
+                {
+                    targets.push(t);
+                }
+            }
+        }
+
+        self.pen_input.sync_window(
+            self.window_hwnd,
+            Some(sess.clone()),
+            &allowed_monitors,
+            &targets,
+            window.scale_factor(),
+        );
+    }
+
+    fn handle_relative_mouse_ui_event(
+        &mut self,
+        ev: RelativeMouseUiEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let RelativeMouseUiEvent::AutoReleased { hwnd, reason } = ev;
+        if hwnd == self.window_hwnd {
+            if self.relative_mouse_locked {
+                self.relative_mouse_locked = false;
+                crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
+                let auto_grab = std::mem::take(&mut self.relative_mouse_auto_engaged_grab);
+                if auto_grab && self.keyboard_grab_enabled {
+                    let _ = self.set_keyboard_grab_inner(false, false, None, cx);
+                }
+                if self.is_fullscreen {
+                    self.reveal_fullscreen_pill(Duration::from_secs(3), cx);
+                }
+                if !matches!(
+                    reason,
+                    RelativeMouseReleaseReason::WindowDestroyed
+                        | RelativeMouseReleaseReason::SupersededByOtherWindow
+                ) {
+                    self.show_toast("Relative Mouse Lock released", "info", cx);
+                }
+                cx.notify();
+            }
+            return;
+        }
+        let popout_view = self
+            .open_monitor_windows
+            .values()
+            .find(|e| e.window_hwnd == hwnd)
+            .map(|e| e.view.clone());
+        if let Some(view) = popout_view {
+            let should_check_idle =
+                view.update(cx, |mv, cx| mv.handle_relative_mouse_auto_released(cx));
+            if should_check_idle {
+                self.maybe_stop_grab_hook_if_idle(cx);
+            }
+        }
+    }
+
     /// Reconciles GPUI's asynchronous `window.toggle_fullscreen()` state transitions with
     /// topbar collapse, floating pill reveal, and optional auto-grab in fullscreen.
     pub fn sync_fullscreen_and_grab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now_fs = window.is_fullscreen();
         if now_fs != self.is_fullscreen {
+            if self.relative_mouse_locked {
+                if !now_fs {
+                    // Exiting fullscreen: restore auto-engaged grab cleanly.
+                    self.unlock_relative_mouse(true, cx);
+                } else if self.relative_mouse_auto_engaged_grab && self.auto_grab_in_fullscreen {
+                    // Entering fullscreen with Auto-Grab enabled: hand ownership of auto-engaged
+                    // grab over to fullscreen so exiting fullscreen later restores it cleanly.
+                    self.keyboard_grab_auto_engaged = true;
+                    self.unlock_relative_mouse(false, cx);
+                } else {
+                    self.unlock_relative_mouse(true, cx);
+                }
+            }
             self.is_fullscreen = now_fs;
             if now_fs {
                 self.close_topbar_popovers();
@@ -3223,6 +3977,35 @@ impl VersyxDeskWorkbench {
     /// tick if GPUI flipped fullscreen outside `observe_window_bounds`.
     pub fn sync_render_window_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_keyboard_grab_arming(window);
+        if self.relative_mouse_locked {
+            if !self.relative_mouse.is_window_locked(self.window_hwnd)
+                || !self.is_relative_mouse_eligible(window)
+            {
+                // Synchronously clear UI lock state & unhide OS cursor BEFORE `render_viewport`
+                // paints this frame so the same frame can never re-hide the cursor.
+                self.relative_mouse_locked = false;
+                self.relative_mouse.unlock_window(self.window_hwnd);
+                crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
+                let weak = cx.entity().downgrade();
+                window.defer(cx, move |_window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        let auto_grab = std::mem::take(&mut this.relative_mouse_auto_engaged_grab);
+                        if auto_grab && this.keyboard_grab_enabled {
+                            let _ = this.set_keyboard_grab_inner(false, false, None, cx);
+                        }
+                        cx.notify();
+                    });
+                });
+            } else {
+                let bounds = self.relative_mouse_target_bounds();
+                self.relative_mouse.update_clip_rect(
+                    self.window_hwnd,
+                    bounds,
+                    window.scale_factor(),
+                );
+            }
+        }
+        self.sync_pen_input_targets(window);
         if window.is_fullscreen() != self.is_fullscreen {
             let weak = cx.entity().downgrade();
             window.defer(cx, move |window, cx| {
@@ -3313,6 +4096,7 @@ impl VersyxDeskWorkbench {
         let cursor_sync = self.remote_cursor_sync;
         let chord = self.keyboard_grab_escape_chord;
         let auto_grab = self.auto_grab_in_fullscreen;
+        let pinch_mode = self.pinch_gesture_mode;
         let views: Vec<Entity<MonitorWindowView>> = self
             .open_monitor_windows
             .values()
@@ -3320,7 +4104,7 @@ impl VersyxDeskWorkbench {
             .collect();
         for view in views {
             view.update(cx, |mv, cx| {
-                mv.sync_preferences(cursor_sync, chord, auto_grab, cx);
+                mv.sync_preferences(cursor_sync, chord, auto_grab, pinch_mode, cx);
             });
         }
     }
@@ -3351,6 +4135,7 @@ impl VersyxDeskWorkbench {
                 self.sync_keyboard_grab_arming(w);
             }
         } else {
+            self.unlock_relative_mouse(false, cx);
             self.keyboard_grab_enabled = false;
             self.keyboard_grab_auto_engaged = false;
             self.pending_fullscreen_auto_grab = false;
@@ -3363,6 +4148,7 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn disable_keyboard_grab(&mut self, cx: &mut Context<Self>) {
+        self.unlock_relative_mouse(false, cx);
         self.pending_fullscreen_auto_grab = false;
         self.keyboard_grab_enabled = false;
         self.keyboard_grab_auto_engaged = false;
@@ -3431,7 +4217,7 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn on_fullscreen_pill_hotzone_hover(&mut self, cx: &mut Context<Self>) {
-        if !self.is_fullscreen {
+        if !self.is_fullscreen || self.relative_mouse_locked {
             return;
         }
         let was_visible = self.fullscreen_pill_visible;
@@ -3725,6 +4511,9 @@ impl VersyxDeskWorkbench {
         let title = format!("{} — {mon_label} — VersyxDesk", info.host_name);
         let bounds = Bounds::centered(None, size(px(1180.), px(720.)), cx);
         let grab_handle = self.keyboard_grab.slot_handle();
+        let rel_mouse_handle = self.relative_mouse.handle();
+        let pen_input_handle = self.pen_input.handle();
+        let pinch_mode = self.pinch_gesture_mode;
         let grab_enabled_flag = Arc::new(AtomicBool::new(false));
         let grab_enabled_for_view = grab_enabled_flag.clone();
         let cursor_sync_rx = self.remote_cursor_sync_tx.subscribe();
@@ -3763,6 +4552,8 @@ impl VersyxDeskWorkbench {
                         monitor_index,
                         grab_slot,
                         grab_handle,
+                        rel_mouse_handle,
+                        pen_input_handle,
                         grab_enabled_for_view,
                         cursor_sync_rx,
                         rt,
@@ -3770,6 +4561,7 @@ impl VersyxDeskWorkbench {
                         remote_cursor_sync,
                         escape_chord,
                         auto_grab,
+                        pinch_mode,
                         win,
                         cx,
                     )
@@ -4088,6 +4880,8 @@ impl VersyxDeskWorkbench {
                 if hwnd != self.window_hwnd {
                     return;
                 }
+                let was_rel_locked = self.relative_mouse_locked;
+                self.unlock_relative_mouse(false, cx);
                 self.keyboard_grab_enabled = false;
                 self.keyboard_grab_auto_engaged = false;
                 self.pending_fullscreen_auto_grab = false;
@@ -4108,10 +4902,17 @@ impl VersyxDeskWorkbench {
                     self.reveal_fullscreen_pill(Duration::from_secs(4), cx);
                 }
                 self.show_toast(
-                    format!(
-                        "Keyboard grab released ({}) — click Grab to resume",
-                        chord.label()
-                    ),
+                    if was_rel_locked {
+                        format!(
+                            "Relative mouse & keyboard grab released ({})",
+                            chord.label()
+                        )
+                    } else {
+                        format!(
+                            "Keyboard grab released ({}) — click Grab to resume",
+                            chord.label()
+                        )
+                    },
                     "info",
                     cx,
                 );
@@ -4214,6 +5015,15 @@ impl VersyxDeskWorkbench {
         let mut changed = false;
         self.tick_counter = self.tick_counter.wrapping_add(1);
 
+        if self.relative_mouse.take_activity() || self.pen_input.take_activity() {
+            self.note_user_activity();
+        }
+        let now_stylus = self.pen_input.stylus_detected();
+        if now_stylus != self.last_stylus_detected {
+            self.last_stylus_detected = now_stylus;
+            changed = true;
+        }
+
         // Enforce optional idle auto-lock timeout while unlocked
         if !self.vault_status.locked
             && self.vault_status.mode != VaultLockMode::DpapiOnly
@@ -4292,6 +5102,9 @@ impl VersyxDeskWorkbench {
                             || a.ui_automation_supported != b.ui_automation_supported
                             || a.ui_automation_allowed != b.ui_automation_allowed
                             || a.window_control_supported != b.window_control_supported
+                            || a.relative_mouse_supported != b.relative_mouse_supported
+                            || a.pen_input_supported != b.pen_input_supported
+                            || a.precision_gesture_supported != b.precision_gesture_supported
                             || a.remote_update_supported != b.remote_update_supported
                             || a.remote_update_allowed != b.remote_update_allowed
                             || a.host_install_mode != b.host_install_mode
@@ -4730,6 +5543,7 @@ impl VersyxDeskWorkbench {
                         }
                         let entry = self.session_video_configs.entry(sid.clone()).or_default();
                         entry.lossless_text_refinement = status.lossless_text_refinement;
+                        entry.hdr_tone_map = status.hdr_tone_map;
                         // Keep `entry.mode` as the user's explicit preference (`Auto` stays `Auto`
                         // even when the host transiently pauses or falls back to Tiles).
                     }
@@ -5507,6 +6321,9 @@ impl VersyxDeskWorkbench {
             self.sync_multi_monitor_subscriptions_for_session(prev);
         }
         // Release any held keys/mouse on previous session & flush stale GPU textures cleanly
+        self.unlock_relative_mouse(true, cx);
+        self.cancel_active_pinch();
+        self.pen_input.clear_window(self.window_hwnd);
         self.release_held_modifiers(cx);
         self.frame_watcher_task = None;
         self.cursor_watcher_task = None;
@@ -5654,6 +6471,9 @@ impl VersyxDeskWorkbench {
     pub fn reconnect_active_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _tokio_guard = self.tokio_rt.enter();
         if let Some(s) = self.active_session.clone() {
+            self.unlock_relative_mouse(true, cx);
+            self.cancel_active_pinch();
+            self.pen_input.clear_window(self.window_hwnd);
             self.release_held_modifiers(cx);
             self.clear_transient_session_ui_on_disconnect(&s.id);
             self.viewport_draw = None;
@@ -5921,6 +6741,8 @@ impl VersyxDeskWorkbench {
         self.fullscreen_pill_hovered = false;
         self.fullscreen_pill_hide_at = None;
         self.disable_keyboard_grab(cx);
+        self.cancel_active_pinch();
+        self.pen_input.clear_window(self.window_hwnd);
         self.frame_watcher_task = None;
         self.cursor_watcher_task = None;
         self.remote_cursor_style = CursorStyle::Arrow;
@@ -11963,6 +12785,14 @@ impl VersyxDeskWorkbench {
         self.update_active_video_codec_config(|c| c.lossless_text_refinement = enabled, cx);
     }
 
+    pub fn set_video_hdr_tone_map(
+        &mut self,
+        op: versyxdesk_core::types::HdrToneMapOperator,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_active_video_codec_config(|c| c.hdr_tone_map = op, cx);
+    }
+
     pub fn open_downloads_folder(&mut self, cx: &mut Context<Self>) {
         let dir = resolve_default_downloads_dir();
         self.open_local_path_in_explorer(dir, false, cx);
@@ -12436,6 +13266,9 @@ impl VersyxDeskWorkbench {
             return;
         };
         self.exit_side_by_side_monitors(window, cx);
+        self.unlock_relative_mouse(true, cx);
+        self.cancel_active_pinch();
+        self.pen_input.clear_window(self.window_hwnd);
         self.refresh_active_host_cache();
         self.release_held_modifiers(cx);
         self.close_topbar_popovers();
@@ -14170,6 +15003,10 @@ impl VersyxDeskWorkbench {
             return;
         }
         self.disable_keyboard_grab(cx);
+        self.cancel_active_pinch();
+        self.relative_mouse.unlock_all();
+        self.pen_input.clear_all();
+        crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
         // Always close secondary pop-out monitor windows on lock so no live remote screen
         // remains exposed while the workbench is locked (re-opening is 1 click after unlock).
         self.close_all_popout_windows(cx);
@@ -15187,6 +16024,7 @@ mod cursor_tests {
                 x: 1920,
                 y: 0,
                 primary: false,
+                hdr: false,
             },
             MonitorInfo {
                 index: 0,
@@ -15196,6 +16034,7 @@ mod cursor_tests {
                 x: 0,
                 y: 0,
                 primary: true,
+                hdr: false,
             },
             MonitorInfo {
                 index: 1,
@@ -15205,6 +16044,7 @@ mod cursor_tests {
                 x: -1920,
                 y: 0,
                 primary: false,
+                hdr: false,
             },
             MonitorInfo {
                 index: 3,
@@ -15214,6 +16054,7 @@ mod cursor_tests {
                 x: 0,
                 y: -1080,
                 primary: false,
+                hdr: false,
             },
         ];
         let ordered: Vec<u32> = sort_monitors_by_layout(&monitors)
@@ -15238,6 +16079,7 @@ mod cursor_tests {
                 x: (idx as i32) * 1920,
                 y: 0,
                 primary: idx == 0,
+                hdr: false,
             })
             .collect();
 
@@ -15269,6 +16111,7 @@ mod cursor_tests {
                 x: (idx as i32) * 1920,
                 y: 0,
                 primary: idx == 0,
+                hdr: false,
             })
             .collect();
 

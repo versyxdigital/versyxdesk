@@ -1055,6 +1055,11 @@ pub fn render_controls_tab(
                                                             )
                                                         }
                                                     }
+                                                    FileTransferState::Paused => {
+                                                        t.error
+                                                            .clone()
+                                                            .unwrap_or_else(|| "Paused · waiting to resume…".into())
+                                                    }
                                                     FileTransferState::Completed => {
                                                         if is_upload {
                                                             format!(
@@ -6974,6 +6979,10 @@ mod tests {
             support_chat_allowed: false,
             support_chat_count: 0,
             support_chat_last_id: 0,
+            remote_shell_supported: false,
+            remote_shell_allowed: false,
+            file_browser_supported: false,
+            file_browser_allowed: false,
             remote_update: None,
             reconnect: None,
         };
@@ -7360,6 +7369,10 @@ mod tests {
             support_chat_allowed: false,
             support_chat_count: 0,
             support_chat_last_id: 0,
+            remote_shell_supported: false,
+            remote_shell_allowed: false,
+            file_browser_supported: false,
+            file_browser_allowed: false,
             remote_update: None,
             reconnect: None,
         };
@@ -7689,6 +7702,10 @@ mod tests {
             support_chat_allowed: false,
             support_chat_count: 0,
             support_chat_last_id: 0,
+            remote_shell_supported: false,
+            remote_shell_allowed: false,
+            file_browser_supported: false,
+            file_browser_allowed: false,
             remote_update: None,
             reconnect: None,
         };
@@ -7840,6 +7857,10 @@ mod tests {
             support_chat_allowed: false,
             support_chat_count: 0,
             support_chat_last_id: 0,
+            remote_shell_supported: false,
+            remote_shell_allowed: false,
+            file_browser_supported: false,
+            file_browser_allowed: false,
             remote_update: None,
             reconnect: None,
         };
@@ -7949,6 +7970,10 @@ mod tests {
             support_chat_allowed: false,
             support_chat_count: 0,
             support_chat_last_id: 0,
+            remote_shell_supported: false,
+            remote_shell_allowed: false,
+            file_browser_supported: false,
+            file_browser_allowed: false,
             remote_update: None,
             reconnect: None,
         };

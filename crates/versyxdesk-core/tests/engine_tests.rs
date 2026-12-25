@@ -4733,6 +4733,10 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         support_chat_allowed: false,
         support_chat_count: 0,
         support_chat_last_id: 0,
+        remote_shell_supported: false,
+        remote_shell_allowed: false,
+        file_browser_supported: false,
+        file_browser_allowed: false,
         remote_update: None,
         reconnect: None,
     };
@@ -7017,6 +7021,10 @@ fn milestone2_json_camel_case_wire_contract() {
         support_chat_allowed: false,
         support_chat_count: 0,
         support_chat_last_id: 0,
+        remote_shell_supported: false,
+        remote_shell_allowed: false,
+        file_browser_supported: false,
+        file_browser_allowed: false,
         remote_update: None,
         reconnect: Some(ReconnectStatus {
             attempt: 3,
@@ -13527,6 +13535,11 @@ async fn native_proto_m8_chunked_file_transfer_tags_validate_and_roundtrip() {
             filename: "a.bin".into(),
             total_bytes: 10,
             sha256: None,
+            relative_path: None,
+            remote_dir: None,
+            resume_key: None,
+            resume_offset: None,
+            resume_prefix_sha256: None,
         }
         .validated()
         .is_err()
@@ -13538,6 +13551,11 @@ async fn native_proto_m8_chunked_file_transfer_tags_validate_and_roundtrip() {
             filename: "huge.bin".into(),
             total_bytes: MAX_CHUNKED_FILE_BYTES + 1,
             sha256: None,
+            relative_path: None,
+            remote_dir: None,
+            resume_key: None,
+            resume_offset: None,
+            resume_prefix_sha256: None,
         }
         .validated()
         .is_err()
@@ -13549,6 +13567,11 @@ async fn native_proto_m8_chunked_file_transfer_tags_validate_and_roundtrip() {
             filename: "badsha.bin".into(),
             total_bytes: 10,
             sha256: Some("not-a-sha256".into()),
+            relative_path: None,
+            remote_dir: None,
+            resume_key: None,
+            resume_offset: None,
+            resume_prefix_sha256: None,
         }
         .validated()
         .is_err()
@@ -13582,6 +13605,11 @@ async fn native_proto_m8_chunked_file_transfer_tags_validate_and_roundtrip() {
             filename: "archive.tar.gz".into(),
             total_bytes: 600_000,
             sha256: Some(empty_sha.clone()),
+            relative_path: None,
+            remote_dir: None,
+            resume_key: None,
+            resume_offset: None,
+            resume_prefix_sha256: None,
         }),
         NativeMessage::FileChunkUpload(FileChunkPayload {
             transfer_id: 7,
@@ -13607,6 +13635,8 @@ async fn native_proto_m8_chunked_file_transfer_tags_validate_and_roundtrip() {
             sha256: Some(empty_sha),
             saved_path: None,
             error: None,
+            resume_offset: None,
+            resume_prefix_sha256: None,
         }),
         NativeMessage::FileTransferCancel(FileTransferCancelPayload {
             transfer_id: 7,
@@ -13827,6 +13857,8 @@ async fn native_v2_chunked_upload_pull_cancel_collision_and_rest_e2e() {
                                 sha256: None,
                                 saved_path: None,
                                 error: None,
+                                resume_offset: None,
+                                resume_prefix_sha256: None,
                             }),
                         )
                         .await;
@@ -13846,6 +13878,8 @@ async fn native_v2_chunked_upload_pull_cancel_collision_and_rest_e2e() {
                                     sha256: None,
                                     saved_path: None,
                                     error: Some("Not found".into()),
+                                    resume_offset: None,
+                                    resume_prefix_sha256: None,
                                 }),
                             )
                             .await;
@@ -13864,6 +13898,8 @@ async fn native_v2_chunked_upload_pull_cancel_collision_and_rest_e2e() {
                                 sha256: None,
                                 saved_path: None,
                                 error: None,
+                                resume_offset: None,
+                                resume_prefix_sha256: None,
                             }),
                         )
                         .await;
@@ -13914,6 +13950,8 @@ async fn native_v2_chunked_upload_pull_cancel_collision_and_rest_e2e() {
                                 sha256: Some(h.finalize_hex()),
                                 saved_path: None,
                                 error: None,
+                                resume_offset: None,
+                                resume_prefix_sha256: None,
                             }),
                         )
                         .await;
@@ -13942,6 +13980,8 @@ async fn native_v2_chunked_upload_pull_cancel_collision_and_rest_e2e() {
                                         r"C:\Users\Demo\Desktop\VersyxDesk Transfers\{fname}"
                                     )),
                                     error: None,
+                                    resume_offset: None,
+                                    resume_prefix_sha256: None,
                                 }),
                             )
                             .await;
@@ -14332,6 +14372,8 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
                                     sha256: None,
                                     saved_path: None,
                                     error: None,
+                                    resume_offset: None,
+                                    resume_prefix_sha256: None,
                                 }),
                             )
                             .await;
@@ -14358,6 +14400,8 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
                                     sha256: Some("0".repeat(64)),
                                     saved_path: None,
                                     error: None,
+                                    resume_offset: None,
+                                    resume_prefix_sha256: None,
                                 }),
                             )
                             .await;
@@ -14375,6 +14419,8 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
                                     sha256: None,
                                     saved_path: None,
                                     error: None,
+                                    resume_offset: None,
+                                    resume_prefix_sha256: None,
                                 }),
                             )
                             .await;
@@ -14403,6 +14449,8 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
                                     sha256: None,
                                     saved_path: None,
                                     error: None,
+                                    resume_offset: None,
+                                    resume_prefix_sha256: None,
                                 }),
                             )
                             .await;
@@ -14433,6 +14481,8 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
                                 sha256: None,
                                 saved_path: None,
                                 error: None,
+                                resume_offset: None,
+                                resume_prefix_sha256: None,
                             }),
                         )
                         .await;
@@ -14452,6 +14502,8 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
                             sha256: None,
                             saved_path: None,
                             error: None,
+                            resume_offset: None,
+                            resume_prefix_sha256: None,
                         }),
                     )
                     .await;

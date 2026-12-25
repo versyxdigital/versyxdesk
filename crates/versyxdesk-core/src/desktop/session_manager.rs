@@ -1276,6 +1276,10 @@ impl DesktopSession {
                 .find(|m| m.id != 0)
                 .map(|m| m.id)
                 .unwrap_or(0),
+            remote_shell_supported: false,
+            remote_shell_allowed: false,
+            file_browser_supported: false,
+            file_browser_allowed: false,
             created_at: self.created_at.clone(),
             last_activity_at,
             clipboard_text: st.clipboard_text.clone(),
@@ -8637,7 +8641,7 @@ impl DesktopSession {
             } else {
                 st.transfers.insert(0, info.clone());
                 while st.transfers.len() > MAX_TRACKED_TRANSFERS {
-                    if let Some(pos) = st.transfers.iter().rposition(|t| !t.status.is_active()) {
+                    if let Some(pos) = st.transfers.iter().rposition(|t| t.status.is_terminal()) {
                         st.transfers.remove(pos);
                     } else {
                         break;
@@ -8773,6 +8777,14 @@ impl DesktopSession {
             remote_path: None,
             sha256: None,
             error: None,
+            relative_path: None,
+            remote_dir: None,
+            batch_id: None,
+            batch_label: None,
+            batch_files_done: 0,
+            batch_files_total: 0,
+            resumed_from_bytes: 0,
+            can_resume: false,
             updated_at_ms: Utc::now().timestamp_millis(),
         };
         self.upsert_transfer_progress(initial.clone(), true);
@@ -8920,6 +8932,11 @@ impl DesktopSession {
                 filename: clean_name.clone(),
                 total_bytes,
                 sha256: Some(expected_sha),
+                relative_path: None,
+                remote_dir: None,
+                resume_key: None,
+                resume_offset: None,
+                resume_prefix_sha256: None,
             }) {
                 finish(
                     &sess,
@@ -9422,6 +9439,11 @@ impl DesktopSession {
             filename: clean_name.clone(),
             total_bytes: 0,
             sha256: None,
+            relative_path: None,
+            remote_dir: None,
+            resume_key: None,
+            resume_offset: None,
+            resume_prefix_sha256: None,
         })?;
 
         let initial = FileTransferProgressInfo {
@@ -9436,6 +9458,14 @@ impl DesktopSession {
             remote_path: None,
             sha256: None,
             error: None,
+            relative_path: None,
+            remote_dir: None,
+            batch_id: None,
+            batch_label: None,
+            batch_files_done: 0,
+            batch_files_total: 0,
+            resumed_from_bytes: 0,
+            can_resume: false,
             updated_at_ms: Utc::now().timestamp_millis(),
         };
         self.upsert_transfer_progress(initial.clone(), true);

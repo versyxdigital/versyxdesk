@@ -6,12 +6,14 @@ pub use crate::desktop::hdr::HdrToneMapOperator;
 pub use crate::desktop::native_proto::{
     ActiveVideoCodec, AnnotationEventPayload, AnnotationPoint, AnnotationStatusPayload,
     AuthPendingPayload, DisplayModeEntry, DisplayModeErrorCode, DisplayModeOp,
-    DisplayModeRequestPayload, DisplayModeResponsePayload, HeadlessDisplayStatus, HostInstallMode,
+    DisplayModeRequestPayload, DisplayModeResponsePayload, FileBrowserOp,
+    FileBrowserRequestPayload, FileBrowserResponsePayload, HeadlessDisplayStatus, HostInstallMode,
     HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload, NativePenEvent,
     NativePinchGestureEvent, NativeVideoFrame, PenPhase, PinchPhase, PrivacyCurtainRequestPayload,
-    PrivacyCurtainStatusPayload, SupportChatEventPayload, SupportChatMessagePayload,
-    SupportChatSender, TokenPermissions, TokenRole, VideoCodecConfigPayload, VideoCodecMode,
-    VideoCodecStatusPayload,
+    PrivacyCurtainStatusPayload, RemoteBrowseEntry, RemoteBrowseRoot, RemoteBrowseRootKind,
+    RemoteShellKind, RemoteWalkFileEntry, ShellControlPayload, ShellEventPayload, ShellIoPayload,
+    SupportChatEventPayload, SupportChatMessagePayload, SupportChatSender, TokenPermissions,
+    TokenRole, VideoCodecConfigPayload, VideoCodecMode, VideoCodecStatusPayload,
 };
 pub use crate::desktop::ui_tree::{
     OcrFallbackMode, OcrLine, OcrWord, ResolvedUiTarget, UiElementNode, UiElementSelector,
@@ -1222,6 +1224,7 @@ pub struct TransferredFileInfo {
 pub enum FileTransferState {
     Pending,
     InProgress,
+    Paused,
     Completed,
     Cancelled,
     Failed,
@@ -1230,6 +1233,14 @@ pub enum FileTransferState {
 impl FileTransferState {
     pub fn is_active(self) -> bool {
         matches!(self, Self::Pending | Self::InProgress)
+    }
+
+    pub fn is_paused(self) -> bool {
+        matches!(self, Self::Paused)
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Cancelled | Self::Failed)
     }
 }
 
@@ -1251,6 +1262,22 @@ pub struct FileTransferProgressInfo {
     pub sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_label: Option<String>,
+    #[serde(default)]
+    pub batch_files_done: u32,
+    #[serde(default)]
+    pub batch_files_total: u32,
+    #[serde(default)]
+    pub resumed_from_bytes: u64,
+    #[serde(default)]
+    pub can_resume: bool,
     pub updated_at_ms: i64,
 }
 
@@ -2386,6 +2413,16 @@ pub struct SessionInfo {
     pub support_chat_count: usize,
     #[serde(default)]
     pub support_chat_last_id: u64,
+    /// Post-auth opt-in ConPTY Integrated Remote Shell capability (`0x3B`/`0x3C`/`0x49`/`0x4A`).
+    #[serde(default)]
+    pub remote_shell_supported: bool,
+    #[serde(default)]
+    pub remote_shell_allowed: bool,
+    /// Post-auth Remote File Browser, recursive folders & resumable sync capability (`0x3D`/`0x4B`).
+    #[serde(default)]
+    pub file_browser_supported: bool,
+    #[serde(default)]
+    pub file_browser_allowed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

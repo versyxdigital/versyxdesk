@@ -1352,6 +1352,8 @@ async fn run_direct_native_loop(
             pen_input_capable: true,
             precision_gesture_capable: true,
             attended_support_capable: true,
+            remote_shell_capable: false,
+            file_browser_capable: false,
         }),
     )
     .await?;

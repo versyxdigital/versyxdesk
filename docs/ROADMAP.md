@@ -215,12 +215,12 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 15. Integrated Remote Shell & Advanced File Management *(Planned)*
+## 15. Integrated Remote Shell & Advanced File Management *(In Progress — v0.1.28)*
 
-- `[ ]` **Opt-In Integrated Remote Shell (ConPTY over Native v2 TLS 1.3)**
+- `[~]` **Opt-In Integrated Remote Shell (ConPTY over Native v2 TLS 1.3)**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
   - **Scope:** Multiplex an opt-in (`allow_remote_shell`, default `false`) interactive Windows ConPTY PowerShell/CMD terminal drawer directly over the existing Versyx Native TLS 1.3 tunnel — letting operators run quick commands, check services, or tail logs without disturbing the active GUI session or configuring OpenSSH.
-- `[ ]` **Recursive Folder Transfers, Resumable Chunked Sync & Opt-In Remote File Browser**
+- `[~]` **Recursive Folder Transfers, Resumable Chunked Sync & Opt-In Remote File Browser**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
   - **Scope:** Extend chunked Native v2 file transfers (`<= 2 GiB`) with recursive folder streaming, automatic resume across network blips (offset + chunk SHA-256 verification), and an opt-in Remote File Browser for navigating host directories while preserving strict reparse-point/junction safety and `SYSTEM` user impersonation.
 

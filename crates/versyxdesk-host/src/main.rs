@@ -5545,6 +5545,10 @@ fn rejected_auth_result(message: String) -> AuthResultPayload {
         annotations_allowed: false,
         support_chat_supported: false,
         support_chat_allowed: false,
+        remote_shell_supported: false,
+        remote_shell_allowed: false,
+        file_browser_supported: false,
+        file_browser_allowed: false,
     }
 }
 
@@ -6114,6 +6118,10 @@ async fn handle_client(
             support_chat_allowed: client_auth.attended_support_capable
                 && client_scope.token_role != TokenRole::AiAgent
                 && shared.allow_attended_support.load(Ordering::Acquire),
+            remote_shell_supported: false,
+            remote_shell_allowed: false,
+            file_browser_supported: false,
+            file_browser_allowed: false,
         }),
     )
     .await?;
@@ -7055,6 +7063,8 @@ async fn handle_client(
                                         "File transfers are not permitted for this access token."
                                             .into(),
                                     ),
+                                    resume_offset: None,
+                                    resume_prefix_sha256: None,
                                 },
                             );
                         }
@@ -8009,6 +8019,8 @@ fn dispatch_client_file_transfer_begin(
                     sha256: None,
                     saved_path: None,
                     error: Some(err),
+                    resume_offset: None,
+                    resume_prefix_sha256: None,
                 },
             );
             return;
@@ -8028,6 +8040,8 @@ fn dispatch_client_file_transfer_begin(
                 sha256: None,
                 saved_path: None,
                 error: Some("File transfers are disabled by the host.".into()),
+                resume_offset: None,
+                resume_prefix_sha256: None,
             },
         );
         return;
@@ -8050,6 +8064,8 @@ fn dispatch_client_file_transfer_begin(
                     sha256: None,
                     saved_path: None,
                     error: Some("Transfer ID is already active.".into()),
+                    resume_offset: None,
+                    resume_prefix_sha256: None,
                 },
             );
             return;
@@ -8071,6 +8087,8 @@ fn dispatch_client_file_transfer_begin(
                     error: Some(format!(
                         "Maximum of {MAX_CONCURRENT_FILE_TRANSFERS} concurrent file transfers reached."
                     )),
+                    resume_offset: None,
+                    resume_prefix_sha256: None,
                 },
             );
             return;
@@ -8162,6 +8180,8 @@ fn start_host_chunked_upload(
                         sha256: None,
                         saved_path: None,
                         error: Some(err),
+                        resume_offset: None,
+                        resume_prefix_sha256: None,
                     }),
                 )
                 .await;
@@ -8188,6 +8208,8 @@ fn start_host_chunked_upload(
                     sha256: None,
                     saved_path: None,
                     error: Some("File transfers were disabled by the host.".into()),
+                    resume_offset: None,
+                    resume_prefix_sha256: None,
                 }),
             )
             .await;
@@ -8208,6 +8230,8 @@ fn start_host_chunked_upload(
                 sha256: None,
                 saved_path: None,
                 error: None,
+                resume_offset: None,
+                resume_prefix_sha256: None,
             }),
         )
         .await
@@ -8332,6 +8356,8 @@ fn start_host_chunked_upload(
                     sha256: None,
                     saved_path: None,
                     error: None,
+                    resume_offset: None,
+                    resume_prefix_sha256: None,
                 }));
             }
         };
@@ -8355,6 +8381,8 @@ fn start_host_chunked_upload(
                             sha256: None,
                             saved_path: None,
                             error: Some("File transfers were disabled by the host.".into()),
+                            resume_offset: None,
+                            resume_prefix_sha256: None,
                         }),
                     )
                     .await;
@@ -8376,6 +8404,8 @@ fn start_host_chunked_upload(
                             sha256: None,
                             saved_path: None,
                             error: Some("SHA-256 integrity mismatch on uploaded file.".into()),
+                            resume_offset: None,
+                            resume_prefix_sha256: None,
                         }),
                     )
                     .await;
@@ -8430,6 +8460,8 @@ fn start_host_chunked_upload(
                                 sha256: Some(actual_sha),
                                 saved_path: Some(saved_str),
                                 error: None,
+                                resume_offset: None,
+                                resume_prefix_sha256: None,
                             }),
                         )
                         .await;
@@ -8448,6 +8480,8 @@ fn start_host_chunked_upload(
                                 sha256: None,
                                 saved_path: None,
                                 error: Some(err),
+                                resume_offset: None,
+                                resume_prefix_sha256: None,
                             }),
                         )
                         .await;
@@ -8468,6 +8502,8 @@ fn start_host_chunked_upload(
                         sha256: None,
                         saved_path: None,
                         error: Some(err),
+                        resume_offset: None,
+                        resume_prefix_sha256: None,
                     }),
                 )
                 .await;
@@ -8544,6 +8580,8 @@ fn start_host_chunked_download(
                         sha256: None,
                         saved_path: None,
                         error: Some(err),
+                        resume_offset: None,
+                        resume_prefix_sha256: None,
                     }),
                 )
                 .await;
@@ -8569,6 +8607,8 @@ fn start_host_chunked_download(
                     sha256: None,
                     saved_path: None,
                     error: Some("File transfers were disabled by the host.".into()),
+                    resume_offset: None,
+                    resume_prefix_sha256: None,
                 }),
             )
             .await;
@@ -8588,6 +8628,8 @@ fn start_host_chunked_download(
                 sha256: None,
                 saved_path: Some(source_path.to_string_lossy().to_string()),
                 error: None,
+                resume_offset: None,
+                resume_prefix_sha256: None,
             }),
         )
         .await
@@ -8721,6 +8763,8 @@ fn start_host_chunked_download(
                     sha256: None,
                     saved_path: None,
                     error: Some(err),
+                    resume_offset: None,
+                    resume_prefix_sha256: None,
                 }),
             )
             .await;
@@ -8742,6 +8786,8 @@ fn start_host_chunked_download(
                     sha256: None,
                     saved_path: None,
                     error: Some("File transfers were disabled by the host.".into()),
+                    resume_offset: None,
+                    resume_prefix_sha256: None,
                 }),
             )
             .await;
@@ -8767,6 +8813,8 @@ fn start_host_chunked_download(
             sha256: Some(sha256_hex),
             saved_path: Some(source_path.to_string_lossy().to_string()),
             error: None,
+            resume_offset: None,
+            resume_prefix_sha256: None,
         });
         enum CompletedSendOutcome {
             Sent,
@@ -8815,6 +8863,8 @@ fn start_host_chunked_download(
                         sha256: None,
                         saved_path: None,
                         error: Some("File transfers were disabled by the host.".into()),
+                        resume_offset: None,
+                        resume_prefix_sha256: None,
                     }),
                 )
                 .await;
@@ -13048,6 +13098,11 @@ mod tests {
                 filename: "multi-chunk.bin".into(),
                 total_bytes: payload.len() as u64,
                 sha256: Some(expected_sha.clone()),
+                relative_path: None,
+                remote_dir: None,
+                resume_key: None,
+                resume_offset: None,
+                resume_prefix_sha256: None,
             },
             true,
             &shared,
@@ -13142,6 +13197,11 @@ mod tests {
                 filename: "multi-chunk.bin".into(),
                 total_bytes: 0,
                 sha256: None,
+                relative_path: None,
+                remote_dir: None,
+                resume_key: None,
+                resume_offset: None,
+                resume_prefix_sha256: None,
             },
             true,
             &shared,
@@ -13196,6 +13256,11 @@ mod tests {
                 filename: "cancelled.bin".into(),
                 total_bytes: 1024 * 1024,
                 sha256: None,
+                relative_path: None,
+                remote_dir: None,
+                resume_key: None,
+                resume_offset: None,
+                resume_prefix_sha256: None,
             },
             true,
             &shared,
@@ -13270,6 +13335,11 @@ mod tests {
                     filename: format!("hold-{i}.bin"),
                     total_bytes: 1024,
                     sha256: None,
+                    relative_path: None,
+                    remote_dir: None,
+                    resume_key: None,
+                    resume_offset: None,
+                    resume_prefix_sha256: None,
                 },
                 true,
                 &shared,
@@ -13290,6 +13360,11 @@ mod tests {
                 filename: "overflow.bin".into(),
                 total_bytes: 1024,
                 sha256: None,
+                relative_path: None,
+                remote_dir: None,
+                resume_key: None,
+                resume_offset: None,
+                resume_prefix_sha256: None,
             },
             true,
             &shared,
@@ -13487,6 +13562,11 @@ mod tests {
                 filename: "empty.txt".into(),
                 total_bytes: 0,
                 sha256: Some(EMPTY_SHA.into()),
+                relative_path: None,
+                remote_dir: None,
+                resume_key: None,
+                resume_offset: None,
+                resume_prefix_sha256: None,
             },
             true,
             &shared,
@@ -13534,6 +13614,11 @@ mod tests {
                 filename: "empty.txt".into(),
                 total_bytes: 0,
                 sha256: None,
+                relative_path: None,
+                remote_dir: None,
+                resume_key: None,
+                resume_offset: None,
+                resume_prefix_sha256: None,
             },
             true,
             &shared,

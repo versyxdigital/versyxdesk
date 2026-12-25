@@ -1,3 +1,4 @@
+use crate::desktop::hdr::HdrToneMapOperator;
 use crate::desktop::ui_tree::{
     MAX_NATIVE_UI_REQUEST_BYTES, MAX_NATIVE_UI_RESPONSE_BYTES, UiTreeRequestPayload,
     UiTreeResponsePayload,
@@ -85,6 +86,262 @@ pub const MAX_WINDOW_CONTROL_REQUEST_BYTES: usize = 256;
 pub const MAX_WINDOW_CONTROL_RESPONSE_BYTES: usize = 16 * 1024;
 /// Maximum top-level remote windows returned in a single `0x46 WindowControlResponse`.
 pub const MAX_REMOTE_WINDOWS: usize = 32;
+/// Maximum absolute relative mouse delta (counts per wire frame) accepted on `0x36`.
+pub const RELATIVE_MOUSE_DELTA_MAX: i32 = 32_768;
+/// Valid 5-button mask for `0x36 RelativeMouseEvent` (L=0x01, M=0x02, R=0x04, X1=0x08, X2=0x10).
+pub const RELATIVE_MOUSE_BUTTON_MASK: u8 = 0x1F;
+/// Exact wire payload length (bytes) for `0x36 RelativeMouseEvent`.
+pub const RELATIVE_MOUSE_EVENT_PAYLOAD_BYTES: usize = 13;
+/// Exact wire payload length (bytes) for `0x37 PenEvent`.
+pub const PEN_EVENT_PAYLOAD_BYTES: usize = 20;
+/// Exact wire payload length (bytes) for `0x38 PinchGestureEvent`.
+pub const PINCH_GESTURE_EVENT_PAYLOAD_BYTES: usize = 18;
+/// Maximum stylus pen pressure level (`0..=1024`, matching Win32 `POINTER_PEN_INFO`).
+pub const PEN_PRESSURE_MAX: u16 = 1024;
+/// Maximum absolute stylus tilt angle in degrees (`-90..=90`).
+pub const PEN_TILT_MAX: i8 = 90;
+/// Maximum stylus barrel rotation angle in degrees (`0..=359`).
+pub const PEN_ROTATION_MAX: u16 = 359;
+/// Stylus `pen_flags` bits on `0x37 PenEvent`.
+pub const PEN_FLAG_BARREL: u8 = 0x01;
+pub const PEN_FLAG_INVERTED: u8 = 0x02;
+pub const PEN_FLAG_ERASER: u8 = 0x04;
+pub const PEN_FLAGS_MASK: u8 = 0x07;
+/// `flags` bit 0 on `0x38 PinchGestureEvent`: prefer native 2-finger `PT_TOUCH` over `Ctrl+Wheel`.
+pub const PINCH_FLAG_PREFER_TOUCH: u8 = 0x01;
+pub const PINCH_FLAGS_MASK: u8 = 0x01;
+/// Maximum absolute pinch scale delta per packet (`±500,000` ppm = `±50%`).
+pub const PINCH_SCALE_DELTA_PPM_MAX: i32 = 500_000;
+
+/// Lifecycle phase for a Windows Ink stylus event (`0x37 PenEvent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PenPhase {
+    HoverEnter = 0,
+    HoverMove = 1,
+    Down = 2,
+    Move = 3,
+    Up = 4,
+    HoverLeave = 5,
+    Cancel = 6,
+}
+
+impl PenPhase {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::HoverEnter),
+            1 => Some(Self::HoverMove),
+            2 => Some(Self::Down),
+            3 => Some(Self::Move),
+            4 => Some(Self::Up),
+            5 => Some(Self::HoverLeave),
+            6 => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+
+    pub fn is_contact_mutation(self) -> bool {
+        matches!(self, Self::Down | Self::Move | Self::Up | Self::Cancel)
+    }
+}
+
+/// Wire payload (`0x37`, exact 20 bytes) forwarding stylus hover, pressure, tilt, rotation,
+/// barrel, and eraser state to a remote Windows host (`InjectSyntheticPointerInput` `PT_PEN`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativePenEvent {
+    pub monitor_index: u32,
+    pub x: i32,
+    pub y: i32,
+    pub phase: PenPhase,
+    pub pen_flags: u8,
+    pub pressure: u16,
+    pub tilt_x: i8,
+    pub tilt_y: i8,
+    pub rotation: u16,
+}
+
+impl NativePenEvent {
+    pub fn sanitized(self) -> Self {
+        Self {
+            monitor_index: self.monitor_index,
+            x: self.x.clamp(0, MAX_NATIVE_FB_WIDTH as i32),
+            y: self.y.clamp(0, MAX_NATIVE_FB_HEIGHT as i32),
+            phase: self.phase,
+            pen_flags: self.pen_flags & PEN_FLAGS_MASK,
+            pressure: self.pressure.min(PEN_PRESSURE_MAX),
+            tilt_x: self.tilt_x.clamp(-PEN_TILT_MAX, PEN_TILT_MAX),
+            tilt_y: self.tilt_y.clamp(-PEN_TILT_MAX, PEN_TILT_MAX),
+            rotation: self.rotation.min(PEN_ROTATION_MAX),
+        }
+    }
+}
+
+/// Lifecycle phase for a trackpad pinch-to-zoom gesture (`0x38 PinchGestureEvent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PinchPhase {
+    Start = 0,
+    Update = 1,
+    End = 2,
+    Cancel = 3,
+}
+
+impl PinchPhase {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Start),
+            1 => Some(Self::Update),
+            2 => Some(Self::End),
+            3 => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+}
+
+/// Wire payload (`0x38`, exact 18 bytes) forwarding Direct Manipulation pinch-to-zoom gestures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativePinchGestureEvent {
+    pub monitor_index: u32,
+    pub x: i32,
+    pub y: i32,
+    pub phase: PinchPhase,
+    pub flags: u8,
+    /// Relative scale change in parts-per-million (`+100_000` = `+10%` zoom in, clamped `±500_000`).
+    pub scale_delta_ppm: i32,
+}
+
+impl NativePinchGestureEvent {
+    pub fn sanitized(self) -> Self {
+        let clamped_scale = if self.phase == PinchPhase::Update {
+            self.scale_delta_ppm
+                .clamp(-PINCH_SCALE_DELTA_PPM_MAX, PINCH_SCALE_DELTA_PPM_MAX)
+        } else {
+            0
+        };
+        Self {
+            monitor_index: self.monitor_index,
+            x: self.x.clamp(0, MAX_NATIVE_FB_WIDTH as i32),
+            y: self.y.clamp(0, MAX_NATIVE_FB_HEIGHT as i32),
+            phase: self.phase,
+            flags: self.flags & PINCH_FLAGS_MASK,
+            scale_delta_ppm: clamped_scale,
+        }
+    }
+
+    pub fn prefer_touch_pinch(self) -> bool {
+        (self.flags & PINCH_FLAG_PREFER_TOUCH) != 0
+    }
+}
+
+/// Saturating scale-delta coalescer for consecutive `PinchPhase::Update` frames.
+pub fn coalesce_pinch_scale_ppm(a: i32, b: i32) -> i32 {
+    a.saturating_add(b)
+        .clamp(-PINCH_SCALE_DELTA_PPM_MAX, PINCH_SCALE_DELTA_PPM_MAX)
+}
+
+/// Drift-free fractional scroll accumulator converting notched mouse wheels (`lines`) and
+/// Direct Manipulation precision touchpad pans (`pixels`) into Win32 `MOUSEEVENTF_WHEEL` /
+/// `MOUSEEVENTF_HWHEEL` deltas.
+///
+/// Sign contract (aligned with GPUI 0.3 `gpui_platform_windows`):
+/// - Input `+dy` = scroll up (content down) -> output `+wheel_y` (`MOUSEEVENTF_WHEEL` up).
+/// - Input `+dx` = scroll left (content right; GPUI negates `WM_MOUSEHWHEEL` & Direct Manipulation)
+///   -> output `-wheel_x` (`MOUSEEVENTF_HWHEEL` left; negative `dx` produces `+wheel_x` right).
+#[derive(Debug, Clone, Default)]
+pub struct PrecisionScrollAccumulator {
+    rem_x: f32,
+    rem_y: f32,
+}
+
+impl PrecisionScrollAccumulator {
+    /// `120` wheel units per standard 3-line Windows detent = `40.0` wheel units per line.
+    pub const WHEEL_UNITS_PER_LINE: f32 = 40.0;
+    /// `60` logical pixels of smooth trackpad pan ≈ `120` Win32 wheel units (`2.0` units/px).
+    pub const WHEEL_UNITS_PER_PIXEL: f32 = 2.0;
+    /// Maximum single-event Win32 wheel delta (`10` standard detents).
+    pub const MAX_WHEEL_DELTA: i32 = 1_200;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.rem_x = 0.0;
+        self.rem_y = 0.0;
+    }
+
+    /// Accumulates a `ScrollDelta::Lines(dx, dy)` event and returns `(wheel_y, wheel_x)`.
+    pub fn accumulate_lines(&mut self, lines_x: f32, lines_y: f32) -> (i16, i16) {
+        let lx = if lines_x.is_finite() { lines_x } else { 0.0 };
+        let ly = if lines_y.is_finite() { lines_y } else { 0.0 };
+        self.accumulate_scaled(-lx * Self::WHEEL_UNITS_PER_LINE, ly * Self::WHEEL_UNITS_PER_LINE)
+    }
+
+    /// Accumulates a `ScrollDelta::Pixels(dx, dy)` precision trackpad event and returns `(wheel_y, wheel_x)`.
+    pub fn accumulate_pixels(&mut self, px_x: f32, px_y: f32) -> (i16, i16) {
+        let px_x = if px_x.is_finite() { px_x } else { 0.0 };
+        let px_y = if px_y.is_finite() { px_y } else { 0.0 };
+        self.accumulate_scaled(
+            -px_x * Self::WHEEL_UNITS_PER_PIXEL,
+            px_y * Self::WHEEL_UNITS_PER_PIXEL,
+        )
+    }
+
+    fn accumulate_scaled(&mut self, units_x: f32, units_y: f32) -> (i16, i16) {
+        let total_x = (if self.rem_x.is_finite() { self.rem_x } else { 0.0 }) + units_x;
+        let total_y = (if self.rem_y.is_finite() { self.rem_y } else { 0.0 }) + units_y;
+        let emit_x = total_x.trunc();
+        let emit_y = total_y.trunc();
+        let next_rx = total_x - emit_x;
+        let next_ry = total_y - emit_y;
+        self.rem_x = if next_rx.is_finite() { next_rx } else { 0.0 };
+        self.rem_y = if next_ry.is_finite() { next_ry } else { 0.0 };
+        let wy = (emit_y as i32).clamp(-Self::MAX_WHEEL_DELTA, Self::MAX_WHEEL_DELTA) as i16;
+        let wx = (emit_x as i32).clamp(-Self::MAX_WHEEL_DELTA, Self::MAX_WHEEL_DELTA) as i16;
+        (wy, wx)
+    }
+}
+
+/// Drift-free fractional accumulator converting `scale_delta_ppm` (`+100_000` = `+10%`) into smooth
+/// high-resolution `Ctrl + Wheel` deltas (`10%` zoom ≈ `120` wheel units).
+#[derive(Debug, Clone, Default)]
+pub struct PinchWheelAccumulator {
+    rem: f32,
+}
+
+impl PinchWheelAccumulator {
+    /// `+100,000` ppm (`+10%` pinch) = `+120` wheel units -> `0.0012` wheel units / ppm.
+    pub const WHEEL_UNITS_PER_PPM: f32 = 120.0 / 100_000.0;
+    pub const MAX_WHEEL_DELTA: i32 = 600;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.rem = 0.0;
+    }
+
+    pub fn accumulate_ppm(&mut self, scale_delta_ppm: i32) -> i16 {
+        let clamped = scale_delta_ppm.clamp(-PINCH_SCALE_DELTA_PPM_MAX, PINCH_SCALE_DELTA_PPM_MAX);
+        let total = (if self.rem.is_finite() { self.rem } else { 0.0 })
+            + (clamped as f32) * Self::WHEEL_UNITS_PER_PPM;
+        let emit = total.trunc();
+        let next_rem = total - emit;
+        self.rem = if next_rem.is_finite() { next_rem } else { 0.0 };
+        (emit as i32).clamp(-Self::MAX_WHEEL_DELTA, Self::MAX_WHEEL_DELTA) as i16
+    }
+}
+
+/// Saturating delta coalescer for consecutive pure-motion `0x36 RelativeMouseEvent` frames.
+pub fn coalesce_relative_mouse_deltas(dx_a: i32, dy_a: i32, dx_b: i32, dy_b: i32) -> (i32, i32) {
+    (
+        dx_a.saturating_add(dx_b)
+            .clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX),
+        dy_a.saturating_add(dy_b)
+            .clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX),
+    )
+}
 /// Minimum Adaptive Bitrate target in kbps (1.5 Mbps).
 pub const VIDEO_MIN_BITRATE_KBPS: u32 = 1_500;
 /// Default Auto bitrate ceiling in kbps (15 Mbps).
@@ -170,6 +427,9 @@ const TAG_DISPLAY_MODE_REQUEST: u8 = 0x32;
 const TAG_PRIVACY_CURTAIN_REQUEST: u8 = 0x33;
 const TAG_VIDEO_CODEC_CONFIG: u8 = 0x34;
 const TAG_WINDOW_CONTROL_REQUEST: u8 = 0x35;
+const TAG_RELATIVE_MOUSE_EVENT: u8 = 0x36;
+const TAG_PEN_EVENT: u8 = 0x37;
+const TAG_PINCH_GESTURE_EVENT: u8 = 0x38;
 // Placed at 0x40..=0x5F (skipping 0x20..=0x3F client->host range) so host->client tags never collide.
 const TAG_POWER_ACTION_RESULT: u8 = 0x40;
 const TAG_AUTH_PENDING: u8 = 0x41;
@@ -982,7 +1242,7 @@ pub struct ServerHelloPayload {
     pub height: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientAuthPayload {
     pub hmac_sha256: [u8; 32],
@@ -1048,6 +1308,23 @@ pub struct ClientAuthPayload {
     /// Omitted (defaults to `false`) on legacy `<= v0.1.16` clients.
     #[serde(default)]
     pub video_hevc_capable: bool,
+    /// True on clients that can decode simultaneous `0x44 VideoFrame` streams for subscribed
+    /// secondary monitors (`monitor_index != primary_monitor`). Omitted (`false`) on `<= v0.1.25`
+    /// clients so hosts keep sending `0x10 FrameUpdate` tiles on secondary displays for legacy peers.
+    #[serde(default)]
+    pub multi_monitor_video_capable: bool,
+    /// True on clients that support `0x36 RelativeMouseEvent` raw relative mouse lock mode.
+    /// Omitted (`false`) on legacy `<= v0.1.25` clients.
+    #[serde(default)]
+    pub relative_mouse_capable: bool,
+    /// True on clients that can send `0x37 PenEvent` Windows Ink stylus events.
+    /// Omitted (`false`) on legacy `<= v0.1.25` clients.
+    #[serde(default)]
+    pub pen_input_capable: bool,
+    /// True on clients that can send `0x38 PinchGestureEvent` high-precision trackpad gestures.
+    /// Omitted (`false`) on legacy `<= v0.1.25` clients.
+    #[serde(default)]
+    pub precision_gesture_capable: bool,
 }
 
 /// Role / capability preset for a host access token (primary Owner or scoped guest/agent token).
@@ -1290,6 +1567,10 @@ pub struct AuthResultPayload {
     /// Post-auth hardware-only HEVC (H.265) video encoder capability (defaults to false).
     #[serde(default)]
     pub video_hevc_supported: bool,
+    /// Post-auth simultaneous multi-monitor hardware video streaming capability (`0x44 VideoFrame`
+    /// on subscribed secondary displays, defaults to `false` on `<= v0.1.25` hosts).
+    #[serde(default)]
+    pub multi_monitor_video_supported: bool,
     /// Optional sanitized display name of the host's active/preferred video encoder MFT.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_encoder_name: Option<String>,
@@ -1311,6 +1592,15 @@ pub struct AuthResultPayload {
     /// Post-auth native top-level Window Control capability (`0x35`/`0x46`, defaults to false on `<= v0.1.23` hosts).
     #[serde(default)]
     pub window_control_supported: bool,
+    /// Post-auth raw relative mouse lock capability (`0x36 RelativeMouseEvent`, defaults to false on `<= v0.1.25` hosts).
+    #[serde(default)]
+    pub relative_mouse_supported: bool,
+    /// Post-auth Windows Ink stylus pen injection capability (`0x37 PenEvent`, defaults to false on `<= v0.1.25` hosts).
+    #[serde(default)]
+    pub pen_input_supported: bool,
+    /// Post-auth trackpad pinch gesture injection capability (`0x38 PinchGestureEvent`, defaults to false on `<= v0.1.25` hosts).
+    #[serde(default)]
+    pub precision_gesture_supported: bool,
 }
 
 /// Client-to-host Window Control action (`0x35 WindowControlRequest`).
@@ -2091,10 +2381,13 @@ pub struct VideoCodecConfigPayload {
     /// Bitrate ceiling in kbps (`0` = Auto [up to 15 Mbps]; otherwise clamped to 1,500..=50,000).
     #[serde(default)]
     pub max_bitrate_kbps: u32,
-    /// When true, emits a 100% lossless LZ4 RGB444 refresh ~180 ms after motion stops so text
+    /// When true, emits a 100% lossless LZ4 RGB444 refresh ~750 ms after motion stops so text
     /// stays razor-sharp with zero YUV 4:2:0 chroma subsampling blur.
     #[serde(default = "default_lossless_text_refinement")]
     pub lossless_text_refinement: bool,
+    /// Preferred HDR-to-SDR tone-mapping operator when streaming a Windows 11 HDR monitor.
+    #[serde(default)]
+    pub hdr_tone_map: HdrToneMapOperator,
 }
 
 impl Default for VideoCodecConfigPayload {
@@ -2103,6 +2396,7 @@ impl Default for VideoCodecConfigPayload {
             mode: VideoCodecMode::Auto,
             max_bitrate_kbps: 0,
             lossless_text_refinement: true,
+            hdr_tone_map: HdrToneMapOperator::default(),
         }
     }
 }
@@ -2119,6 +2413,7 @@ impl VideoCodecConfigPayload {
             mode: self.mode,
             max_bitrate_kbps,
             lossless_text_refinement: self.lossless_text_refinement,
+            hdr_tone_map: self.hdr_tone_map,
         }
     }
 
@@ -2150,23 +2445,72 @@ pub struct VideoCodecStatusPayload {
     pub h264_supported: bool,
     #[serde(default)]
     pub hevc_supported: bool,
+    #[serde(default)]
+    pub hdr_active: bool,
+    #[serde(default)]
+    pub hdr_tone_map: HdrToneMapOperator,
+    /// True when the active hardware video encoder is consuming DXGI VRAM surfaces directly via
+    /// `IMFDXGIDeviceManager` + D3D11 Video Processor (`BGRA -> NV12`) with zero CPU staging readback.
+    #[serde(default)]
+    pub zero_copy_gpu: bool,
+    /// Number of displays currently streaming H.264 / HEVC video (`0` in Tiles mode, `1..=4` when active).
+    #[serde(default)]
+    pub active_video_monitors: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
 
 impl VideoCodecStatusPayload {
     pub fn sanitized(self) -> Self {
-        Self {
+        let hw_accel = self.hardware_accelerated && self.active_codec != ActiveVideoCodec::Tiles;
+        let mut out = Self {
             active_codec: self.active_codec,
-            hardware_accelerated: self.hardware_accelerated
-                && self.active_codec != ActiveVideoCodec::Tiles,
+            hardware_accelerated: hw_accel,
             encoder_name: sanitize_update_text(self.encoder_name, 80),
             target_bitrate_kbps: self.target_bitrate_kbps.min(VIDEO_MAX_BITRATE_KBPS),
             lossless_text_refinement: self.lossless_text_refinement,
             h264_supported: self.h264_supported,
             hevc_supported: self.hevc_supported,
+            hdr_active: self.hdr_active,
+            hdr_tone_map: self.hdr_tone_map,
+            zero_copy_gpu: self.zero_copy_gpu && hw_accel,
+            active_video_monitors: if self.active_codec == ActiveVideoCodec::Tiles {
+                0
+            } else {
+                self.active_video_monitors
+                    .min(MAX_SUBSCRIBED_MONITORS as u32)
+            },
             message: sanitize_update_text(self.message, 200),
+        };
+        // Enforce strict backward-compatible `MAX_VIDEO_CODEC_STATUS_BYTES` (512 B) wire ceiling
+        // even with multi-byte UTF-8 GPU MFT friendly names + status messages so `write_native_message`
+        // can never disconnect a live session or violate legacy `<= v0.1.25` peer limits.
+        while serde_json::to_vec(&out)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX)
+            > MAX_VIDEO_CODEC_STATUS_BYTES
+        {
+            if let Some(ref mut msg) = out.message {
+                if msg.pop().is_some() {
+                    if msg.is_empty() {
+                        out.message = None;
+                    }
+                    continue;
+                }
+                out.message = None;
+            } else if let Some(ref mut name) = out.encoder_name {
+                if name.pop().is_some() {
+                    if name.is_empty() {
+                        out.encoder_name = None;
+                    }
+                    continue;
+                }
+                out.encoder_name = None;
+            } else {
+                break;
+            }
         }
+        out
     }
 }
 
@@ -2255,6 +2599,15 @@ pub enum NativeMessage {
     PrivacyCurtainRequest(PrivacyCurtainRequestPayload),
     VideoCodecConfig(VideoCodecConfigPayload),
     WindowControlRequest(WindowControlRequestPayload),
+    RelativeMouseEvent {
+        dx: i32,
+        dy: i32,
+        button_mask: u8,
+        wheel_delta_y: i16,
+        wheel_delta_x: i16,
+    },
+    PenEvent(NativePenEvent),
+    PinchGestureEvent(NativePinchGestureEvent),
 }
 
 /// Computes raw 32-byte SHA-256 digest of a DER-encoded TLS certificate for channel binding.
@@ -3190,6 +3543,49 @@ pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), Strin
             out.extend_from_slice(&wheel_delta_x.to_be_bytes());
             Ok((TAG_MOUSE_EVENT, out))
         }
+        NativeMessage::RelativeMouseEvent {
+            dx,
+            dy,
+            button_mask,
+            wheel_delta_y,
+            wheel_delta_x,
+        } => {
+            let clamped_dx = (*dx).clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX);
+            let clamped_dy = (*dy).clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX);
+            let clean_mask = *button_mask & RELATIVE_MOUSE_BUTTON_MASK;
+            let mut out = Vec::with_capacity(RELATIVE_MOUSE_EVENT_PAYLOAD_BYTES);
+            out.extend_from_slice(&clamped_dx.to_be_bytes());
+            out.extend_from_slice(&clamped_dy.to_be_bytes());
+            out.push(clean_mask);
+            out.extend_from_slice(&wheel_delta_y.to_be_bytes());
+            out.extend_from_slice(&wheel_delta_x.to_be_bytes());
+            Ok((TAG_RELATIVE_MOUSE_EVENT, out))
+        }
+        NativeMessage::PenEvent(ev) => {
+            let clean = ev.sanitized();
+            let mut out = Vec::with_capacity(PEN_EVENT_PAYLOAD_BYTES);
+            out.extend_from_slice(&clean.monitor_index.to_be_bytes());
+            out.extend_from_slice(&clean.x.to_be_bytes());
+            out.extend_from_slice(&clean.y.to_be_bytes());
+            out.push(clean.phase as u8);
+            out.push(clean.pen_flags);
+            out.extend_from_slice(&clean.pressure.to_be_bytes());
+            out.push(clean.tilt_x as u8);
+            out.push(clean.tilt_y as u8);
+            out.extend_from_slice(&clean.rotation.to_be_bytes());
+            Ok((TAG_PEN_EVENT, out))
+        }
+        NativeMessage::PinchGestureEvent(ev) => {
+            let clean = ev.sanitized();
+            let mut out = Vec::with_capacity(PINCH_GESTURE_EVENT_PAYLOAD_BYTES);
+            out.extend_from_slice(&clean.monitor_index.to_be_bytes());
+            out.extend_from_slice(&clean.x.to_be_bytes());
+            out.extend_from_slice(&clean.y.to_be_bytes());
+            out.push(clean.phase as u8);
+            out.push(clean.flags);
+            out.extend_from_slice(&clean.scale_delta_ppm.to_be_bytes());
+            Ok((TAG_PINCH_GESTURE_EVENT, out))
+        }
         NativeMessage::KeyEvent { keysym, pressed } => {
             let mut out = Vec::with_capacity(5);
             out.extend_from_slice(&keysym.to_be_bytes());
@@ -3529,6 +3925,68 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
                 wheel_delta_y: i16::from_be_bytes(data[9..11].try_into().unwrap()),
                 wheel_delta_x: i16::from_be_bytes(data[11..13].try_into().unwrap()),
             })
+        }
+        TAG_RELATIVE_MOUSE_EVENT => {
+            if data.len() != RELATIVE_MOUSE_EVENT_PAYLOAD_BYTES {
+                return Err(format!(
+                    "Invalid RelativeMouseEvent length {} (expected {RELATIVE_MOUSE_EVENT_PAYLOAD_BYTES})",
+                    data.len()
+                ));
+            }
+            Ok(NativeMessage::RelativeMouseEvent {
+                dx: i32::from_be_bytes(data[0..4].try_into().unwrap())
+                    .clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX),
+                dy: i32::from_be_bytes(data[4..8].try_into().unwrap())
+                    .clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX),
+                button_mask: data[8] & RELATIVE_MOUSE_BUTTON_MASK,
+                wheel_delta_y: i16::from_be_bytes(data[9..11].try_into().unwrap()),
+                wheel_delta_x: i16::from_be_bytes(data[11..13].try_into().unwrap()),
+            })
+        }
+        TAG_PEN_EVENT => {
+            if data.len() != PEN_EVENT_PAYLOAD_BYTES {
+                return Err(format!(
+                    "Invalid PenEvent length {} (expected {PEN_EVENT_PAYLOAD_BYTES})",
+                    data.len()
+                ));
+            }
+            let phase = PenPhase::from_u8(data[12])
+                .ok_or_else(|| format!("Invalid PenEvent phase {}", data[12]))?;
+            Ok(NativeMessage::PenEvent(
+                NativePenEvent {
+                    monitor_index: u32::from_be_bytes(data[0..4].try_into().unwrap()),
+                    x: i32::from_be_bytes(data[4..8].try_into().unwrap()),
+                    y: i32::from_be_bytes(data[8..12].try_into().unwrap()),
+                    phase,
+                    pen_flags: data[13],
+                    pressure: u16::from_be_bytes(data[14..16].try_into().unwrap()),
+                    tilt_x: data[16] as i8,
+                    tilt_y: data[17] as i8,
+                    rotation: u16::from_be_bytes(data[18..20].try_into().unwrap()),
+                }
+                .sanitized(),
+            ))
+        }
+        TAG_PINCH_GESTURE_EVENT => {
+            if data.len() != PINCH_GESTURE_EVENT_PAYLOAD_BYTES {
+                return Err(format!(
+                    "Invalid PinchGestureEvent length {} (expected {PINCH_GESTURE_EVENT_PAYLOAD_BYTES})",
+                    data.len()
+                ));
+            }
+            let phase = PinchPhase::from_u8(data[12])
+                .ok_or_else(|| format!("Invalid PinchGestureEvent phase {}", data[12]))?;
+            Ok(NativeMessage::PinchGestureEvent(
+                NativePinchGestureEvent {
+                    monitor_index: u32::from_be_bytes(data[0..4].try_into().unwrap()),
+                    x: i32::from_be_bytes(data[4..8].try_into().unwrap()),
+                    y: i32::from_be_bytes(data[8..12].try_into().unwrap()),
+                    phase,
+                    flags: data[13],
+                    scale_delta_ppm: i32::from_be_bytes(data[14..18].try_into().unwrap()),
+                }
+                .sanitized(),
+            ))
         }
         TAG_KEY_EVENT => {
             if data.len() < 5 {

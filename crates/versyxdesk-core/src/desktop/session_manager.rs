@@ -305,6 +305,36 @@ impl TransportHandle {
         }
     }
 
+    fn send_relative_mouse(
+        &self,
+        dx: i32,
+        dy: i32,
+        button_mask: u8,
+        delta_y: i16,
+        delta_x: i16,
+    ) -> bool {
+        match self {
+            TransportHandle::Native(h) => {
+                h.send_relative_mouse(dx, dy, button_mask, delta_y, delta_x)
+            }
+            _ => false,
+        }
+    }
+
+    fn send_pen_event(&self, event: crate::types::NativePenEvent) -> bool {
+        match self {
+            TransportHandle::Native(h) => h.send_pen_event(event),
+            _ => false,
+        }
+    }
+
+    fn send_pinch_gesture(&self, event: crate::types::NativePinchGestureEvent) -> bool {
+        match self {
+            TransportHandle::Native(h) => h.send_pinch_gesture(event),
+            _ => false,
+        }
+    }
+
     fn send_file(&self, filename: String, data: Vec<u8>) -> bool {
         match self {
             TransportHandle::Native(h) => {
@@ -539,6 +569,11 @@ pub struct DesktopSession {
     width_atomic: AtomicU32,
     height_atomic: AtomicU32,
     control_mode_atomic: AtomicU8,
+    connected_atomic: AtomicBool,
+    input_allowed_atomic: AtomicBool,
+    relative_mouse_supported_atomic: AtomicBool,
+    pen_input_supported_atomic: AtomicBool,
+    precision_gesture_supported_atomic: AtomicBool,
     last_activity_ms: AtomicI64,
     active_conn_id: Arc<AtomicU64>,
     ever_connected: AtomicBool,
@@ -644,6 +679,9 @@ struct SessionMutableState {
     pub ui_automation_supported: bool,
     pub ui_automation_allowed: bool,
     pub window_control_supported: bool,
+    pub relative_mouse_supported: bool,
+    pub pen_input_supported: bool,
+    pub precision_gesture_supported: bool,
     pub remote_update_supported: bool,
     pub remote_update_allowed: bool,
     pub host_install_mode: Option<HostInstallMode>,
@@ -760,6 +798,9 @@ impl DesktopSession {
                 ui_automation_supported: is_sandbox,
                 ui_automation_allowed: is_sandbox,
                 window_control_supported: is_sandbox,
+                relative_mouse_supported: false,
+                pen_input_supported: false,
+                precision_gesture_supported: false,
                 remote_update_supported: false,
                 remote_update_allowed: false,
                 host_install_mode: None,
@@ -833,6 +874,11 @@ impl DesktopSession {
             width_atomic: AtomicU32::new(w),
             height_atomic: AtomicU32::new(h),
             control_mode_atomic: AtomicU8::new(control_mode_to_u8(ControlMode::Human)),
+            connected_atomic: AtomicBool::new(is_sandbox),
+            input_allowed_atomic: AtomicBool::new(true),
+            relative_mouse_supported_atomic: AtomicBool::new(false),
+            pen_input_supported_atomic: AtomicBool::new(false),
+            precision_gesture_supported_atomic: AtomicBool::new(false),
             last_activity_ms: AtomicI64::new(Utc::now().timestamp_millis()),
             active_conn_id: Arc::new(AtomicU64::new(0)),
             ever_connected: AtomicBool::new(is_sandbox),
@@ -919,7 +965,7 @@ impl DesktopSession {
             if st.auto_mode_tracker.acquire(cur_mode) {
                 st.control_mode = ControlMode::Autonomous;
                 self.control_mode_atomic
-                    .store(control_mode_to_u8(ControlMode::Autonomous), Ordering::Relaxed);
+                    .store(control_mode_to_u8(ControlMode::Autonomous), Ordering::Release);
                 Some(self.build_session_info_locked(&st))
             } else {
                 None
@@ -942,7 +988,7 @@ impl DesktopSession {
             if let Some(prev) = st.auto_mode_tracker.release(cur_mode) {
                 st.control_mode = prev;
                 self.control_mode_atomic
-                    .store(control_mode_to_u8(prev), Ordering::Relaxed);
+                    .store(control_mode_to_u8(prev), Ordering::Release);
                 Some(self.build_session_info_locked(&st))
             } else {
                 None
@@ -1138,6 +1184,9 @@ impl DesktopSession {
             ui_automation_supported: st.ui_automation_supported,
             ui_automation_allowed: st.ui_automation_allowed,
             window_control_supported: st.window_control_supported,
+            relative_mouse_supported: st.relative_mouse_supported,
+            pen_input_supported: st.pen_input_supported,
+            precision_gesture_supported: st.precision_gesture_supported,
             remote_update_supported: st.remote_update_supported,
             remote_update_allowed: st.remote_update_allowed,
             host_install_mode: st.host_install_mode,
@@ -1580,6 +1629,14 @@ impl DesktopSession {
             // so no late Ready/Error/Closed/Frame from the old transport can race past this point.
             let conn_id = self.active_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
             self.has_frame.store(false, Ordering::SeqCst);
+            self.connected_atomic.store(false, Ordering::Release);
+            self.input_allowed_atomic.store(true, Ordering::Release);
+            self.relative_mouse_supported_atomic
+                .store(false, Ordering::Release);
+            self.pen_input_supported_atomic
+                .store(false, Ordering::Release);
+            self.precision_gesture_supported_atomic
+                .store(false, Ordering::Release);
             st.connected = false;
             st.connecting = true;
             if !is_auto {
@@ -1598,6 +1655,9 @@ impl DesktopSession {
             st.ui_automation_supported = false;
             st.ui_automation_allowed = false;
             st.window_control_supported = false;
+            st.relative_mouse_supported = false;
+            st.pen_input_supported = false;
+            st.precision_gesture_supported = false;
             st.remote_update_supported = false;
             st.remote_update_allowed = false;
             st.host_install_mode = None;
@@ -1668,6 +1728,14 @@ impl DesktopSession {
             {
                 None
             } else {
+                self.connected_atomic.store(false, Ordering::Release);
+                self.input_allowed_atomic.store(true, Ordering::Release);
+                self.relative_mouse_supported_atomic
+                    .store(false, Ordering::Release);
+                self.pen_input_supported_atomic
+                    .store(false, Ordering::Release);
+                self.precision_gesture_supported_atomic
+                    .store(false, Ordering::Release);
                 st.connected = false;
                 st.connecting = false;
                 st.audio_supported = false;
@@ -1680,6 +1748,9 @@ impl DesktopSession {
                 st.ui_automation_supported = false;
                 st.ui_automation_allowed = false;
                 st.window_control_supported = false;
+                st.relative_mouse_supported = false;
+                st.pen_input_supported = false;
+                st.precision_gesture_supported = false;
                 st.remote_update_supported = false;
                 st.remote_update_allowed = false;
                 st.host_install_mode = None;
@@ -2008,18 +2079,20 @@ impl DesktopSession {
     }
 
     pub fn set_control_mode(&self, mode: ControlMode) {
-        let mut st = self.state.lock().unwrap();
-        let effective = if !st.input_allowed {
-            ControlMode::Watch
-        } else {
-            mode
+        let info = {
+            let mut st = self.state.lock().unwrap();
+            let effective = if !st.input_allowed {
+                ControlMode::Watch
+            } else {
+                mode
+            };
+            st.control_mode = effective;
+            self.control_mode_atomic
+                .store(control_mode_to_u8(effective), Ordering::Release);
+            self.build_session_info_locked(&st)
         };
-        st.control_mode = effective;
-        drop(st);
-        self.control_mode_atomic
-            .store(control_mode_to_u8(effective), Ordering::Relaxed);
         self.broadcast_event(SessionStreamEvent::SessionUpdate {
-            session: Box::new(self.get_info()),
+            session: Box::new(info),
         });
     }
 
@@ -2429,6 +2502,9 @@ impl DesktopSession {
                         clipboard_allowed,
                         files_allowed,
                         window_control_supported,
+                        relative_mouse_supported,
+                        pen_input_supported,
+                        precision_gesture_supported,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
@@ -2463,6 +2539,9 @@ impl DesktopSession {
                                 st.ui_automation_allowed =
                                     ui_automation_supported && ui_automation_allowed;
                                 st.window_control_supported = window_control_supported;
+                                st.relative_mouse_supported = relative_mouse_supported;
+                                st.pen_input_supported = pen_input_supported;
+                                st.precision_gesture_supported = precision_gesture_supported;
                                 st.remote_update_supported = remote_update_supported;
                                 st.remote_update_allowed =
                                     remote_update_supported && remote_update_allowed;
@@ -2500,7 +2579,24 @@ impl DesktopSession {
                                 st.files_allowed = files_allowed;
                                 if !input_allowed {
                                     st.control_mode = ControlMode::Watch;
+                                    sess.control_mode_atomic.store(
+                                        control_mode_to_u8(ControlMode::Watch),
+                                        Ordering::Release,
+                                    );
                                 }
+                                sess.input_allowed_atomic
+                                    .store(input_allowed, Ordering::Release);
+                                sess.relative_mouse_supported_atomic
+                                    .store(relative_mouse_supported, Ordering::Release);
+                                sess.pen_input_supported_atomic
+                                    .store(pen_input_supported, Ordering::Release);
+                                sess.precision_gesture_supported_atomic
+                                    .store(precision_gesture_supported, Ordering::Release);
+                                let initial_hdr_active = st
+                                    .remote_monitors
+                                    .iter()
+                                    .find(|m| m.index == active_monitor)
+                                    .is_some_and(|m| m.hdr);
                                 st.video_codec = if st.video_codec_supported {
                                     Some(VideoCodecStatusPayload {
                                         active_codec: crate::desktop::native_proto::ActiveVideoCodec::Tiles,
@@ -2510,7 +2606,8 @@ impl DesktopSession {
                                         lossless_text_refinement: true,
                                         h264_supported: video_h264_supported,
                                         hevc_supported: video_hevc_supported,
-                                        message: None,
+                                        hdr_active: initial_hdr_active,
+                                        ..Default::default()
                                     })
                                 } else {
                                     None
@@ -2527,6 +2624,7 @@ impl DesktopSession {
                                 };
                                 st.remote_update = None;
                                 st.connected = true;
+                                sess.connected_atomic.store(true, Ordering::Release);
                                 st.connecting = false;
                                 st.last_error = None;
                                 st.reconnect = None;
@@ -2908,8 +3006,18 @@ impl DesktopSession {
                             {
                                 break;
                             }
+                            sess.connected_atomic.store(false, Ordering::Release);
+                            sess.relative_mouse_supported_atomic
+                                .store(false, Ordering::Release);
+                            sess.pen_input_supported_atomic
+                                .store(false, Ordering::Release);
+                            sess.precision_gesture_supported_atomic
+                                .store(false, Ordering::Release);
                             st.connected = false;
                             st.connecting = false;
+                            st.relative_mouse_supported = false;
+                            st.pen_input_supported = false;
+                            st.precision_gesture_supported = false;
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -3046,6 +3154,7 @@ impl DesktopSession {
                                 st.width = width;
                                 st.height = height;
                                 st.connected = true;
+                                sess.connected_atomic.store(true, Ordering::Release);
                                 st.connecting = false;
                                 st.last_error = None;
                                 st.reconnect = None;
@@ -3091,8 +3200,18 @@ impl DesktopSession {
                             {
                                 break;
                             }
+                            sess.connected_atomic.store(false, Ordering::Release);
+                            sess.relative_mouse_supported_atomic
+                                .store(false, Ordering::Release);
+                            sess.pen_input_supported_atomic
+                                .store(false, Ordering::Release);
+                            sess.precision_gesture_supported_atomic
+                                .store(false, Ordering::Release);
                             st.connected = false;
                             st.connecting = false;
+                            st.relative_mouse_supported = false;
+                            st.pen_input_supported = false;
+                            st.precision_gesture_supported = false;
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -3179,6 +3298,7 @@ impl DesktopSession {
                                 st.width = width;
                                 st.height = height;
                                 st.connected = true;
+                                sess.connected_atomic.store(true, Ordering::Release);
                                 st.connecting = false;
                                 st.audio_supported = audio_supported;
                                 st.audio_allowed = audio_allowed;
@@ -3280,8 +3400,18 @@ impl DesktopSession {
                             {
                                 break;
                             }
+                            sess.connected_atomic.store(false, Ordering::Release);
+                            sess.relative_mouse_supported_atomic
+                                .store(false, Ordering::Release);
+                            sess.pen_input_supported_atomic
+                                .store(false, Ordering::Release);
+                            sess.precision_gesture_supported_atomic
+                                .store(false, Ordering::Release);
                             st.connected = false;
                             st.connecting = false;
+                            st.relative_mouse_supported = false;
+                            st.pen_input_supported = false;
+                            st.precision_gesture_supported = false;
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -3491,6 +3621,181 @@ impl DesktopSession {
         }
     }
 
+    /// Lock-free (on `self.state`) human-only raw relative mouse forwarding (`0x36 RelativeMouseEvent`).
+    /// Strictly gated on human input mode, live connection, host `input_allowed`, and negotiated
+    /// `relative_mouse_supported`. Never exposed via MCP or autonomous AI Co-Pilot.
+    pub fn send_human_relative_mouse(
+        &self,
+        dx: i32,
+        dy: i32,
+        button_mask: u8,
+        wheel_delta_y: i16,
+        wheel_delta_x: i16,
+    ) -> bool {
+        if self.disposed.load(Ordering::Acquire)
+            || !self.connected_atomic.load(Ordering::Acquire)
+            || !self.input_allowed_atomic.load(Ordering::Acquire)
+            || !self.relative_mouse_supported_atomic.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let mode = control_mode_from_u8(self.control_mode_atomic.load(Ordering::Acquire));
+        if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
+            return false;
+        }
+        self.last_activity_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+        let clean_mask = button_mask & crate::desktop::native_proto::RELATIVE_MOUSE_BUTTON_MASK;
+        if clean_mask != 0 {
+            self.coop.record_human_mouse(i32::from(clean_mask));
+        } else {
+            self.coop.record_human_mouse(0);
+            if dx != 0 || dy != 0 || wheel_delta_y != 0 || wheel_delta_x != 0 {
+                self.coop.record_human_input();
+            }
+        }
+        self.transport_handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, h)| h.send_relative_mouse(dx, dy, clean_mask, wheel_delta_y, wheel_delta_x))
+            .unwrap_or(false)
+    }
+
+    /// Releases any held relative-mouse buttons (including X1/X2) by sending a zero-delta,
+    /// zero-button `0x36 RelativeMouseEvent`. Intentionally permitted immediately after a mode
+    /// transition into `Watch` or `Autonomous` so async unlock teardown never leaves host buttons
+    /// stuck pressed.
+    pub fn release_human_relative_mouse_buttons(&self) -> bool {
+        if self.disposed.load(Ordering::Acquire)
+            || !self.connected_atomic.load(Ordering::Acquire)
+            || !self.input_allowed_atomic.load(Ordering::Acquire)
+            || !self.relative_mouse_supported_atomic.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        self.coop.record_human_mouse(0);
+        self.transport_handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, h)| h.send_relative_mouse(0, 0, 0, 0, 0))
+            .unwrap_or(false)
+    }
+
+    /// Lock-free (on `self.state`) human-only stylus pen forwarding (`0x37 PenEvent`).
+    /// Strictly gated on human input mode, live connection, host `input_allowed`, and negotiated
+    /// `pen_input_supported`. Never exposed via MCP or autonomous AI Co-Pilot.
+    pub fn send_human_pen(&self, event: crate::types::NativePenEvent) -> bool {
+        if self.disposed.load(Ordering::Acquire)
+            || !self.connected_atomic.load(Ordering::Acquire)
+            || !self.input_allowed_atomic.load(Ordering::Acquire)
+            || !self.pen_input_supported_atomic.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let mode = control_mode_from_u8(self.control_mode_atomic.load(Ordering::Acquire));
+        if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
+            return false;
+        }
+        let clean = event.sanitized();
+        self.last_activity_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+        if clean.phase.is_contact_mutation() {
+            self.coop.record_human_input();
+        }
+        self.transport_handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, h)| h.send_pen_event(clean))
+            .unwrap_or(false)
+    }
+
+    /// Cancels/lifts an active remote pen contact even right after switching into `Watch` or
+    /// `Autonomous` mode so async subclass teardown never leaves a stylus stroke stuck down.
+    pub fn release_human_pen(&self, monitor_index: u32, x: i32, y: i32) -> bool {
+        if self.disposed.load(Ordering::Acquire)
+            || !self.connected_atomic.load(Ordering::Acquire)
+            || !self.input_allowed_atomic.load(Ordering::Acquire)
+            || !self.pen_input_supported_atomic.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        self.transport_handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, h)| {
+                h.send_pen_event(crate::types::NativePenEvent {
+                    monitor_index,
+                    x,
+                    y,
+                    phase: crate::types::PenPhase::Cancel,
+                    pen_flags: 0,
+                    pressure: 0,
+                    tilt_x: 0,
+                    tilt_y: 0,
+                    rotation: 0,
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Lock-free (on `self.state`) human-only trackpad pinch-to-zoom forwarding (`0x38`).
+    /// Strictly gated on human input mode, live connection, host `input_allowed`, and negotiated
+    /// `precision_gesture_supported`. Never exposed via MCP or autonomous AI Co-Pilot.
+    pub fn send_human_pinch(&self, event: crate::types::NativePinchGestureEvent) -> bool {
+        if self.disposed.load(Ordering::Acquire)
+            || !self.connected_atomic.load(Ordering::Acquire)
+            || !self.input_allowed_atomic.load(Ordering::Acquire)
+            || !self.precision_gesture_supported_atomic.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let mode = control_mode_from_u8(self.control_mode_atomic.load(Ordering::Acquire));
+        if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
+            return false;
+        }
+        let clean = event.sanitized();
+        self.last_activity_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+        self.coop.record_human_input();
+        self.transport_handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, h)| h.send_pinch_gesture(clean))
+            .unwrap_or(false)
+    }
+
+    /// Terminates an in-flight pinch gesture (`PinchPhase::Cancel`) even right after switching
+    /// into `Watch` or `Autonomous` mode so synthetic touch contacts or virtual `Ctrl` never stick.
+    pub fn release_human_pinch(&self, monitor_index: u32, x: i32, y: i32, flags: u8) -> bool {
+        if self.disposed.load(Ordering::Acquire)
+            || !self.connected_atomic.load(Ordering::Acquire)
+            || !self.input_allowed_atomic.load(Ordering::Acquire)
+            || !self.precision_gesture_supported_atomic.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        self.transport_handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, h)| {
+                h.send_pinch_gesture(crate::types::NativePinchGestureEvent {
+                    monitor_index,
+                    x,
+                    y,
+                    phase: crate::types::PinchPhase::Cancel,
+                    flags,
+                    scale_delta_ppm: 0,
+                })
+            })
+            .unwrap_or(false)
+    }
+
     /// Lock-free (on `self.state`) human key forwarding for GPUI viewport (respects Watch/Autonomous lock).
     pub fn send_human_key(&self, pressed: bool, keysym_val: u32) {
         self.last_activity_ms
@@ -3501,6 +3806,20 @@ impl DesktopSession {
         }
         self.coop.record_human_input();
         self.send_key_to_target(keysym_val, pressed);
+    }
+
+    /// Unconditionally releases a human-pressed modifier/key (strictly `pressed = false`) during
+    /// teardown (such as legacy pinch `Ctrl` release on mode transition into `Watch` / `Autonomous`).
+    /// Still fails closed when disposed, disconnected, or `!input_allowed`.
+    pub fn release_human_key(&self, keysym_val: u32) -> bool {
+        if self.disposed.load(Ordering::Acquire)
+            || !self.connected_atomic.load(Ordering::Acquire)
+            || !self.input_allowed_atomic.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        self.send_key_to_target(keysym_val, false);
+        true
     }
 
     pub fn attach_stream_tunnel(
@@ -9009,6 +9328,14 @@ impl DesktopSession {
         let mut released_dvr_files: Vec<Arc<CachedFrameFile>> = Vec::new();
         if let Ok(mut st) = self.state.lock() {
             self.active_conn_id.fetch_add(1, Ordering::SeqCst);
+            self.connected_atomic.store(false, Ordering::Release);
+            self.input_allowed_atomic.store(true, Ordering::Release);
+            self.relative_mouse_supported_atomic
+                .store(false, Ordering::Release);
+            self.pen_input_supported_atomic
+                .store(false, Ordering::Release);
+            self.precision_gesture_supported_atomic
+                .store(false, Ordering::Release);
             self.cursor_tx.send_replace(None);
             st.connected = false;
             st.connecting = false;
@@ -9022,6 +9349,9 @@ impl DesktopSession {
             st.telemetry_supported = false;
             st.telemetry = None;
             st.window_control_supported = false;
+            st.relative_mouse_supported = false;
+            st.pen_input_supported = false;
+            st.precision_gesture_supported = false;
             st.cursor_shape_supported = false;
             st.multi_monitor_supported = false;
             st.file_transfer_v2_supported = false;

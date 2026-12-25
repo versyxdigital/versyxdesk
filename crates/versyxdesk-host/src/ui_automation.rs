@@ -1581,6 +1581,7 @@ mod tests {
             x,
             y,
             primary: false,
+            hdr: false,
         }
     }
 
@@ -1777,6 +1778,7 @@ mod tests {
             x: 0,
             y: 0,
             primary: true,
+            hdr: false,
         };
 
         // 1. Live Desktop query succeeds with sanitized nodes (generous timeout for cold COM init on CI)

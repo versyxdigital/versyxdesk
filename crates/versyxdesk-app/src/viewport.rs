@@ -16,9 +16,9 @@ use versyxdesk_core::types::{
 };
 use gpui::{
     AnyElement, Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point,
-    ScrollEvent, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, fill,
-    point, prelude::FluentBuilder as _, px, rgba, size,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, PinchEvent, Pixels, Point,
+    ScrollEvent, StatefulInteractiveElement as _, Styled as _, TouchPhase, Window, canvas, div,
+    fill, point, prelude::FluentBuilder as _, px, rgba, size,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::tooltip::Tooltip;
@@ -2412,21 +2412,29 @@ pub fn render_viewport(
     let cb_up_m = canvas_bounds_cell.clone();
     let cb_up_r = canvas_bounds_cell.clone();
     let cb_scroll = canvas_bounds_cell.clone();
+    let cb_pinch = canvas_bounds_cell.clone();
     let cb_stage_down = canvas_bounds_cell.clone();
     let cb_stage_move = canvas_bounds_cell.clone();
     let cb_stage_up = canvas_bounds_cell.clone();
     let cb_stage_up_out = canvas_bounds_cell.clone();
+    let pen_handle_primary = wb.pen_input_handle();
+    let pen_hwnd_primary = wb.window_hwnd;
+    let pen_clip_primary = wb.viewport_bounds.clone();
+    let pen_pill_excl_primary = wb.viewport_pen_exclusion_rects();
+    let active_mon_idx = info.active_monitor_index;
 
-    let apply_remote_cursor = wb.should_apply_remote_cursor(info);
+    let rel_locked = wb.is_relative_mouse_effectively_locked();
+    let apply_remote_cursor = !rel_locked && wb.should_apply_remote_cursor(info);
     wb.remote_cursor_render_ctx
         .set((apply_remote_cursor, remote_w, remote_h));
     crate::keyboard_grab::set_window_os_cursor_hidden(
         wb.window_hwnd,
-        wb.viewport_canvas_hovered
-            && !is_drawing
-            && !wb.is_side_by_side_active(info)
-            && apply_remote_cursor
-            && wb.remote_cursor_hide_os,
+        rel_locked
+            || (wb.viewport_canvas_hovered
+                && !is_drawing
+                && !wb.is_side_by_side_active(info)
+                && apply_remote_cursor
+                && wb.remote_cursor_hide_os),
     );
     let canvas_cursor = if is_drawing {
         gpui::CursorStyle::Crosshair
@@ -2447,10 +2455,11 @@ pub fn render_viewport(
         .cursor(canvas_cursor)
         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
             this.viewport_canvas_hovered = *hovered;
-            let hide = *hovered
-                && this.viewport_draw.is_none()
-                && this.remote_cursor_hide_os
-                && this.remote_cursor_render_ctx.get().0;
+            let hide = this.is_relative_mouse_effectively_locked()
+                || (*hovered
+                    && this.viewport_draw.is_none()
+                    && this.remote_cursor_hide_os
+                    && this.remote_cursor_render_ctx.get().0);
             crate::keyboard_grab::set_window_os_cursor_hidden(this.window_hwnd, hide);
             if !hovered {
                 this.update_remote_cursor_local_pos(None, cx);
@@ -2464,11 +2473,21 @@ pub fn render_viewport(
         .when(!border_thick && wb.scale_mode != ScaleMode::Fill, |d| {
             d.border_1().border_color(border_col)
         })
-        // Track exact rendered bounds of the canvas box for 100% pixel-accurate mouse mapping
+        // Track exact rendered bounds of the canvas box for 100% pixel-accurate mouse & stylus mapping
         .child(
             canvas(
-                move |bounds, _window, _cx| {
+                move |bounds, window, _cx| {
                     cb_measure.set(Some(bounds));
+                    pen_handle_primary.update_target_bounds(
+                        pen_hwnd_primary,
+                        active_mon_idx,
+                        bounds,
+                        pen_clip_primary.get(),
+                        pen_pill_excl_primary,
+                        remote_w,
+                        remote_h,
+                        window.scale_factor(),
+                    );
                 },
                 |_, _, _, _| {},
             )
@@ -2478,6 +2497,10 @@ pub fn render_viewport(
         // Mouse events on canvas box (coalesced hover to eliminate high-Hz UI layout storms;
         // completely intercepted in interactive Draw Mode so zero accidental input leaks to remote PC!)
         .on_mouse_move(cx.listener(move |this, evt: &MouseMoveEvent, window, cx| {
+            if this.relative_mouse_locked {
+                cx.stop_propagation();
+                return;
+            }
             let Some(cb) = cb_move.get() else {
                 return;
             };
@@ -2520,6 +2543,10 @@ pub fn render_viewport(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
+                if this.relative_mouse_locked {
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.viewport_draw.is_some() {
                     if let Some(cb) = cb_down_l.get()
                         && let Some((rx, ry)) =
@@ -2548,7 +2575,7 @@ pub fn render_viewport(
         .on_mouse_down(
             MouseButton::Middle,
             cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
-                if this.viewport_draw.is_some() {
+                if this.relative_mouse_locked || this.viewport_draw.is_some() {
                     cx.stop_propagation();
                     return;
                 }
@@ -2571,7 +2598,7 @@ pub fn render_viewport(
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
-                if this.viewport_draw.is_some() {
+                if this.relative_mouse_locked || this.viewport_draw.is_some() {
                     cx.stop_propagation();
                     return;
                 }
@@ -2594,6 +2621,10 @@ pub fn render_viewport(
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(move |this, evt: &MouseUpEvent, window, cx| {
+                if this.relative_mouse_locked {
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.viewport_draw.is_some() {
                     if this.is_viewport_draw_dragging() {
                         let end = cb_up_l.get().and_then(|cb| {
@@ -2620,7 +2651,7 @@ pub fn render_viewport(
         .on_mouse_up(
             MouseButton::Middle,
             cx.listener(move |this, evt: &MouseUpEvent, _, cx| {
-                if this.viewport_draw.is_some() {
+                if this.relative_mouse_locked || this.viewport_draw.is_some() {
                     cx.stop_propagation();
                     return;
                 }
@@ -2640,7 +2671,7 @@ pub fn render_viewport(
         .on_mouse_up(
             MouseButton::Right,
             cx.listener(move |this, evt: &MouseUpEvent, _, cx| {
-                if this.viewport_draw.is_some() {
+                if this.relative_mouse_locked || this.viewport_draw.is_some() {
                     cx.stop_propagation();
                     return;
                 }
@@ -2662,7 +2693,7 @@ pub fn render_viewport(
             cx.listener(|this, _, _, cx| {
                 // During Draw Mode, let viewport-stage / root handlers finalize the drag using
                 // the live MouseUpEvent position so edge/taskbar drags snap cleanly to 0/max!
-                if this.viewport_draw.is_some() {
+                if this.relative_mouse_locked || this.viewport_draw.is_some() {
                     return;
                 }
                 let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Left);
@@ -2679,7 +2710,7 @@ pub fn render_viewport(
         .on_mouse_up_out(
             MouseButton::Middle,
             cx.listener(|this, _, _, cx| {
-                if this.viewport_draw.is_some() {
+                if this.relative_mouse_locked || this.viewport_draw.is_some() {
                     return;
                 }
                 let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Middle);
@@ -2696,7 +2727,7 @@ pub fn render_viewport(
         .on_mouse_up_out(
             MouseButton::Right,
             cx.listener(|this, _, _, cx| {
-                if this.viewport_draw.is_some() {
+                if this.relative_mouse_locked || this.viewport_draw.is_some() {
                     return;
                 }
                 let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Right);
@@ -2711,6 +2742,10 @@ pub fn render_viewport(
             }),
         )
         .on_scroll(cx.listener(move |this, evt: &ScrollEvent, _, cx| {
+            if this.relative_mouse_locked {
+                cx.stop_propagation();
+                return;
+            }
             if this.viewport_draw.is_some() {
                 return;
             }
@@ -2722,31 +2757,38 @@ pub fn render_viewport(
                 return;
             };
             this.update_remote_cursor_local_pos(Some(evt.position), cx);
-            let Some(ref s) = this.active_session else {
+            if this.handle_canvas_scroll(None, rx, ry, evt) {
+                // Stop propagation so scrolling the remote PC does not double-scroll 1:1 viewport!
+                cx.stop_propagation();
+            }
+        }))
+        .on_pinch(cx.listener(move |this, evt: &PinchEvent, _, cx| {
+            if this.relative_mouse_locked {
+                cx.stop_propagation();
+                return;
+            }
+            if this.viewport_draw.is_some() {
+                return;
+            }
+            let Some(cb) = cb_pinch.get() else {
                 return;
             };
-            let delta = evt.delta.pixel_delta(px(24.));
-            let dy: f32 = delta.y.into();
-            let dx: f32 = delta.x.into();
-            if dy.abs() > 0.5 || dx.abs() > 0.5 {
-                let wheel_y = if dy.abs() > 0.5 {
-                    let scaled = (dy / 24.0 * 120.0).round().clamp(-600.0, 600.0) as i16;
-                    if scaled == 0 {
-                        if dy > 0.0 { 120 } else { -120 }
-                    } else {
-                        scaled
-                    }
-                } else {
-                    0
-                };
-                let wheel_x = if dx.abs() > 0.5 {
-                    (dx / 24.0 * 120.0).round().clamp(-600.0, 600.0) as i16
-                } else {
-                    0
-                };
-                let base = i32::from(this.pressed_mouse_mask);
-                s.send_human_wheel(rx, ry, base, wheel_y, wheel_x);
-                // Stop propagation so scrolling the remote PC does not double-scroll 1:1 viewport!
+            let mapped = if evt.phase == TouchPhase::Started {
+                map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
+            } else {
+                map_canvas_point_to_remote_clamped(evt.position, cb, remote_w, remote_h).map(
+                    |(x, y)| {
+                        (
+                            x.min(remote_w.saturating_sub(1) as i32),
+                            y.min(remote_h.saturating_sub(1) as i32),
+                        )
+                    },
+                )
+            };
+            let Some((rx, ry)) = mapped else {
+                return;
+            };
+            if this.handle_canvas_pinch(active_mon_idx, true, rx, ry, evt) {
                 cx.stop_propagation();
             }
         }));
@@ -5188,6 +5230,59 @@ pub fn render_viewport(
                     .child(hud_card),
             )
         })
+        // ---------------- RELATIVE MOUSE LOCK HINT PILL ----------------
+        .when(wb.relative_mouse_locked, |stage| {
+            let esc_lbl = wb.keyboard_grab_escape_chord.label();
+            stage.child(
+                div()
+                    .absolute()
+                    .bottom(px(14.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px(px(11.))
+                            .py(px(5.))
+                            .rounded(px(theme::RADIUS_MD))
+                            .bg(rgba(0x0a0a0ae6))
+                            .border_1()
+                            .border_color(theme::signal_live_border())
+                            .shadow_lg()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(theme::signal_live()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme::TEXT_XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text_primary())
+                                    .child("Relative Mouse Locked"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(theme::text_dim())
+                                    .child("·"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(theme::signal_live_text())
+                                    .child(format!("Press {esc_lbl} to release")),
+                            ),
+                    ),
+            )
+        })
         // ---------------- FULLSCREEN AUTO-HIDING TOP-CENTER FLOATING PILL ----------------
         .when(window.is_fullscreen(), |stage| {
             if wb.is_fullscreen_pill_shown() {
@@ -5395,6 +5490,84 @@ pub fn render_viewport(
                                                     )
                                                 }),
                                         )
+                                        // Relative Mouse Lock toggle (Native hosts)
+                                        .when(info.protocol == HostProtocol::Native, |row| {
+                                            let rel_locked = wb.relative_mouse_locked;
+                                            let rel_supported = info.relative_mouse_supported;
+                                            let esc_rel = esc_full;
+                                            row.child(
+                                                div()
+                                                    .id("fsp-rel-mouse")
+                                                    .flex_none()
+                                                    .h(px(22.))
+                                                    .px(px(7.))
+                                                    .rounded(px(theme::RADIUS_SM))
+                                                    .bg(if rel_locked {
+                                                        theme::signal_live_bg()
+                                                    } else {
+                                                        theme::bg_pill()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if rel_locked {
+                                                        theme::signal_live_border()
+                                                    } else {
+                                                        theme::border_subtle()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        if rel_locked {
+                                                            s
+                                                        } else {
+                                                            s.bg(theme::bg_pill_hover())
+                                                        }
+                                                    })
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(if !rel_supported {
+                                                            "Relative Mouse Lock requires VersyxDesk-Host v0.1.26+".to_string()
+                                                        } else if rel_locked {
+                                                            format!("Relative Mouse Locked — press {esc_rel} to release")
+                                                        } else {
+                                                            format!("Lock Relative Mouse for 3D / CAD apps (Escape: {esc_rel})")
+                                                        })
+                                                        .build(window, cx)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.toggle_relative_mouse_lock(window, cx);
+                                                    }))
+                                                    .child(
+                                                        Icon::new(VersyxIcon::Lock)
+                                                            .size(px(10.5))
+                                                            .text_color(if rel_locked {
+                                                                theme::signal_live()
+                                                            } else if rel_supported {
+                                                                theme::text_muted()
+                                                            } else {
+                                                                theme::text_dim()
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(theme::TEXT_2XS))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(if rel_locked {
+                                                                theme::signal_live_text()
+                                                            } else if rel_supported {
+                                                                theme::text_secondary()
+                                                            } else {
+                                                                theme::text_dim()
+                                                            })
+                                                            .child(if rel_locked {
+                                                                "Rel Locked"
+                                                            } else {
+                                                                "Rel Mouse"
+                                                            }),
+                                                    ),
+                                            )
+                                        })
                                         // Quick Monitor cycle (only when >1 monitor)
                                         .when_some(multi_mon_label, |row, mon_lbl| {
                                             row.child(
@@ -5591,6 +5764,8 @@ pub fn render_viewport(
                                 ),
                         ),
                 )
+            } else if wb.is_relative_mouse_effectively_locked() {
+                stage
             } else {
                 // Non-occluding 6px x 360px top-center hover hotzone (leaves remote browser tabs
                 // completely unobstructed and clickable while revealing the floating pill on hover).
@@ -5715,7 +5890,12 @@ fn render_side_by_side_stage(
         let cb_up_l = bounds_cell.clone();
         let cb_up_m = bounds_cell.clone();
         let cb_up_r = bounds_cell.clone();
-        let cb_scroll = bounds_cell;
+        let cb_scroll = bounds_cell.clone();
+        let cb_pinch = bounds_cell;
+        let pen_handle_sbs = wb.pen_input_handle();
+        let pen_hwnd_sbs = wb.window_hwnd;
+        let pen_clip_sbs = wb.viewport_bounds.clone();
+        let pen_pill_excl_sbs = wb.viewport_pen_exclusion_rects();
 
         div()
             .id(("sbs-tile", mon_idx as usize))
@@ -5852,7 +6032,19 @@ fn render_side_by_side_stage(
                     .cursor(canvas_cursor)
                     .child(
                         canvas(
-                            move |bounds, _, _| cb_measure.set(Some(bounds)),
+                            move |bounds, window, _| {
+                                cb_measure.set(Some(bounds));
+                                pen_handle_sbs.update_target_bounds(
+                                    pen_hwnd_sbs,
+                                    mon_idx,
+                                    bounds,
+                                    pen_clip_sbs.get(),
+                                    pen_pill_excl_sbs,
+                                    rw,
+                                    rh,
+                                    window.scale_factor(),
+                                );
+                            },
                             |_, _, _, _| {},
                         )
                         .absolute()
@@ -5893,6 +6085,10 @@ fn render_side_by_side_stage(
                             )
                     })
                     .on_mouse_move(cx.listener(move |this, evt: &MouseMoveEvent, _, cx| {
+                        if this.relative_mouse_locked {
+                            cx.stop_propagation();
+                            return;
+                        }
                         let Some(cb) = cb_move.get() else {
                             return;
                         };
@@ -5904,6 +6100,10 @@ fn render_side_by_side_stage(
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
+                            if this.relative_mouse_locked {
+                                cx.stop_propagation();
+                                return;
+                            }
                             this.focus_viewport(window, cx);
                             this.hovered_monitor_index = Some(mon_idx);
                             this.pressed_mouse_mask |=
@@ -5938,6 +6138,10 @@ fn render_side_by_side_stage(
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
+                            if this.relative_mouse_locked {
+                                cx.stop_propagation();
+                                return;
+                            }
                             this.focus_viewport(window, cx);
                             this.hovered_monitor_index = Some(mon_idx);
                             this.pressed_mouse_mask |=
@@ -5972,6 +6176,10 @@ fn render_side_by_side_stage(
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
+                            if this.relative_mouse_locked {
+                                cx.stop_propagation();
+                                return;
+                            }
                             this.focus_viewport(window, cx);
                             this.hovered_monitor_index = Some(mon_idx);
                             this.pressed_mouse_mask |=
@@ -6006,6 +6214,10 @@ fn render_side_by_side_stage(
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(move |this, evt: &MouseUpEvent, _, cx| {
+                            if this.relative_mouse_locked {
+                                cx.stop_propagation();
+                                return;
+                            }
                             this.pressed_mouse_mask &=
                                 !VersyxDeskWorkbench::mouse_button_bit(MouseButton::Left);
                             if let (Some(cb), Some(s)) = (cb_up_l.get(), &this.active_session)
@@ -6029,6 +6241,10 @@ fn render_side_by_side_stage(
                     .on_mouse_up(
                         MouseButton::Middle,
                         cx.listener(move |this, evt: &MouseUpEvent, _, cx| {
+                            if this.relative_mouse_locked {
+                                cx.stop_propagation();
+                                return;
+                            }
                             this.pressed_mouse_mask &=
                                 !VersyxDeskWorkbench::mouse_button_bit(MouseButton::Middle);
                             if let (Some(cb), Some(s)) = (cb_up_m.get(), &this.active_session)
@@ -6057,6 +6273,10 @@ fn render_side_by_side_stage(
                     .on_mouse_up(
                         MouseButton::Right,
                         cx.listener(move |this, evt: &MouseUpEvent, _, cx| {
+                            if this.relative_mouse_locked {
+                                cx.stop_propagation();
+                                return;
+                            }
                             this.pressed_mouse_mask &=
                                 !VersyxDeskWorkbench::mouse_button_bit(MouseButton::Right);
                             if let (Some(cb), Some(s)) = (cb_up_r.get(), &this.active_session)
@@ -6082,7 +6302,9 @@ fn render_side_by_side_stage(
                         cx.listener(move |this, _, _, cx| {
                             // Only release on this tile if it was the last hovered tile — prevents
                             // cross-tile drags from warping button-up back onto the origin monitor!
-                            if !this.hovered_monitor_index.is_none_or(|m| m == mon_idx) {
+                            if this.relative_mouse_locked
+                                || !this.hovered_monitor_index.is_none_or(|m| m == mon_idx)
+                            {
                                 return;
                             }
                             let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Left);
@@ -6113,7 +6335,9 @@ fn render_side_by_side_stage(
                     .on_mouse_up_out(
                         MouseButton::Middle,
                         cx.listener(move |this, _, _, cx| {
-                            if !this.hovered_monitor_index.is_none_or(|m| m == mon_idx) {
+                            if this.relative_mouse_locked
+                                || !this.hovered_monitor_index.is_none_or(|m| m == mon_idx)
+                            {
                                 return;
                             }
                             let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Middle);
@@ -6144,7 +6368,9 @@ fn render_side_by_side_stage(
                     .on_mouse_up_out(
                         MouseButton::Right,
                         cx.listener(move |this, _, _, cx| {
-                            if !this.hovered_monitor_index.is_none_or(|m| m == mon_idx) {
+                            if this.relative_mouse_locked
+                                || !this.hovered_monitor_index.is_none_or(|m| m == mon_idx)
+                            {
                                 return;
                             }
                             let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Right);
@@ -6173,6 +6399,10 @@ fn render_side_by_side_stage(
                         }),
                     )
                     .on_scroll(cx.listener(move |this, evt: &ScrollEvent, _, cx| {
+                        if this.relative_mouse_locked {
+                            cx.stop_propagation();
+                            return;
+                        }
                         let Some(cb) = cb_scroll.get() else {
                             return;
                         };
@@ -6181,37 +6411,34 @@ fn render_side_by_side_stage(
                         else {
                             return;
                         };
-                        let Some(ref s) = this.active_session else {
+                        if this.handle_canvas_scroll(Some(mon_idx), rx, ry, evt) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_pinch(cx.listener(move |this, evt: &PinchEvent, _, cx| {
+                        if this.relative_mouse_locked {
+                            cx.stop_propagation();
+                            return;
+                        }
+                        let Some(cb) = cb_pinch.get() else {
                             return;
                         };
-                        let delta = evt.delta.pixel_delta(px(24.));
-                        let dy: f32 = delta.y.into();
-                        let dx: f32 = delta.x.into();
-                        if dy.abs() > 0.5 || dx.abs() > 0.5 {
-                            let wy = if dy.abs() > 0.5 {
-                                let scaled =
-                                    (dy / 24.0 * 120.0).round().clamp(-600.0, 600.0) as i16;
-                                if scaled == 0 {
-                                    if dy > 0.0 { 120 } else { -120 }
-                                } else {
-                                    scaled
-                                }
-                            } else {
-                                0
-                            };
-                            let wx = if dx.abs() > 0.5 {
-                                (dx / 24.0 * 120.0).round().clamp(-600.0, 600.0) as i16
-                            } else {
-                                0
-                            };
-                            s.send_human_wheel_on_monitor(
-                                mon_idx,
-                                rx,
-                                ry,
-                                i32::from(this.pressed_mouse_mask),
-                                wy,
-                                wx,
-                            );
+                        let mapped = if evt.phase == TouchPhase::Started {
+                            map_canvas_point_to_remote(evt.position, cb, rw, rh)
+                        } else {
+                            map_canvas_point_to_remote_clamped(evt.position, cb, rw, rh).map(
+                                |(x, y)| {
+                                    (
+                                        x.min(rw.saturating_sub(1) as i32),
+                                        y.min(rh.saturating_sub(1) as i32),
+                                    )
+                                },
+                            )
+                        };
+                        let Some((rx, ry)) = mapped else {
+                            return;
+                        };
+                        if this.handle_canvas_pinch(mon_idx, false, rx, ry, evt) {
                             cx.stop_propagation();
                         }
                     })),

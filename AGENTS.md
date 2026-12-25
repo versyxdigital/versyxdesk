@@ -36,6 +36,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   │   ├── bin/versyxdesk-server.rs # Headless REST/WS/MCP binary
     │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/SHA-256), coop (multi-agent FIFO lease,
     │   │   │                          # freshness barrier & Shared Board), discovery (mDNS/Tailscale/URI),
+    │   │   │                          # hdr (scRGB FP16 / PQ10 ACES & Reinhard HDR→SDR),
     │   │   │                          # native_proto, power (Wake-on-LAN MAC/Magic Packet), ssh_tunnel (russh/ring),
     │   │   │                          # ui_tree (UIA/redaction), ocr (WinRT Windows.Media.Ocr),
     │   │   │                          # video_codec (Win MF H.264/HEVC + BT.709 NV12),
@@ -57,14 +58,17 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   └── tests/engine_tests.rs      # Unit & integration test suite
     ├── versyxdesk-host/               # Zero-config Windows streaming agent (versyxdesk-host.exe)
     │   └── src/                       # main, assets, audio (WASAPI loopback), audit (session audit ring),
-    │                                  # capture (DXGI+GDI), curtain (WDA_EXCLUDEFROMCAPTURE + LL input filter),
+    │                                  # capture (DXGI+GDI zero-copy GPU video), curtain (WDA_EXCLUDEFROMCAPTURE + LL input filter),
+    │                                  # d3d11_video (IMFDXGIDeviceManager + ID3D11VideoProcessor BGRA→NV12),
     │                                  # discovery (IOCP mDNS responder), display (dynamic mode/DPI + VDD detect),
+    │                                  # hdr_gpu (D3D11 vs_5_0/ps_5_0 HDR→SDR + DisplayConfig SDR white level),
     │                                  # input (SendInput), ui_automation (COM MTA IUIAutomation),
-    │                                  # video_encode (Win MF H.264/HW-HEVC + ABR), clipboard (text+PNG),
-    │                                  # telemetry (CPU/RAM), desktop_switch, service, ipc, tray, ui, update_ui
+    │                                  # video_encode (Win MF H.264/HW-HEVC zero-copy + multi-monitor + ABR),
+    │                                  # clipboard (text+PNG), telemetry (CPU/RAM), desktop_switch, service, ipc, tray, ui, update_ui
     └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
         └── src/                       # main, assets, audio (cpal), clipboard (auto-sync watcher),
-                                       # keyboard_grab (WH_KEYBOARD_LL), monitor_window (pop-out GPUI windows),
+                                       # keyboard_grab (WH_KEYBOARD_LL), relative_mouse (WM_INPUT + ClipCursor),
+                                       # pen_input (WM_POINTER PT_PEN Windows Ink), monitor_window (pop-out GPUI windows),
                                        # notifications (Win32 STA Shell_NotifyIconW toasts),
                                        # state, theme, topbar, viewport, launcher, host_modal, vault_modal,
                                        # help_drawer, update_modal, color_picker, markdown, mermaid,

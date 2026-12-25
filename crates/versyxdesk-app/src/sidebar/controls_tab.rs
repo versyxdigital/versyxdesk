@@ -13,8 +13,8 @@ use versyxdesk_core::desktop::watchers::{
     MAX_WATCHERS_PER_SESSION, WatcherToggleAction, playbook_eligible_for_watcher,
 };
 use versyxdesk_core::types::{
-    FileTransferState, HostProtocol, OcrMatchMode, RegionWatcherStatus, RegionWatcherTrigger,
-    SessionInfo,
+    FileTransferState, HostProtocol, OcrMatchMode, PinchGestureMode, RegionWatcherStatus,
+    RegionWatcherTrigger, SessionInfo,
 };
 use versyxdesk_core::updater::SemVer;
 use gpui::{
@@ -2204,7 +2204,9 @@ pub fn render_controls_tab(
                 })
                 // ---------------- 3a3. ADAPTIVE VIDEO CODEC (NATIVE ONLY) ----------------
                 .when_some(video_codec_ui_state(active_info), |col, codec_state| {
-                    use versyxdesk_core::types::{ActiveVideoCodec, VideoCodecMode};
+                    use versyxdesk_core::types::{
+                        ActiveVideoCodec, HdrToneMapOperator, VideoCodecMode,
+                    };
 
                     let vstat = active_info.and_then(|i| i.video_codec.as_ref());
                     let active_codec = vstat
@@ -2213,6 +2215,17 @@ pub fn render_controls_tab(
                     let hw_accel = vstat.is_some_and(|v| v.hardware_accelerated);
                     let h264_avail = vstat.is_some_and(|v| v.h264_supported);
                     let hevc_avail = vstat.is_some_and(|v| v.hevc_supported);
+                    let hdr_active = vstat.is_some_and(|v| v.hdr_active)
+                        || active_info.is_some_and(|i| {
+                            i.remote_monitors.iter().any(|m| {
+                                m.hdr
+                                    && (m.index == i.active_monitor_index
+                                        || i.subscribed_monitors.contains(&m.index))
+                            })
+                        });
+                    let zero_copy_gpu = vstat.is_some_and(|v| v.zero_copy_gpu);
+                    let active_video_monitors =
+                        vstat.map(|v| v.active_video_monitors).unwrap_or(0);
                     let target_kbps = vstat.map(|v| v.target_bitrate_kbps).unwrap_or(0);
                     let encoder_name = vstat.and_then(|v| v.encoder_name.clone());
                     let decoder_diag = active_info.and_then(|i| i.video_decoder_diag.clone());
@@ -2220,6 +2233,7 @@ pub fn render_controls_tab(
                     let vcfg = wb.active_video_codec_config();
                     let cur_mode = vcfg.mode;
                     let cur_ceil = vcfg.max_bitrate_kbps;
+                    let cur_hdr_op = vstat.map(|v| v.hdr_tone_map).unwrap_or(vcfg.hdr_tone_map);
                     let polish_checked = vstat
                         .map(|v| v.lossless_text_refinement)
                         .unwrap_or(vcfg.lossless_text_refinement);
@@ -2246,14 +2260,40 @@ pub fn render_controls_tab(
                         Some(
                             div()
                                 .flex_none()
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(px(theme::RADIUS_XS))
-                                .bg(badge_bg)
-                                .font_family(theme::MONO_FONT)
-                                .text_size(px(theme::TEXT_2XS))
-                                .text_color(badge_fg)
-                                .child(badge_label)
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .when(
+                                    codec_state == VideoCodecUiState::Ready && hdr_active,
+                                    |row| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .px(px(5.))
+                                                .py(px(2.))
+                                                .rounded(px(theme::RADIUS_XS))
+                                                .bg(theme::amber_bg())
+                                                .border_1()
+                                                .border_color(theme::amber_border())
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .text_color(theme::amber_200())
+                                                .child("HDR→SDR"),
+                                        )
+                                    },
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .bg(badge_bg)
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .text_color(badge_fg)
+                                        .child(badge_label),
+                                )
                                 .into_any_element(),
                         ),
                         div()
@@ -2454,6 +2494,127 @@ pub fn render_controls_tab(
                                                     ),
                                             )
                                     })
+                                    .when(hdr_active, |inner_hdr| {
+                                        let hdr_ops = [
+                                            ("ACES Filmic", HdrToneMapOperator::Aces),
+                                            ("Reinhard", HdrToneMapOperator::Reinhard),
+                                        ];
+                                        inner_hdr.child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .text_size(px(theme::TEXT_2XS))
+                                                        .text_color(theme::text_muted())
+                                                        .child("HDR Tone Map"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.))
+                                                        .children(hdr_ops.into_iter().enumerate().map(
+                                                            |(idx, (lbl, op))| {
+                                                                let selected = cur_hdr_op == op;
+                                                                div()
+                                                                    .id(("ctrl-vcodec-hdr-op", idx))
+                                                                    .flex_1()
+                                                                    .h(px(22.))
+                                                                    .rounded(px(theme::RADIUS_XS))
+                                                                    .bg(if selected {
+                                                                        theme::bg_selected()
+                                                                    } else {
+                                                                        theme::bg_pill()
+                                                                    })
+                                                                    .border_1()
+                                                                    .border_color(if selected {
+                                                                        theme::border_strong()
+                                                                    } else {
+                                                                        theme::border_subtle()
+                                                                    })
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .whitespace_nowrap()
+                                                                    .font_family(theme::MONO_FONT)
+                                                                    .text_size(px(theme::TEXT_2XS))
+                                                                    .text_color(if selected {
+                                                                        theme::text_white()
+                                                                    } else {
+                                                                        theme::text_muted()
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .hover(|s| {
+                                                                        s.bg(theme::bg_pill_hover())
+                                                                            .text_color(theme::text_white())
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.set_video_hdr_tone_map(
+                                                                                op, cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child(lbl)
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                    })
+                                    .when(
+                                        active_codec != ActiveVideoCodec::Tiles
+                                            && (zero_copy_gpu || active_video_monitors > 1),
+                                        |inner_meta| {
+                                            inner_meta.child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .when(zero_copy_gpu, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .flex_none()
+                                                                .px(px(5.))
+                                                                .py(px(1.))
+                                                                .rounded(px(theme::RADIUS_XS))
+                                                                .bg(theme::signal_live_bg())
+                                                                .border_1()
+                                                                .border_color(theme::signal_live_border())
+                                                                .font_family(theme::MONO_FONT)
+                                                                .text_size(px(theme::TEXT_2XS))
+                                                                .text_color(theme::signal_live_text())
+                                                                .child("Zero-Copy GPU"),
+                                                        )
+                                                    })
+                                                    .when(active_video_monitors > 1, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .flex_none()
+                                                                .px(px(5.))
+                                                                .py(px(1.))
+                                                                .rounded(px(theme::RADIUS_XS))
+                                                                .bg(theme::bg_pill())
+                                                                .border_1()
+                                                                .border_color(theme::border_subtle())
+                                                                .font_family(theme::MONO_FONT)
+                                                                .text_size(px(theme::TEXT_2XS))
+                                                                .text_color(theme::text_secondary())
+                                                                .child(format!(
+                                                                    "{active_video_monitors} displays"
+                                                                )),
+                                                        )
+                                                    }),
+                                            )
+                                        },
+                                    )
                                     .child(
                                         div()
                                             .w_full()
@@ -2532,6 +2693,364 @@ pub fn render_controls_tab(
                             }),
                     ))
                 })
+                // ---------------- 3a4. PRECISION INPUT (NATIVE ONLY) ----------------
+                .when_some(
+                    active_info.filter(|i| i.protocol == HostProtocol::Native),
+                    |col, info| {
+                        let rel_locked = wb.relative_mouse_locked;
+                        let rel_supported = info.relative_mouse_supported;
+                        let pen_supported = info.pen_input_supported;
+                        let gesture_supported = info.precision_gesture_supported;
+                        let stylus_active = wb.stylus_detected();
+                        let cur_pinch = wb.pinch_gesture_mode;
+                        let is_connected_now = info.connected;
+                        let esc_lbl = wb.keyboard_grab_escape_chord.label();
+                        let cur_sens = wb.relative_mouse_sensitivity_pct;
+                        let (badge_label, badge_bg, badge_fg) = if rel_locked {
+                            ("Locked", theme::signal_live_bg(), theme::signal_live_text())
+                        } else if !is_connected_now {
+                            ("Disconnected", theme::bg_pill(), theme::text_dim())
+                        } else if !rel_supported {
+                            ("Host < v0.1.26", theme::bg_pill(), theme::text_muted())
+                        } else {
+                            ("Ready", theme::bg_pill(), theme::text_secondary())
+                        };
+
+                        col.child(section_card(
+                            "Precision Input",
+                            Some(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(badge_bg)
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(badge_fg)
+                                    .child(badge_label)
+                                    .into_any_element(),
+                            ),
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(theme::TEXT_XS))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme::text_primary())
+                                                        .child("Relative Mouse Lock"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .truncate()
+                                                        .text_size(px(theme::TEXT_2XS))
+                                                        .text_color(theme::text_dim())
+                                                        .child(format!(
+                                                            "Raw 3D / CAD orbit · Esc: {esc_lbl}"
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("ctrl-rel-mouse-toggle")
+                                                .flex_none()
+                                                .h(px(24.))
+                                                .px(px(9.))
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .bg(if rel_locked {
+                                                    theme::signal_live_bg()
+                                                } else {
+                                                    theme::bg_pill()
+                                                })
+                                                .border_1()
+                                                .border_color(if rel_locked {
+                                                    theme::signal_live_border()
+                                                } else {
+                                                    theme::border_subtle()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(if rel_locked {
+                                                    theme::signal_live_text()
+                                                } else if is_connected_now && rel_supported {
+                                                    theme::text_primary()
+                                                } else {
+                                                    theme::text_dim()
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    if rel_locked {
+                                                        s
+                                                    } else {
+                                                        s.bg(theme::bg_pill_hover())
+                                                    }
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.toggle_relative_mouse_lock(window, cx);
+                                                }))
+                                                .child(if rel_locked { "Release" } else { "Lock" }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .text_color(theme::text_muted())
+                                                .child(format!("Relative Sensitivity ({cur_sens}%)")),
+                                        )
+                                        .child(
+                                            div()
+                                                .grid()
+                                                .grid_cols(4)
+                                                .gap(px(4.))
+                                                .children(
+                                                    crate::relative_mouse::RELATIVE_MOUSE_SENSITIVITY_PRESETS
+                                                        .into_iter()
+                                                        .enumerate()
+                                                        .map(|(idx, (pct, lbl))| {
+                                                            let selected = cur_sens == pct;
+                                                            div()
+                                                                .id(("ctrl-rel-sens", idx))
+                                                                .py(px(4.))
+                                                                .rounded(px(theme::RADIUS_SM))
+                                                                .bg(if selected {
+                                                                    theme::bg_selected()
+                                                                } else {
+                                                                    theme::bg_pill()
+                                                                })
+                                                                .border_1()
+                                                                .border_color(if selected {
+                                                                    theme::border_strong()
+                                                                } else {
+                                                                    theme::border_subtle()
+                                                                })
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .font_family(theme::MONO_FONT)
+                                                                .text_size(px(theme::TEXT_2XS))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(if selected {
+                                                                    theme::text_white()
+                                                                } else {
+                                                                    theme::text_secondary()
+                                                                })
+                                                                .cursor_pointer()
+                                                                .hover(|s| {
+                                                                    if selected {
+                                                                        s
+                                                                    } else {
+                                                                        s.bg(theme::bg_pill_hover())
+                                                                            .text_color(
+                                                                                theme::text_white(),
+                                                                            )
+                                                                    }
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.set_relative_mouse_sensitivity_pct(
+                                                                            pct, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(lbl)
+                                                        }),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .pt(px(6.))
+                                        .border_t_1()
+                                        .border_color(theme::border_hairline())
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(theme::TEXT_2XS))
+                                                        .text_color(theme::text_muted())
+                                                        .child("Pinch-to-Zoom Mode"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(theme::MONO_FONT)
+                                                        .text_size(px(theme::TEXT_2XS))
+                                                        .text_color(theme::text_dim())
+                                                        .child(if !is_connected_now {
+                                                            "Offline"
+                                                        } else if gesture_supported {
+                                                            "Precision"
+                                                        } else {
+                                                            "Compat"
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .grid()
+                                                .grid_cols(2)
+                                                .gap(px(4.))
+                                                .children(
+                                                    [
+                                                        (
+                                                            PinchGestureMode::CtrlWheel,
+                                                            "Ctrl + Wheel",
+                                                        ),
+                                                        (
+                                                            PinchGestureMode::TouchPinch,
+                                                            "Touch Pinch",
+                                                        ),
+                                                    ]
+                                                    .into_iter()
+                                                    .enumerate()
+                                                    .map(|(idx, (mode, lbl))| {
+                                                        let selected = cur_pinch == mode;
+                                                        div()
+                                                            .id(("ctrl-pinch-mode", idx))
+                                                            .py(px(4.))
+                                                            .rounded(px(theme::RADIUS_SM))
+                                                            .bg(if selected {
+                                                                theme::bg_selected()
+                                                            } else {
+                                                                theme::bg_pill()
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if selected {
+                                                                theme::border_strong()
+                                                            } else {
+                                                                theme::border_subtle()
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .font_family(theme::MONO_FONT)
+                                                            .text_size(px(theme::TEXT_2XS))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(if selected {
+                                                                theme::text_white()
+                                                            } else {
+                                                                theme::text_secondary()
+                                                            })
+                                                            .cursor_pointer()
+                                                            .hover(|s| {
+                                                                if selected {
+                                                                    s
+                                                                } else {
+                                                                    s.bg(theme::bg_pill_hover())
+                                                                        .text_color(
+                                                                            theme::text_white(),
+                                                                        )
+                                                                }
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.set_pinch_gesture_mode(
+                                                                        mode, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(lbl)
+                                                    }),
+                                                ),
+                                        ),
+                                )
+                                .child({
+                                    let (pen_lbl, pen_bg, pen_fg) = if !is_connected_now {
+                                        ("Offline", theme::bg_pill(), theme::text_dim())
+                                    } else if !pen_supported {
+                                        ("Host < v0.1.26", theme::bg_pill(), theme::text_muted())
+                                    } else if stylus_active {
+                                        (
+                                            "Stylus Active",
+                                            theme::signal_live_bg(),
+                                            theme::signal_live_text(),
+                                        )
+                                    } else {
+                                        ("Pen Ready", theme::bg_pill(), theme::text_secondary())
+                                    };
+                                    div()
+                                        .w_full()
+                                        .pt(px(6.))
+                                        .border_t_1()
+                                        .border_color(theme::border_hairline())
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(1.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(theme::TEXT_XS))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme::text_primary())
+                                                        .child("Windows Ink Stylus"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .truncate()
+                                                        .text_size(px(theme::TEXT_2XS))
+                                                        .text_color(theme::text_dim())
+                                                        .child("Pressure, tilt, barrel & eraser"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(theme::RADIUS_XS))
+                                                .bg(pen_bg)
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .text_color(pen_fg)
+                                                .child(pen_lbl),
+                                        )
+                                }),
+                        ))
+                    },
+                )
                 // ---------------- 3b. REMOTE POWER (NATIVE ONLY) ----------------
                 .when_some(remote_power_ui_state(active_info), |col, power_state| {
                     let host_name = active_info
@@ -5380,6 +5899,9 @@ mod tests {
             ui_automation_supported: supported,
             ui_automation_allowed: allowed,
             window_control_supported: false,
+            relative_mouse_supported: false,
+            pen_input_supported: false,
+            precision_gesture_supported: false,
             remote_update_supported: false,
             remote_update_allowed: false,
             host_install_mode: None,
@@ -5754,6 +6276,9 @@ mod tests {
             ui_automation_supported: true,
             ui_automation_allowed: true,
             window_control_supported: false,
+            relative_mouse_supported: false,
+            pen_input_supported: false,
+            precision_gesture_supported: false,
             remote_update_supported: true,
             remote_update_allowed: true,
             host_install_mode: Some(HostInstallMode::Service),
@@ -6071,6 +6596,9 @@ mod tests {
             ui_automation_supported: true,
             ui_automation_allowed: true,
             window_control_supported: false,
+            relative_mouse_supported: false,
+            pen_input_supported: false,
+            precision_gesture_supported: false,
             remote_update_supported: true,
             remote_update_allowed: false,
             host_install_mode: None,
@@ -6210,6 +6738,9 @@ mod tests {
             ui_automation_supported: true,
             ui_automation_allowed: true,
             window_control_supported: false,
+            relative_mouse_supported: false,
+            pen_input_supported: false,
+            precision_gesture_supported: false,
             remote_update_supported: true,
             remote_update_allowed: false,
             host_install_mode: None,
@@ -6307,6 +6838,9 @@ mod tests {
             ui_automation_supported: true,
             ui_automation_allowed: true,
             window_control_supported: false,
+            relative_mouse_supported: false,
+            pen_input_supported: false,
+            precision_gesture_supported: false,
             remote_update_supported: true,
             remote_update_allowed: false,
             host_install_mode: None,

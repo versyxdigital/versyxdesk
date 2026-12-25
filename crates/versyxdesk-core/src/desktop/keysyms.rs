@@ -694,7 +694,7 @@ pub fn sanitize_key_deck_entry(
         ));
     }
 
-    let mut clean_keys = Vec::with_capacity(entry.keys.len());
+    let mut clean_keys = Vec::new();
     let mut seen_keys = HashSet::new();
     for raw_k in &entry.keys {
         let canon = canonicalize_key_token(raw_k).ok_or_else(|| {
@@ -738,7 +738,7 @@ pub fn sanitize_key_deck_list_strict(entries: Vec<KeyDeckEntry>) -> Result<Vec<K
             "Key Deck supports at most {MAX_KEY_DECK_ENTRIES} shortcuts per scope."
         ));
     }
-    let mut out = Vec::with_capacity(entries.len());
+    let mut out = Vec::new();
     let mut seen_ids = HashSet::new();
     for (idx, entry) in entries.into_iter().enumerate() {
         let mut clean = sanitize_key_deck_entry(entry, idx)?;
@@ -750,7 +750,7 @@ pub fn sanitize_key_deck_list_strict(entries: Vec<KeyDeckEntry>) -> Result<Vec<K
 
 /// Leniently sanitizes a persisted Key Deck loaded from `config.json` or `.vxdbackup`.
 pub fn sanitize_loaded_key_deck(entries: Vec<KeyDeckEntry>) -> Vec<KeyDeckEntry> {
-    let mut out = Vec::with_capacity(entries.len().min(MAX_KEY_DECK_ENTRIES));
+    let mut out = Vec::new();
     let mut seen_ids = HashSet::new();
     for (idx, entry) in entries.into_iter().enumerate() {
         let Ok(mut clean) = sanitize_key_deck_entry(entry, idx) else {

@@ -13,7 +13,6 @@ use crate::types::{
     HostProtocol, KeyDeckEntry, MonitorPreset, ProtectedZone, RdpSecurity, ResizeMethod,
     SavedRegion, SshAuthMethod, SshTunnelConfig,
 };
-use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -759,20 +758,17 @@ struct ReachabilityProbeBody {
     host_ids: Option<Vec<String>>,
 }
 
-async fn probe_hosts_reachability_handler(body: Bytes) -> Response {
-    let req = if body.iter().all(|b| b.is_ascii_whitespace()) {
-        ReachabilityProbeBody::default()
-    } else {
-        match serde_json::from_slice::<ReachabilityProbeBody>(&body) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("Invalid JSON body: {err}") })),
-                )
-                    .into_response();
-            }
-        }
+async fn probe_hosts_reachability_handler(
+    headers: HeaderMap,
+    body: Result<Json<ReachabilityProbeBody>, JsonRejection>,
+) -> Response {
+    let req: ReachabilityProbeBody = match super::parse_optional_json_body(
+        &headers,
+        body,
+        "Invalid host reachability request body",
+    ) {
+        Ok(b) => b,
+        Err(resp) => return resp,
     };
     let Ok(_permit) = reachability_semaphore().clone().try_acquire_owned() else {
         return (

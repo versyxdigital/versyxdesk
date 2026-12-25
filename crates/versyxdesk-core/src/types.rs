@@ -798,8 +798,8 @@ pub const MAX_HOST_TAG_CHARS: usize = 24;
 /// Returns `None` if the resulting list is empty.
 pub fn sanitize_host_tags(raw: Option<Vec<String>>) -> Option<Vec<String>> {
     let items = raw?;
-    let mut out: Vec<String> = Vec::with_capacity(items.len().min(MAX_HOST_TAGS));
-    let mut seen_lower: Vec<String> = Vec::with_capacity(items.len().min(MAX_HOST_TAGS));
+    let mut out: Vec<String> = Vec::new();
+    let mut seen_lower: Vec<String> = Vec::new();
     for tag in items {
         let cleaned: String = tag
             .chars()

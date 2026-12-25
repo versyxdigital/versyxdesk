@@ -2,16 +2,18 @@ use crate::desktop::audio::SessionAudioPacket;
 use crate::desktop::native_proto::{
     ActiveVideoCodec, AnnotationEventPayload, AnnotationStatusPayload, AudioCodec,
     ClientAuthPayload, DisplayModeOp, DisplayModeRequestPayload, DisplayModeResponsePayload,
-    FileChunkPayload, FileListRequestPayload, FileListResponsePayload, FileTransferBeginPayload,
+    FileBrowserOp, FileBrowserRequestPayload, FileBrowserResponsePayload, FileChunkPayload,
+    FileListRequestPayload, FileListResponsePayload, FileTransferBeginPayload,
     FileTransferCancelPayload, FileTransferEventPayload, FrameDecodeScratch,
     HeadlessDisplayStatus, HostInstallMode, HostTelemetryPayload, HostUpdateRequestPayload,
     HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS,
     MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH, MAX_NATIVE_PACKET_BYTES, MAX_PREAUTH_PACKET_BYTES,
-    MAX_SUBSCRIBED_MONITORS, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeClipboardImage,
-    NativeMessage, NativePenEvent, NativePinchGestureEvent, PenPhase, PinchPhase, PowerActionKind,
-    PowerActionRequestPayload, PowerActionResultPayload, PrivacyCurtainRequestPayload,
-    PrivacyCurtainStatusPayload, RELATIVE_MOUSE_BUTTON_MASK, RELATIVE_MOUSE_DELTA_MAX,
-    RemoteCursorShape, SubscribeMonitorsPayload, SupportChatEventPayload,
+    MAX_SHELL_IO_BYTES, MAX_SUBSCRIBED_MONITORS, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION,
+    NativeClipboardImage, NativeMessage, NativePenEvent, NativePinchGestureEvent, PenPhase,
+    PinchPhase, PowerActionKind, PowerActionRequestPayload, PowerActionResultPayload,
+    PrivacyCurtainRequestPayload, PrivacyCurtainStatusPayload, RELATIVE_MOUSE_BUTTON_MASK,
+    RELATIVE_MOUSE_DELTA_MAX, RemoteCursorShape, RemoteShellKind, ShellControlPayload,
+    ShellEventPayload, ShellIoPayload, SubscribeMonitorsPayload, SupportChatEventPayload,
     SupportChatMessagePayload, TokenRole, VideoCodecConfigPayload, VideoCodecMode,
     VideoCodecStatusPayload, WindowControlRequestPayload, WindowControlResponsePayload,
     apply_frame_update_to_rgba_with_scratch, build_client_tls_config, cert_sha256_bytes,
@@ -37,7 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_rustls::TlsConnector;
 
 const NATIVE_EVENT_CHANNEL_CAPACITY: usize = 4;
@@ -177,6 +179,71 @@ impl CursorSinkSlot {
     }
 }
 
+/// Event delivered on a dedicated per-session remote ConPTY shell broadcast channel (strictly FIFO
+/// for `Opened -> Output* -> Exited`, bypassing the 4-slot video event queue and `/ws/events` JSON).
+#[derive(Debug, Clone)]
+pub enum RemoteShellUpdate {
+    Opened {
+        shell_id: u32,
+        shell_kind: RemoteShellKind,
+        shell_label: String,
+        cwd: Option<String>,
+    },
+    Output {
+        shell_id: u32,
+        data: Vec<u8>,
+    },
+    Exited {
+        shell_id: u32,
+        exit_code: Option<i32>,
+        reason: Option<String>,
+    },
+    PolicyChanged {
+        allowed: bool,
+        message: Option<String>,
+    },
+    Error {
+        shell_id: u32,
+        message: String,
+    },
+    SessionDisconnected {
+        reason: String,
+    },
+}
+
+/// Lock-free, connection-scoped sink delivering remote ConPTY shell events/output directly into
+/// `DesktopSession::shell_events_tx` so high-throughput terminal output never stalls video frames.
+#[derive(Clone)]
+pub struct ShellSinkSlot {
+    tx: broadcast::Sender<RemoteShellUpdate>,
+    conn_gate: Option<(Arc<AtomicU64>, u64)>,
+}
+
+impl ShellSinkSlot {
+    pub fn new(tx: broadcast::Sender<RemoteShellUpdate>) -> Self {
+        Self {
+            tx,
+            conn_gate: None,
+        }
+    }
+
+    pub fn scoped(&self, active_conn_id: Arc<AtomicU64>, expected_conn_id: u64) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            conn_gate: Some((active_conn_id, expected_conn_id)),
+        }
+    }
+
+    pub fn publish(&self, update: RemoteShellUpdate) {
+        if let Some((ref active, expected)) = self.conn_gate
+            && active.load(Ordering::Acquire) != expected
+        {
+            return;
+        }
+        let _ = self.tx.send(update);
+    }
+}
+
 fn normalize_host_version(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .trim()
@@ -251,6 +318,10 @@ pub enum DirectNativeEvent {
         annotations_allowed: bool,
         support_chat_supported: bool,
         support_chat_allowed: bool,
+        remote_shell_supported: bool,
+        remote_shell_allowed: bool,
+        file_browser_supported: bool,
+        file_browser_allowed: bool,
     },
     Frame(Arc<RgbaFrame>),
     MonitorFrame {
@@ -285,6 +356,11 @@ pub enum DirectNativeEvent {
     PrivacyCurtainStatus(PrivacyCurtainStatusPayload),
     AnnotationStatus(AnnotationStatusPayload),
     SupportChatEvent(SupportChatEventPayload),
+    RemoteShellPolicy {
+        allowed: bool,
+        message: Option<String>,
+    },
+    FileBrowserPolicy(bool),
     PowerActionsPolicy(bool),
     VideoCodecStatus(VideoCodecStatusPayload),
     DecoderDiag(String),
@@ -344,14 +420,18 @@ enum NativeOutbound {
     PrivacyCurtainRequest(PrivacyCurtainRequestPayload),
     VideoCodecConfig(VideoCodecConfigPayload),
     WindowControlRequest(WindowControlRequestPayload),
+    ShellControl(ShellControlPayload),
+    FileBrowserRequest(FileBrowserRequestPayload),
     Close,
 }
 
 const MAX_PENDING_UI_TREE_REQUESTS: usize = 4;
 const MAX_PENDING_WINDOW_CONTROL_REQUESTS: usize = 4;
 const MAX_PENDING_FILE_LIST_REQUESTS: usize = 4;
+const MAX_PENDING_FILE_BROWSER_REQUESTS: usize = 4;
 const MAX_PENDING_POWER_REQUESTS: usize = 2;
 const MAX_PENDING_DISPLAY_REQUESTS: usize = 4;
+const CLIENT_SHELL_IN_QUEUE_CAPACITY: usize = 32;
 const CLIENT_BULK_CHUNK_QUEUE_CAPACITY: usize = 2;
 const CLIENT_TRANSFER_SINK_CAPACITY: usize = 8;
 
@@ -366,6 +446,8 @@ type PendingUiReqMap = Arc<Mutex<HashMap<u64, oneshot::Sender<UiTreeResponsePayl
 type PendingWindowControlReqMap =
     Arc<Mutex<HashMap<u64, oneshot::Sender<WindowControlResponsePayload>>>>;
 type PendingFileListReqMap = Arc<Mutex<HashMap<u64, oneshot::Sender<FileListResponsePayload>>>>;
+type PendingFileBrowserReqMap =
+    Arc<Mutex<HashMap<u64, oneshot::Sender<FileBrowserResponsePayload>>>>;
 type PendingPowerReqMap = Arc<Mutex<HashMap<u64, oneshot::Sender<PowerActionResultPayload>>>>;
 type PendingDisplayReqMap =
     Arc<Mutex<HashMap<u64, oneshot::Sender<(u64, DisplayModeResponsePayload)>>>>;
@@ -405,6 +487,20 @@ struct PendingFileListReqGuard {
 }
 
 impl Drop for PendingFileListReqGuard {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.request_id);
+    }
+}
+
+struct PendingFileBrowserReqGuard {
+    map: PendingFileBrowserReqMap,
+    request_id: u64,
+}
+
+impl Drop for PendingFileBrowserReqGuard {
     fn drop(&mut self) {
         self.map
             .lock()
@@ -459,6 +555,7 @@ impl Drop for TransferSinkGuard {
 #[derive(Clone)]
 pub struct DirectNativeHandle {
     tx: mpsc::UnboundedSender<NativeOutbound>,
+    shell_in_tx: mpsc::Sender<ShellIoPayload>,
     bulk_tx: mpsc::Sender<FileChunkPayload>,
     shutdown_tx: watch::Sender<bool>,
     ui_automation_supported: Arc<AtomicBool>,
@@ -475,12 +572,16 @@ pub struct DirectNativeHandle {
     precision_gesture_supported: Arc<AtomicBool>,
     annotations_supported: Arc<AtomicBool>,
     support_chat_supported: Arc<AtomicBool>,
+    remote_shell_supported: Arc<AtomicBool>,
+    file_browser_supported: Arc<AtomicBool>,
     next_ui_req_id: Arc<AtomicU64>,
     pending_ui_reqs: PendingUiReqMap,
     next_window_control_req_id: Arc<AtomicU64>,
     pending_window_control_reqs: PendingWindowControlReqMap,
     next_file_list_req_id: Arc<AtomicU64>,
     pending_file_list_reqs: PendingFileListReqMap,
+    next_file_browser_req_id: Arc<AtomicU64>,
+    pending_file_browser_reqs: PendingFileBrowserReqMap,
     next_power_req_id: Arc<AtomicU64>,
     pending_power_reqs: PendingPowerReqMap,
     next_display_req_id: Arc<AtomicU64>,
@@ -774,17 +875,157 @@ impl DirectNativeHandle {
         ))
     }
 
-    pub fn send_file_transfer_begin(&self, req: FileTransferBeginPayload) -> Result<(), String> {
+    pub fn send_file_transfer_begin(&self, mut req: FileTransferBeginPayload) -> Result<(), String> {
         if !self.file_transfer_v2_supported.load(Ordering::Acquire) {
             return Err(
                 "Remote host does not support chunked bidirectional file transfers (upgrade VersyxDesk-Host to v0.1.16+)."
                     .into(),
             );
         }
+        // Strict legacy <= v0.1.27 compatibility: refuse recursive/custom-dir transfers on older
+        // hosts and strip resume fields so older hosts receive clean legacy v2 JSON.
+        if !self.file_browser_supported.load(Ordering::Acquire) {
+            if req.relative_path.is_some() || req.remote_dir.is_some() {
+                return Err(
+                    "Recursive folder & remote directory transfers require VersyxDesk Host v0.1.28+."
+                        .into(),
+                );
+            }
+            req.resume_key = None;
+            req.resume_offset = None;
+            req.resume_prefix_sha256 = None;
+        }
         let clean = req.validated()?;
         self.tx
             .send(NativeOutbound::FileTransferBegin(clean))
             .map_err(|_| "Versyx Native connection is closed.".to_string())
+    }
+
+    pub fn remote_shell_supported(&self) -> bool {
+        self.remote_shell_supported.load(Ordering::Acquire)
+    }
+
+    pub fn file_browser_supported(&self) -> bool {
+        self.file_browser_supported.load(Ordering::Acquire)
+    }
+
+    /// Sends a ConPTY remote shell control packet (`0x3B ShellControl`) to a `v0.1.28+` host.
+    /// Never transmits `0x3B` to legacy `<= v0.1.27` hosts (`!remote_shell_supported`).
+    pub fn send_shell_control(&self, ctrl: ShellControlPayload) -> Result<(), String> {
+        if !self.remote_shell_supported.load(Ordering::Acquire) {
+            return Err(
+                "Remote host does not support interactive ConPTY shell (upgrade VersyxDesk Host to v0.1.28+ or use an Owner token)."
+                    .into(),
+            );
+        }
+        let clean = ctrl.validated()?;
+        self.tx
+            .send(NativeOutbound::ShellControl(clean))
+            .map_err(|_| "Versyx Native connection is closed.".to_string())
+    }
+
+    /// Sends interactive VT/UTF-8 shell stdin bytes (`0x3C ShellInput`) non-blockingly.
+    /// Prioritized strictly below interactive mouse/key/control and above 2 GiB file chunks.
+    pub fn send_shell_input(&self, shell_id: u32, data: Vec<u8>) -> Result<(), String> {
+        if !self.remote_shell_supported.load(Ordering::Acquire) {
+            return Err("Remote shell is not supported on this connection.".into());
+        }
+        if shell_id == 0 || data.is_empty() || data.len() > MAX_SHELL_IO_BYTES {
+            return Err("Invalid shell input chunk size or shell_id.".into());
+        }
+        self.shell_in_tx
+            .try_send(ShellIoPayload { shell_id, data })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => {
+                    "Remote shell input queue is full; wait a moment and try again.".into()
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    "Versyx Native connection is closed.".into()
+                }
+            })
+    }
+
+    /// Sends VT/UTF-8 shell stdin bytes (`0x3C ShellInput`) with async backpressure (for large
+    /// multi-chunk clipboard pastes, capped at 1 MiB). Callers should serialize concurrent
+    /// multi-chunk pastes targeting the same `shell_id` so chunks do not interleave.
+    pub async fn send_shell_input_async(&self, shell_id: u32, data: Vec<u8>) -> Result<(), String> {
+        const MAX_SHELL_PASTE_BYTES: usize = 1024 * 1024;
+        if !self.remote_shell_supported.load(Ordering::Acquire) {
+            return Err("Remote shell is not supported on this connection.".into());
+        }
+        if shell_id == 0 {
+            return Err("Invalid shell_id for remote shell input.".into());
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        if data.len() > MAX_SHELL_PASTE_BYTES {
+            return Err(format!(
+                "Remote shell paste exceeds maximum size of {} KiB.",
+                MAX_SHELL_PASTE_BYTES / 1024
+            ));
+        }
+        for chunk in data.chunks(MAX_SHELL_IO_BYTES) {
+            self.shell_in_tx
+                .send(ShellIoPayload {
+                    shell_id,
+                    data: chunk.to_vec(),
+                })
+                .await
+                .map_err(|_| "Versyx Native connection is closed.".to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Sends a Remote File Browser or recursive `WalkFolder` request (`0x3D` / `0x4B`) to a
+    /// `v0.1.28+` host. Never transmits `0x3D` to legacy `<= v0.1.27` hosts.
+    pub async fn request_file_browser(
+        &self,
+        op: FileBrowserOp,
+        timeout: Duration,
+    ) -> Result<FileBrowserResponsePayload, String> {
+        if !self.file_browser_supported.load(Ordering::Acquire) {
+            return Err(
+                "Remote host does not support Remote File Browser / recursive folder walking (upgrade VersyxDesk Host to v0.1.28+)."
+                    .into(),
+            );
+        }
+        let request_id = self
+            .next_file_browser_req_id
+            .fetch_add(1, Ordering::Relaxed);
+        let validated = FileBrowserRequestPayload { request_id, op }.validated()?;
+        let (resp_tx, resp_rx) = oneshot::channel();
+        {
+            let mut map = self
+                .pending_file_browser_reqs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if map.len() >= MAX_PENDING_FILE_BROWSER_REQUESTS {
+                return Err("Too many concurrent remote file browser requests in flight.".into());
+            }
+            map.insert(request_id, resp_tx);
+        }
+        let _guard = PendingFileBrowserReqGuard {
+            map: self.pending_file_browser_reqs.clone(),
+            request_id,
+        };
+        if self
+            .tx
+            .send(NativeOutbound::FileBrowserRequest(validated))
+            .is_err()
+        {
+            return Err("Versyx Native connection is closed.".into());
+        }
+        match tokio::time::timeout(timeout, resp_rx).await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(_)) => {
+                Err("Versyx Native connection closed before file browser response arrived.".into())
+            }
+            Err(_) => Err(format!(
+                "Timed out waiting for remote file browser response ({} ms).",
+                timeout.as_millis()
+            )),
+        }
     }
 
     /// Sends a single upload chunk onto the lowest-priority bounded bulk queue (applies async
@@ -1027,8 +1268,27 @@ pub fn connect_direct_native_with_taps(
     cursor_sink: Option<CursorSinkSlot>,
     recording_tap: Option<RecordingTapSlot>,
 ) -> (DirectNativeHandle, mpsc::Receiver<DirectNativeEvent>) {
+    connect_direct_native_full(
+        host,
+        initial_audio_enabled,
+        audio_sink,
+        cursor_sink,
+        recording_tap,
+        None,
+    )
+}
+
+pub fn connect_direct_native_full(
+    host: HostConfig,
+    initial_audio_enabled: bool,
+    audio_sink: Option<AudioSinkSlot>,
+    cursor_sink: Option<CursorSinkSlot>,
+    recording_tap: Option<RecordingTapSlot>,
+    shell_sink: Option<ShellSinkSlot>,
+) -> (DirectNativeHandle, mpsc::Receiver<DirectNativeEvent>) {
     let (ev_tx, ev_rx) = mpsc::channel(NATIVE_EVENT_CHANNEL_CAPACITY);
     let (out_tx, out_rx) = mpsc::unbounded_channel();
+    let (shell_in_tx, shell_in_rx) = mpsc::channel(CLIENT_SHELL_IN_QUEUE_CAPACITY);
     let (bulk_tx, bulk_rx) = mpsc::channel(CLIENT_BULK_CHUNK_QUEUE_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let ui_automation_supported = Arc::new(AtomicBool::new(false));
@@ -1045,6 +1305,8 @@ pub fn connect_direct_native_with_taps(
     let precision_gesture_supported = Arc::new(AtomicBool::new(false));
     let annotations_supported = Arc::new(AtomicBool::new(false));
     let support_chat_supported = Arc::new(AtomicBool::new(false));
+    let remote_shell_supported = Arc::new(AtomicBool::new(false));
+    let file_browser_supported = Arc::new(AtomicBool::new(false));
     let next_ui_req_id = Arc::new(AtomicU64::new(1));
     let pending_ui_reqs: PendingUiReqMap = Arc::new(Mutex::new(HashMap::new()));
     let next_window_control_req_id = Arc::new(AtomicU64::new(1));
@@ -1052,6 +1314,9 @@ pub fn connect_direct_native_with_taps(
         Arc::new(Mutex::new(HashMap::new()));
     let next_file_list_req_id = Arc::new(AtomicU64::new(1));
     let pending_file_list_reqs: PendingFileListReqMap = Arc::new(Mutex::new(HashMap::new()));
+    let next_file_browser_req_id = Arc::new(AtomicU64::new(1));
+    let pending_file_browser_reqs: PendingFileBrowserReqMap =
+        Arc::new(Mutex::new(HashMap::new()));
     let next_power_req_id = Arc::new(AtomicU64::new(1));
     let pending_power_reqs: PendingPowerReqMap = Arc::new(Mutex::new(HashMap::new()));
     let next_display_req_id = Arc::new(AtomicU64::new(1));
@@ -1072,10 +1337,13 @@ pub fn connect_direct_native_with_taps(
     let loop_precision_gesture_supported = precision_gesture_supported.clone();
     let loop_annotations_supported = annotations_supported.clone();
     let loop_support_chat_supported = support_chat_supported.clone();
+    let loop_remote_shell_supported = remote_shell_supported.clone();
+    let loop_file_browser_supported = file_browser_supported.clone();
     let loop_out_tx = out_tx.clone();
     let loop_pending_ui = pending_ui_reqs.clone();
     let loop_pending_window_control = pending_window_control_reqs.clone();
     let loop_pending_file_list = pending_file_list_reqs.clone();
+    let loop_pending_file_browser = pending_file_browser_reqs.clone();
     let loop_pending_power = pending_power_reqs.clone();
     let loop_pending_display = pending_display_reqs.clone();
     let loop_transfer_sinks = active_transfer_sinks.clone();
@@ -1086,8 +1354,10 @@ pub fn connect_direct_native_with_taps(
             audio_sink,
             cursor_sink,
             recording_tap,
+            shell_sink,
             ev_tx.clone(),
             out_rx,
+            shell_in_rx,
             bulk_rx,
             shutdown_rx,
             loop_ui_supported.clone(),
@@ -1104,10 +1374,13 @@ pub fn connect_direct_native_with_taps(
             loop_precision_gesture_supported.clone(),
             loop_annotations_supported.clone(),
             loop_support_chat_supported.clone(),
+            loop_remote_shell_supported.clone(),
+            loop_file_browser_supported.clone(),
             loop_out_tx.clone(),
             loop_pending_ui.clone(),
             loop_pending_window_control.clone(),
             loop_pending_file_list.clone(),
+            loop_pending_file_browser.clone(),
             loop_pending_power.clone(),
             loop_pending_display.clone(),
             loop_transfer_sinks.clone(),
@@ -1131,6 +1404,8 @@ pub fn connect_direct_native_with_taps(
         loop_precision_gesture_supported.store(false, Ordering::Release);
         loop_annotations_supported.store(false, Ordering::Release);
         loop_support_chat_supported.store(false, Ordering::Release);
+        loop_remote_shell_supported.store(false, Ordering::Release);
+        loop_file_browser_supported.store(false, Ordering::Release);
         loop_pending_ui
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1140,6 +1415,10 @@ pub fn connect_direct_native_with_taps(
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         loop_pending_file_list
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        loop_pending_file_browser
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -1161,6 +1440,7 @@ pub fn connect_direct_native_with_taps(
     (
         DirectNativeHandle {
             tx: out_tx,
+            shell_in_tx,
             bulk_tx,
             shutdown_tx,
             ui_automation_supported,
@@ -1177,12 +1457,16 @@ pub fn connect_direct_native_with_taps(
             precision_gesture_supported,
             annotations_supported,
             support_chat_supported,
+            remote_shell_supported,
+            file_browser_supported,
             next_ui_req_id,
             pending_ui_reqs,
             next_window_control_req_id,
             pending_window_control_reqs,
             next_file_list_req_id,
             pending_file_list_reqs,
+            next_file_browser_req_id,
+            pending_file_browser_reqs,
             next_power_req_id,
             pending_power_reqs,
             next_display_req_id,
@@ -1200,8 +1484,10 @@ async fn run_direct_native_loop(
     audio_sink: Option<AudioSinkSlot>,
     cursor_sink: Option<CursorSinkSlot>,
     recording_tap: Option<RecordingTapSlot>,
+    shell_sink: Option<ShellSinkSlot>,
     ev_tx: mpsc::Sender<DirectNativeEvent>,
     mut out_rx: mpsc::UnboundedReceiver<NativeOutbound>,
+    mut shell_in_rx: mpsc::Receiver<ShellIoPayload>,
     mut bulk_rx: mpsc::Receiver<FileChunkPayload>,
     mut shutdown_rx: watch::Receiver<bool>,
     ui_automation_supported_flag: Arc<AtomicBool>,
@@ -1218,10 +1504,13 @@ async fn run_direct_native_loop(
     precision_gesture_supported_flag: Arc<AtomicBool>,
     annotations_supported_flag: Arc<AtomicBool>,
     support_chat_supported_flag: Arc<AtomicBool>,
+    remote_shell_supported_flag: Arc<AtomicBool>,
+    file_browser_supported_flag: Arc<AtomicBool>,
     internal_out_tx: mpsc::UnboundedSender<NativeOutbound>,
     pending_ui_reqs: PendingUiReqMap,
     pending_window_control_reqs: PendingWindowControlReqMap,
     pending_file_list_reqs: PendingFileListReqMap,
+    pending_file_browser_reqs: PendingFileBrowserReqMap,
     pending_power_reqs: PendingPowerReqMap,
     pending_display_reqs: PendingDisplayReqMap,
     active_transfer_sinks: TransferSinkMap,
@@ -1352,8 +1641,8 @@ async fn run_direct_native_loop(
             pen_input_capable: true,
             precision_gesture_capable: true,
             attended_support_capable: true,
-            remote_shell_capable: false,
-            file_browser_capable: false,
+            remote_shell_capable: true,
+            file_browser_capable: true,
         }),
     )
     .await?;
@@ -1528,6 +1817,13 @@ async fn run_direct_native_loop(
     let host_annotations_allowed = auth.annotations_supported && auth.annotations_allowed;
     let host_support_chat_supported = auth.support_chat_supported;
     let host_support_chat_allowed = auth.support_chat_supported && auth.support_chat_allowed;
+    let host_is_owner_token = !matches!(auth.token_role, Some(role) if role != TokenRole::Owner);
+    let host_remote_shell_supported = auth.remote_shell_supported;
+    let host_remote_shell_allowed =
+        auth.remote_shell_supported && auth.remote_shell_allowed && host_is_owner_token;
+    let host_file_browser_supported = auth.file_browser_supported;
+    let host_file_browser_allowed =
+        auth.file_browser_supported && auth.file_browser_allowed && host_is_owner_token;
     ui_automation_supported_flag.store(host_ui_automation_supported, Ordering::Release);
     remote_update_supported_flag.store(host_remote_update_supported, Ordering::Release);
     file_transfer_v2_supported_flag.store(host_file_transfer_v2_supported, Ordering::Release);
@@ -1542,6 +1838,8 @@ async fn run_direct_native_loop(
     precision_gesture_supported_flag.store(host_precision_gesture_supported, Ordering::Release);
     annotations_supported_flag.store(host_annotations_supported, Ordering::Release);
     support_chat_supported_flag.store(host_support_chat_supported, Ordering::Release);
+    remote_shell_supported_flag.store(host_remote_shell_supported, Ordering::Release);
+    file_browser_supported_flag.store(host_file_browser_supported, Ordering::Release);
 
     // Prefer post-auth metadata from AuthResult (falls back to ServerHello for mock servers).
     let (init_w, init_h, init_name, init_monitors, init_active_mon) =
@@ -1634,6 +1932,10 @@ async fn run_direct_native_loop(
             annotations_allowed: host_annotations_allowed,
             support_chat_supported: host_support_chat_supported,
             support_chat_allowed: host_support_chat_allowed,
+            remote_shell_supported: host_remote_shell_supported,
+            remote_shell_allowed: host_remote_shell_allowed,
+            file_browser_supported: host_file_browser_supported,
+            file_browser_allowed: host_file_browser_allowed,
         })
         .await;
 
@@ -1657,6 +1959,7 @@ async fn run_direct_native_loop(
         let mut keepalive = tokio::time::interval_at(first_tick, Duration::from_secs(2));
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+        let mut shell_in_closed = false;
         let mut bulk_closed = false;
         let mut last_rel_button_mask: u8 = 0;
 
@@ -1924,9 +2227,20 @@ async fn run_direct_native_loop(
                                 }
                                 NativeMessage::FileListRequest(req)
                             }
-                            NativeOutbound::FileTransferBegin(req) => {
+                            NativeOutbound::FileTransferBegin(mut req) => {
                                 if !host_file_transfer_v2_supported {
                                     continue;
+                                }
+                                // Defense-in-depth legacy <= v0.1.27 guard: never leak M15
+                                // extended fields (`relative_path`/`remote_dir`/`resume_*`) to
+                                // hosts that did not negotiate `file_browser_supported`.
+                                if !host_file_browser_supported {
+                                    if req.relative_path.is_some() || req.remote_dir.is_some() {
+                                        continue;
+                                    }
+                                    req.resume_key = None;
+                                    req.resume_offset = None;
+                                    req.resume_prefix_sha256 = None;
                                 }
                                 NativeMessage::FileTransferBegin(req)
                             }
@@ -1968,6 +2282,18 @@ async fn run_direct_native_loop(
                                 }
                                 NativeMessage::WindowControlRequest(req)
                             }
+                            NativeOutbound::ShellControl(ctrl) => {
+                                if !host_remote_shell_supported || !host_is_owner_token {
+                                    continue;
+                                }
+                                NativeMessage::ShellControl(ctrl)
+                            }
+                            NativeOutbound::FileBrowserRequest(req) => {
+                                if !host_file_browser_supported {
+                                    continue;
+                                }
+                                NativeMessage::FileBrowserRequest(req)
+                            }
                             NativeOutbound::Close => {
                                 let _ = tokio::time::timeout(
                                     Duration::from_millis(250),
@@ -1978,6 +2304,19 @@ async fn run_direct_native_loop(
                             }
                         };
                         write_native_message(&mut writer, &wire_msg).await?;
+                    }
+                }
+                maybe_shell = shell_in_rx.recv(), if !shell_in_closed => {
+                    match maybe_shell {
+                        Some(io) => {
+                            if host_remote_shell_supported && host_is_owner_token {
+                                write_native_message(&mut writer, &NativeMessage::ShellInput(io))
+                                    .await?;
+                            }
+                        }
+                        None => {
+                            shell_in_closed = true;
+                        }
                     }
                 }
                 maybe_chunk = bulk_rx.recv(), if !bulk_closed => {
@@ -2012,6 +2351,7 @@ async fn run_direct_native_loop(
     let reader_pending_ui_reqs = pending_ui_reqs.clone();
     let reader_pending_window_control = pending_window_control_reqs.clone();
     let reader_pending_file_list = pending_file_list_reqs.clone();
+    let reader_pending_file_browser = pending_file_browser_reqs.clone();
     let reader_pending_power = pending_power_reqs.clone();
     let reader_pending_display = pending_display_reqs.clone();
     let reader_transfer_sinks = active_transfer_sinks.clone();
@@ -2080,6 +2420,7 @@ async fn run_direct_native_loop(
         let mut last_decoder_emitted: Option<String> = None;
         let mut last_video_luma: Option<(f32, Instant)> = None;
         let mut last_polish_delta: Option<String> = None;
+        let mut last_file_browser_allowed = host_file_browser_allowed;
 
         loop {
             let next_msg = match tokio::time::timeout(
@@ -2488,6 +2829,99 @@ async fn run_direct_native_loop(
                         let _ = reader_ev_tx
                             .send(DirectNativeEvent::SupportChatEvent(ev.sanitized()))
                             .await;
+                    }
+                }
+                NativeMessage::ShellOutput(io) => {
+                    if host_remote_shell_supported
+                        && host_is_owner_token
+                        && let Some(ref sink) = shell_sink
+                    {
+                        sink.publish(RemoteShellUpdate::Output {
+                            shell_id: io.shell_id,
+                            data: io.data,
+                        });
+                    }
+                }
+                NativeMessage::ShellEvent(ev) => {
+                    if host_remote_shell_supported {
+                        let clean = ev.sanitized();
+                        match clean {
+                            ShellEventPayload::Opened {
+                                shell_id,
+                                shell_kind,
+                                shell_label,
+                                cwd,
+                            } => {
+                                if host_is_owner_token
+                                    && let Some(ref sink) = shell_sink
+                                {
+                                    sink.publish(RemoteShellUpdate::Opened {
+                                        shell_id,
+                                        shell_kind,
+                                        shell_label,
+                                        cwd,
+                                    });
+                                }
+                            }
+                            ShellEventPayload::Exited {
+                                shell_id,
+                                exit_code,
+                                reason,
+                            } => {
+                                if host_is_owner_token
+                                    && let Some(ref sink) = shell_sink
+                                {
+                                    sink.publish(RemoteShellUpdate::Exited {
+                                        shell_id,
+                                        exit_code,
+                                        reason,
+                                    });
+                                }
+                            }
+                            ShellEventPayload::PolicyChanged { allowed, message } => {
+                                let effective_allowed = allowed && host_is_owner_token;
+                                if let Some(ref sink) = shell_sink {
+                                    sink.publish(RemoteShellUpdate::PolicyChanged {
+                                        allowed: effective_allowed,
+                                        message: message.clone(),
+                                    });
+                                }
+                                let _ = reader_ev_tx
+                                    .send(DirectNativeEvent::RemoteShellPolicy {
+                                        allowed: effective_allowed,
+                                        message,
+                                    })
+                                    .await;
+                            }
+                            ShellEventPayload::Error { shell_id, message } => {
+                                if host_is_owner_token
+                                    && let Some(ref sink) = shell_sink
+                                {
+                                    sink.publish(RemoteShellUpdate::Error { shell_id, message });
+                                }
+                            }
+                        }
+                    }
+                }
+                NativeMessage::FileBrowserResponse(resp) => {
+                    if host_file_browser_supported {
+                        let mut clean = resp.sanitized();
+                        clean.allowed = clean.allowed && host_is_owner_token;
+                        if clean.request_id == 0 || clean.allowed != last_file_browser_allowed {
+                            last_file_browser_allowed = clean.allowed;
+                            let _ = reader_ev_tx
+                                .send(DirectNativeEvent::FileBrowserPolicy(clean.allowed))
+                                .await;
+                        }
+                        if clean.request_id != 0 {
+                            let tx = reader_pending_file_browser
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&clean.request_id);
+                            if let Some(tx) = tx {
+                                let _ = tx.send(clean);
+                            }
+                        }
                     }
                 }
                 NativeMessage::VideoCodecStatus(status) => {

@@ -58,7 +58,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   │   └── updater.rs             # GitHub Releases updater, SHA-256 verification, scriptless swap
     │   └── tests/engine_tests.rs      # Unit & integration test suite
     ├── versyxdesk-host/               # Zero-config Windows streaming agent (versyxdesk-host.exe)
-    │   └── src/                       # main, assets, audio (WASAPI loopback), audit (session audit ring),
+    │   └── src/                       # main, annotations (click-through layered laser/draw overlay), assets, audio (WASAPI loopback), audit (session audit ring),
     │                                  # capture (DXGI+GDI zero-copy GPU video), curtain (WDA_EXCLUDEFROMCAPTURE + LL input filter),
     │                                  # d3d11_video (IMFDXGIDeviceManager + ID3D11VideoProcessor BGRA→NV12),
     │                                  # discovery (IOCP mDNS responder), display (dynamic mode/DPI + VDD detect),

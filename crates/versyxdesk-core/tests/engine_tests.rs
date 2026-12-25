@@ -2337,6 +2337,8 @@ async fn direct_native_tls_end_to_end_live_session() {
             | DirectNativeEvent::MonitorFrame { .. }
             | DirectNativeEvent::ApprovalPending { .. }
             | DirectNativeEvent::PrivacyCurtainStatus(_)
+            | DirectNativeEvent::AnnotationStatus(_)
+            | DirectNativeEvent::SupportChatEvent(_)
             | DirectNativeEvent::PowerActionsPolicy(_)
             | DirectNativeEvent::VideoCodecStatus(_) => {}
             DirectNativeEvent::Error(e) => panic!("Unexpected native error: {e}"),
@@ -4701,6 +4703,14 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         files_allowed: true,
         ssh_jump_via: None,
         video_recording: None,
+        annotations_supported: false,
+        annotations_allowed: false,
+        annotations_active: false,
+        annotations_captured_in_video: false,
+        support_chat_supported: false,
+        support_chat_allowed: false,
+        support_chat_count: 0,
+        support_chat_last_id: 0,
         remote_update: None,
         reconnect: None,
     };
@@ -6977,6 +6987,14 @@ fn milestone2_json_camel_case_wire_contract() {
         files_allowed: true,
         ssh_jump_via: None,
         video_recording: None,
+        annotations_supported: false,
+        annotations_allowed: false,
+        annotations_active: false,
+        annotations_captured_in_video: false,
+        support_chat_supported: false,
+        support_chat_allowed: false,
+        support_chat_count: 0,
+        support_chat_last_id: 0,
         remote_update: None,
         reconnect: Some(ReconnectStatus {
             attempt: 3,
@@ -30599,4 +30617,510 @@ fn session_recorder_tap_slot_generation_and_connection_scope_guards() {
     // Current gen2 detach succeeds cleanly
     assert!(slot.detach_if_gen(gen2));
     assert!(!slot.is_active());
+}
+
+#[test]
+fn attended_support_wire_protocol_roundtrip_bounds_and_sanitization() {
+    use versyxdesk_core::desktop::native_proto::{
+        AnnotationEventPayload, AnnotationPoint, AnnotationStatusPayload,
+        DEFAULT_ANNOTATION_COLOR_RGB, MAX_ANNOTATION_POINTS_PER_PACKET,
+        MAX_SUPPORT_CHAT_TEXT_BYTES, NativeMessage, SupportChatEventPayload,
+        SupportChatMessagePayload, SupportChatSender, decode_native_payload,
+        encode_native_payload,
+    };
+
+    // 1. 0x39 AnnotationEvent: LaserMove, LaserOff, StrokeSegment (>64 pts capped, thickness clamped, color defaulted), ClearAll
+    let oversized_pts: Vec<AnnotationPoint> = (0..100)
+        .map(|i| AnnotationPoint {
+            x: i * 10 - 50,
+            y: i * 10 + 99_999,
+        })
+        .collect();
+    let stroke_msg = NativeMessage::AnnotationEvent(AnnotationEventPayload::StrokeSegment {
+        stroke_id: 7,
+        monitor_index: 1,
+        color_rgb: 0, // must default to signal red
+        thickness_px: 99,
+        points: oversized_pts,
+        finished: true,
+    });
+    let (tag, body) = encode_native_payload(&stroke_msg).expect("encode StrokeSegment");
+    assert_eq!(tag, 0x39);
+    match decode_native_payload(tag, &body).expect("decode StrokeSegment") {
+        NativeMessage::AnnotationEvent(AnnotationEventPayload::StrokeSegment {
+            stroke_id,
+            monitor_index,
+            color_rgb,
+            thickness_px,
+            points,
+            finished,
+        }) => {
+            assert_eq!(stroke_id, 7);
+            assert_eq!(monitor_index, 1);
+            assert_eq!(color_rgb, DEFAULT_ANNOTATION_COLOR_RGB);
+            assert_eq!(thickness_px, 12);
+            assert_eq!(points.len(), MAX_ANNOTATION_POINTS_PER_PACKET);
+            assert_eq!(points[0].x, 0);
+            assert!(points[0].y <= 8192);
+            assert!(finished);
+        }
+        other => panic!("unexpected decoded message: {other:?}"),
+    }
+
+    for ev in [
+        AnnotationEventPayload::LaserMove {
+            monitor_index: 0,
+            x: 320,
+            y: 240,
+            color_rgb: 0x0038_BDF8,
+        },
+        AnnotationEventPayload::LaserOff,
+        AnnotationEventPayload::ClearAll,
+    ] {
+        let (t, b) = encode_native_payload(&NativeMessage::AnnotationEvent(ev.clone())).unwrap();
+        assert_eq!(t, 0x39);
+        match decode_native_payload(t, &b).unwrap() {
+            NativeMessage::AnnotationEvent(dec) => assert_eq!(dec, ev),
+            other => panic!("unexpected decoded annotation: {other:?}"),
+        }
+    }
+
+    // 2. 0x3A SupportChatMessage: strips BiDi/controls, normalizes CRLF, rejects empty, caps 4-byte emoji under 4 KiB
+    let dirty_msg = NativeMessage::SupportChatMessage(SupportChatMessagePayload {
+        text: "  Hello\u{202E}\u{0007}\r\nWorld!  ".into(),
+        client_msg_id: Some("msg-123!@#".into()),
+        sender_name: Some("Tech\u{202E}Admin".into()),
+    });
+    let (t_chat, b_chat) = encode_native_payload(&dirty_msg).expect("encode SupportChatMessage");
+    assert_eq!(t_chat, 0x3A);
+    match decode_native_payload(t_chat, &b_chat).expect("decode SupportChatMessage") {
+        NativeMessage::SupportChatMessage(clean) => {
+            assert_eq!(clean.text, "Hello\nWorld!");
+            assert_eq!(clean.client_msg_id.as_deref(), Some("msg-123"));
+            assert_eq!(clean.sender_name.as_deref(), Some("TechAdmin"));
+        }
+        other => panic!("unexpected decoded chat: {other:?}"),
+    }
+
+    // Empty/whitespace-only chat rejected
+    assert!(
+        encode_native_payload(&NativeMessage::SupportChatMessage(
+            SupportChatMessagePayload {
+                text: " \r\n\u{202E} ".into(),
+                client_msg_id: None,
+                sender_name: None,
+            }
+        ))
+        .is_err()
+    );
+
+    // 1000 four-byte emojis must cap cleanly to <= MAX_SUPPORT_CHAT_TEXT_BYTES and fit under 4 KiB wire cap
+    let emoji_flood = "🚀".repeat(1_000);
+    let (t_em, b_em) = encode_native_payload(&NativeMessage::SupportChatMessage(
+        SupportChatMessagePayload {
+            text: emoji_flood,
+            client_msg_id: None,
+            sender_name: None,
+        },
+    ))
+    .expect("emoji flood encodes cleanly under 4 KiB cap");
+    assert!(b_em.len() <= 4096);
+    match decode_native_payload(t_em, &b_em).unwrap() {
+        NativeMessage::SupportChatMessage(clean) => {
+            assert!(clean.text.len() <= MAX_SUPPORT_CHAT_TEXT_BYTES);
+            assert!(!clean.text.is_empty());
+        }
+        other => panic!("unexpected decoded emoji chat: {other:?}"),
+    }
+
+    // 3. 0x47 AnnotationStatus & 0x48 SupportChatEvent round-trip + UTF-8/escape cap + oversized rejection
+    let (t_st_em, b_st_em) = encode_native_payload(&NativeMessage::AnnotationStatus(
+        AnnotationStatusPayload {
+            allowed: true,
+            active: true,
+            captured_in_video: false,
+            message: Some("🔥".repeat(200)),
+            error: Some("⚠️".repeat(200)),
+        },
+    ))
+    .expect("4-byte emoji in both message and error must fit under 512 B wire limit");
+    assert_eq!(t_st_em, 0x47);
+    assert!(b_st_em.len() <= 512);
+
+    let (t_st_esc, b_st_esc) = encode_native_payload(&NativeMessage::AnnotationStatus(
+        AnnotationStatusPayload {
+            allowed: true,
+            active: true,
+            captured_in_video: false,
+            message: Some("\"\\".repeat(160)),
+            error: Some("\"\\".repeat(160)),
+        },
+    ))
+    .expect("worst-case JSON-escaped quotes/backslashes must fit under 512 B wire limit");
+    assert_eq!(t_st_esc, 0x47);
+    assert!(b_st_esc.len() <= 512);
+
+    let (t_st, b_st) = encode_native_payload(&NativeMessage::AnnotationStatus(
+        AnnotationStatusPayload {
+            allowed: true,
+            active: true,
+            captured_in_video: false,
+            message: Some("Overlay active".into()),
+            error: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(t_st, 0x47);
+    match decode_native_payload(t_st, &b_st).unwrap() {
+        NativeMessage::AnnotationStatus(st) => {
+            assert!(st.allowed && st.active && !st.captured_in_video);
+            assert_eq!(st.message.as_deref(), Some("Overlay active"));
+        }
+        other => panic!("unexpected status: {other:?}"),
+    }
+
+    let (t_ev, b_ev) = encode_native_payload(&NativeMessage::SupportChatEvent(
+        SupportChatEventPayload {
+            id: 42,
+            sender: SupportChatSender::Host,
+            sender_name: "DESKTOP-DEMO".into(),
+            text: "Please click Settings".into(),
+            timestamp_ms: 1_700_000_000_000,
+            client_msg_id: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(t_ev, 0x48);
+    match decode_native_payload(t_ev, &b_ev).unwrap() {
+        NativeMessage::SupportChatEvent(ev) => {
+            assert_eq!(ev.id, 42);
+            assert_eq!(ev.sender, SupportChatSender::Host);
+            assert_eq!(ev.text, "Please click Settings");
+        }
+        other => panic!("unexpected chat event: {other:?}"),
+    }
+
+    // Oversized wire frames rejected immediately
+    assert!(decode_native_payload(0x39, &vec![b'a'; 4097]).is_err());
+    assert!(decode_native_payload(0x3A, &vec![b'a'; 4097]).is_err());
+    assert!(decode_native_payload(0x47, &vec![b'a'; 513]).is_err());
+    assert!(decode_native_payload(0x48, &vec![b'a'; 4097]).is_err());
+}
+
+#[tokio::test]
+async fn attended_support_rest_endpoints_human_only_and_excluded_from_mcp() {
+    use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
+    use versyxdesk_core::mcp::mcp_tool_definitions;
+
+    // Strictly excluded from MCP
+    for tool in mcp_tool_definitions().as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap_or("");
+        assert!(
+            !name.contains("annotation")
+                && !name.contains("laser")
+                && !name.contains("support_chat"),
+            "Attended support tools must remain strictly human-only, found MCP tool: {name}"
+        );
+    }
+
+    let handle = start_server("127.0.0.1", 0, None)
+        .await
+        .expect("start_server");
+    let base = format!("http://{}", handle.local_addr);
+    let client = reqwest::Client::new();
+
+    let sess = SESSION_MANAGER
+        .create_session("sandbox-win11", Some(640), Some(360))
+        .expect("sandbox session");
+
+    // GET /api/sessions/{id}/chat returns supported=false, empty messages on Sandbox
+    let get_resp = client
+        .get(format!("{base}/api/sessions/{}/chat", sess.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = get_resp.json().await.unwrap();
+    assert_eq!(body["supported"], false);
+    assert_eq!(body["allowed"], false);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 0);
+
+    // POST /api/sessions/{id}/chat rejects empty text & non-Native protocol with 400
+    let empty_resp = client
+        .post(format!("{base}/api/sessions/{}/chat", sess.id))
+        .json(&serde_json::json!({ "text": "   " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let sandbox_resp = client
+        .post(format!("{base}/api/sessions/{}/chat", sess.id))
+        .json(&serde_json::json!({ "text": "Hello host!" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sandbox_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Unknown session returns 404
+    let miss_resp = client
+        .get(format!("{base}/api/sessions/no-such-session/chat"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(miss_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    SESSION_MANAGER.delete_session(&sess.id);
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn attended_support_legacy_negotiation_reconnect_reset_and_vault_clear() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        AnnotationEventPayload, AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeMessage,
+        ServerHelloPayload, SupportChatEventPayload, SupportChatSender, build_server_tls_config,
+        cert_sha256_bytes, compute_server_auth_hmac, load_or_generate_host_cert, read_native_message,
+        read_native_message_or_eof, verify_client_auth_hmac, write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::{SESSION_MANAGER, SupportChatError};
+    use versyxdesk_core::store::config::UpsertHostInput;
+    use versyxdesk_core::types::{HostProtocol, MonitorInfo, SessionStreamEvent};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-m14-attended-e2e-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(cert_der.as_ref());
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let secret = "VXD-DEMO-M14-ATTENDED".to_string();
+
+    let legacy_received_attended = Arc::new(AtomicBool::new(false));
+    let server_conns = Arc::new(AtomicUsize::new(0));
+    let server_secret = secret.clone();
+    let server_legacy_flag = legacy_received_attended.clone();
+    let server_conns_bg = server_conns.clone();
+
+    let server_task = tokio::spawn(async move {
+        // Conn 0: modern v0.1.27 host (sends chat id=1)
+        // Conn 1: restarted modern v0.1.27 host (restarts chat id=1 after reconnect)
+        // Conn 2: legacy <= v0.1.26 host (annotations/chat unsupported; must receive zero 0x39/0x3A)
+        for conn_idx in 0..3usize {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let Ok(tls) = acceptor.accept(tcp).await else {
+                continue;
+            };
+            server_conns_bg.fetch_add(1, Ordering::SeqCst);
+            let (mut r, mut w) = tokio::io::split(tls);
+            let nonce = [0x44u8; 32];
+            write_native_message(
+                &mut w,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: String::new(),
+                    nonce,
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+            let NativeMessage::ClientAuth(auth) = read_native_message(&mut r).await.unwrap() else {
+                continue;
+            };
+            assert!(
+                auth.attended_support_capable,
+                "v0.1.27 client must advertise attended_support_capable"
+            );
+            assert!(verify_client_auth_hmac(
+                &server_secret,
+                &cert_sha256,
+                &nonce,
+                &auth.client_nonce,
+                &auth.hmac_sha256,
+            ));
+            let server_hmac =
+                compute_server_auth_hmac(&server_secret, &cert_sha256, &nonce, &auth.client_nonce);
+            let is_modern = conn_idx < 2;
+            write_native_message(
+                &mut w,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "OK".into(),
+                    server_hmac,
+                    host_name: "AttendedMockHost".into(),
+                    host_version: if is_modern { "0.1.27" } else { "0.1.26" }.into(),
+                    monitors: vec![MonitorInfo {
+                        index: 0,
+                        name: "Display 1".into(),
+                        width: 640,
+                        height: 360,
+                        x: 0,
+                        y: 0,
+                        primary: true,
+                        hdr: false,
+                    }],
+                    active_monitor: 0,
+                    width: 640,
+                    height: 360,
+                    annotations_supported: is_modern,
+                    annotations_allowed: is_modern,
+                    support_chat_supported: is_modern,
+                    support_chat_allowed: is_modern,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+            if is_modern {
+                let text = if conn_idx == 0 {
+                    "Hello from boot #1"
+                } else {
+                    "Hello from boot #2 after host restart"
+                };
+                write_native_message(
+                    &mut w,
+                    &NativeMessage::SupportChatEvent(SupportChatEventPayload {
+                        id: 1, // Deliberately reuses id=1 across restart to verify reconnect reset!
+                        sender: SupportChatSender::Host,
+                        sender_name: "AttendedMockHost".into(),
+                        text: text.into(),
+                        timestamp_ms: 1_700_000_000_000 + conn_idx as i64,
+                        client_msg_id: None,
+                    }),
+                )
+                .await
+                .unwrap();
+            }
+
+            while let Ok(Some(msg)) = read_native_message_or_eof(&mut r).await {
+                if !is_modern
+                    && matches!(
+                        msg,
+                        NativeMessage::AnnotationEvent(_) | NativeMessage::SupportChatMessage(_)
+                    )
+                {
+                    server_legacy_flag.store(true, Ordering::SeqCst);
+                }
+            }
+            let _ = w.shutdown().await;
+        }
+    });
+
+    let host_id = format!("m14-attended-mock-{}", uuid::Uuid::new_v4());
+    CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: Some(host_id.clone()),
+        name: "M14 Attended Mock".into(),
+        description: None,
+        protocol: Some(HostProtocol::Native),
+        hostname: "127.0.0.1".into(),
+        port: Some(port),
+        password: Some(secret),
+        ignore_cert: Some(true),
+        width: Some(640),
+        height: Some(360),
+        enable_audio: Some(false),
+        ..Default::default()
+    });
+
+    // Conn 0: modern host registered in SESSION_MANAGER
+    let sess = SESSION_MANAGER
+        .create_session(&host_id, Some(640), Some(360))
+        .expect("create native mock session");
+    let mut ev_rx = sess.subscribe_events();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if sess.get_info().connected && !sess.support_chat_messages().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(sess.get_info().annotations_supported);
+    assert!(sess.get_info().support_chat_supported);
+    assert_eq!(sess.support_chat_messages().len(), 1);
+    assert_eq!(sess.support_chat_messages()[0].text, "Hello from boot #1");
+
+    // Verify Vault Lock cleanup path (`SESSION_MANAGER.clear_all_support_chats()`) wipes ephemeral chat
+    SESSION_MANAGER.clear_all_support_chats();
+    assert!(sess.support_chat_messages().is_empty());
+    assert_eq!(sess.get_info().support_chat_count, 0);
+    let mut saw_cleared_ev = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if matches!(ev, SessionStreamEvent::SupportChatCleared) {
+            saw_cleared_ev = true;
+        }
+    }
+    assert!(saw_cleared_ev, "clear_all_support_chats must emit SupportChatCleared");
+
+    // Conn 1: reconnect to restarted host reusing message id=1 -> must accept fresh id=1 cleanly
+    sess.reconnect();
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline2 {
+        let msgs = sess.support_chat_messages();
+        if msgs.len() == 1 && msgs[0].text.contains("boot #2") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        sess.support_chat_messages()
+            .first()
+            .map(|m| m.text.as_str()),
+        Some("Hello from boot #2 after host restart"),
+        "Reconnect must clear ephemeral chat so restarted host id=1 is never dropped as duplicate"
+    );
+    SESSION_MANAGER.delete_session(&sess.id);
+
+    // Conn 2: legacy <= v0.1.26 host -> client must NEVER send 0x39 or 0x3A over the wire
+    let legacy_sess = SESSION_MANAGER
+        .create_session(&host_id, Some(640), Some(360))
+        .expect("create legacy mock session");
+    let deadline3 = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline3 {
+        if legacy_sess.get_info().connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let linfo = legacy_sess.get_info();
+    assert!(linfo.connected);
+    assert!(!linfo.annotations_supported);
+    assert!(!linfo.support_chat_supported);
+    assert!(
+        legacy_sess
+            .send_annotation_event(AnnotationEventPayload::LaserMove {
+                monitor_index: 0,
+                x: 100,
+                y: 100,
+                color_rgb: 0x00EF_4444,
+            })
+            .is_err()
+    );
+    assert!(matches!(
+        legacy_sess.send_support_chat("Should never cross wire".into(), None),
+        Err(SupportChatError::Unsupported(_))
+    ));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !legacy_received_attended.load(Ordering::SeqCst),
+        "Client MUST NEVER transmit 0x39 or 0x3A to legacy <= v0.1.26 hosts"
+    );
+
+    SESSION_MANAGER.delete_session(&legacy_sess.id);
+    CONFIG_STORE.delete_host(&host_id);
+    let _ = tokio::time::timeout(Duration::from_secs(3), server_task).await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert_eq!(server_conns.load(Ordering::SeqCst), 3);
 }

@@ -706,6 +706,13 @@ pub fn build_diagnostics_bundle(
                     caps.push("video");
                 }
             }
+            if s.annotations_supported || s.support_chat_supported {
+                caps.push(if s.annotations_allowed || s.support_chat_allowed {
+                    "support"
+                } else {
+                    "support:off"
+                });
+            }
             let caps_str = if caps.is_empty() {
                 "—".to_string()
             } else {
@@ -1174,6 +1181,14 @@ mod tests {
             files_allowed: true,
             ssh_jump_via: None,
             video_recording: None,
+            annotations_supported: false,
+            annotations_allowed: false,
+            annotations_active: false,
+            annotations_captured_in_video: false,
+            support_chat_supported: false,
+            support_chat_allowed: false,
+            support_chat_count: 0,
+            support_chat_last_id: 0,
             remote_update: None,
             reconnect: None,
         }]

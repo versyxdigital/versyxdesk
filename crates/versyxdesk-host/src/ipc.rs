@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::watch;
 use versyxdesk_core::desktop::native_proto::{
-    HeadlessDisplayStatus, TokenPermissions, TokenRole,
+    HeadlessDisplayStatus, SupportChatEventPayload, TokenPermissions, TokenRole,
 };
 use versyxdesk_core::types::MonitorInfo;
 
@@ -35,6 +35,7 @@ pub enum PermissionKind {
     DisplayResize,
     PrivacyCurtain,
     RequireApproval,
+    AttendedSupport,
     PauseScreen,
 }
 
@@ -127,6 +128,14 @@ pub struct HostSnapshot {
     pub privacy_curtain_local_input_locked: bool,
     #[serde(default)]
     pub require_approval_to_connect: bool,
+    #[serde(default = "default_true")]
+    pub allow_attended_support: bool,
+    #[serde(default)]
+    pub annotations_active: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub support_chat_messages: Vec<SupportChatEventPayload>,
+    #[serde(default)]
+    pub support_chat_unread: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_knocks: Vec<PendingKnockDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,6 +177,7 @@ impl HostSnapshot {
             .unwrap_or_else(|_| "Default".to_string());
 
         let curtain_snap = shared.curtain_manager.snapshot();
+        let (support_chat_messages, support_chat_unread) = shared.support_chat_snapshot();
         Self {
             host_version: env!("CARGO_PKG_VERSION").to_string(),
             host_name: shared.host_name.clone(),
@@ -195,6 +205,10 @@ impl HostSnapshot {
             require_approval_to_connect: shared
                 .require_approval_to_connect
                 .load(Ordering::Relaxed),
+            allow_attended_support: shared.allow_attended_support.load(Ordering::Relaxed),
+            annotations_active: shared.annotation_manager.is_active(),
+            support_chat_messages,
+            support_chat_unread,
             pending_knocks: shared.pending_knocks_snapshot(),
             headless_display: shared
                 .headless_display
@@ -249,6 +263,12 @@ pub enum IpcRequest {
         approve: bool,
     },
     DisablePrivacyCurtain,
+    ClearAnnotations,
+    SendSupportChat {
+        text: String,
+    },
+    ClearSupportChat,
+    MarkSupportChatRead,
     CreateScopedToken {
         label: String,
         role: TokenRole,
@@ -350,6 +370,7 @@ fn dispatch_ipc_request(shared: &SharedHostState, req: IpcRequest) -> IpcRespons
                 PermissionKind::DisplayResize => shared.set_allow_display_resize(value),
                 PermissionKind::PrivacyCurtain => shared.set_allow_privacy_curtain(value),
                 PermissionKind::RequireApproval => shared.set_require_approval_to_connect(value),
+                PermissionKind::AttendedSupport => shared.set_allow_attended_support(value),
                 PermissionKind::PauseScreen => shared.set_pause_screen(value),
             }
             shared.ui_notify.notify_waiters();
@@ -411,6 +432,43 @@ fn dispatch_ipc_request(shared: &SharedHostState, req: IpcRequest) -> IpcRespons
                 } else {
                     "Privacy Curtain is already off".into()
                 }),
+            }
+        }
+        IpcRequest::ClearAnnotations => {
+            let cleared =
+                shared.clear_annotations_now(Some("Annotations cleared by host owner.".into()));
+            IpcResponse::State {
+                snapshot: Box::new(HostSnapshot::from_shared(shared)),
+                message: Some(if cleared {
+                    "Cleared on-screen annotations".into()
+                } else {
+                    "No active annotations to clear".into()
+                }),
+            }
+        }
+        IpcRequest::SendSupportChat { text } => match shared.send_host_support_chat(text) {
+            Ok(_) => IpcResponse::State {
+                snapshot: Box::new(HostSnapshot::from_shared(shared)),
+                message: None,
+            },
+            Err(err) => IpcResponse::Error { message: err },
+        },
+        IpcRequest::ClearSupportChat => {
+            let cleared = shared.clear_support_chat();
+            IpcResponse::State {
+                snapshot: Box::new(HostSnapshot::from_shared(shared)),
+                message: Some(if cleared {
+                    "Cleared support chat history".into()
+                } else {
+                    "Chat history is already empty".into()
+                }),
+            }
+        }
+        IpcRequest::MarkSupportChatRead => {
+            shared.mark_support_chat_read();
+            IpcResponse::State {
+                snapshot: Box::new(HostSnapshot::from_shared(shared)),
+                message: None,
             }
         }
         IpcRequest::CreateScopedToken {
@@ -2161,6 +2219,61 @@ mod tests {
         // 4. DisconnectClient handles nonexistent client gracefully
         assert!(matches!(
             dispatch_ipc_request(&fixture, IpcRequest::DisconnectClient { client_id: 9999 }),
+            IpcResponse::State { .. }
+        ));
+
+        // 5. Attended Support IPC round-trip: SendSupportChat, ClearAnnotations, MarkSupportChatRead, ClearSupportChat, SetPermission
+        let chat_wire = encode_framed_json(
+            &IpcRequest::SendSupportChat {
+                text: "Hello from Host Card!".into(),
+            },
+            MAX_IPC_REQUEST_BYTES,
+        )
+        .unwrap();
+        let chat_dec: IpcRequest = decode_framed_json(&chat_wire, MAX_IPC_REQUEST_BYTES).unwrap();
+        match dispatch_ipc_request(&fixture, chat_dec) {
+            IpcResponse::State { snapshot, .. } => {
+                assert_eq!(snapshot.support_chat_messages.len(), 1);
+                assert_eq!(snapshot.support_chat_messages[0].text, "Hello from Host Card!");
+                assert!(snapshot.allow_attended_support);
+            }
+            other => panic!("expected State on SendSupportChat, got {other:?}"),
+        }
+
+        // Toggle AttendedSupport off -> SendSupportChat returns Error
+        let off_wire = encode_framed_json(
+            &IpcRequest::SetPermission {
+                kind: PermissionKind::AttendedSupport,
+                value: false,
+            },
+            MAX_IPC_REQUEST_BYTES,
+        )
+        .unwrap();
+        let off_dec: IpcRequest = decode_framed_json(&off_wire, MAX_IPC_REQUEST_BYTES).unwrap();
+        match dispatch_ipc_request(&fixture, off_dec) {
+            IpcResponse::State { snapshot, .. } => assert!(!snapshot.allow_attended_support),
+            other => panic!("expected State on AttendedSupport toggle, got {other:?}"),
+        }
+        assert!(matches!(
+            dispatch_ipc_request(
+                &fixture,
+                IpcRequest::SendSupportChat {
+                    text: "Blocked while off".into(),
+                }
+            ),
+            IpcResponse::Error { .. }
+        ));
+
+        // ClearSupportChat & ClearAnnotations succeed cleanly
+        match dispatch_ipc_request(&fixture, IpcRequest::ClearSupportChat) {
+            IpcResponse::State { snapshot, .. } => {
+                assert!(snapshot.support_chat_messages.is_empty());
+                assert_eq!(snapshot.support_chat_unread, 0);
+            }
+            other => panic!("expected State on ClearSupportChat, got {other:?}"),
+        }
+        assert!(matches!(
+            dispatch_ipc_request(&fixture, IpcRequest::ClearAnnotations),
             IpcResponse::State { .. }
         ));
     }

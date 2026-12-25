@@ -1416,6 +1416,7 @@ impl ConfigStore {
             crate::fleet::FLEET_DISPATCHER.cancel_all();
             crate::agent::runner::AGENT_RUNNER.stop_all_runs();
             crate::desktop::session_manager::SESSION_MANAGER.clear_all_coop_boards();
+            crate::desktop::session_manager::SESSION_MANAGER.clear_all_support_chats();
             crate::desktop::session_manager::SESSION_MANAGER.stop_all_video_recordings_async();
         }
         self.vault_lock_tx.send_replace(true);

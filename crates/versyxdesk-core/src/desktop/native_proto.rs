@@ -112,6 +112,316 @@ pub const PINCH_FLAG_PREFER_TOUCH: u8 = 0x01;
 pub const PINCH_FLAGS_MASK: u8 = 0x01;
 /// Maximum absolute pinch scale delta per packet (`±500,000` ppm = `±50%`).
 pub const PINCH_SCALE_DELTA_PPM_MAX: i32 = 500_000;
+/// Maximum JSON bytes permitted in a single `0x39 AnnotationEvent` packet.
+pub const MAX_ANNOTATION_EVENT_BYTES: usize = 4 * 1024;
+/// Maximum JSON bytes permitted in a single `0x3A SupportChatMessage` packet.
+pub const MAX_SUPPORT_CHAT_MESSAGE_BYTES: usize = 4 * 1024;
+/// Maximum JSON bytes permitted in a single `0x47 AnnotationStatus` packet.
+pub const MAX_ANNOTATION_STATUS_BYTES: usize = 512;
+/// Maximum JSON bytes permitted in a single `0x48 SupportChatEvent` packet.
+pub const MAX_SUPPORT_CHAT_EVENT_BYTES: usize = 4 * 1024;
+/// Maximum polyline points carried in a single `0x39 AnnotationEvent::StrokeSegment` packet.
+pub const MAX_ANNOTATION_POINTS_PER_PACKET: usize = 64;
+/// Maximum characters allowed in a single Host ↔ Client support chat message.
+pub const MAX_SUPPORT_CHAT_TEXT_CHARS: usize = 1_000;
+/// Maximum ephemeral chat messages retained in memory per host / session.
+pub const MAX_SUPPORT_CHAT_HISTORY: usize = 100;
+/// Default laser / annotation stroke RGB color (`#EF4444` signal red).
+pub const DEFAULT_ANNOTATION_COLOR_RGB: u32 = 0x00EF_4444;
+/// Default annotation stroke thickness in remote desktop pixels.
+pub const DEFAULT_ANNOTATION_THICKNESS_PX: u8 = 4;
+
+fn default_annotation_color_rgb() -> u32 {
+    DEFAULT_ANNOTATION_COLOR_RGB
+}
+
+fn default_annotation_thickness_px() -> u8 {
+    DEFAULT_ANNOTATION_THICKNESS_PX
+}
+
+fn sanitize_annotation_color_rgb(raw: u32) -> u32 {
+    let rgb = raw & 0x00FF_FFFF;
+    if rgb == 0 {
+        DEFAULT_ANNOTATION_COLOR_RGB
+    } else {
+        rgb
+    }
+}
+
+/// Maximum UTF-8 byte length for a single Host ↔ Client support chat message body (ensures JSON
+/// envelope + metadata always fits comfortably under the 4 KiB wire cap even with 4-byte emoji).
+pub const MAX_SUPPORT_CHAT_TEXT_BYTES: usize = 3_072;
+
+/// Sanitizes an untrusted support-chat body (strips BiDi overrides and C0/C1 control characters
+/// except `\n`, normalizes `\r\n`/`\r` to `\n`, trims outer whitespace, caps at `max_chars` and
+/// `MAX_SUPPORT_CHAT_TEXT_BYTES` UTF-8 bytes without splitting codepoints).
+pub fn sanitize_support_chat_text(raw: &str, max_chars: usize) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let cleaned: String = normalized
+        .chars()
+        .filter(|&c| {
+            (c == '\n' || !c.is_control())
+                && !matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    let mut out = String::with_capacity(trimmed.len().min(MAX_SUPPORT_CHAT_TEXT_BYTES));
+    for (chars, ch) in trimmed.chars().enumerate() {
+        if chars >= max_chars || out.len().saturating_add(ch.len_utf8()) > MAX_SUPPORT_CHAT_TEXT_BYTES
+        {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn sanitize_support_client_msg_id(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(64)
+        .collect();
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
+/// Remote desktop pixel coordinate carried inside `0x39 AnnotationEvent::StrokeSegment`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationPoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+impl AnnotationPoint {
+    pub fn sanitized(self) -> Self {
+        Self {
+            x: self.x.clamp(0, MAX_NATIVE_FB_WIDTH as i32),
+            y: self.y.clamp(0, MAX_NATIVE_FB_HEIGHT as i32),
+        }
+    }
+}
+
+/// Client-to-host attended support laser pointer / freehand annotation event (`0x39`, max 4 KiB).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AnnotationEventPayload {
+    #[serde(rename_all = "camelCase")]
+    LaserMove {
+        #[serde(default)]
+        monitor_index: u32,
+        x: i32,
+        y: i32,
+        #[serde(default = "default_annotation_color_rgb")]
+        color_rgb: u32,
+    },
+    LaserOff,
+    #[serde(rename_all = "camelCase")]
+    StrokeSegment {
+        stroke_id: u64,
+        #[serde(default)]
+        monitor_index: u32,
+        #[serde(default = "default_annotation_color_rgb")]
+        color_rgb: u32,
+        #[serde(default = "default_annotation_thickness_px")]
+        thickness_px: u8,
+        #[serde(default)]
+        points: Vec<AnnotationPoint>,
+        #[serde(default)]
+        finished: bool,
+    },
+    ClearAll,
+}
+
+impl AnnotationEventPayload {
+    pub fn sanitized(self) -> Self {
+        match self {
+            Self::LaserMove {
+                monitor_index,
+                x,
+                y,
+                color_rgb,
+            } => Self::LaserMove {
+                monitor_index,
+                x: x.clamp(0, MAX_NATIVE_FB_WIDTH as i32),
+                y: y.clamp(0, MAX_NATIVE_FB_HEIGHT as i32),
+                color_rgb: sanitize_annotation_color_rgb(color_rgb),
+            },
+            Self::LaserOff => Self::LaserOff,
+            Self::StrokeSegment {
+                stroke_id,
+                monitor_index,
+                color_rgb,
+                thickness_px,
+                points,
+                finished,
+            } => Self::StrokeSegment {
+                stroke_id,
+                monitor_index,
+                color_rgb: sanitize_annotation_color_rgb(color_rgb),
+                thickness_px: thickness_px.clamp(2, 12),
+                points: points
+                    .into_iter()
+                    .take(MAX_ANNOTATION_POINTS_PER_PACKET)
+                    .map(AnnotationPoint::sanitized)
+                    .collect(),
+                finished,
+            },
+            Self::ClearAll => Self::ClearAll,
+        }
+    }
+}
+
+/// Host-to-client annotation overlay capability & live state (`0x47`, max 512 B JSON).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationStatusPayload {
+    pub allowed: bool,
+    pub active: bool,
+    /// `true` when the host overlay is captured into DXGI video (client skips duplicate local draw);
+    /// `false` when `WDA_EXCLUDEFROMCAPTURE` excludes the overlay from capture (client draws 0 ms local vector overlay).
+    #[serde(default)]
+    pub captured_in_video: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn sanitize_status_text_utf8(raw: Option<String>, max_bytes: usize) -> Option<String> {
+    let raw = raw?;
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(trimmed.len().min(max_bytes));
+    for ch in trimmed.chars() {
+        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+impl AnnotationStatusPayload {
+    pub fn sanitized(self) -> Self {
+        let mut out = Self {
+            allowed: self.allowed,
+            active: self.active,
+            captured_in_video: self.captured_in_video,
+            message: sanitize_status_text_utf8(self.message, 160),
+            error: sanitize_status_text_utf8(self.error, 160),
+        };
+        // Guarantee serialized JSON always fits within `MAX_ANNOTATION_STATUS_BYTES` even under
+        // worst-case JSON string escaping (e.g. quotes / backslashes).
+        let mut limit = 160usize;
+        while serde_json::to_vec(&out)
+            .map(|v| v.len() > MAX_ANNOTATION_STATUS_BYTES)
+            .unwrap_or(true)
+            && limit > 0
+        {
+            limit = limit.saturating_sub(24);
+            out.message = sanitize_status_text_utf8(out.message.take(), limit);
+            out.error = sanitize_status_text_utf8(out.error.take(), limit);
+        }
+        out
+    }
+}
+
+/// Originator of a Host ↔ Client attended support chat message (`0x48`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportChatSender {
+    Host,
+    Client,
+    System,
+}
+
+/// Client-to-host attended support chat message (`0x3A`, max 4 KiB JSON).
+///
+/// Note: `sender_name` is strictly advisory and ignored by the host, which always stamps the
+/// authenticated `ClientAuth.clientName` into outbound `0x48 SupportChatEvent` broadcasts to
+/// prevent sender spoofing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupportChatMessagePayload {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_msg_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+}
+
+impl SupportChatMessagePayload {
+    pub fn validated(self) -> Result<Self, String> {
+        let text = sanitize_support_chat_text(&self.text, MAX_SUPPORT_CHAT_TEXT_CHARS);
+        if text.is_empty() {
+            return Err("Support chat message cannot be empty.".into());
+        }
+        Ok(Self {
+            text,
+            client_msg_id: sanitize_support_client_msg_id(self.client_msg_id),
+            sender_name: sanitize_update_text(self.sender_name, 48),
+        })
+    }
+}
+
+/// Host-to-client attended support chat broadcast event (`0x48`, max 4 KiB JSON).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupportChatEventPayload {
+    pub id: u64,
+    pub sender: SupportChatSender,
+    pub sender_name: String,
+    pub text: String,
+    pub timestamp_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_msg_id: Option<String>,
+}
+
+impl SupportChatEventPayload {
+    pub fn sanitized(self) -> Self {
+        let sender_name = sanitize_update_text(Some(self.sender_name), 48).unwrap_or_else(|| {
+            match self.sender {
+                SupportChatSender::Host => "Host".to_string(),
+                SupportChatSender::Client => "Client".to_string(),
+                SupportChatSender::System => "System".to_string(),
+            }
+        });
+        Self {
+            id: self.id,
+            sender: self.sender,
+            sender_name,
+            text: sanitize_support_chat_text(&self.text, MAX_SUPPORT_CHAT_TEXT_CHARS),
+            timestamp_ms: self.timestamp_ms,
+            client_msg_id: sanitize_support_client_msg_id(self.client_msg_id),
+        }
+    }
+}
 
 /// Lifecycle phase for a Windows Ink stylus event (`0x37 PenEvent`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -430,6 +740,8 @@ const TAG_WINDOW_CONTROL_REQUEST: u8 = 0x35;
 const TAG_RELATIVE_MOUSE_EVENT: u8 = 0x36;
 const TAG_PEN_EVENT: u8 = 0x37;
 const TAG_PINCH_GESTURE_EVENT: u8 = 0x38;
+const TAG_ANNOTATION_EVENT: u8 = 0x39;
+const TAG_SUPPORT_CHAT_MESSAGE: u8 = 0x3A;
 // Placed at 0x40..=0x5F (skipping 0x20..=0x3F client->host range) so host->client tags never collide.
 const TAG_POWER_ACTION_RESULT: u8 = 0x40;
 const TAG_AUTH_PENDING: u8 = 0x41;
@@ -438,6 +750,8 @@ const TAG_PRIVACY_CURTAIN_STATUS: u8 = 0x43;
 const TAG_VIDEO_FRAME: u8 = 0x44;
 const TAG_VIDEO_CODEC_STATUS: u8 = 0x45;
 const TAG_WINDOW_CONTROL_RESPONSE: u8 = 0x46;
+const TAG_ANNOTATION_STATUS: u8 = 0x47;
+const TAG_SUPPORT_CHAT_EVENT: u8 = 0x48;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -1325,6 +1639,10 @@ pub struct ClientAuthPayload {
     /// Omitted (`false`) on legacy `<= v0.1.25` clients.
     #[serde(default)]
     pub precision_gesture_capable: bool,
+    /// True on clients that understand `0x39 AnnotationEvent`, `0x3A SupportChatMessage`,
+    /// `0x47 AnnotationStatus`, and `0x48 SupportChatEvent`. Omitted (`false`) on `<= v0.1.26`.
+    #[serde(default)]
+    pub attended_support_capable: bool,
 }
 
 /// Role / capability preset for a host access token (primary Owner or scoped guest/agent token).
@@ -1601,6 +1919,18 @@ pub struct AuthResultPayload {
     /// Post-auth trackpad pinch gesture injection capability (`0x38 PinchGestureEvent`, defaults to false on `<= v0.1.25` hosts).
     #[serde(default)]
     pub precision_gesture_supported: bool,
+    /// Post-auth click-through laser pointer / annotation overlay capability (`0x39`/`0x47`, defaults to false on `<= v0.1.26`).
+    #[serde(default)]
+    pub annotations_supported: bool,
+    /// Whether on-screen annotations are currently allowed for this client (false for `AiAgent` or when host disables attended support).
+    #[serde(default)]
+    pub annotations_allowed: bool,
+    /// Post-auth Host ↔ Client ephemeral support chat capability (`0x3A`/`0x48`, defaults to false on `<= v0.1.26`).
+    #[serde(default)]
+    pub support_chat_supported: bool,
+    /// Whether Host ↔ Client support chat is currently allowed for this client (false for `AiAgent` or when host disables attended support).
+    #[serde(default)]
+    pub support_chat_allowed: bool,
 }
 
 /// Client-to-host Window Control action (`0x35 WindowControlRequest`).
@@ -2558,6 +2888,8 @@ pub enum NativeMessage {
     VideoFrame(NativeVideoFrame),
     VideoCodecStatus(VideoCodecStatusPayload),
     WindowControlResponse(WindowControlResponsePayload),
+    AnnotationStatus(AnnotationStatusPayload),
+    SupportChatEvent(SupportChatEventPayload),
     MouseEvent {
         x: i32,
         y: i32,
@@ -2608,6 +2940,8 @@ pub enum NativeMessage {
     },
     PenEvent(NativePenEvent),
     PinchGestureEvent(NativePinchGestureEvent),
+    AnnotationEvent(AnnotationEventPayload),
+    SupportChatMessage(SupportChatMessagePayload),
 }
 
 /// Computes raw 32-byte SHA-256 digest of a DER-encoded TLS certificate for channel binding.
@@ -3586,6 +3920,38 @@ pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), Strin
             out.extend_from_slice(&clean.scale_delta_ppm.to_be_bytes());
             Ok((TAG_PINCH_GESTURE_EVENT, out))
         }
+        NativeMessage::AnnotationEvent(ev) => {
+            let clean = ev.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_ANNOTATION_EVENT_BYTES {
+                return Err("AnnotationEvent payload exceeds 4 KiB limit".into());
+            }
+            Ok((TAG_ANNOTATION_EVENT, bytes))
+        }
+        NativeMessage::SupportChatMessage(msg) => {
+            let clean = msg.clone().validated()?;
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_SUPPORT_CHAT_MESSAGE_BYTES {
+                return Err("SupportChatMessage payload exceeds 4 KiB limit".into());
+            }
+            Ok((TAG_SUPPORT_CHAT_MESSAGE, bytes))
+        }
+        NativeMessage::AnnotationStatus(st) => {
+            let clean = st.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_ANNOTATION_STATUS_BYTES {
+                return Err("AnnotationStatus payload exceeds 512 B limit".into());
+            }
+            Ok((TAG_ANNOTATION_STATUS, bytes))
+        }
+        NativeMessage::SupportChatEvent(ev) => {
+            let clean = ev.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_SUPPORT_CHAT_EVENT_BYTES {
+                return Err("SupportChatEvent payload exceeds 4 KiB limit".into());
+            }
+            Ok((TAG_SUPPORT_CHAT_EVENT, bytes))
+        }
         NativeMessage::KeyEvent { keysym, pressed } => {
             let mut out = Vec::with_capacity(5);
             out.extend_from_slice(&keysym.to_be_bytes());
@@ -4302,6 +4668,38 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
                 bitrate_kbps,
                 data: data[VIDEO_FRAME_HEADER_BYTES..].to_vec(),
             }))
+        }
+        TAG_ANNOTATION_EVENT => {
+            if data.len() > MAX_ANNOTATION_EVENT_BYTES {
+                return Err("AnnotationEvent exceeds 4 KiB limit".into());
+            }
+            let payload: AnnotationEventPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid AnnotationEvent: {e}"))?;
+            Ok(NativeMessage::AnnotationEvent(payload.sanitized()))
+        }
+        TAG_SUPPORT_CHAT_MESSAGE => {
+            if data.len() > MAX_SUPPORT_CHAT_MESSAGE_BYTES {
+                return Err("SupportChatMessage exceeds 4 KiB limit".into());
+            }
+            let payload: SupportChatMessagePayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid SupportChatMessage: {e}"))?;
+            Ok(NativeMessage::SupportChatMessage(payload.validated()?))
+        }
+        TAG_ANNOTATION_STATUS => {
+            if data.len() > MAX_ANNOTATION_STATUS_BYTES {
+                return Err("AnnotationStatus exceeds 512 B limit".into());
+            }
+            let payload: AnnotationStatusPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid AnnotationStatus: {e}"))?;
+            Ok(NativeMessage::AnnotationStatus(payload.sanitized()))
+        }
+        TAG_SUPPORT_CHAT_EVENT => {
+            if data.len() > MAX_SUPPORT_CHAT_EVENT_BYTES {
+                return Err("SupportChatEvent exceeds 4 KiB limit".into());
+            }
+            let payload: SupportChatEventPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid SupportChatEvent: {e}"))?;
+            Ok(NativeMessage::SupportChatEvent(payload.sanitized()))
         }
         other => Err(format!("Unknown native message tag 0x{other:02x}")),
     }

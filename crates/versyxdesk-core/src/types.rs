@@ -4,12 +4,14 @@ pub use crate::store::vault::{
 pub use crate::desktop::discovery::{DiscoveredHost, DiscoverySource, PairingUri};
 pub use crate::desktop::hdr::HdrToneMapOperator;
 pub use crate::desktop::native_proto::{
-    ActiveVideoCodec, AuthPendingPayload, DisplayModeEntry, DisplayModeErrorCode, DisplayModeOp,
+    ActiveVideoCodec, AnnotationEventPayload, AnnotationPoint, AnnotationStatusPayload,
+    AuthPendingPayload, DisplayModeEntry, DisplayModeErrorCode, DisplayModeOp,
     DisplayModeRequestPayload, DisplayModeResponsePayload, HeadlessDisplayStatus, HostInstallMode,
     HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload, NativePenEvent,
     NativePinchGestureEvent, NativeVideoFrame, PenPhase, PinchPhase, PrivacyCurtainRequestPayload,
-    PrivacyCurtainStatusPayload, TokenPermissions, TokenRole, VideoCodecConfigPayload,
-    VideoCodecMode, VideoCodecStatusPayload,
+    PrivacyCurtainStatusPayload, SupportChatEventPayload, SupportChatMessagePayload,
+    SupportChatSender, TokenPermissions, TokenRole, VideoCodecConfigPayload, VideoCodecMode,
+    VideoCodecStatusPayload,
 };
 pub use crate::desktop::ui_tree::{
     OcrFallbackMode, OcrLine, OcrWord, ResolvedUiTarget, UiElementNode, UiElementSelector,
@@ -2288,6 +2290,24 @@ pub struct SessionInfo {
     /// Live zero-re-encode MP4/MKV session video recording status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_recording: Option<SessionRecordingStatus>,
+    /// Post-auth attended support on-screen annotation capability (`0x39`/`0x47`).
+    #[serde(default)]
+    pub annotations_supported: bool,
+    #[serde(default)]
+    pub annotations_allowed: bool,
+    #[serde(default)]
+    pub annotations_active: bool,
+    #[serde(default)]
+    pub annotations_captured_in_video: bool,
+    /// Post-auth attended support Host ↔ Client ephemeral chat capability (`0x3A`/`0x48`).
+    #[serde(default)]
+    pub support_chat_supported: bool,
+    #[serde(default)]
+    pub support_chat_allowed: bool,
+    #[serde(default)]
+    pub support_chat_count: usize,
+    #[serde(default)]
+    pub support_chat_last_id: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2381,6 +2401,16 @@ pub enum SessionStreamEvent {
     RecordingStatus {
         status: Box<SessionRecordingStatus>,
     },
+    #[serde(rename = "annotation_status")]
+    AnnotationStatus {
+        status: AnnotationStatusPayload,
+    },
+    #[serde(rename = "support_chat_message")]
+    SupportChatMessage {
+        message: Box<SupportChatEventPayload>,
+    },
+    #[serde(rename = "support_chat_cleared")]
+    SupportChatCleared,
     #[serde(rename = "region_watcher_update")]
     RegionWatcherUpdate {
         watcher: Box<RegionWatcherInfo>,

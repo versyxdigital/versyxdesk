@@ -14,14 +14,15 @@ use crate::desktop::session_recorder::{
     spawn_tracked_recording_finalizer, wait_for_pending_recording_finalizers,
 };
 use crate::desktop::native_proto::{
-    DisplayModeErrorCode, DisplayModeOp, DisplayModeResponsePayload, FILE_CHUNK_SIZE,
-    FileChunkPayload, FileListResponsePayload, FileTransferBeginPayload, FileTransferDirection,
-    FileTransferPhase, HeadlessDisplayStatus, HostInstallMode, HostUpdatePhase,
-    HostUpdateRequestPayload, HostUpdateStatusPayload, MAX_CONCURRENT_FILE_TRANSFERS,
-    NativeClipboardImage, PowerActionKind, PowerActionResultPayload, RemoteCursorShape,
-    WindowControlAction, WindowControlRequestPayload, cleanup_stale_part_files,
-    is_disallowed_reparse_path, move_file_no_replace, sanitize_native_filename,
-    validate_dir_chain_no_disallowed_reparse,
+    AnnotationEventPayload, DisplayModeErrorCode, DisplayModeOp, DisplayModeResponsePayload,
+    FILE_CHUNK_SIZE, FileChunkPayload, FileListResponsePayload, FileTransferBeginPayload,
+    FileTransferDirection, FileTransferPhase, HeadlessDisplayStatus, HostInstallMode,
+    HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload,
+    MAX_CONCURRENT_FILE_TRANSFERS, MAX_SUPPORT_CHAT_HISTORY, NativeClipboardImage, PowerActionKind,
+    PowerActionResultPayload, RemoteCursorShape, SupportChatEventPayload,
+    SupportChatMessagePayload, WindowControlAction, WindowControlRequestPayload,
+    cleanup_stale_part_files, is_disallowed_reparse_path, move_file_no_replace,
+    sanitize_native_filename, validate_dir_chain_no_disallowed_reparse,
 };
 use crate::desktop::ocr::run_local_windows_ocr;
 use crate::desktop::direct_rdp::{
@@ -699,6 +700,13 @@ struct SessionMutableState {
     pub relative_mouse_supported: bool,
     pub pen_input_supported: bool,
     pub precision_gesture_supported: bool,
+    pub annotations_supported: bool,
+    pub annotations_allowed: bool,
+    pub annotations_active: bool,
+    pub annotations_captured_in_video: bool,
+    pub support_chat_supported: bool,
+    pub support_chat_allowed: bool,
+    pub support_chat_messages: VecDeque<SupportChatEventPayload>,
     pub remote_update_supported: bool,
     pub remote_update_allowed: bool,
     pub host_install_mode: Option<HostInstallMode>,
@@ -818,6 +826,13 @@ impl DesktopSession {
                 relative_mouse_supported: false,
                 pen_input_supported: false,
                 precision_gesture_supported: false,
+                annotations_supported: false,
+                annotations_allowed: false,
+                annotations_active: false,
+                annotations_captured_in_video: false,
+                support_chat_supported: false,
+                support_chat_allowed: false,
+                support_chat_messages: VecDeque::new(),
                 remote_update_supported: false,
                 remote_update_allowed: false,
                 host_install_mode: None,
@@ -1247,6 +1262,20 @@ impl DesktopSession {
                 .lock()
                 .ok()
                 .and_then(|g| g.clone()),
+            annotations_supported: st.annotations_supported,
+            annotations_allowed: st.annotations_allowed,
+            annotations_active: st.annotations_active,
+            annotations_captured_in_video: st.annotations_captured_in_video,
+            support_chat_supported: st.support_chat_supported,
+            support_chat_allowed: st.support_chat_allowed,
+            support_chat_count: st.support_chat_messages.len(),
+            support_chat_last_id: st
+                .support_chat_messages
+                .iter()
+                .rev()
+                .find(|m| m.id != 0)
+                .map(|m| m.id)
+                .unwrap_or(0),
             created_at: self.created_at.clone(),
             last_activity_at,
             clipboard_text: st.clipboard_text.clone(),
@@ -1637,7 +1666,7 @@ impl DesktopSession {
             return;
         }
         let is_auto = expected_auto_gen.is_some();
-        let (conn_id, info) = {
+        let (conn_id, info, cleared_chat) = {
             let mut st = self.state.lock().unwrap();
             if self.disposed.load(Ordering::Acquire) {
                 return;
@@ -1686,6 +1715,14 @@ impl DesktopSession {
             st.relative_mouse_supported = false;
             st.pen_input_supported = false;
             st.precision_gesture_supported = false;
+            st.annotations_supported = false;
+            st.annotations_allowed = false;
+            st.annotations_active = false;
+            st.annotations_captured_in_video = false;
+            st.support_chat_supported = false;
+            st.support_chat_allowed = false;
+            let cleared_chat = !st.support_chat_messages.is_empty();
+            st.support_chat_messages.clear();
             st.remote_update_supported = false;
             st.remote_update_allowed = false;
             st.host_install_mode = None;
@@ -1727,7 +1764,7 @@ impl DesktopSession {
             st.fps_window_start = Instant::now();
             st.fps_window_frames = 0;
             st.last_frame_at = None;
-            (conn_id, self.build_session_info_locked(&st))
+            (conn_id, self.build_session_info_locked(&st), cleared_chat)
         };
         if !is_auto {
             self.reconnect_notify.notify_waiters();
@@ -1736,6 +1773,9 @@ impl DesktopSession {
         // `connected_atomic` (and BEFORE opening the replacement transport) so a concurrent
         // `start_video_recording()` can never race across connections and mix frames.
         self.finalize_video_recording_async();
+        if cleared_chat {
+            self.broadcast_event(SessionStreamEvent::SupportChatCleared);
+        }
         self.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
         self.start_remote_transport(conn_id);
     }
@@ -1753,7 +1793,7 @@ impl DesktopSession {
             }
         }
 
-        let Some((info, schedule)) = ({
+        let Some((info, schedule, cleared_chat)) = ({
             let mut st = self.state.lock().unwrap();
             if self.disposed.load(Ordering::Acquire)
                 || self.active_conn_id.load(Ordering::SeqCst) != conn_id
@@ -1783,6 +1823,14 @@ impl DesktopSession {
                 st.relative_mouse_supported = false;
                 st.pen_input_supported = false;
                 st.precision_gesture_supported = false;
+                st.annotations_supported = false;
+                st.annotations_allowed = false;
+                st.annotations_active = false;
+                st.annotations_captured_in_video = false;
+                st.support_chat_supported = false;
+                st.support_chat_allowed = false;
+                let cleared_chat = !st.support_chat_messages.is_empty();
+                st.support_chat_messages.clear();
                 st.remote_update_supported = false;
                 st.remote_update_allowed = false;
                 st.host_install_mode = None;
@@ -1862,11 +1910,14 @@ impl DesktopSession {
                     st.reconnect_attempt = 0;
                     None
                 };
-                Some((self.build_session_info_locked(&st), sched))
+                Some((self.build_session_info_locked(&st), sched, cleared_chat))
             }
         }) else {
             return;
         };
+        if cleared_chat {
+            self.broadcast_event(SessionStreamEvent::SupportChatCleared);
+        }
 
         // Finalize any active recording strictly AFTER `active_conn_id` was incremented and
         // `connected_atomic` was cleared above so no concurrent `start_video_recording()` can win.
@@ -2570,6 +2621,10 @@ impl DesktopSession {
                         relative_mouse_supported,
                         pen_input_supported,
                         precision_gesture_supported,
+                        annotations_supported,
+                        annotations_allowed,
+                        support_chat_supported,
+                        support_chat_allowed,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
@@ -2607,6 +2662,14 @@ impl DesktopSession {
                                 st.relative_mouse_supported = relative_mouse_supported;
                                 st.pen_input_supported = pen_input_supported;
                                 st.precision_gesture_supported = precision_gesture_supported;
+                                st.annotations_supported = annotations_supported;
+                                st.annotations_allowed =
+                                    annotations_supported && annotations_allowed;
+                                st.annotations_active = false;
+                                st.annotations_captured_in_video = false;
+                                st.support_chat_supported = support_chat_supported;
+                                st.support_chat_allowed =
+                                    support_chat_supported && support_chat_allowed;
                                 st.remote_update_supported = remote_update_supported;
                                 st.remote_update_allowed =
                                     remote_update_supported && remote_update_allowed;
@@ -2998,6 +3061,59 @@ impl DesktopSession {
                             });
                         }
                     }
+                    DirectNativeEvent::AnnotationStatus(status) => {
+                        let info_opt = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                                || !st.annotations_supported
+                            {
+                                None
+                            } else {
+                                st.annotations_allowed = status.allowed;
+                                st.annotations_active = status.active;
+                                st.annotations_captured_in_video = status.captured_in_video;
+                                if st.support_chat_supported {
+                                    st.support_chat_allowed = status.allowed;
+                                }
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if let Some(info) = info_opt {
+                            sess.broadcast_event(SessionStreamEvent::AnnotationStatus { status });
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: Box::new(info),
+                            });
+                        }
+                    }
+                    DirectNativeEvent::SupportChatEvent(ev) => {
+                        let clean = ev.sanitized();
+                        let accepted = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                                || !st.support_chat_supported
+                                || (clean.id != 0
+                                    && st.support_chat_messages.iter().any(|m| m.id == clean.id))
+                            {
+                                None
+                            } else {
+                                while st.support_chat_messages.len() >= MAX_SUPPORT_CHAT_HISTORY {
+                                    st.support_chat_messages.pop_front();
+                                }
+                                st.support_chat_messages.push_back(clean.clone());
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if let Some(info) = accepted {
+                            sess.broadcast_event(SessionStreamEvent::SupportChatMessage {
+                                message: Box::new(clean),
+                            });
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: Box::new(info),
+                            });
+                        }
+                    }
                     DirectNativeEvent::PowerActionsPolicy(allowed) => {
                         let info_opt = {
                             let mut st = sess.state.lock().unwrap();
@@ -3075,7 +3191,7 @@ impl DesktopSession {
                     }
                     DirectNativeEvent::Error(err) => {
                         tracing::warn!("Direct Native session {} error: {err}", sess.id);
-                        let maybe_info = {
+                        let (maybe_info, cleared_chat) = {
                             let mut st = sess.state.lock().unwrap();
                             if sess.disposed.load(Ordering::Acquire)
                                 || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
@@ -3094,6 +3210,14 @@ impl DesktopSession {
                             st.relative_mouse_supported = false;
                             st.pen_input_supported = false;
                             st.precision_gesture_supported = false;
+                            st.annotations_supported = false;
+                            st.annotations_allowed = false;
+                            st.annotations_active = false;
+                            st.annotations_captured_in_video = false;
+                            st.support_chat_supported = false;
+                            st.support_chat_allowed = false;
+                            let cleared_chat = !st.support_chat_messages.is_empty();
+                            st.support_chat_messages.clear();
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -3101,13 +3225,16 @@ impl DesktopSession {
                                 && !is_non_recoverable_disconnect_error(&err)
                                 && st.reconnect_attempt < AUTO_RECONNECT_MAX_ATTEMPTS;
                             if will_auto_reconnect {
-                                None
+                                (None, cleared_chat)
                             } else {
                                 st.reconnect = None;
                                 st.remote_update = None;
-                                Some(sess.build_session_info_locked(&st))
+                                (Some(sess.build_session_info_locked(&st)), cleared_chat)
                             }
                         };
+                        if cleared_chat {
+                            sess.broadcast_event(SessionStreamEvent::SupportChatCleared);
+                        }
                         if let Some(info) = maybe_info {
                             sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
                         }
@@ -3289,6 +3416,12 @@ impl DesktopSession {
                             st.relative_mouse_supported = false;
                             st.pen_input_supported = false;
                             st.precision_gesture_supported = false;
+                            st.annotations_supported = false;
+                            st.annotations_allowed = false;
+                            st.annotations_active = false;
+                            st.annotations_captured_in_video = false;
+                            st.support_chat_supported = false;
+                            st.support_chat_allowed = false;
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -3491,6 +3624,12 @@ impl DesktopSession {
                             st.relative_mouse_supported = false;
                             st.pen_input_supported = false;
                             st.precision_gesture_supported = false;
+                            st.annotations_supported = false;
+                            st.annotations_allowed = false;
+                            st.annotations_active = false;
+                            st.annotations_captured_in_video = false;
+                            st.support_chat_supported = false;
+                            st.support_chat_allowed = false;
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -8233,6 +8372,134 @@ impl DesktopSession {
         Ok(final_status)
     }
 
+    /// Sends an attended support laser pointer or freehand annotation event (`0x39`) to the
+    /// remote Native host. Strictly human-only (never exposed via MCP or AI Co-Pilot).
+    pub fn send_annotation_event(&self, ev: AnnotationEventPayload) -> Result<(), String> {
+        if self.disposed.load(Ordering::Acquire) || CONFIG_STORE.is_vault_locked() {
+            return Err("Session closed or vault locked.".into());
+        }
+        if self.host.protocol != HostProtocol::Native {
+            return Err("On-screen annotations require a Versyx Native session.".into());
+        }
+        let handle = {
+            let th = self.transport_handle.lock().unwrap();
+            match th.as_ref() {
+                Some((_, TransportHandle::Native(h))) => h.clone(),
+                _ => return Err("Session is not currently connected.".into()),
+            }
+        };
+        {
+            let st = self.state.lock().unwrap();
+            if !st.connected {
+                return Err("Session is not currently connected.".into());
+            }
+            if !st.annotations_supported {
+                return Err(
+                    "Remote host does not support on-screen annotations (upgrade VersyxDesk Host to v0.1.27+)."
+                        .into(),
+                );
+            }
+            if !st.annotations_allowed {
+                return Err(
+                    "On-screen annotations are disabled on this remote host or token scope.".into(),
+                );
+            }
+        }
+        if handle.send_annotation_event(ev.sanitized()) {
+            Ok(())
+        } else {
+            Err("Failed sending annotation event to remote host.".into())
+        }
+    }
+
+    /// Returns a snapshot of ephemeral Host ↔ Client support chat messages for this session.
+    pub fn support_chat_messages(&self) -> Vec<SupportChatEventPayload> {
+        self.state
+            .lock()
+            .map(|st| st.support_chat_messages.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Clears the local ephemeral support chat buffer for this session (e.g. on Vault Lock).
+    pub fn clear_support_chat_local(&self) {
+        let info_opt = {
+            let mut st = self.state.lock().unwrap();
+            if st.support_chat_messages.is_empty() {
+                None
+            } else {
+                st.support_chat_messages.clear();
+                Some(self.build_session_info_locked(&st))
+            }
+        };
+        if let Some(info) = info_opt {
+            self.broadcast_event(SessionStreamEvent::SupportChatCleared);
+            self.broadcast_event(SessionStreamEvent::SessionUpdate {
+                session: Box::new(info),
+            });
+        }
+    }
+
+    /// Sends an attended support chat message (`0x3A`) to the remote Versyx Native host.
+    /// Strictly human-only (never exposed via MCP or AI Co-Pilot).
+    pub fn send_support_chat(
+        &self,
+        text: String,
+        client_msg_id: Option<String>,
+    ) -> Result<SupportChatMessagePayload, SupportChatError> {
+        if self.disposed.load(Ordering::Acquire) || CONFIG_STORE.is_vault_locked() {
+            return Err(SupportChatError::Conflict(
+                "Session closed or vault locked.".into(),
+            ));
+        }
+        let validated = SupportChatMessagePayload {
+            text,
+            client_msg_id,
+            sender_name: None,
+        }
+        .validated()
+        .map_err(SupportChatError::Invalid)?;
+
+        if self.host.protocol != HostProtocol::Native {
+            return Err(SupportChatError::Unsupported(
+                "Host ↔ Client support chat requires a Versyx Native session.".into(),
+            ));
+        }
+        let handle = {
+            let th = self.transport_handle.lock().unwrap();
+            match th.as_ref() {
+                Some((_, TransportHandle::Native(h))) => h.clone(),
+                _ => {
+                    return Err(SupportChatError::Conflict(
+                        "Session is not currently connected.".into(),
+                    ));
+                }
+            }
+        };
+        {
+            let st = self.state.lock().unwrap();
+            if !st.connected {
+                return Err(SupportChatError::Conflict(
+                    "Session is not currently connected.".into(),
+                ));
+            }
+            if !st.support_chat_supported {
+                return Err(SupportChatError::Unsupported(
+                    "Remote host does not support Host ↔ Client chat (upgrade VersyxDesk Host to v0.1.27+)."
+                        .into(),
+                ));
+            }
+            if !st.support_chat_allowed {
+                return Err(SupportChatError::Forbidden(
+                    "Attended support chat is disabled on this remote host or token scope.".into(),
+                ));
+            }
+        }
+        handle
+            .send_support_chat(validated.clone())
+            .map_err(SupportChatError::Conflict)?;
+        Ok(validated)
+    }
+
     /// Non-blocking disconnect/reconnect/Vault-lock cleanup: detaches the tap immediately and
     /// finalizes the container file on a tracked background thread so Tokio & UI never stall.
     pub fn finalize_video_recording_async(&self) {
@@ -9773,6 +10040,13 @@ impl DesktopSession {
             st.relative_mouse_supported = false;
             st.pen_input_supported = false;
             st.precision_gesture_supported = false;
+            st.annotations_supported = false;
+            st.annotations_allowed = false;
+            st.annotations_active = false;
+            st.annotations_captured_in_video = false;
+            st.support_chat_supported = false;
+            st.support_chat_allowed = false;
+            st.support_chat_messages.clear();
             st.cursor_shape_supported = false;
             st.multi_monitor_supported = false;
             st.file_transfer_v2_supported = false;
@@ -10549,6 +10823,17 @@ impl SessionManager {
         }
     }
 
+    /// Wipes every open session's ephemeral Host ↔ Client support chat history (called on Vault Lock).
+    pub fn clear_all_support_chats(&self) {
+        let sessions: Vec<Arc<DesktopSession>> = {
+            let reg = self.registry.read().unwrap();
+            reg.sessions.values().cloned().collect()
+        };
+        for sess in sessions {
+            sess.clear_support_chat_local();
+        }
+    }
+
     /// Wipes every open session's ephemeral Shared Coordination Board (called on Vault Lock even
     /// when `disconnect_sessions_on_lock` is `false`).
     pub fn clear_all_coop_boards(&self) {
@@ -10588,6 +10873,27 @@ impl std::fmt::Display for SessionRecordingError {
 }
 
 impl std::error::Error for SessionRecordingError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SupportChatError {
+    Invalid(String),
+    Unsupported(String),
+    Forbidden(String),
+    Conflict(String),
+}
+
+impl std::fmt::Display for SupportChatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(msg)
+            | Self::Unsupported(msg)
+            | Self::Forbidden(msg)
+            | Self::Conflict(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for SupportChatError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TriggerPowerActionError {

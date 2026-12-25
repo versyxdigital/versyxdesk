@@ -2138,6 +2138,191 @@ pub fn render_topbar(
                                 )
                             },
                         )
+                        // Attended Support: Click-Through Laser Pointer / Freehand Annotations
+                        .when_some(
+                            active_info.filter(|i| {
+                                i.protocol == HostProtocol::Native
+                                    && i.connected
+                                    && i.annotations_supported
+                                    && i.annotations_allowed
+                            }),
+                            |row, _info| {
+                                let annot_active = wb.annotation_mode.is_some();
+                                let tip: gpui::SharedString = if annot_active {
+                                    "Exit On-Screen Laser / Annotations (Esc)".into()
+                                } else {
+                                    "On-Screen Laser Pointer & Annotations (click-through overlay on remote PC)"
+                                        .into()
+                                };
+                                row.child(
+                                    div()
+                                        .id("tb-annotate-toggle")
+                                        .flex_none()
+                                        .h(px(CTRL_HEIGHT))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(if tight_bar { 3. } else { 5. }))
+                                        .px(px(if ultra_tight_bar {
+                                            5.
+                                        } else if tight_bar {
+                                            6.
+                                        } else {
+                                            7.
+                                        }))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if annot_active {
+                                            theme::amber_bg()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .border_1()
+                                        .border_color(if annot_active {
+                                            theme::amber_border()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if annot_active {
+                                            theme::amber_200()
+                                        } else {
+                                            theme::text_secondary()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            if annot_active {
+                                                s
+                                            } else {
+                                                s.bg(theme::bg_hover())
+                                                    .text_color(theme::text_white())
+                                            }
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_annotation_mode(window, cx);
+                                        }))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(7.))
+                                                .rounded_full()
+                                                .bg(if annot_active {
+                                                    theme::amber_400()
+                                                } else {
+                                                    rgba(0xef4444cc).into()
+                                                }),
+                                        )
+                                        .when(!tight_bar || annot_active, |btn| {
+                                            btn.child(if annot_active {
+                                                "Annotating"
+                                            } else {
+                                                "Laser"
+                                            })
+                                        }),
+                                )
+                            },
+                        )
+                        // Attended Support: Ephemeral Host ↔ Client Support Chat
+                        .when_some(
+                            active_info.filter(|i| {
+                                i.protocol == HostProtocol::Native
+                                    && i.connected
+                                    && i.support_chat_supported
+                                    && i.support_chat_allowed
+                            }),
+                            |row, info| {
+                                let chat_open = wb.support_chat_open;
+                                let unread = wb
+                                    .support_chat_unread
+                                    .get(&info.id)
+                                    .copied()
+                                    .unwrap_or(0);
+                                let tip: gpui::SharedString = if chat_open {
+                                    "Close Host Support Chat".into()
+                                } else if unread > 0 {
+                                    format!("Open Host Support Chat ({unread} unread)").into()
+                                } else {
+                                    "Open Ephemeral Host ↔ Client Support Chat".into()
+                                };
+                                row.child(
+                                    div()
+                                        .id("tb-support-chat-toggle")
+                                        .flex_none()
+                                        .h(px(CTRL_HEIGHT))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(if tight_bar { 3. } else { 5. }))
+                                        .px(px(if ultra_tight_bar {
+                                            5.
+                                        } else if tight_bar {
+                                            6.
+                                        } else {
+                                            7.
+                                        }))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if chat_open {
+                                            theme::bg_selected()
+                                        } else if unread > 0 {
+                                            theme::amber_bg()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .border_1()
+                                        .border_color(if chat_open {
+                                            theme::border_strong()
+                                        } else if unread > 0 {
+                                            theme::amber_border()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if chat_open {
+                                            theme::text_white()
+                                        } else if unread > 0 {
+                                            theme::amber_200()
+                                        } else {
+                                            theme::text_secondary()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            if chat_open {
+                                                s
+                                            } else {
+                                                s.bg(theme::bg_hover())
+                                                    .text_color(theme::text_white())
+                                            }
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_support_chat(window, cx);
+                                        }))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                        .child(Icon::new(VersyxIcon::MessageSquare).size(px(12.)))
+                                        .when(!tight_bar || unread > 0 || chat_open, |btn| {
+                                            btn.child("Chat")
+                                        })
+                                        .when(unread > 0, |btn| {
+                                            btn.child(
+                                                div()
+                                                    .px(px(4.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::amber_400())
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(9.5))
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(rgba(0x0b0b0bff))
+                                                    .child(unread.min(99).to_string()),
+                                            )
+                                        }),
+                                )
+                            },
+                        )
                         .child(
                             div()
                                 .id("tb-fullscreen")
@@ -5706,6 +5891,14 @@ mod tests {
             files_allowed: true,
             ssh_jump_via: None,
             video_recording: None,
+            annotations_supported: false,
+            annotations_allowed: false,
+            annotations_active: false,
+            annotations_captured_in_video: false,
+            support_chat_supported: false,
+            support_chat_allowed: false,
+            support_chat_count: 0,
+            support_chat_last_id: 0,
             remote_update: None,
             reconnect: None,
         }

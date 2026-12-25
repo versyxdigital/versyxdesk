@@ -206,7 +206,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 - `[~]` **Zero-Re-Encode Session Video Recording (MP4 / MKV)**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Add a 1-click **Record Session** toggle that directly muxes incoming H.264/HEVC Annex-B frames and Opus audio into local MP4/MKV files at near-zero CPU overhead, complementing the 120-frame action DVR with smooth full-session 60 FPS video capture.
-- `[ ]` **Attended Support Tools (On-Screen Laser Pointer, Annotations & Host ↔ Client Chat)**
+- `[~]` **Attended Support Tools (On-Screen Laser Pointer, Annotations & Host ↔ Client Chat)**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
   - **Scope:** Build on Attended Knock-to-Connect with click-through fading on-screen laser pointer and drawing annotations (highlight items on the remote monitor without clicking) plus a compact Host Card ↔ Client text chat channel.
 - `[~]` **Customizable Windows Key Deck**

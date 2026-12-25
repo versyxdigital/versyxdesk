@@ -633,10 +633,11 @@ pub fn build_palette_items(
         }
     }
 
-    // 4. Custom Key Deck Chords (when connected to an active session with input allowed)
+    // 4. Custom Key Deck Chords (when connected to an active session in a human input mode)
     if let Some(info) = active_info
         && info.connected
         && info.input_allowed
+        && VersyxDeskWorkbench::is_human_input_mode(info.control_mode)
     {
         for (entry, is_host_override) in wb.effective_key_deck_entries() {
             let combo = format_key_deck_combo(&entry.keys);

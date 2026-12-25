@@ -693,7 +693,19 @@ async fn get_global_key_deck() -> impl IntoResponse {
     )
 }
 
-async fn update_global_key_deck(Json(body): Json<GlobalKeyDeckUpdateBody>) -> Response {
+async fn update_global_key_deck(
+    body: Result<Json<GlobalKeyDeckUpdateBody>, JsonRejection>,
+) -> Response {
+    let Json(body) = match body {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid JSON body: {err}") })),
+            )
+                .into_response();
+        }
+    };
     if body.reset {
         return match CONFIG_STORE.reset_global_key_deck() {
             Ok(entries) => (StatusCode::OK, Json(json!({ "entries": entries }))).into_response(),
@@ -722,8 +734,18 @@ async fn get_host_key_deck(Path(id): Path<String>) -> Response {
 
 async fn update_host_key_deck(
     Path(id): Path<String>,
-    Json(body): Json<HostKeyDeckUpdateBody>,
+    body: Result<Json<HostKeyDeckUpdateBody>, JsonRejection>,
 ) -> Response {
+    let Json(body) = match body {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid JSON body: {err}") })),
+            )
+                .into_response();
+        }
+    };
     match CONFIG_STORE.set_host_key_deck(&id, body.entries) {
         Ok(saved) => (StatusCode::OK, Json(json!({ "entries": saved }))).into_response(),
         Err(err) => key_deck_error_response(err),

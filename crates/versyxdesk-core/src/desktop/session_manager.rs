@@ -8426,6 +8426,32 @@ impl DesktopSession {
         }
     }
 
+    /// Sends `0x39 ClearAll` directly to a connected Native host during Vault Lock teardown
+    /// (after `CONFIG_STORE.is_vault_locked()` has already flipped fail-closed so no concurrent
+    /// callers can race new annotations in).
+    pub(crate) fn clear_annotations_internal(&self) {
+        if self.disposed.load(Ordering::Acquire) || self.host.protocol != HostProtocol::Native {
+            return;
+        }
+        let handle = {
+            let th = self
+                .transport_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match th.as_ref() {
+                Some((_, TransportHandle::Native(h))) => h.clone(),
+                _ => return,
+            }
+        };
+        let allowed = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.connected && st.annotations_supported && st.annotations_allowed
+        };
+        if allowed {
+            let _ = handle.send_annotation_event(AnnotationEventPayload::ClearAll);
+        }
+    }
+
     /// Returns a snapshot of ephemeral Host ↔ Client support chat messages for this session.
     pub fn support_chat_messages(&self) -> Vec<SupportChatEventPayload> {
         self.state
@@ -10845,6 +10871,18 @@ impl SessionManager {
         };
         for sess in sessions {
             sess.clear_support_chat_local();
+        }
+    }
+
+    /// Sends `ClearAll` to every connected session that supports remote annotations so no drawn
+    /// strokes linger on remote monitors when the Security Vault locks without disconnecting.
+    pub fn clear_all_annotations(&self) {
+        let sessions: Vec<Arc<DesktopSession>> = {
+            let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+            reg.sessions.values().cloned().collect()
+        };
+        for sess in sessions {
+            sess.clear_annotations_internal();
         }
     }
 

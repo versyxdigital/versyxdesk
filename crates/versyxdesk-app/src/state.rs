@@ -1658,6 +1658,7 @@ pub struct VersyxDeskWorkbench {
     pub host_reachability: HashMap<String, HostReachabilityInfo>,
     pub reachability_probing: bool,
     reachability_probe_gen: u64,
+    reachability_probe_abort: Option<tokio::task::AbortHandle>,
     last_reachability_probe_at: Option<Instant>,
 
     // Global Ctrl+K Command Palette
@@ -2551,6 +2552,7 @@ impl VersyxDeskWorkbench {
             host_reachability: HashMap::new(),
             reachability_probing: false,
             reachability_probe_gen: 0,
+            reachability_probe_abort: None,
             last_reachability_probe_at: None,
             command_palette_open: false,
             command_palette_input,
@@ -5753,7 +5755,22 @@ impl VersyxDeskWorkbench {
                         .and_then(|s| s.video_recording.as_ref())
                         .is_some_and(|r| r.recording)
                 });
+                let prev_active_captured = self.active_session_id.as_ref().is_some_and(|sid| {
+                    self.sessions
+                        .iter()
+                        .find(|s| &s.id == sid)
+                        .is_some_and(|s| s.annotations_captured_in_video)
+                });
                 self.sessions = next_sessions;
+                let next_active_captured = self.active_session_id.as_ref().is_some_and(|sid| {
+                    self.sessions
+                        .iter()
+                        .find(|s| &s.id == sid)
+                        .is_some_and(|s| s.annotations_captured_in_video)
+                });
+                if next_active_captured != prev_active_captured {
+                    self.notify_local_annotation_views(cx);
+                }
                 if prev_active_rec
                     && let Some(ref sid) = self.active_session_id
                     && !self.recording_busy.contains(sid)
@@ -6294,9 +6311,12 @@ impl VersyxDeskWorkbench {
                     }
                 }
                 SessionStreamEvent::AnnotationStatus { status } => {
+                    let mut captured_changed = false;
                     if let Some(ref sid) = self.active_session_id
                         && let Some(existing) = self.sessions.iter_mut().find(|s| &s.id == sid)
                     {
+                        captured_changed =
+                            existing.annotations_captured_in_video != status.captured_in_video;
                         existing.annotations_allowed = status.allowed;
                         existing.annotations_active = status.active;
                         existing.annotations_captured_in_video = status.captured_in_video;
@@ -6340,10 +6360,12 @@ impl VersyxDeskWorkbench {
                                 cleared_any = true;
                             }
                             drop(scene);
-                            if cleared_any {
+                            if cleared_any || captured_changed {
                                 self.notify_local_annotation_views(cx);
                             }
                         }
+                    } else if captured_changed {
+                        self.notify_local_annotation_views(cx);
                     }
                     if let Some(ref err) = status.error {
                         self.hud_toast = Some(HudToast {
@@ -7835,7 +7857,8 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn focus_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update_modal_open
+        if self.command_palette_open
+            || self.update_modal_open
             || self.help_drawer_open
             || self.vault_modal_open
             || self.vault_status.locked
@@ -8923,6 +8946,9 @@ impl VersyxDeskWorkbench {
             self.refresh_host_reachability_async(true, cx);
         } else {
             self.reachability_probe_gen = self.reachability_probe_gen.wrapping_add(1);
+            if let Some(abort) = self.reachability_probe_abort.take() {
+                abort.abort();
+            }
             self.reachability_probing = false;
             self.host_reachability.clear();
         }
@@ -8956,6 +8982,9 @@ impl VersyxDeskWorkbench {
             .filter(|h| h.protocol != HostProtocol::Sandbox)
             .collect();
         if hosts.is_empty() {
+            if let Some(abort) = self.reachability_probe_abort.take() {
+                abort.abort();
+            }
             self.host_reachability.clear();
             self.reachability_probing = false;
             self.last_reachability_probe_at = Some(Instant::now());
@@ -8965,20 +8994,24 @@ impl VersyxDeskWorkbench {
 
         self.reachability_probe_gen = self.reachability_probe_gen.wrapping_add(1);
         let my_gen = self.reachability_probe_gen;
+        if let Some(prev_abort) = self.reachability_probe_abort.take() {
+            prev_abort.abort();
+        }
         self.reachability_probing = true;
         cx.notify();
 
-        let rt = self.tokio_rt.clone();
+        let join_handle = self.tokio_rt.spawn(probe_hosts_reachability(hosts));
+        self.reachability_probe_abort = Some(join_handle.abort_handle());
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let results = cx
-                .background_executor()
-                .spawn(async move { rt.block_on(probe_hosts_reachability(hosts)) })
-                .await;
+            let Ok(results) = join_handle.await else {
+                return;
+            };
             let _ = weak.update(cx, |this, cx| {
                 if this.reachability_probe_gen != my_gen || this.vault_status.locked {
                     return;
                 }
+                this.reachability_probe_abort = None;
                 this.reachability_probing = false;
                 this.last_reachability_probe_at = Some(Instant::now());
                 let mut map = HashMap::with_capacity(results.len());
@@ -17070,6 +17103,9 @@ impl VersyxDeskWorkbench {
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.mc_search_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.support_chat_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.cancel_edit_key_deck_entry(window, cx);
         self.clear_session_coop_inputs(window, cx);
         self.backup_import_preview = None;
         self.backup_import_path = None;
@@ -17078,6 +17114,8 @@ impl VersyxDeskWorkbench {
         self.backup_action_gen = self.backup_action_gen.wrapping_add(1);
         self.lock_vault_headless(cx);
         self.pending_clear_command_palette_input = false;
+        self.pending_clear_support_chat_input = false;
+        self.pending_clear_key_deck_inputs = false;
         if self.vault_status.locked && self.vault_status.mode == VaultLockMode::Passphrase {
             let focus_h = self.vault_unlock_passphrase_input.focus_handle(cx);
             window.focus(&focus_h, cx);
@@ -17102,6 +17140,9 @@ impl VersyxDeskWorkbench {
         self.mc_selected_tag = None;
         self.pending_clear_command_palette_input = true;
         self.reachability_probe_gen = self.reachability_probe_gen.wrapping_add(1);
+        if let Some(abort) = self.reachability_probe_abort.take() {
+            abort.abort();
+        }
         self.reachability_probing = false;
         self.host_reachability.clear();
         self.help_drawer_open = false;
@@ -17193,6 +17234,11 @@ impl VersyxDeskWorkbench {
             self.command_palette_input
                 .update(cx, |inp, cx| inp.set_value("", window, cx));
             self.mc_search_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+        }
+        if self.pending_clear_support_chat_input {
+            self.pending_clear_support_chat_input = false;
+            self.support_chat_input
                 .update(cx, |inp, cx| inp.set_value("", window, cx));
         }
         self.hosts = CONFIG_STORE.list_public_hosts();
@@ -17715,6 +17761,9 @@ impl VersyxDeskWorkbench {
                             if !this.probe_host_reachability {
                                 this.reachability_probe_gen =
                                     this.reachability_probe_gen.wrapping_add(1);
+                                if let Some(abort) = this.reachability_probe_abort.take() {
+                                    abort.abort();
+                                }
                                 this.reachability_probing = false;
                                 this.host_reachability.clear();
                             } else if this.active_session.is_none() {

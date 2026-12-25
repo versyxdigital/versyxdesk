@@ -660,7 +660,7 @@ fn render_shortcuts_tab(wb: &VersyxDeskWorkbench) -> AnyElement {
                 ))
                 .child(shortcut_row(
                     "Esc",
-                    "Close open drawer/modal/popover, or stop active AI Co-Pilot run (human takeover)",
+                    "Close palette/drawer/modal/popover/Support Chat, exit Laser/Annotation mode, or stop active AI Co-Pilot run",
                 ))
                 .child(shortcut_row(
                     "Enter (Draw Mode)",

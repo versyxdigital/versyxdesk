@@ -729,17 +729,58 @@ impl HostAnnotationManager {
     }
 
     #[cfg(target_os = "windows")]
-    fn notify_overlay_exited(&self, generation: u64, reason: Option<String>) {
+    fn notify_overlay_exited(self: &Arc<Self>, generation: u64, reason: Option<String>) {
         let was_active = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.generation != generation {
                 false
             } else {
-                let was = g.active;
-                g.active = false;
-                g.captured_in_video = false;
-                g.thread = None;
-                was
+                g.draining_threads.retain(|t| t.is_alive());
+                // Natural fade-out race guard: if a fresh LaserMove / StrokeSegment landed after
+                // the exiting thread left its `GetMessageW` loop and before it dropped its HWNDs,
+                // keep `active = true` and spawn a fresh overlay thread immediately instead of
+                // stranding the new scene state unrendered.
+                let has_pending_scene = reason.is_none()
+                    && !g.shutting_down
+                    && !g
+                        .scene
+                        .lock()
+                        .map(|s| s.is_empty_at(Instant::now()))
+                        .unwrap_or(true);
+                if has_pending_scene {
+                    if let Some(old) = g.thread.take() {
+                        g.draining_threads.push(old);
+                    }
+                    g.active = true;
+                    g.generation = g.generation.wrapping_add(1);
+                    let next_gen = g.generation;
+                    let weak_mgr = Arc::downgrade(self);
+                    match win_overlay::RunningAnnotationOverlay::spawn_nonblocking(
+                        g.scene.clone(),
+                        weak_mgr,
+                        next_gen,
+                    ) {
+                        Ok(running) => {
+                            g.thread = Some(Arc::new(running));
+                            return;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Failed respawning host annotation overlay thread: {err}"
+                            );
+                            let was = g.active;
+                            g.active = false;
+                            g.captured_in_video = false;
+                            was
+                        }
+                    }
+                } else {
+                    let was = g.active;
+                    g.active = false;
+                    g.captured_in_video = false;
+                    g.thread = None;
+                    was
+                }
             }
         };
         if was_active {

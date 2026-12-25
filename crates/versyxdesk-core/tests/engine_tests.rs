@@ -30925,9 +30925,11 @@ async fn attended_support_legacy_negotiation_reconnect_reset_and_vault_clear() {
     let secret = "VXD-DEMO-M14-ATTENDED".to_string();
 
     let legacy_received_attended = Arc::new(AtomicBool::new(false));
+    let modern_received_clear_all = Arc::new(AtomicBool::new(false));
     let server_conns = Arc::new(AtomicUsize::new(0));
     let server_secret = secret.clone();
     let server_legacy_flag = legacy_received_attended.clone();
+    let server_clear_all_flag = modern_received_clear_all.clone();
     let server_conns_bg = server_conns.clone();
 
     let server_task = tokio::spawn(async move {
@@ -31028,6 +31030,14 @@ async fn attended_support_legacy_negotiation_reconnect_reset_and_vault_clear() {
             }
 
             while let Ok(Some(msg)) = read_native_message_or_eof(&mut r).await {
+                if is_modern
+                    && matches!(
+                        msg,
+                        NativeMessage::AnnotationEvent(AnnotationEventPayload::ClearAll)
+                    )
+                {
+                    server_clear_all_flag.store(true, Ordering::SeqCst);
+                }
                 if !is_modern
                     && matches!(
                         msg,
@@ -31074,8 +31084,19 @@ async fn attended_support_legacy_negotiation_reconnect_reset_and_vault_clear() {
     assert_eq!(sess.support_chat_messages().len(), 1);
     assert_eq!(sess.support_chat_messages()[0].text, "Hello from boot #1");
 
-    // Verify Vault Lock cleanup path (`SESSION_MANAGER.clear_all_support_chats()`) wipes ephemeral chat
+    // Verify Vault Lock cleanup path (`SESSION_MANAGER.clear_all_support_chats()` & `clear_all_annotations()`)
     SESSION_MANAGER.clear_all_support_chats();
+    SESSION_MANAGER.clear_all_annotations();
+    let clear_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < clear_deadline
+        && !modern_received_clear_all.load(Ordering::SeqCst)
+    {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        modern_received_clear_all.load(Ordering::SeqCst),
+        "clear_all_annotations must send 0x39 ClearAll over the wire to connected modern hosts"
+    );
     assert!(sess.support_chat_messages().is_empty());
     assert_eq!(sess.get_info().support_chat_count, 0);
     let mut saw_cleared_ev = false;

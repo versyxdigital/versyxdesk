@@ -4,6 +4,7 @@ mod assets;
 mod audio;
 mod clipboard;
 mod color_picker;
+mod command_palette;
 mod help_drawer;
 mod host_modal;
 mod keyboard_grab;
@@ -226,6 +227,10 @@ impl Render for VersyxDeskWorkbench {
             .when_some(
                 update_modal::render_update_modal(self, window, cx),
                 |root, modal| root.child(modal),
+            )
+            .when_some(
+                command_palette::render_command_palette(self, active_info.as_ref(), window, cx),
+                |root, palette| root.child(palette),
             )
             // Global HUD Toast (works across Mission Control, Host Modal, and Active Sessions!)
             .when_some(self.hud_toast.as_ref(), |root, toast| {

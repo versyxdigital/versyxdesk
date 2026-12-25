@@ -385,6 +385,34 @@ pub fn service_lacks_m10_access_ipc(
     SemVer::parse(snapshot_host_version).is_none_or(|v| v < min_m10_ver)
 }
 
+/// Minimum `SYSTEM` service version that supports Milestone 14 Attended Support IPC
+/// (`PermissionKind::AttendedSupport`, `ClearAnnotations`, `SendSupportChat`, `ClearSupportChat`,
+/// `MarkSupportChatRead` — `v0.1.27`).
+pub fn service_lacks_attended_support_ipc(
+    is_remote: bool,
+    service_reachable: bool,
+    snapshot_host_version: &str,
+    card_version: &str,
+) -> bool {
+    if detect_service_version_mismatch(
+        is_remote,
+        service_reachable,
+        snapshot_host_version,
+        card_version,
+    )
+    .is_none()
+    {
+        return false;
+    }
+    let min_ver = SemVer {
+        major: 0,
+        minor: 1,
+        patch: 27,
+        pre: Vec::new(),
+    };
+    SemVer::parse(snapshot_host_version).is_none_or(|v| v < min_ver)
+}
+
 /// Computes the effective current version to compare against GitHub Releases.
 ///
 /// In reachable `RemoteIpc` mode, compares against `min(card_ver, service_ver)` when both parse
@@ -2906,5 +2934,17 @@ mod tests {
         assert!(service_lacks_m9_ipc(true, true, "0.1.16", "0.2.0"));
         assert!(!service_lacks_m9_ipc(true, true, "0.1.17", "0.2.0"));
         assert!(!service_lacks_m9_ipc(true, true, "0.1.17", "0.1.17"));
+    }
+
+    #[test]
+    fn service_lacks_attended_support_ipc_gates_only_pre_0_1_27_mismatched_services() {
+        assert!(!service_lacks_attended_support_ipc(false, true, "0.1.26", "0.1.27"));
+        assert!(!service_lacks_attended_support_ipc(true, false, "0.1.26", "0.1.27"));
+        assert!(!service_lacks_attended_support_ipc(true, true, "0.1.26", "0.1.26"));
+        assert!(service_lacks_attended_support_ipc(true, true, "", "0.1.27"));
+        assert!(service_lacks_attended_support_ipc(true, true, "0.1.26", "0.1.27"));
+        assert!(service_lacks_attended_support_ipc(true, true, "0.1.26", "0.2.0"));
+        assert!(!service_lacks_attended_support_ipc(true, true, "0.1.27", "0.2.0"));
+        assert!(!service_lacks_attended_support_ipc(true, true, "0.1.27", "0.1.27"));
     }
 }

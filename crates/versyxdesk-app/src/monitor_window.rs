@@ -1243,19 +1243,24 @@ impl MonitorWindowView {
         }
     }
 
-    fn viewport_pen_exclusion_rects(&self) -> [Option<(f32, f32, f32, f32)>; 2] {
+    fn viewport_pen_exclusion_rects(&self) -> [Option<(f32, f32, f32, f32)>; 4] {
         if !self.is_fullscreen || !self.fullscreen_pill_visible || self.relative_mouse_locked {
-            return [None, None];
+            return [None; 4];
         }
         let Some(sb) = self.stage_bounds.get() else {
-            return [None, None];
+            return [None; 4];
         };
         let ox: f32 = sb.origin.x.into();
         let oy: f32 = sb.origin.y.into();
         let w: f32 = sb.size.width.into();
         let cx = ox + w * 0.5;
         let half_w = (w * 0.45).min(360.0);
-        [Some((cx - half_w, oy, cx + half_w, oy + 52.0)), None]
+        [
+            Some((cx - half_w, oy, cx + half_w, oy + 52.0)),
+            None,
+            None,
+            None,
+        ]
     }
 
     fn sync_pen_input(&self, window: &Window, info: &SessionInfo) {

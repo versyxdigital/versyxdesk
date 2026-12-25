@@ -1,4 +1,7 @@
 use crate::desktop::guardrails::{default_host_guardrails, normalize_hotkey_signature};
+use crate::desktop::keysyms::{
+    default_global_key_deck, sanitize_key_deck_list_strict, sanitize_loaded_key_deck,
+};
 use crate::playbooks::{
     MAX_PLAYBOOKS, UpsertPlaybookInput, builtin_playbooks, is_builtin_playbook_id,
     is_valid_playbook_id, sanitize_and_validate_loaded_playbook, validate_and_normalize_playbook,
@@ -12,7 +15,7 @@ use crate::store::vault::{
 use crate::types::{
     AgentDefaultsConfig, AnthropicProviderConfig, AppConfig, AutonomyMode, GeminiProviderConfig,
     HarnessMode, HarnessPreset, HostConfig, HostGuardrails, HostProtocol, HostPublicConfig,
-    LocalHarnessProviderConfig, MonitorPreset, OllamaProviderConfig, OpenAICompatAuthStyle,
+    KeyDeckEntry, LocalHarnessProviderConfig, MonitorPreset, OllamaProviderConfig, OpenAICompatAuthStyle,
     OpenAICompatProviderConfig, OpenAIOAuthTokens, OpenAISubMode, OpenAISubProviderConfig,
     Playbook, ProviderId, ProvidersConfig, RdpSecurity, ResizeMethod, SanitizedAnthropicConfig,
     SanitizedConfig, SanitizedGeminiConfig, SanitizedOpenAICompatConfig,
@@ -583,6 +586,7 @@ fn default_sandbox_host(now: String) -> HostConfig {
         color_depth: Some(24),
         saved_regions: Some(vec![]),
         guardrails: Some(default_host_guardrails()),
+        key_deck: None,
         ssh_tunnel: None,
         tags: Some(vec!["sandbox".into(), "built-in".into(), "windows-11".into()]),
         created_at: now.clone(),
@@ -624,6 +628,7 @@ fn default_hosts() -> Vec<HostConfig> {
             color_depth: Some(24),
             saved_regions: Some(vec![]),
             guardrails: Some(default_host_guardrails()),
+            key_deck: None,
             ssh_tunnel: None,
             tags: Some(vec!["windows".into(), "rdp".into(), "direct".into()]),
             created_at: now.clone(),
@@ -698,6 +703,7 @@ fn default_config() -> AppConfig {
         ui: UiPreferences::default(),
         vault: VaultConfig::default(),
         playbooks: Vec::new(),
+        key_deck: None,
     }
 }
 
@@ -870,6 +876,23 @@ pub struct UpsertHostInput {
     pub color_depth: Option<u8>,
     pub tags: Option<Vec<String>>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyDeckStoreError {
+    VaultLocked(String),
+    NotFound(String),
+    Invalid(String),
+}
+
+impl std::fmt::Display for KeyDeckStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::VaultLocked(msg) | Self::NotFound(msg) | Self::Invalid(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for KeyDeckStoreError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaybookStoreError {
@@ -1393,6 +1416,9 @@ impl ConfigStore {
             crate::fleet::FLEET_DISPATCHER.cancel_all();
             crate::agent::runner::AGENT_RUNNER.stop_all_runs();
             crate::desktop::session_manager::SESSION_MANAGER.clear_all_coop_boards();
+            crate::desktop::session_manager::SESSION_MANAGER.clear_all_support_chats();
+            crate::desktop::session_manager::SESSION_MANAGER.clear_all_annotations();
+            crate::desktop::session_manager::SESSION_MANAGER.stop_all_video_recordings_async();
         }
         self.vault_lock_tx.send_replace(true);
         Ok(self.get_vault_status())
@@ -1649,8 +1675,13 @@ impl ConfigStore {
                     .unwrap_or_else(|| default_sandbox_host(Utc::now().to_rfc3339()));
                 let mut next_hosts = Vec::with_capacity(1 + payload.hosts.len());
                 next_hosts.push(sandbox);
-                for h in payload.hosts {
+                for mut h in payload.hosts {
                     if h.id != SANDBOX_HOST_ID && is_valid_host_id(&h.id) {
+                        if let Some(kd) = h.key_deck.take() {
+                            let clean = sanitize_loaded_key_deck(kd);
+                            h.key_deck = (!clean.is_empty()).then_some(clean);
+                        }
+                        h.tags = crate::types::sanitize_host_tags(h.tags.take());
                         vstate
                             .preserved_unreadable
                             .remove(&format!("host:{}:password", h.id));
@@ -1682,6 +1713,11 @@ impl ConfigStore {
                     if incoming.id == SANDBOX_HOST_ID || !is_valid_host_id(&incoming.id) {
                         continue;
                     }
+                    if let Some(kd) = incoming.key_deck.take() {
+                        let clean = sanitize_loaded_key_deck(kd);
+                        incoming.key_deck = (!clean.is_empty()).then_some(clean);
+                    }
+                    incoming.tags = crate::types::sanitize_host_tags(incoming.tags.take());
                     if incoming.password.is_some() {
                         vstate
                             .preserved_unreadable
@@ -1837,6 +1873,17 @@ impl ConfigStore {
                 cfg.updates = updates;
                 preferences_imported = true;
             }
+            match (mode, payload.key_deck) {
+                (_, Some(kd)) => {
+                    cfg.key_deck = Some(sanitize_loaded_key_deck(kd));
+                    preferences_imported = true;
+                }
+                (BackupImportMode::Replace, None) => {
+                    cfg.key_deck = None;
+                    preferences_imported = true;
+                }
+                (BackupImportMode::Merge, None) => {}
+            }
         }
 
         // Clear unseal warnings whose underlying unreadable keys were just restored
@@ -1950,6 +1997,14 @@ impl ConfigStore {
             if h.guardrails.is_none() {
                 h.guardrails = Some(default_host_guardrails());
             }
+            if let Some(kd) = h.key_deck.take() {
+                let clean = sanitize_loaded_key_deck(kd);
+                h.key_deck = (!clean.is_empty()).then_some(clean);
+            }
+            h.tags = crate::types::sanitize_host_tags(h.tags.take());
+        }
+        if let Some(kd) = parsed.key_deck.take() {
+            parsed.key_deck = Some(sanitize_loaded_key_deck(kd));
         }
         parsed.providers.ollama.base_url =
             normalize_ollama_base_url(Some(&parsed.providers.ollama.base_url));
@@ -1980,6 +2035,11 @@ impl ConfigStore {
                     if h.guardrails.is_none() {
                         h.guardrails = Some(default_host_guardrails());
                     }
+                    if let Some(kd) = h.key_deck.take() {
+                        let clean = sanitize_loaded_key_deck(kd);
+                        h.key_deck = (!clean.is_empty()).then_some(clean);
+                    }
+                    h.tags = crate::types::sanitize_host_tags(h.tags.take());
                     hydrated.push(h);
                 }
             }
@@ -2054,6 +2114,15 @@ impl ConfigStore {
                 }
             }
             defaults.playbooks = sanitize_loaded_playbooks(hydrated, &defaults.hosts);
+        }
+        if let Some(kd_v) = val.get("keyDeck").and_then(|v| v.as_array()) {
+            let mut hydrated = Vec::new();
+            for kv in kd_v {
+                if let Ok(entry) = serde_json::from_value::<KeyDeckEntry>(kv.clone()) {
+                    hydrated.push(entry);
+                }
+            }
+            defaults.key_deck = Some(sanitize_loaded_key_deck(hydrated));
         }
         defaults
     }
@@ -2187,6 +2256,7 @@ impl ConfigStore {
             color_depth: host.color_depth,
             saved_regions: host.saved_regions.clone().unwrap_or_default(),
             guardrails: host.guardrails.clone().unwrap_or_else(default_host_guardrails),
+            key_deck: host.key_deck.clone().unwrap_or_default(),
             ssh_tunnel: host.ssh_tunnel.as_ref().map(|ssh| SshTunnelPublicConfig {
                 enabled: ssh.enabled,
                 jump_host: ssh.jump_host.clone(),
@@ -2376,8 +2446,12 @@ impl ConfigStore {
                 color_depth: input.color_depth.or(existing.color_depth),
                 saved_regions: existing.saved_regions.or_else(|| Some(vec![])),
                 guardrails: existing.guardrails.or_else(|| Some(default_host_guardrails())),
+                key_deck: existing.key_deck,
                 ssh_tunnel: next_ssh_tunnel,
-                tags: input.tags.or(existing.tags),
+                tags: match input.tags {
+                    None => existing.tags,
+                    Some(raw) => crate::types::sanitize_host_tags(Some(raw)),
+                },
                 created_at: existing.created_at,
                 updated_at: now,
             };
@@ -2524,13 +2598,17 @@ impl ConfigStore {
             color_depth: Some(input.color_depth.unwrap_or(24)),
             saved_regions: Some(vec![]),
             guardrails: Some(default_host_guardrails()),
+            key_deck: None,
             ssh_tunnel: initial_ssh_tunnel,
-            tags: Some(input.tags.unwrap_or_else(|| match proto {
-                HostProtocol::Native => vec!["windows".into(), "native".into()],
-                HostProtocol::Rdp => vec!["windows".into(), "rdp".into()],
-                HostProtocol::Vnc => vec!["windows".into(), "vnc".into()],
-                HostProtocol::Sandbox => vec!["sandbox".into()],
-            })),
+            tags: match input.tags {
+                Some(raw) => crate::types::sanitize_host_tags(Some(raw)),
+                None => Some(match proto {
+                    HostProtocol::Native => vec!["windows".into(), "native".into()],
+                    HostProtocol::Rdp => vec!["windows".into(), "rdp".into()],
+                    HostProtocol::Vnc => vec!["windows".into(), "vnc".into()],
+                    HostProtocol::Sandbox => vec!["sandbox".into()],
+                }),
+            },
             created_at: now.clone(),
             updated_at: now,
         };
@@ -3376,6 +3454,115 @@ impl ConfigStore {
         out
     }
 
+    pub fn set_probe_host_reachability(&self, enabled: bool) -> UiPreferences {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.ui.probe_host_reachability = enabled;
+        let out = cfg.ui.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
+    pub fn set_mission_control_group_by_tag(&self, enabled: bool) -> UiPreferences {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.ui.mission_control_group_by_tag = enabled;
+        let out = cfg.ui.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
+    pub fn get_global_key_deck(&self) -> Vec<KeyDeckEntry> {
+        let cfg = self.inner.read().expect("config rwlock");
+        cfg.key_deck.clone().unwrap_or_else(default_global_key_deck)
+    }
+
+    pub fn set_global_key_deck(
+        &self,
+        entries: Vec<KeyDeckEntry>,
+    ) -> Result<Vec<KeyDeckEntry>, KeyDeckStoreError> {
+        if self.is_vault_locked() {
+            return Err(KeyDeckStoreError::VaultLocked(
+                "Unlock the Security Vault before modifying Key Deck shortcuts.".into(),
+            ));
+        }
+        let clean = sanitize_key_deck_list_strict(entries).map_err(KeyDeckStoreError::Invalid)?;
+        {
+            let mut cfg = self.inner.write().expect("config rwlock");
+            if self.is_vault_locked() {
+                return Err(KeyDeckStoreError::VaultLocked(
+                    "Unlock the Security Vault before modifying Key Deck shortcuts.".into(),
+                ));
+            }
+            cfg.key_deck = Some(clean.clone());
+            self.save_locked(&cfg);
+        }
+        self.bump_hosts_revision();
+        Ok(clean)
+    }
+
+    pub fn reset_global_key_deck(&self) -> Result<Vec<KeyDeckEntry>, KeyDeckStoreError> {
+        if self.is_vault_locked() {
+            return Err(KeyDeckStoreError::VaultLocked(
+                "Unlock the Security Vault before resetting Key Deck shortcuts.".into(),
+            ));
+        }
+        let defaults = default_global_key_deck();
+        {
+            let mut cfg = self.inner.write().expect("config rwlock");
+            if self.is_vault_locked() {
+                return Err(KeyDeckStoreError::VaultLocked(
+                    "Unlock the Security Vault before resetting Key Deck shortcuts.".into(),
+                ));
+            }
+            cfg.key_deck = None;
+            self.save_locked(&cfg);
+        }
+        self.bump_hosts_revision();
+        Ok(defaults)
+    }
+
+    pub fn get_host_key_deck(&self, host_id: &str) -> Result<Vec<KeyDeckEntry>, KeyDeckStoreError> {
+        let cfg = self.inner.read().expect("config rwlock");
+        let host = cfg
+            .hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .ok_or_else(|| KeyDeckStoreError::NotFound(format!("Host not found: {host_id}")))?;
+        Ok(host.key_deck.clone().unwrap_or_default())
+    }
+
+    pub fn set_host_key_deck(
+        &self,
+        host_id: &str,
+        entries: Vec<KeyDeckEntry>,
+    ) -> Result<Vec<KeyDeckEntry>, KeyDeckStoreError> {
+        if self.is_vault_locked() {
+            return Err(KeyDeckStoreError::VaultLocked(
+                "Unlock the Security Vault before modifying host Key Deck shortcuts.".into(),
+            ));
+        }
+        let clean = sanitize_key_deck_list_strict(entries).map_err(KeyDeckStoreError::Invalid)?;
+        {
+            let mut cfg = self.inner.write().expect("config rwlock");
+            if self.is_vault_locked() {
+                return Err(KeyDeckStoreError::VaultLocked(
+                    "Unlock the Security Vault before modifying host Key Deck shortcuts.".into(),
+                ));
+            }
+            let host = cfg
+                .hosts
+                .iter_mut()
+                .find(|h| h.id == host_id)
+                .ok_or_else(|| {
+                    KeyDeckStoreError::NotFound(format!("Host not found: {host_id}"))
+                })?;
+            host.key_deck = (!clean.is_empty()).then_some(clean.clone());
+            host.updated_at = Utc::now().to_rfc3339();
+            self.save_locked(&cfg);
+        }
+        self.bump_hosts_revision();
+        Ok(clean)
+    }
+
     pub fn get_sanitized_config(&self) -> SanitizedConfig {
         let c = self.get_config();
         let mask = |s: &str| -> String {
@@ -3446,6 +3633,7 @@ impl ConfigStore {
             },
             updates: c.updates,
             ui: c.ui,
+            key_deck: c.key_deck.unwrap_or_else(default_global_key_deck),
         }
     }
 }

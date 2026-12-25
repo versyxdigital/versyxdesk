@@ -1,13 +1,17 @@
+use crate::assets::VersyxIcon;
 use crate::state::VersyxDeskWorkbench;
 use crate::theme::{self, SidebarTab};
+use std::collections::BTreeMap;
 use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
-use versyxdesk_core::types::{HostProtocol, HostPublicConfig};
+use versyxdesk_core::types::{HostProtocol, HostPublicConfig, HostReachabilityState};
 use gpui::{
-    Bounds, Context, Corners, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, Bounds, Context, Corners, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, canvas, div, linear_color_stop,
     linear_gradient, point, prelude::FluentBuilder as _, px, rgba, size,
 };
+use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName};
 
 pub fn render_launcher(
@@ -53,11 +57,196 @@ pub fn render_launcher(
         .cloned()
         .collect();
     let real_hosts_count = real_hosts.len();
-    let host_cards: Vec<_> = real_hosts
+
+    // Collect distinct tags across all saved real hosts (case-insensitive dedup, sorted alphabetically)
+    let mut tag_counts_map: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    for h in &real_hosts {
+        if let Some(tags) = h.tags.as_deref() {
+            let mut seen_this_host: Vec<String> = Vec::new();
+            for t in tags {
+                let low = t.to_lowercase();
+                if seen_this_host.contains(&low) {
+                    continue;
+                }
+                seen_this_host.push(low.clone());
+                let entry = tag_counts_map
+                    .entry(low)
+                    .or_insert_with(|| (t.clone(), 0));
+                entry.1 += 1;
+            }
+        }
+    }
+    let all_tags: Vec<(String, usize)> = tag_counts_map.into_values().collect();
+    let search_query = wb.mc_search_input.read(cx).value().trim().to_string();
+    let search_lower = search_query.to_lowercase();
+    let selected_tag_lower = wb.mc_selected_tag.as_deref().map(str::to_lowercase);
+    let has_active_filters = !search_lower.is_empty() || selected_tag_lower.is_some();
+
+    let filtered_hosts: Vec<HostPublicConfig> = real_hosts
         .into_iter()
-        .enumerate()
-        .map(|(ix, host)| render_host_card(wb, ix, host, cx))
+        .filter(|h| {
+            if let Some(ref want_tag) = selected_tag_lower {
+                let matches_tag = h
+                    .tags
+                    .as_deref()
+                    .is_some_and(|tags| tags.iter().any(|t| t.to_lowercase() == *want_tag));
+                if !matches_tag {
+                    return false;
+                }
+            }
+            if !search_lower.is_empty() {
+                let name_hit = h.name.to_lowercase().contains(&search_lower);
+                let host_hit = crate::state::format_host_port(&h.hostname, h.port)
+                    .to_lowercase()
+                    .contains(&search_lower);
+                let desc_hit = h
+                    .description
+                    .as_deref()
+                    .is_some_and(|d| d.to_lowercase().contains(&search_lower));
+                let proto_hit = format!("{:?}", h.protocol)
+                    .to_lowercase()
+                    .contains(&search_lower);
+                let tag_hit = h.tags.as_deref().is_some_and(|tags| {
+                    tags.iter()
+                        .any(|t| format!("#{t}").to_lowercase().contains(&search_lower))
+                });
+                if !(name_hit || host_hit || desc_hit || proto_hit || tag_hit) {
+                    return false;
+                }
+            }
+            true
+        })
         .collect();
+    let filtered_hosts_count = filtered_hosts.len();
+    let group_by_tag = wb.mc_group_by_tag && selected_tag_lower.is_none() && !all_tags.is_empty();
+    let targets_body: AnyElement = if filtered_hosts.is_empty() && has_active_filters {
+        div()
+            .w_full()
+            .rounded(px(theme::RADIUS_MD))
+            .bg(theme::bg_card())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .px(px(20.))
+            .py(px(28.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_SM))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme::text_primary())
+                    .child("No saved Windows targets match your filter"),
+            )
+            .child(
+                div()
+                    .id("mc-clear-filters-btn")
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(theme::bg_pill())
+                    .border_1()
+                    .border_color(theme::border_hairline())
+                    .text_size(px(theme::TEXT_XS))
+                    .text_color(theme::text_primary())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::bg_pill_hover()).text_color(theme::text_white()))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_mc_filters(window, cx);
+                    }))
+                    .child("Clear Search & Tag Filter"),
+            )
+            .into_any_element()
+    } else if group_by_tag {
+        let mut grouped: BTreeMap<String, (String, Vec<HostPublicConfig>)> = BTreeMap::new();
+        let mut untagged: Vec<HostPublicConfig> = Vec::new();
+        for h in filtered_hosts {
+            if let Some(first_tag) = h.tags.as_deref().and_then(|t| t.first()) {
+                let key = first_tag.to_lowercase();
+                let entry = grouped
+                    .entry(key)
+                    .or_insert_with(|| (first_tag.clone(), Vec::new()));
+                entry.1.push(h);
+            } else {
+                untagged.push(h);
+            }
+        }
+        let mut sections: Vec<(String, Vec<HostPublicConfig>)> =
+            grouped.into_values().collect();
+        if !untagged.is_empty() {
+            sections.push(("Untagged".into(), untagged));
+        }
+        let mut card_ix = 0usize;
+        let group_els: Vec<AnyElement> = sections
+            .into_iter()
+            .map(|(group_label, members)| {
+                let member_count = members.len();
+                let cards: Vec<_> = members
+                    .into_iter()
+                    .map(|h| {
+                        let ix = card_ix;
+                        card_ix += 1;
+                        render_host_card(wb, ix, h, cx)
+                    })
+                    .collect();
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_secondary())
+                                    .child(format!("{} ({member_count})", group_label.to_uppercase())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .grid()
+                            .grid_cols(2)
+                            .gap(px(14.))
+                            .children(cards),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .children(group_els)
+            .when(!has_active_filters, |col| {
+                col.child(render_add_target_card(cx))
+            })
+            .into_any_element()
+    } else {
+        let host_cards: Vec<_> = filtered_hosts
+            .into_iter()
+            .enumerate()
+            .map(|(ix, host)| render_host_card(wb, ix, host, cx))
+            .collect();
+        div()
+            .w_full()
+            .grid()
+            .grid_cols(2)
+            .gap(px(14.))
+            .children(host_cards)
+            .when(!has_active_filters, |grid| {
+                grid.child(render_add_target_card(cx))
+            })
+            .into_any_element()
+    };
 
     div()
         .relative()
@@ -137,6 +326,53 @@ pub fn render_launcher(
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .id("mc-command-palette-cta")
+                                                        .flex_none()
+                                                        .h(px(32.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .px(px(10.))
+                                                        .rounded(px(theme::RADIUS_SM))
+                                                        .bg(theme::bg_card())
+                                                        .border_1()
+                                                        .border_color(theme::border_hairline())
+                                                        .text_size(px(theme::TEXT_XS))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme::text_secondary())
+                                                        .cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(theme::bg_pill_hover())
+                                                                .border_color(theme::border_strong())
+                                                                .text_color(theme::text_white())
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.toggle_command_palette(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            Icon::new(IconName::Search)
+                                                                .size(px(12.5))
+                                                                .text_color(theme::text_muted()),
+                                                        )
+                                                        .child("Commands")
+                                                        .child(
+                                                            div()
+                                                                .px(px(4.))
+                                                                .py(px(1.))
+                                                                .rounded(px(theme::RADIUS_XS))
+                                                                .bg(theme::bg_input())
+                                                                .font_family(theme::MONO_FONT)
+                                                                .text_size(px(9.5))
+                                                                .text_color(theme::text_dim())
+                                                                .child("Ctrl+K"),
+                                                        ),
+                                                )
                                                 .child(
                                                     div()
                                                         .id("mc-fleet-playbook-cta")
@@ -1280,84 +1516,345 @@ pub fn render_launcher(
                                         .gap(px(12.))
                                         .child(
                                             div()
+                                                .w_full()
                                                 .flex()
+                                                .flex_wrap()
                                                 .items_center()
                                                 .justify_between()
-                                                .gap_2()
+                                                .gap(px(10.))
                                                 .child(
                                                     div()
                                                         .font_family(theme::MONO_FONT)
                                                         .text_size(px(theme::TEXT_XS))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(theme::text_muted())
-                                                        .child(format!(
-                                                            "SAVED WINDOWS TARGETS ({real_hosts_count})"
-                                                        )),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .grid()
-                                                .grid_cols(2)
-                                                .gap(px(14.))
-                                                .children(host_cards)
-                                                // Dashed "+ Add New Windows Target" card
+                                                        .child(if has_active_filters {
+                                                            format!(
+                                                                "SAVED WINDOWS TARGETS ({filtered_hosts_count} / {real_hosts_count})"
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "SAVED WINDOWS TARGETS ({real_hosts_count})"
+                                                            )
+                                                        }),
+                                                )
                                                 .child(
                                                     div()
-                                                        .id("mc-add-host-card")
-                                                        .w_full()
-                                                        .min_h(px(156.))
-                                                        .rounded(px(theme::RADIUS_MD))
-                                                        .bg(theme::bg_topbar())
-                                                        .border_1()
-                                                        .border_dashed()
-                                                        .border_color(theme::border_hairline())
                                                         .flex()
-                                                        .flex_col()
+                                                        .flex_wrap()
                                                         .items_center()
-                                                        .justify_center()
-                                                        .gap_2()
-                                                        .cursor_pointer()
-                                                        .hover(|s| {
-                                                            s.bg(theme::bg_card())
-                                                                .border_color(theme::border_strong())
-                                                        })
-                                                        .on_click(cx.listener(|this, _, window, cx| {
-                                                            this.open_new_host_modal(window, cx);
-                                                        }))
+                                                        .gap(px(6.))
+                                                        // Instant search bar
                                                         .child(
                                                             div()
-                                                                .size(px(38.))
-                                                                .rounded_full()
-                                                                .bg(theme::bg_pill())
+                                                                .w(px(210.))
+                                                                .h(px(28.))
+                                                                .px(px(7.))
+                                                                .rounded(px(theme::RADIUS_SM))
+                                                                .bg(theme::bg_input())
                                                                 .border_1()
-                                                                .border_color(theme::border_hairline())
+                                                                .border_color(theme::border_subtle())
                                                                 .flex()
                                                                 .items_center()
-                                                                .justify_center()
+                                                                .gap(px(5.))
                                                                 .child(
-                                                                    Icon::new(IconName::Plus)
-                                                                        .size(px(16.))
-                                                                        .text_color(theme::text_primary()),
-                                                                ),
+                                                                    Icon::new(IconName::Search)
+                                                                        .size(px(12.))
+                                                                        .text_color(theme::text_dim()),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .child(
+                                                                            <Input as gpui::Styled>::h(
+                                                                                Input::new(&wb.mc_search_input)
+                                                                                    .appearance(false),
+                                                                                px(24.),
+                                                                            )
+                                                                            .text_size(px(theme::TEXT_XS))
+                                                                            .text_color(theme::text_primary()),
+                                                                        ),
+                                                                )
+                                                                .when(!search_query.is_empty(), |box_el| {
+                                                                    box_el.child(
+                                                                        div()
+                                                                            .id("mc-search-clear")
+                                                                            .flex_none()
+                                                                            .size(px(16.))
+                                                                            .rounded(px(theme::RADIUS_XS))
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .cursor_pointer()
+                                                                            .text_color(theme::text_dim())
+                                                                            .hover(|s| {
+                                                                                s.bg(theme::bg_hover())
+                                                                                    .text_color(theme::text_white())
+                                                                            })
+                                                                            .on_click(cx.listener(
+                                                                                |this, _, window, cx| {
+                                                                                    this.mc_search_input.update(
+                                                                                        cx,
+                                                                                        |inp, cx| {
+                                                                                            inp.set_value(
+                                                                                                "", window, cx,
+                                                                                            )
+                                                                                        },
+                                                                                    );
+                                                                                    cx.notify();
+                                                                                },
+                                                                            ))
+                                                                            .child(
+                                                                                Icon::new(IconName::Close)
+                                                                                    .size(px(10.)),
+                                                                            ),
+                                                                    )
+                                                                }),
                                                         )
-                                                        .child(
+                                                        // Group by tag toggle
+                                                        .when(!all_tags.is_empty(), |row| {
+                                                            let grouped_on = wb.mc_group_by_tag;
+                                                            row.child(
+                                                                div()
+                                                                    .id("mc-group-by-tag")
+                                                                    .h(px(28.))
+                                                                    .px(px(8.))
+                                                                    .rounded(px(theme::RADIUS_SM))
+                                                                    .bg(if grouped_on {
+                                                                        theme::bg_selected()
+                                                                    } else {
+                                                                        theme::bg_card()
+                                                                    })
+                                                                    .border_1()
+                                                                    .border_color(if grouped_on {
+                                                                        theme::border_strong()
+                                                                    } else {
+                                                                        theme::border_subtle()
+                                                                    })
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .text_size(px(theme::TEXT_XS))
+                                                                    .text_color(if grouped_on {
+                                                                        theme::text_white()
+                                                                    } else {
+                                                                        theme::text_secondary()
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .hover(|s| {
+                                                                        s.bg(theme::bg_pill_hover())
+                                                                            .text_color(theme::text_white())
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.toggle_mc_group_by_tag(cx);
+                                                                        },
+                                                                    ))
+                                                                    .child("Group by tag"),
+                                                            )
+                                                        })
+                                                        // Optional TCP reachability toggle + manual refresh
+                                                        .child({
+                                                            let probe_on = wb.probe_host_reachability;
                                                             div()
-                                                                .text_size(px(theme::TEXT_BASE))
-                                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                                .text_color(theme::text_primary())
-                                                                .child("Add Windows Target"),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .font_family(theme::MONO_FONT)
+                                                                .id("mc-reachability-toggle")
+                                                                .h(px(28.))
+                                                                .px(px(8.))
+                                                                .rounded(px(theme::RADIUS_SM))
+                                                                .bg(if probe_on {
+                                                                    theme::bg_selected()
+                                                                } else {
+                                                                    theme::bg_card()
+                                                                })
+                                                                .border_1()
+                                                                .border_color(if probe_on {
+                                                                    theme::border_strong()
+                                                                } else {
+                                                                    theme::border_subtle()
+                                                                })
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(5.))
                                                                 .text_size(px(theme::TEXT_XS))
-                                                                .text_color(theme::text_dim())
-                                                                .child("Versyx Native (4685) · RDP (3389) · VNC (5900)"),
-                                                        ),
+                                                                .text_color(if probe_on {
+                                                                    theme::text_white()
+                                                                } else {
+                                                                    theme::text_muted()
+                                                                })
+                                                                .cursor_pointer()
+                                                                .hover(|s| {
+                                                                    s.bg(theme::bg_pill_hover())
+                                                                        .text_color(theme::text_white())
+                                                                })
+                                                                .tooltip(|window, cx| {
+                                                                    Tooltip::new(
+                                                                        "Toggle lightweight TCP reachability probes (Online / Sleeping / Offline)",
+                                                                    )
+                                                                    .build(window, cx)
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.toggle_probe_host_reachability(cx);
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .size(px(5.5))
+                                                                        .rounded_full()
+                                                                        .bg(if probe_on {
+                                                                            theme::signal_live()
+                                                                        } else {
+                                                                            theme::text_dim()
+                                                                        }),
+                                                                )
+                                                                .child("Status")
+                                                        })
+                                                        .when(wb.probe_host_reachability, |row| {
+                                                            let busy = wb.reachability_probing;
+                                                            row.child(
+                                                                div()
+                                                                    .id("mc-reachability-refresh")
+                                                                    .size(px(28.))
+                                                                    .rounded(px(theme::RADIUS_SM))
+                                                                    .bg(theme::bg_card())
+                                                                    .border_1()
+                                                                    .border_color(theme::border_subtle())
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .text_color(if busy {
+                                                                        theme::text_dim()
+                                                                    } else {
+                                                                        theme::text_secondary()
+                                                                    })
+                                                                    .when(!busy, |btn| {
+                                                                        btn.cursor_pointer()
+                                                                            .hover(|s| {
+                                                                                s.bg(theme::bg_pill_hover())
+                                                                                    .text_color(theme::text_white())
+                                                                            })
+                                                                            .on_click(cx.listener(
+                                                                                |this, _, _, cx| {
+                                                                                    this.refresh_host_reachability_async(
+                                                                                        true, cx,
+                                                                                    );
+                                                                                },
+                                                                            ))
+                                                                    })
+                                                                    .tooltip(move |window, cx| {
+                                                                        Tooltip::new(if busy {
+                                                                            "Probing host reachability…"
+                                                                        } else {
+                                                                            "Refresh host reachability"
+                                                                        })
+                                                                        .build(window, cx)
+                                                                    })
+                                                                    .child(
+                                                                        Icon::new(VersyxIcon::RefreshCw)
+                                                                            .size(px(12.)),
+                                                                    ),
+                                                            )
+                                                        }),
                                                 ),
-                                        ),
+                                        )
+                                        // Clickable Tag Filter Pills
+                                        .when(!all_tags.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child({
+                                                        let all_active = selected_tag_lower.is_none();
+                                                        div()
+                                                            .id("mc-tag-all")
+                                                            .px(px(8.))
+                                                            .py(px(3.))
+                                                            .rounded(px(theme::RADIUS_XS))
+                                                            .bg(if all_active {
+                                                                theme::bg_selected()
+                                                            } else {
+                                                                theme::bg_card()
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if all_active {
+                                                                theme::border_strong()
+                                                            } else {
+                                                                theme::border_subtle()
+                                                            })
+                                                            .font_family(theme::MONO_FONT)
+                                                            .text_size(px(theme::TEXT_2XS))
+                                                            .text_color(if all_active {
+                                                                theme::text_white()
+                                                            } else {
+                                                                theme::text_muted()
+                                                            })
+                                                            .cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(theme::bg_pill_hover())
+                                                                    .text_color(theme::text_white())
+                                                            })
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.set_mc_tag_filter(None, cx);
+                                                            }))
+                                                            .child(format!("All ({real_hosts_count})"))
+                                                    })
+                                                    .children(all_tags.into_iter().enumerate().map(
+                                                        |(tix, (tag_label, count))| {
+                                                            let is_active = selected_tag_lower
+                                                                .as_deref()
+                                                                == Some(tag_label.to_lowercase().as_str());
+                                                            let tag_click = tag_label.clone();
+                                                            div()
+                                                                .id(("mc-tag-pill", tix))
+                                                                .px(px(8.))
+                                                                .py(px(3.))
+                                                                .rounded(px(theme::RADIUS_XS))
+                                                                .bg(if is_active {
+                                                                    theme::bg_selected()
+                                                                } else {
+                                                                    theme::bg_card()
+                                                                })
+                                                                .border_1()
+                                                                .border_color(if is_active {
+                                                                    theme::border_strong()
+                                                                } else {
+                                                                    theme::border_subtle()
+                                                                })
+                                                                .font_family(theme::MONO_FONT)
+                                                                .text_size(px(theme::TEXT_2XS))
+                                                                .text_color(if is_active {
+                                                                    theme::text_white()
+                                                                } else {
+                                                                    theme::text_secondary()
+                                                                })
+                                                                .cursor_pointer()
+                                                                .hover(|s| {
+                                                                    s.bg(theme::bg_pill_hover())
+                                                                        .text_color(theme::text_white())
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if is_active {
+                                                                            this.set_mc_tag_filter(
+                                                                                None, cx,
+                                                                            );
+                                                                        } else {
+                                                                            this.set_mc_tag_filter(
+                                                                                Some(tag_click.clone()),
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                    },
+                                                                ))
+                                                                .child(format!("{tag_label} ({count})"))
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .child(targets_body),
                                 )
                                 // ---------------- 6. VERSYX FOOTER TRACE ----------------
                                 .child(
@@ -1393,6 +1890,60 @@ pub fn render_launcher(
         )
 }
 
+fn render_add_target_card(
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement + use<> {
+    div()
+        .id("mc-add-host-card")
+        .w_full()
+        .min_h(px(156.))
+        .rounded(px(theme::RADIUS_MD))
+        .bg(theme::bg_topbar())
+        .border_1()
+        .border_dashed()
+        .border_color(theme::border_hairline())
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::bg_card()).border_color(theme::border_strong()))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.open_new_host_modal(window, cx);
+        }))
+        .child(
+            div()
+                .size(px(38.))
+                .rounded_full()
+                .bg(theme::bg_pill())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Icon::new(IconName::Plus)
+                        .size(px(16.))
+                        .text_color(theme::text_primary()),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(theme::TEXT_BASE))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme::text_primary())
+                .child("Add Windows Target"),
+        )
+        .child(
+            div()
+                .font_family(theme::MONO_FONT)
+                .text_size(px(theme::TEXT_XS))
+                .text_color(theme::text_dim())
+                .child("Versyx Native (4685) · RDP (3389) · VNC (5900)"),
+        )
+}
+
 fn render_host_card(
     wb: &VersyxDeskWorkbench,
     ix: usize,
@@ -1403,6 +1954,19 @@ fn render_host_card(
     let hid_wake = host.id.clone();
     let hid_edit = host.id.clone();
     let hid_del = host.id.clone();
+    let reach_info = if wb.probe_host_reachability {
+        wb.host_reachability.get(&host.id).cloned()
+    } else {
+        None
+    };
+    let reach_state = reach_info
+        .as_ref()
+        .map(|r| r.state)
+        .unwrap_or(HostReachabilityState::Unknown);
+    let is_sleeping = reach_state == HostReachabilityState::Sleeping;
+    let host_tags: Vec<String> = host.tags.clone().unwrap_or_default();
+    let probing_unknown =
+        wb.probe_host_reachability && wb.reachability_probing && reach_info.is_none();
     let wol_mac = if host.protocol != HostProtocol::Sandbox {
         host.mac_address.clone()
     } else {
@@ -1506,11 +2070,86 @@ fn render_host_card(
                                 .child(
                                     div()
                                         .w_full()
-                                        .truncate()
-                                        .text_size(px(theme::TEXT_BASE))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme::text_white())
-                                        .child(host.name.clone()),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(theme::TEXT_BASE))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::text_white())
+                                                .child(host.name.clone()),
+                                        )
+                                        .when(wb.probe_host_reachability, |row| {
+                                            let (dot_col, txt_col, label) = match reach_state {
+                                                HostReachabilityState::Online => {
+                                                    let lbl = match reach_info
+                                                        .as_ref()
+                                                        .and_then(|r| r.latency_ms)
+                                                    {
+                                                        Some(ms) => format!("Online · {ms}ms"),
+                                                        None => "Online".to_string(),
+                                                    };
+                                                    (
+                                                        theme::signal_live(),
+                                                        theme::signal_live_text(),
+                                                        lbl,
+                                                    )
+                                                }
+                                                HostReachabilityState::Sleeping => (
+                                                    theme::amber_400(),
+                                                    theme::amber_200(),
+                                                    "Sleeping".to_string(),
+                                                ),
+                                                HostReachabilityState::Offline => (
+                                                    theme::text_dim(),
+                                                    theme::text_dim(),
+                                                    "Offline".to_string(),
+                                                ),
+                                                HostReachabilityState::Unknown => (
+                                                    theme::border_strong(),
+                                                    theme::text_dim(),
+                                                    if probing_unknown {
+                                                        "Probing…".to_string()
+                                                    } else {
+                                                        String::new()
+                                                    },
+                                                ),
+                                            };
+                                            if label.is_empty() {
+                                                row
+                                            } else {
+                                                row.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px(px(6.))
+                                                        .py(px(1.5))
+                                                        .rounded(px(theme::RADIUS_XS))
+                                                        .bg(theme::bg_input())
+                                                        .border_1()
+                                                        .border_color(theme::border_subtle())
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.))
+                                                        .child(
+                                                            div()
+                                                                .size(px(5.5))
+                                                                .rounded_full()
+                                                                .bg(dot_col),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .font_family(theme::MONO_FONT)
+                                                                .text_size(px(9.5))
+                                                                .text_color(txt_col)
+                                                                .child(label),
+                                                        ),
+                                                )
+                                            }
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -1577,14 +2216,53 @@ fn render_host_card(
                         ),
                 ),
         )
-        .when_some(host.description.clone(), |card, desc| {
+        .when_some(
+            host.description
+                .clone()
+                .filter(|d| !d.trim().is_empty()),
+            |card, desc| {
+                card.child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(theme::TEXT_SM))
+                        .line_height(px(19.))
+                        .text_color(theme::text_muted())
+                        .child(desc),
+                )
+            },
+        )
+        .when(!host_tags.is_empty(), |card| {
             card.child(
                 div()
-                    .min_w_0()
-                    .text_size(px(theme::TEXT_SM))
-                    .line_height(px(19.))
-                    .text_color(theme::text_muted())
-                    .child(desc),
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.))
+                    .children(host_tags.into_iter().enumerate().map(|(tix, tag)| {
+                        let tag_click = tag.clone();
+                        div()
+                            .id(("host-card-tag", ix * 16 + tix))
+                            .px(px(6.))
+                            .py(px(1.5))
+                            .rounded(px(theme::RADIUS_XS))
+                            .bg(theme::bg_topbar())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(9.5))
+                            .text_color(theme::text_secondary())
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(theme::bg_pill_hover())
+                                    .border_color(theme::border_strong())
+                                    .text_color(theme::text_white())
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_mc_tag_filter(Some(tag_click.clone()), cx);
+                            }))
+                            .child(format!("#{tag}"))
+                    })),
             )
         })
         .child(
@@ -1635,15 +2313,27 @@ fn render_host_card(
                                     .h(px(30.))
                                     .px(px(10.))
                                     .rounded(px(theme::RADIUS_SM))
-                                    .bg(theme::bg_pill())
+                                    .bg(if is_sleeping {
+                                        theme::amber_bg()
+                                    } else {
+                                        theme::bg_pill()
+                                    })
                                     .border_1()
-                                    .border_color(theme::border_hairline())
+                                    .border_color(if is_sleeping {
+                                        theme::amber_border()
+                                    } else {
+                                        theme::border_hairline()
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .text_size(px(theme::TEXT_XS))
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme::text_secondary())
+                                    .text_color(if is_sleeping {
+                                        theme::amber_200()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
                                     .cursor_pointer()
                                     .hover(|s| {
                                         s.bg(theme::bg_pill_hover())
@@ -1653,7 +2343,7 @@ fn render_host_card(
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.wake_saved_host(&hid_wake, cx);
                                     }))
-                                    .child("Wake"),
+                                    .child(if is_sleeping { "Wake PC" } else { "Wake" }),
                             )
                         })
                         .child(

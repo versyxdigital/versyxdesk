@@ -1,10 +1,13 @@
 use crate::assets::VersyxIcon;
 use crate::state::{
-    OverlayHighlightTarget, RegionWatcherTriggerMode, VersyxDeskWorkbench, ViewportDrawTarget,
+    KeyDeckScope, OverlayHighlightTarget, RegionWatcherTriggerMode, VersyxDeskWorkbench,
+    ViewportDrawTarget,
 };
 use crate::theme;
 use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
-use versyxdesk_core::desktop::keysyms::WINDOWS_SHORTCUTS;
+use versyxdesk_core::desktop::keysyms::{
+    MAX_KEY_DECK_ENTRIES, format_key_deck_combo, parse_key_deck_chord,
+};
 use versyxdesk_core::desktop::native_proto::{
     DisplayModeEntry, FileTransferDirection, HostInstallMode, HostUpdatePhase,
     HostUpdateStatusPayload, PowerActionKind, SUPPORTED_DPI_SCALE_PRESETS,
@@ -14,7 +17,7 @@ use versyxdesk_core::desktop::watchers::{
 };
 use versyxdesk_core::types::{
     FileTransferState, HostProtocol, OcrMatchMode, PinchGestureMode, RegionWatcherStatus,
-    RegionWatcherTrigger, SessionInfo,
+    RegionWatcherTrigger, SessionInfo, SessionRecordingFormat,
 };
 use versyxdesk_core::updater::SemVer;
 use gpui::{
@@ -25,7 +28,7 @@ use gpui::{
 use gpui_component::checkbox::Checkbox;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Icon, IconName, Sizable as _};
+use gpui_component::{Disableable as _, Icon, IconName, Sizable as _};
 
 const GUARDRAIL_HOTKEY_PRESETS: [(&str, &str); 3] = [
     ("win+l", "Win+L (Lock)"),
@@ -677,64 +680,7 @@ pub fn render_controls_tab(
                     col.child(render_remote_host_update_card(model, cx))
                 })
                 // ---------------- 1. WINDOWS KEY DECK ----------------
-                .child(
-                    section_card(
-                        "Windows Key Deck",
-                        None,
-                        div()
-                            .w_full()
-                            .grid()
-                            .grid_cols(2)
-                            .gap(px(6.))
-                            .children(WINDOWS_SHORTCUTS.iter().enumerate().map(|(ix, sc)| {
-                                let keys = sc.keys;
-                                div()
-                                    .id(("ctrl-sc", ix))
-                                    .w_full()
-                                    .min_w_0()
-                                    .px(px(9.))
-                                    .py(px(6.))
-                                    .rounded(px(theme::RADIUS_SM))
-                                    .bg(theme::bg_input())
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::bg_card_hover()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.active_session.is_none() {
-                                            this.show_toast(
-                                                "Connect to a Windows target first",
-                                                "warning",
-                                                cx,
-                                            );
-                                            return;
-                                        }
-                                        this.send_human_hotkey(keys, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .text_size(px(theme::TEXT_XS))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(if has_session {
-                                                theme::text_primary()
-                                            } else {
-                                                theme::text_muted()
-                                            })
-                                            .child(sc.label),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .font_family(theme::MONO_FONT)
-                                            .text_size(px(theme::TEXT_2XS))
-                                            .text_color(theme::text_muted())
-                                            .child(sc.combo),
-                                    )
-                            })),
-                    ),
-                )
+                .child(render_key_deck_card(wb, has_session, window, cx))
                 // ---------------- 2. TEXT & INSTANT PASTE INJECTOR ----------------
                 .child(
                     section_card(
@@ -2693,6 +2639,368 @@ pub fn render_controls_tab(
                             }),
                     ))
                 })
+                // ---------------- 3a3b. SESSION VIDEO RECORDING (MP4 / MKV, NATIVE ONLY) ----------------
+                .when_some(
+                    active_info.filter(|i| i.protocol == HostProtocol::Native),
+                    |col, info| {
+                        let rec = info.video_recording.as_ref();
+                        let is_rec = rec.is_some_and(|r| r.recording);
+                        let awaiting_idr = rec.is_some_and(|r| r.recording && r.awaiting_keyframe);
+                        let can_record = info.connected && info.video_codec_supported;
+                        let busy = wb.recording_busy.contains(&info.id);
+                        let active_fmt = rec
+                            .filter(|r| r.recording)
+                            .map(|r| r.format)
+                            .unwrap_or(wb.recording_format);
+                        let active_audio = rec
+                            .filter(|r| r.recording)
+                            .map(|r| r.include_audio)
+                            .unwrap_or(wb.recording_include_audio);
+
+                        let (badge_lbl, badge_bg, badge_fg) = if is_rec && awaiting_idr {
+                            ("Awaiting IDR", theme::amber_bg(), theme::amber_200())
+                        } else if is_rec {
+                            ("REC", theme::rose_bg(), theme::rose_200())
+                        } else if !info.connected {
+                            ("Disconnected", theme::bg_pill(), theme::text_dim())
+                        } else if !info.video_codec_supported {
+                            ("Host < v0.1.17", theme::bg_pill(), theme::text_muted())
+                        } else {
+                            ("Ready", theme::bg_pill(), theme::text_secondary())
+                        };
+
+                        let last_saved_path = rec.and_then(|r| r.last_completed_path.clone());
+                        let rec_notice = rec.and_then(|r| r.notice.clone());
+                        let rec_error = rec.and_then(|r| r.last_error.clone());
+
+                        col.child(section_card(
+                            "Session Video Recording",
+                            Some(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(badge_bg)
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(badge_fg)
+                                    .child(badge_lbl)
+                                    .into_any_element(),
+                            ),
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .text_color(theme::text_muted())
+                                        .child("Directly remuxes incoming H.264/HEVC video and Opus audio at near-zero CPU overhead into Videos\\VersyxDesk."),
+                                )
+                                // Format selector (MP4 / MKV) + Include Opus Audio
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .children(
+                                                    [
+                                                        SessionRecordingFormat::Mp4,
+                                                        SessionRecordingFormat::Mkv,
+                                                    ]
+                                                    .into_iter()
+                                                    .enumerate()
+                                                    .map(|(ix, fmt)| {
+                                                        let selected = active_fmt == fmt;
+                                                        let disabled = is_rec || busy;
+                                                        div()
+                                                            .id(("ctrl-rec-fmt", ix))
+                                                            .h(px(24.))
+                                                            .px(px(9.))
+                                                            .rounded(px(theme::RADIUS_XS))
+                                                            .bg(if selected {
+                                                                theme::bg_selected()
+                                                            } else {
+                                                                theme::bg_input()
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if selected {
+                                                                theme::border_strong()
+                                                            } else {
+                                                                theme::border_subtle()
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .font_family(theme::MONO_FONT)
+                                                            .text_size(px(theme::TEXT_2XS))
+                                                            .text_color(if selected {
+                                                                theme::text_white()
+                                                            } else if disabled {
+                                                                theme::text_dim()
+                                                            } else {
+                                                                theme::text_muted()
+                                                            })
+                                                            .when(!disabled, |el| {
+                                                                el.cursor_pointer()
+                                                                    .hover(|s| {
+                                                                        s.bg(theme::bg_pill_hover())
+                                                                            .text_color(
+                                                                                theme::text_white(),
+                                                                            )
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.recording_format =
+                                                                                fmt;
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                            })
+                                                            .child(fmt.label())
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            Checkbox::new("ctrl-rec-audio")
+                                                .checked(active_audio)
+                                                .disabled(is_rec || busy)
+                                                .label("Opus audio")
+                                                .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                                    if !this.is_active_session_video_recording() {
+                                                        this.recording_include_audio = *v;
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        ),
+                                )
+                                // Primary Record / Stop CTA
+                                .child({
+                                    let btn_enabled = !busy && (is_rec || can_record);
+                                    div()
+                                        .id("ctrl-rec-toggle-btn")
+                                        .w_full()
+                                        .h(px(28.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if is_rec {
+                                            theme::rose_bg()
+                                        } else if btn_enabled {
+                                            theme::btn_elevated_bg()
+                                        } else {
+                                            theme::bg_pill()
+                                        })
+                                        .border_1()
+                                        .border_color(if is_rec {
+                                            theme::rose_border()
+                                        } else {
+                                            theme::border_subtle()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(6.))
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if is_rec {
+                                            theme::rose_200()
+                                        } else if btn_enabled {
+                                            theme::text_white()
+                                        } else {
+                                            theme::text_dim()
+                                        })
+                                        .when(btn_enabled, |el| {
+                                            el.cursor_pointer()
+                                                .hover(|s| {
+                                                    if is_rec {
+                                                        s.bg(rgba(0xf43f5e35))
+                                                    } else {
+                                                        s.bg(theme::btn_elevated_hover())
+                                                    }
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_session_video_recording(cx);
+                                                }))
+                                        })
+                                        .child(
+                                            div()
+                                                .size(px(7.))
+                                                .rounded(px(if is_rec { 1.5 } else { 99. }))
+                                                .bg(if is_rec {
+                                                    theme::rose_400()
+                                                } else if btn_enabled {
+                                                    theme::rose_300()
+                                                } else {
+                                                    theme::text_dim()
+                                                }),
+                                        )
+                                        .child(if busy {
+                                            if is_rec {
+                                                "Finalizing recording…"
+                                            } else {
+                                                "Starting recording…"
+                                            }
+                                        } else if is_rec {
+                                            "Stop Recording"
+                                        } else {
+                                            "Record Session"
+                                        })
+                                })
+                                // Live telemetry strip while recording
+                                .when_some(rec.filter(|r| r.recording), |inner, r| {
+                                    let secs = r.duration_ms / 1000;
+                                    let dur = format!("{:02}:{:02}", secs / 60, secs % 60);
+                                    let codec_str = r
+                                        .codec
+                                        .map(|c| c.badge_label(false))
+                                        .unwrap_or("Awaiting keyframe…");
+                                    let dims = if r.width > 0 && r.height > 0 {
+                                        format!("{}×{}", r.width, r.height)
+                                    } else {
+                                        "—".into()
+                                    };
+                                    let size_str = format_update_bytes(r.bytes_written);
+                                    inner.child(
+                                        div()
+                                            .w_full()
+                                            .p(px(8.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(theme::bg_input())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.))
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(theme::TEXT_2XS))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_color(theme::text_primary())
+                                                            .child(format!(
+                                                                "{dur} · {codec_str} · {dims}"
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_color(theme::text_secondary())
+                                                            .child(size_str),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .truncate()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(10.))
+                                                    .text_color(theme::text_dim())
+                                                    .child(format!(
+                                                        "{} video · {} audio · {} dropped",
+                                                        r.video_frames,
+                                                        r.audio_frames,
+                                                        r.dropped_packets
+                                                    )),
+                                            ),
+                                    )
+                                })
+                                // Last saved file row with Open Folder
+                                .when_some(last_saved_path.filter(|_| !is_rec), |inner, saved| {
+                                    let fname = std::path::Path::new(&saved)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or(&saved)
+                                        .to_string();
+                                    inner.child(
+                                        div()
+                                            .w_full()
+                                            .px(px(8.))
+                                            .py(px(6.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(theme::bg_input())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(theme::TEXT_2XS))
+                                                    .text_color(theme::signal_live_text())
+                                                    .child(fname),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("ctrl-rec-open-folder")
+                                                    .flex_none()
+                                                    .px(px(6.))
+                                                    .py(px(2.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::bg_pill())
+                                                    .text_size(px(theme::TEXT_2XS))
+                                                    .text_color(theme::text_primary())
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme::bg_pill_hover())
+                                                            .text_color(theme::text_white())
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.open_local_path_in_explorer(
+                                                            std::path::PathBuf::from(saved.clone()),
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child("Open Folder"),
+                                            ),
+                                    )
+                                })
+                                .when_some(rec_notice, |inner, note| {
+                                    inner.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(theme::text_muted())
+                                            .child(note),
+                                    )
+                                })
+                                .when_some(rec_error, |inner, err| {
+                                    inner.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(theme::rose_200())
+                                            .child(err),
+                                    )
+                                }),
+                        ))
+                    },
+                )
                 // ---------------- 3a4. PRECISION INPUT (NATIVE ONLY) ----------------
                 .when_some(
                     active_info.filter(|i| i.protocol == HostProtocol::Native),
@@ -4233,6 +4541,731 @@ fn coord_input(
                 .child(label),
         )
         .child(theme::styled_compact_input(state))
+}
+
+const KEY_DECK_QUICK_SUGGESTIONS: [(&str, &str, &str); 4] = [
+    ("Clipboard History", "Win+V", "Open Windows clipboard history"),
+    ("Command Palette", "Ctrl+Shift+P", "Open app command palette"),
+    ("Snipping Tool", "Win+Shift+S", "Capture screen snip"),
+    ("Terminal", "Ctrl+Alt+T", "Open terminal shortcut"),
+];
+
+fn render_key_deck_card(
+    wb: &VersyxDeskWorkbench,
+    has_session: bool,
+    _window: &mut Window,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement {
+    let active_host_name = wb.active_host().map(|h| h.name.clone());
+    let has_active_host = active_host_name.is_some();
+    let effective_scope = if wb.key_deck_scope == KeyDeckScope::ThisHost && !has_active_host {
+        KeyDeckScope::Global
+    } else {
+        wb.key_deck_scope
+    };
+    let editing = wb.key_deck_edit_open;
+
+    let header_right = div()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .child(
+            div()
+                .id("ctrl-kd-toggle-edit")
+                .h(px(22.))
+                .px(px(7.))
+                .rounded(px(theme::RADIUS_XS))
+                .bg(if editing {
+                    theme::bg_selected()
+                } else {
+                    theme::bg_pill()
+                })
+                .border_1()
+                .border_color(if editing {
+                    theme::border_strong()
+                } else {
+                    theme::border_subtle()
+                })
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(theme::TEXT_2XS))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(if editing {
+                    theme::text_white()
+                } else {
+                    theme::text_secondary()
+                })
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::bg_pill_hover()).text_color(theme::text_white()))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.key_deck_edit_open = !this.key_deck_edit_open;
+                    if !this.key_deck_edit_open {
+                        this.cancel_edit_key_deck_entry(window, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }))
+                .child(if editing { "Done" } else { "Customize" }),
+        )
+        .into_any_element();
+
+    let body = if !editing {
+        let entries = wb.effective_key_deck_entries();
+        if entries.is_empty() {
+            div()
+                .w_full()
+                .py(px(10.))
+                .px(px(8.))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(theme::bg_input())
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_XS))
+                        .text_color(theme::text_muted())
+                        .child("No shortcuts in Key Deck."),
+                )
+                .child(
+                    div()
+                        .id("ctrl-kd-empty-add")
+                        .px(px(9.))
+                        .py(px(4.))
+                        .rounded(px(theme::RADIUS_XS))
+                        .bg(theme::bg_pill())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .text_size(px(theme::TEXT_2XS))
+                        .text_color(theme::text_primary())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_pill_hover()).text_color(theme::text_white()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.key_deck_edit_open = true;
+                            cx.notify();
+                        }))
+                        .child("+ Add Shortcut"),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .grid()
+                .grid_cols(2)
+                .gap(px(6.))
+                .children(entries.into_iter().enumerate().map(|(ix, (sc, is_host))| {
+                    let keys = sc.keys.clone();
+                    let combo = format_key_deck_combo(&sc.keys);
+                    let desc_tip = sc.description.clone();
+                    let label = sc.label.clone();
+                    div()
+                        .id(("ctrl-sc", ix))
+                        .w_full()
+                        .min_w_0()
+                        .px(px(9.))
+                        .py(px(6.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::bg_input())
+                        .border_1()
+                        .border_color(if is_host {
+                            theme::border_strong()
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_card_hover()))
+                        .when_some(desc_tip, |el, tip| {
+                            el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.active_session.is_none() {
+                                this.show_toast(
+                                    "Connect to a Windows target first",
+                                    "warning",
+                                    cx,
+                                );
+                                return;
+                            }
+                            this.send_human_hotkey_strings(&keys, cx);
+                        }))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if has_session {
+                                            theme::text_primary()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .child(label),
+                                )
+                                .when(is_host, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(4.))
+                                            .py(px(0.5))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .bg(theme::bg_selected())
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(9.))
+                                            .text_color(theme::text_secondary())
+                                            .child("HOST"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(theme::text_muted())
+                                .child(combo),
+                        )
+                }))
+                .into_any_element()
+        }
+    } else {
+        let scoped_entries = match effective_scope {
+            KeyDeckScope::Global => wb.sanitized_config.key_deck.clone(),
+            KeyDeckScope::ThisHost => wb.active_host_key_deck(),
+        };
+        let entry_count = scoped_entries.len();
+        let chord_draft = wb.control_inputs.key_deck_chord.read(cx).value().to_string();
+        let chord_preview: Option<Result<String, String>> = if chord_draft.trim().is_empty() {
+            None
+        } else {
+            Some(parse_key_deck_chord(&chord_draft).map(|k| format_key_deck_combo(&k)))
+        };
+        let visible_key_deck_error = wb.key_deck_error.as_ref().and_then(|err| {
+            let duplicate = matches!(&chord_preview, Some(Err(pe)) if pe == err);
+            (!duplicate).then(|| err.clone())
+        });
+        let is_updating = wb.key_deck_editing_id.is_some();
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            // Scope toggle bar (Global vs This Host) + Reset Defaults
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .id("ctrl-kd-scope-global")
+                                    .h(px(22.))
+                                    .px(px(8.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(if effective_scope == KeyDeckScope::Global {
+                                        theme::bg_selected()
+                                    } else {
+                                        theme::bg_input()
+                                    })
+                                    .border_1()
+                                    .border_color(if effective_scope == KeyDeckScope::Global {
+                                        theme::border_strong()
+                                    } else {
+                                        theme::border_subtle()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(if effective_scope == KeyDeckScope::Global {
+                                        theme::text_white()
+                                    } else {
+                                        theme::text_muted()
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(theme::text_white()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_key_deck_scope(KeyDeckScope::Global, window, cx);
+                                    }))
+                                    .child(format!("Global ({})", wb.sanitized_config.key_deck.len())),
+                            )
+                            .when(has_active_host, |row| {
+                                let host_count = wb.active_host_key_deck().len();
+                                row.child(
+                                    div()
+                                        .id("ctrl-kd-scope-host")
+                                        .h(px(22.))
+                                        .px(px(8.))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .bg(if effective_scope == KeyDeckScope::ThisHost {
+                                            theme::bg_selected()
+                                        } else {
+                                            theme::bg_input()
+                                        })
+                                        .border_1()
+                                        .border_color(if effective_scope == KeyDeckScope::ThisHost {
+                                            theme::border_strong()
+                                        } else {
+                                            theme::border_subtle()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .text_color(if effective_scope == KeyDeckScope::ThisHost {
+                                            theme::text_white()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(theme::text_white()))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.set_key_deck_scope(
+                                                KeyDeckScope::ThisHost,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(format!("This Host ({host_count})")),
+                                )
+                            }),
+                    )
+                    .when(effective_scope == KeyDeckScope::Global, |row| {
+                        row.child(
+                            div()
+                                .id("ctrl-kd-reset-defaults")
+                                .h(px(22.))
+                                .px(px(7.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .flex()
+                                .items_center()
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(theme::text_muted())
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(theme::bg_hover()).text_color(theme::text_white())
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reset_global_key_deck(window, cx);
+                                }))
+                                .child("Reset"),
+                        )
+                    }),
+            )
+            // Scope hint for per-host shortcuts
+            .when(effective_scope == KeyDeckScope::ThisHost, |col| {
+                let hname = active_host_name.clone().unwrap_or_default();
+                col.child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(px(theme::TEXT_2XS))
+                        .text_color(theme::text_dim())
+                        .child(format!("Pinned above Global shortcuts for {hname}")),
+                )
+            })
+            // Inline Add / Edit form
+            .child(
+                div()
+                    .w_full()
+                    .p(px(8.))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(theme::bg_input())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(theme::text_secondary())
+                                    .child(if is_updating {
+                                        "EDIT SHORTCUT"
+                                    } else {
+                                        "ADD SHORTCUT"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(theme::text_dim())
+                                    .child(format!("{entry_count}/{MAX_KEY_DECK_ENTRIES}")),
+                            ),
+                    )
+                    .child(theme::styled_compact_input(&wb.control_inputs.key_deck_label))
+                    .child(theme::styled_compact_input(&wb.control_inputs.key_deck_chord))
+                    .when_some(chord_preview, |col, res| match res {
+                        Ok(pretty) => col.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(5.))
+                                        .rounded_full()
+                                        .bg(theme::signal_live()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .text_color(theme::signal_live_text())
+                                        .child(format!("Parsed: {pretty}")),
+                                ),
+                        ),
+                        Err(err) => col.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(theme::rose_300())
+                                .child(err),
+                        ),
+                    })
+                    .child(theme::styled_compact_input(&wb.control_inputs.key_deck_desc))
+                    // Quick suggestion chips (only shown when adding a new shortcut)
+                    .when(!is_updating, |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.))
+                                .children(KEY_DECK_QUICK_SUGGESTIONS.iter().enumerate().map(
+                                    |(idx, (lbl, chord, desc))| {
+                                        let lbl = *lbl;
+                                        let chord = *chord;
+                                        let desc = *desc;
+                                        div()
+                                            .id(("ctrl-kd-preset", idx))
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .bg(theme::bg_pill())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(10.))
+                                            .text_color(theme::text_muted())
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme::bg_pill_hover())
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.apply_key_deck_chord_preset(
+                                                    lbl, chord, desc, window, cx,
+                                                );
+                                            }))
+                                            .child(format!("+ {chord}"))
+                                    },
+                                )),
+                        )
+                    })
+                    .when_some(visible_key_deck_error, |col, err| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(theme::rose_200())
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.))
+                            .when(is_updating, |row| {
+                                row.child(
+                                    div()
+                                        .id("ctrl-kd-cancel-edit")
+                                        .h(px(24.))
+                                        .px(px(8.))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_muted())
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(theme::bg_hover())
+                                                .text_color(theme::text_white())
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.cancel_edit_key_deck_entry(window, cx);
+                                        }))
+                                        .child("Cancel"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("ctrl-kd-save")
+                                    .h(px(24.))
+                                    .px(px(10.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::btn_elevated_bg())
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(theme::TEXT_XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text_white())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::btn_elevated_hover()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_key_deck_entry(window, cx);
+                                    }))
+                                    .child(if is_updating {
+                                        "Update"
+                                    } else {
+                                        "Add Shortcut"
+                                    }),
+                            ),
+                    ),
+            )
+            // Reorderable / editable list
+            .child(if scoped_entries.is_empty() {
+                div()
+                    .w_full()
+                    .py(px(6.))
+                    .text_size(px(theme::TEXT_XS))
+                    .text_color(theme::text_dim())
+                    .child(if effective_scope == KeyDeckScope::ThisHost {
+                        "No host-specific shortcuts yet. Add one above."
+                    } else {
+                        "No global shortcuts. Add one above or click Reset."
+                    })
+                    .into_any_element()
+            } else {
+                let total = scoped_entries.len();
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .children(scoped_entries.into_iter().enumerate().map(|(ix, entry)| {
+                        let id_up = entry.id.clone();
+                        let id_dn = entry.id.clone();
+                        let id_del = entry.id.clone();
+                        let entry_edit = entry.clone();
+                        let is_selected = wb.key_deck_editing_id.as_deref() == Some(entry.id.as_str());
+                        let combo = format_key_deck_combo(&entry.keys);
+                        let can_up = ix > 0;
+                        let can_dn = ix + 1 < total;
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(theme::RADIUS_XS))
+                            .bg(if is_selected {
+                                theme::bg_selected()
+                            } else {
+                                theme::bg_input()
+                            })
+                            .border_1()
+                            .border_color(if is_selected {
+                                theme::border_strong()
+                            } else {
+                                theme::border_subtle()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(px(theme::TEXT_XS))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::text_primary())
+                                            .child(entry.label),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(theme::text_muted())
+                                            .child(combo),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .id(("ctrl-kd-up", ix))
+                                            .size(px(20.))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.))
+                                            .text_color(if can_up {
+                                                theme::text_secondary()
+                                            } else {
+                                                theme::text_dim()
+                                            })
+                                            .when(can_up, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme::bg_hover())
+                                                            .text_color(theme::text_white())
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.move_key_deck_entry(
+                                                                effective_scope,
+                                                                &id_up,
+                                                                -1,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                            })
+                                            .child("↑"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("ctrl-kd-dn", ix))
+                                            .size(px(20.))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.))
+                                            .text_color(if can_dn {
+                                                theme::text_secondary()
+                                            } else {
+                                                theme::text_dim()
+                                            })
+                                            .when(can_dn, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme::bg_hover())
+                                                            .text_color(theme::text_white())
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.move_key_deck_entry(
+                                                                effective_scope,
+                                                                &id_dn,
+                                                                1,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                            })
+                                            .child("↓"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("ctrl-kd-edit", ix))
+                                            .px(px(5.))
+                                            .h(px(20.))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(10.))
+                                            .text_color(theme::text_secondary())
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme::bg_hover())
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.start_edit_key_deck_entry(
+                                                    effective_scope,
+                                                    &entry_edit,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Edit"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("ctrl-kd-del", ix))
+                                            .size(px(20.))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(theme::text_dim())
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme::rose_bg()).text_color(theme::rose_300())
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.delete_key_deck_entry(
+                                                    effective_scope,
+                                                    &id_del,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(Icon::new(IconName::Close).size(px(10.))),
+                                    ),
+                            )
+                    }))
+                    .into_any_element()
+            })
+            .into_any_element()
+    };
+
+    section_card("Windows Key Deck", Some(header_right), body)
 }
 
 fn section_card(
@@ -5932,6 +6965,15 @@ mod tests {
             clipboard_allowed: true,
             files_allowed: true,
             ssh_jump_via: None,
+            video_recording: None,
+            annotations_supported: false,
+            annotations_allowed: false,
+            annotations_active: false,
+            annotations_captured_in_video: false,
+            support_chat_supported: false,
+            support_chat_allowed: false,
+            support_chat_count: 0,
+            support_chat_last_id: 0,
             remote_update: None,
             reconnect: None,
         };
@@ -6309,6 +7351,15 @@ mod tests {
             clipboard_allowed: true,
             files_allowed: true,
             ssh_jump_via: None,
+            video_recording: None,
+            annotations_supported: false,
+            annotations_allowed: false,
+            annotations_active: false,
+            annotations_captured_in_video: false,
+            support_chat_supported: false,
+            support_chat_allowed: false,
+            support_chat_count: 0,
+            support_chat_last_id: 0,
             remote_update: None,
             reconnect: None,
         };
@@ -6629,6 +7680,15 @@ mod tests {
             clipboard_allowed: true,
             files_allowed: true,
             ssh_jump_via: None,
+            video_recording: None,
+            annotations_supported: false,
+            annotations_allowed: false,
+            annotations_active: false,
+            annotations_captured_in_video: false,
+            support_chat_supported: false,
+            support_chat_allowed: false,
+            support_chat_count: 0,
+            support_chat_last_id: 0,
             remote_update: None,
             reconnect: None,
         };
@@ -6771,6 +7831,15 @@ mod tests {
             clipboard_allowed: true,
             files_allowed: true,
             ssh_jump_via: None,
+            video_recording: None,
+            annotations_supported: false,
+            annotations_allowed: false,
+            annotations_active: false,
+            annotations_captured_in_video: false,
+            support_chat_supported: false,
+            support_chat_allowed: false,
+            support_chat_count: 0,
+            support_chat_last_id: 0,
             remote_update: None,
             reconnect: None,
         };
@@ -6871,6 +7940,15 @@ mod tests {
             clipboard_allowed: true,
             files_allowed: true,
             ssh_jump_via: None,
+            video_recording: None,
+            annotations_supported: false,
+            annotations_allowed: false,
+            annotations_active: false,
+            annotations_captured_in_video: false,
+            support_chat_supported: false,
+            support_chat_allowed: false,
+            support_chat_count: 0,
+            support_chat_last_id: 0,
             remote_update: None,
             reconnect: None,
         };

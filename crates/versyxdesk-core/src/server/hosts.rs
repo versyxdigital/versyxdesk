@@ -4,13 +4,14 @@ use crate::desktop::discovery::{
 use crate::desktop::power::{
     parse_and_normalize_mac, send_wol_magic_packet, validate_wol_broadcast,
 };
+use crate::desktop::reachability::{MAX_REACHABILITY_HOSTS, probe_hosts_reachability};
 use crate::desktop::ssh_tunnel::{
     parse_and_normalize_ssh_host_key_pin, probe_host_transport, probe_ssh_host_key,
 };
-use crate::store::config::{CONFIG_STORE, ConfigStore, UpsertHostInput};
+use crate::store::config::{CONFIG_STORE, ConfigStore, KeyDeckStoreError, UpsertHostInput};
 use crate::types::{
-    HostProtocol, MonitorPreset, ProtectedZone, RdpSecurity, ResizeMethod, SavedRegion,
-    SshAuthMethod, SshTunnelConfig,
+    HostProtocol, KeyDeckEntry, MonitorPreset, ProtectedZone, RdpSecurity, ResizeMethod,
+    SavedRegion, SshAuthMethod, SshTunnelConfig,
 };
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -27,6 +28,7 @@ use tokio::sync::Semaphore;
 
 static DISCOVER_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static SSH_PROBE_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static REACHABILITY_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 fn discover_semaphore() -> &'static Arc<Semaphore> {
     DISCOVER_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(2)))
@@ -34,6 +36,10 @@ fn discover_semaphore() -> &'static Arc<Semaphore> {
 
 fn ssh_probe_semaphore() -> &'static Arc<Semaphore> {
     SSH_PROBE_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(4)))
+}
+
+fn reachability_semaphore() -> &'static Arc<Semaphore> {
+    REACHABILITY_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(2)))
 }
 
 #[derive(Default)]
@@ -75,6 +81,10 @@ pub fn router() -> Router<()> {
         .route("/api/hosts", get(list_hosts).post(create_host))
         .route("/api/hosts/discover", get(discover_hosts))
         .route(
+            "/api/hosts/reachability",
+            post(probe_hosts_reachability_handler).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/hosts/parse-pairing-uri",
             post(parse_pairing_uri_handler).layer(DefaultBodyLimit::max(4096)),
         )
@@ -100,8 +110,20 @@ pub fn router() -> Router<()> {
             axum::routing::delete(delete_region),
         )
         .route(
+            "/api/key-deck",
+            get(get_global_key_deck)
+                .put(update_global_key_deck)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
             "/api/hosts/{id}/guardrails",
             get(get_guardrails).put(update_guardrails),
+        )
+        .route(
+            "/api/hosts/{id}/key-deck",
+            get(get_host_key_deck)
+                .put(update_host_key_deck)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
         )
 }
 
@@ -637,6 +659,141 @@ async fn update_guardrails(
         Ok(guardrails) => (StatusCode::OK, Json(json!({ "guardrails": guardrails }))),
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))),
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalKeyDeckUpdateBody {
+    #[serde(default)]
+    entries: Option<Vec<KeyDeckEntry>>,
+    #[serde(default)]
+    reset: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostKeyDeckUpdateBody {
+    entries: Vec<KeyDeckEntry>,
+}
+
+fn key_deck_error_response(err: KeyDeckStoreError) -> Response {
+    let status = match err {
+        KeyDeckStoreError::VaultLocked(_) => StatusCode::LOCKED,
+        KeyDeckStoreError::NotFound(_) => StatusCode::NOT_FOUND,
+        KeyDeckStoreError::Invalid(_) => StatusCode::BAD_REQUEST,
+    };
+    (status, Json(json!({ "error": err.to_string() }))).into_response()
+}
+
+async fn get_global_key_deck() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(json!({ "entries": CONFIG_STORE.get_global_key_deck() })),
+    )
+}
+
+async fn update_global_key_deck(
+    body: Result<Json<GlobalKeyDeckUpdateBody>, JsonRejection>,
+) -> Response {
+    let Json(body) = match body {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid JSON body: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    if body.reset {
+        return match CONFIG_STORE.reset_global_key_deck() {
+            Ok(entries) => (StatusCode::OK, Json(json!({ "entries": entries }))).into_response(),
+            Err(err) => key_deck_error_response(err),
+        };
+    }
+    let Some(entries) = body.entries else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Provide 'entries' array or 'reset': true." })),
+        )
+            .into_response();
+    };
+    match CONFIG_STORE.set_global_key_deck(entries) {
+        Ok(saved) => (StatusCode::OK, Json(json!({ "entries": saved }))).into_response(),
+        Err(err) => key_deck_error_response(err),
+    }
+}
+
+async fn get_host_key_deck(Path(id): Path<String>) -> Response {
+    match CONFIG_STORE.get_host_key_deck(&id) {
+        Ok(entries) => (StatusCode::OK, Json(json!({ "entries": entries }))).into_response(),
+        Err(err) => key_deck_error_response(err),
+    }
+}
+
+async fn update_host_key_deck(
+    Path(id): Path<String>,
+    body: Result<Json<HostKeyDeckUpdateBody>, JsonRejection>,
+) -> Response {
+    let Json(body) = match body {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid JSON body: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    match CONFIG_STORE.set_host_key_deck(&id, body.entries) {
+        Ok(saved) => (StatusCode::OK, Json(json!({ "entries": saved }))).into_response(),
+        Err(err) => key_deck_error_response(err),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReachabilityProbeBody {
+    #[serde(default)]
+    host_ids: Option<Vec<String>>,
+}
+
+async fn probe_hosts_reachability_handler(
+    headers: HeaderMap,
+    body: Result<Json<ReachabilityProbeBody>, JsonRejection>,
+) -> Response {
+    let req: ReachabilityProbeBody = match super::parse_optional_json_body(
+        &headers,
+        body,
+        "Invalid host reachability request body",
+    ) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Ok(_permit) = reachability_semaphore().clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "Host reachability probe already in flight; try again shortly." })),
+        )
+            .into_response();
+    };
+    let all_hosts = CONFIG_STORE.get_config().hosts;
+    let selected = match req.host_ids {
+        Some(ids) if !ids.is_empty() => {
+            let mut filtered = Vec::new();
+            for id in ids.into_iter().take(MAX_REACHABILITY_HOSTS) {
+                if let Some(h) = all_hosts.iter().find(|h| h.id == id)
+                    && !filtered.iter().any(|existing: &crate::types::HostConfig| existing.id == h.id)
+                {
+                    filtered.push(h.clone());
+                }
+            }
+            filtered
+        }
+        _ => all_hosts.into_iter().take(MAX_REACHABILITY_HOSTS).collect(),
+    };
+    let results = probe_hosts_reachability(selected).await;
+    (StatusCode::OK, Json(json!({ "results": results }))).into_response()
 }
 
 // Keep State import alive cleanly if future hooks need it

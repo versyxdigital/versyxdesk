@@ -542,7 +542,10 @@ pub fn render_session_tabbar(
                     let is_recording_tab = wb.playbook_recording.as_ref().is_some_and(|r| {
                         r.mode == crate::state::RecorderUiMode::Recording
                             && r.session_id == sess.id
-                    });
+                    }) || sess
+                        .video_recording
+                        .as_ref()
+                        .is_some_and(|r| r.recording);
                     let has_pending_approval = wb
                         .all_pending_approvals
                         .iter()
@@ -2025,6 +2028,301 @@ pub fn render_topbar(
                                     btn.child(if grab_on { "Grabbed" } else { "Grab" })
                                 })
                         })
+                        // 1-click Zero-Re-Encode Session Video Recording toggle (Native v0.1.17+ H.264/HEVC)
+                        .when_some(
+                            active_info.filter(|i| {
+                                i.protocol == HostProtocol::Native && i.video_codec_supported
+                            }),
+                            |row, info| {
+                                let rec = info.video_recording.as_ref();
+                                let is_rec = rec.is_some_and(|r| r.recording);
+                                let awaiting_idr = rec.is_some_and(|r| r.recording && r.awaiting_keyframe);
+                                let dur_secs = rec.map(|r| r.duration_ms / 1000).unwrap_or(0);
+                                let rec_label = if !is_rec {
+                                    "Rec".to_string()
+                                } else if awaiting_idr {
+                                    "IDR…".to_string()
+                                } else {
+                                    format!("{:02}:{:02}", dur_secs / 60, dur_secs % 60)
+                                };
+                                let tip = if let Some(r) = rec.filter(|r| r.recording) {
+                                    let mb = r.bytes_written as f64 / (1024.0 * 1024.0);
+                                    let codec_str = r
+                                        .codec
+                                        .map(|c| c.badge_label(false))
+                                        .unwrap_or("Awaiting keyframe");
+                                    format!(
+                                        "Stop {} recording ({codec_str} · {} frames · {mb:.1} MB)",
+                                        r.format.label(),
+                                        r.video_frames
+                                    )
+                                } else {
+                                    format!(
+                                        "Record session to {} (zero re-encode H.264/HEVC + Opus)",
+                                        wb.recording_format.label()
+                                    )
+                                };
+                                let can_click =
+                                    !wb.recording_busy.contains(&info.id) && (is_rec || info.connected);
+                                row.child(
+                                    div()
+                                        .id("tb-record-session")
+                                        .flex_none()
+                                        .h(px(CTRL_HEIGHT))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(if tight_bar { 3. } else { 5. }))
+                                        .px(px(if ultra_tight_bar {
+                                            5.
+                                        } else if tight_bar {
+                                            6.
+                                        } else {
+                                            7.
+                                        }))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if is_rec {
+                                            theme::rose_bg()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .border_1()
+                                        .border_color(if is_rec {
+                                            theme::rose_border()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .font_family(if is_rec {
+                                            theme::MONO_FONT
+                                        } else {
+                                            theme::UI_FONT
+                                        })
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if is_rec {
+                                            theme::rose_200()
+                                        } else if can_click {
+                                            theme::text_secondary()
+                                        } else {
+                                            theme::text_dim()
+                                        })
+                                        .when(can_click, |el| {
+                                            el.cursor_pointer()
+                                                .hover(|s| {
+                                                    if is_rec {
+                                                        s
+                                                    } else {
+                                                        s.bg(theme::bg_hover())
+                                                            .text_color(theme::text_white())
+                                                    }
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_session_video_recording(cx);
+                                                }))
+                                        })
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(7.))
+                                                .rounded_full()
+                                                .bg(if is_rec {
+                                                    theme::rose_400()
+                                                } else {
+                                                    theme::text_muted()
+                                                }),
+                                        )
+                                        .when(!tight_bar || is_rec, |btn| btn.child(rec_label)),
+                                )
+                            },
+                        )
+                        // Attended Support: Click-Through Laser Pointer / Freehand Annotations
+                        .when_some(
+                            active_info.filter(|i| {
+                                i.protocol == HostProtocol::Native
+                                    && i.connected
+                                    && i.annotations_supported
+                                    && i.annotations_allowed
+                            }),
+                            |row, _info| {
+                                let annot_active = wb.annotation_mode.is_some();
+                                let tip: gpui::SharedString = if annot_active {
+                                    "Exit On-Screen Laser / Annotations (Esc)".into()
+                                } else {
+                                    "On-Screen Laser Pointer & Annotations (click-through overlay on remote PC)"
+                                        .into()
+                                };
+                                row.child(
+                                    div()
+                                        .id("tb-annotate-toggle")
+                                        .flex_none()
+                                        .h(px(CTRL_HEIGHT))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(if tight_bar { 3. } else { 5. }))
+                                        .px(px(if ultra_tight_bar {
+                                            5.
+                                        } else if tight_bar {
+                                            6.
+                                        } else {
+                                            7.
+                                        }))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if annot_active {
+                                            theme::amber_bg()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .border_1()
+                                        .border_color(if annot_active {
+                                            theme::amber_border()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if annot_active {
+                                            theme::amber_200()
+                                        } else {
+                                            theme::text_secondary()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            if annot_active {
+                                                s
+                                            } else {
+                                                s.bg(theme::bg_hover())
+                                                    .text_color(theme::text_white())
+                                            }
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_annotation_mode(window, cx);
+                                        }))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(7.))
+                                                .rounded_full()
+                                                .bg(if annot_active {
+                                                    theme::amber_400()
+                                                } else {
+                                                    rgba(0xef4444cc).into()
+                                                }),
+                                        )
+                                        .when(!tight_bar || annot_active, |btn| {
+                                            btn.child(if annot_active {
+                                                "Annotating"
+                                            } else {
+                                                "Laser"
+                                            })
+                                        }),
+                                )
+                            },
+                        )
+                        // Attended Support: Ephemeral Host ↔ Client Support Chat
+                        .when_some(
+                            active_info.filter(|i| {
+                                i.protocol == HostProtocol::Native
+                                    && i.connected
+                                    && i.support_chat_supported
+                                    && i.support_chat_allowed
+                            }),
+                            |row, info| {
+                                let chat_open = wb.support_chat_open;
+                                let unread = wb
+                                    .support_chat_unread
+                                    .get(&info.id)
+                                    .copied()
+                                    .unwrap_or(0);
+                                let tip: gpui::SharedString = if chat_open {
+                                    "Close Host Support Chat".into()
+                                } else if unread > 0 {
+                                    format!("Open Host Support Chat ({unread} unread)").into()
+                                } else {
+                                    "Open Ephemeral Host ↔ Client Support Chat".into()
+                                };
+                                row.child(
+                                    div()
+                                        .id("tb-support-chat-toggle")
+                                        .flex_none()
+                                        .h(px(CTRL_HEIGHT))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(if tight_bar { 3. } else { 5. }))
+                                        .px(px(if ultra_tight_bar {
+                                            5.
+                                        } else if tight_bar {
+                                            6.
+                                        } else {
+                                            7.
+                                        }))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if chat_open {
+                                            theme::bg_selected()
+                                        } else if unread > 0 {
+                                            theme::amber_bg()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .border_1()
+                                        .border_color(if chat_open {
+                                            theme::border_strong()
+                                        } else if unread > 0 {
+                                            theme::amber_border()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if chat_open {
+                                            theme::text_white()
+                                        } else if unread > 0 {
+                                            theme::amber_200()
+                                        } else {
+                                            theme::text_secondary()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            if chat_open {
+                                                s
+                                            } else {
+                                                s.bg(theme::bg_hover())
+                                                    .text_color(theme::text_white())
+                                            }
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_support_chat(window, cx);
+                                        }))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                        .child(Icon::new(VersyxIcon::MessageSquare).size(px(12.)))
+                                        .when(!tight_bar || unread > 0 || chat_open, |btn| {
+                                            btn.child("Chat")
+                                        })
+                                        .when(unread > 0, |btn| {
+                                            btn.child(
+                                                div()
+                                                    .px(px(4.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::amber_400())
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(9.5))
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(rgba(0x0b0b0bff))
+                                                    .child(unread.min(99).to_string()),
+                                            )
+                                        }),
+                                )
+                            },
+                        )
                         .child(
                             div()
                                 .id("tb-fullscreen")
@@ -2046,6 +2344,52 @@ pub fn render_topbar(
                         )
                         .child(toolbar_sep(ultra_tight_bar))
                 })
+                // Group 4b: Command Palette (Ctrl+K) shortcut pill
+                .child(
+                    div()
+                        .id("tb-command-palette")
+                        .h(px(CTRL_HEIGHT))
+                        .px(px(if tight_bar { 6. } else { 7. }))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(if wb.command_palette_open {
+                            theme::bg_selected()
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .border_1()
+                        .border_color(if wb.command_palette_open {
+                            theme::border_strong()
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.))
+                        .text_color(if wb.command_palette_open {
+                            theme::text_white()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Command Palette (Ctrl+K)").build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_command_palette(window, cx);
+                        }))
+                        .child(Icon::new(IconName::Search).size(px(12.5)))
+                        .when(!tight_bar, |btn| {
+                            btn.child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(theme::text_dim())
+                                    .child("Ctrl+K"),
+                            )
+                        }),
+                )
                 // Group 5: AI Sidebar Toggle (icon-only, flat, transparent at rest)
                 .child({
                     let show_sidebar = wb.show_sidebar;
@@ -5592,6 +5936,15 @@ mod tests {
             clipboard_allowed: true,
             files_allowed: true,
             ssh_jump_via: None,
+            video_recording: None,
+            annotations_supported: false,
+            annotations_allowed: false,
+            annotations_active: false,
+            annotations_captured_in_video: false,
+            support_chat_supported: false,
+            support_chat_allowed: false,
+            support_chat_count: 0,
+            support_chat_last_id: 0,
             remote_update: None,
             reconnect: None,
         }

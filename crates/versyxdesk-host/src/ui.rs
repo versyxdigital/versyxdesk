@@ -13,11 +13,11 @@ use crate::{HostLaunchContext, MAX_SCOPED_TOKENS, SharedHostState};
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Corners, Entity,
     FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    PathBuilder, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, canvas, div, fill,
-    point, prelude::FluentBuilder as _, px, rgba, size,
+    PathBuilder, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, canvas,
+    div, fill, point, prelude::FluentBuilder as _, px, rgba, size,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, IconName, IconNamed, Root, Theme, ThemeMode};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use versyxdesk_core::desktop::native_proto::{TokenPermissions, TokenRole};
+use versyxdesk_core::desktop::native_proto::{SupportChatSender, TokenPermissions, TokenRole};
 use versyxdesk_core::updater::{
     self, DEFAULT_RELEASES_PAGE_URL, DownloadProgress, DownloadStage, InstallEligibility, SemVer,
     UpdateCheckOutcome, UpdateReleaseInfo, UpdateTarget,
@@ -399,6 +399,7 @@ enum CopiedField {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HostCardTab {
     Overview,
+    Chat,
     Access,
     Activity,
 }
@@ -526,6 +527,12 @@ pub(crate) struct HostCardView {
     active_tab: HostCardTab,
     clear_audit_armed_until: Option<Instant>,
     token_label_input: Entity<InputState>,
+    chat_input: Entity<InputState>,
+    chat_scroll: ScrollHandle,
+    chat_sending: bool,
+    pending_clear_chat_input: bool,
+    chat_last_id: u64,
+    _subscriptions: Vec<Subscription>,
     new_token_open: bool,
     new_token_role: TokenRole,
     new_token_perms: TokenPermissions,
@@ -681,6 +688,20 @@ impl HostCardView {
             || !initial_snapshot.pending_knocks.is_empty();
         let token_label_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Label (e.g. Alice · Support)"));
+        let chat_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Message connected support tech…"));
+        let chat_sub = cx.subscribe_in(&chat_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { secondary: false, .. }) {
+                this.send_support_chat(window, cx);
+            }
+        });
+        let initial_chat_last_id = initial_snapshot
+            .support_chat_messages
+            .iter()
+            .rev()
+            .find(|m| m.id != 0)
+            .map(|m| m.id)
+            .unwrap_or(0);
         let mut view = Self {
             backend,
             snapshot: initial_snapshot,
@@ -715,6 +736,12 @@ impl HostCardView {
             active_tab: HostCardTab::Overview,
             clear_audit_armed_until: None,
             token_label_input,
+            chat_input,
+            chat_scroll: ScrollHandle::new(),
+            chat_sending: false,
+            pending_clear_chat_input: false,
+            chat_last_id: initial_chat_last_id,
+            _subscriptions: vec![chat_sub],
             new_token_open: false,
             new_token_role: TokenRole::ViewOnly,
             new_token_perms: TokenPermissions::view_only(),
@@ -900,6 +927,12 @@ impl HostCardView {
             self.clear_audit_armed_until = None;
             self.revoke_armed = None;
             self.open_menu = None;
+            if tab == HostCardTab::Chat {
+                if self.snapshot.support_chat_unread > 0 {
+                    self.mark_support_chat_read(cx);
+                }
+                self.chat_scroll.set_offset(point(px(0.), px(-1_000_000.)));
+            }
             self.tick_wake.notify_one();
             cx.notify();
         }
@@ -1323,6 +1356,9 @@ impl HostCardView {
     fn on_restored_from_tray(&mut self, cx: &mut Context<Self>) {
         self.open_menu = None;
         self.hidden_in_tray.store(false, Ordering::SeqCst);
+        if self.active_tab == HostCardTab::Chat && self.snapshot.support_chat_unread > 0 {
+            self.mark_support_chat_read(cx);
+        }
         self.tick_wake.notify_one();
         match &self.backend {
             HostBackend::Local(_) => self.sync_local_state(cx),
@@ -1438,11 +1474,31 @@ impl HostCardView {
             .map(|k| k.knock_id)
             .collect();
         self.fast_ipc_poll.store(
-            snapshot.require_approval_to_connect || !snapshot.pending_knocks.is_empty(),
+            snapshot.require_approval_to_connect
+                || !snapshot.pending_knocks.is_empty()
+                || snapshot.annotations_active,
             Ordering::Relaxed,
         );
+        let new_chat_last_id = snapshot
+            .support_chat_messages
+            .iter()
+            .rev()
+            .find(|m| m.id != 0)
+            .map(|m| m.id)
+            .unwrap_or(0);
+        let chat_grew = new_chat_last_id > self.chat_last_id;
+        self.chat_last_id = new_chat_last_id;
+        let auto_mark_read = self.active_tab == HostCardTab::Chat
+            && !self.hidden_in_tray.load(Ordering::Relaxed)
+            && snapshot.support_chat_unread > 0;
         self.snapshot = snapshot;
         self.snapshot_at = Instant::now();
+        if chat_grew {
+            self.chat_scroll.set_offset(point(px(0.), px(-1_000_000.)));
+        }
+        if auto_mark_read {
+            self.mark_support_chat_read(cx);
+        }
         // If an update was previously advertised or staged and the running service/card now
         // satisfies it (e.g., upgraded via CLI or the mismatch banner), clear the stale state.
         let satisfied_version = match &self.update_state {
@@ -1722,6 +1778,18 @@ impl HostCardView {
                     false,
                 )
             }
+            PermissionKind::AttendedSupport => {
+                let next = !self.snapshot.allow_attended_support;
+                (
+                    next,
+                    if next {
+                        "Attended Support (laser & chat) enabled"
+                    } else {
+                        "Attended Support (laser & chat) disabled"
+                    },
+                    false,
+                )
+            }
             PermissionKind::PauseScreen => {
                 let next = !self.snapshot.pause_screen;
                 (
@@ -1875,6 +1943,19 @@ impl HostCardView {
                         })
                         .detach();
                     }
+                    PermissionKind::AttendedSupport => {
+                        let shared_bg = shared.clone();
+                        let weak = cx.entity().downgrade();
+                        cx.spawn(async move |_, cx| {
+                            cx.background_executor()
+                                .spawn(async move { shared_bg.set_allow_attended_support(next) })
+                                .await;
+                            let _ = weak.update(cx, |this, cx| {
+                                this.sync_local_state(cx);
+                            });
+                        })
+                        .detach();
+                    }
                     PermissionKind::PauseScreen => shared.set_pause_screen(next),
                 }
                 self.sync_local_state(cx);
@@ -1929,6 +2010,17 @@ impl HostCardView {
                     self.open_menu = None;
                     self.show_toast(
                         "Update the SYSTEM service to change this setting",
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+                if kind == PermissionKind::AttendedSupport
+                    && self.service_lacks_attended_support_ipc()
+                {
+                    self.open_menu = None;
+                    self.show_toast(
+                        "Update the SYSTEM service to toggle Attended Support",
                         true,
                         cx,
                     );
@@ -2030,6 +2122,170 @@ impl HostCardView {
                     false,
                     cx,
                 );
+            }
+        }
+    }
+
+    fn clear_annotations(&mut self, cx: &mut Context<Self>) {
+        if self.service_lacks_attended_support_ipc() {
+            self.show_toast(
+                "Update the SYSTEM service to clear annotations",
+                true,
+                cx,
+            );
+            return;
+        }
+        match &self.backend {
+            HostBackend::Local(shared) => {
+                let cleared = shared
+                    .clear_annotations_now(Some("Annotations cleared by host owner.".into()));
+                self.sync_local_state(cx);
+                if cleared {
+                    self.show_toast("Cleared on-screen annotations", false, cx);
+                }
+            }
+            HostBackend::RemoteIpc { .. } => {
+                self.dispatch_remote_mutation(
+                    IpcRequest::ClearAnnotations,
+                    Some(("Cleared on-screen annotations".to_string(), false)),
+                    false,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn mark_support_chat_read(&mut self, cx: &mut Context<Self>) {
+        self.snapshot.support_chat_unread = 0;
+        if self.service_lacks_attended_support_ipc() {
+            return;
+        }
+        match &self.backend {
+            HostBackend::Local(shared) => {
+                shared.mark_support_chat_read();
+            }
+            HostBackend::RemoteIpc { unreachable: false } => {
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { ipc::send_ipc_request(&IpcRequest::MarkSupportChatRead) })
+                        .await;
+                    if let Ok(IpcResponse::State { snapshot, .. }) = res {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.apply_snapshot(*snapshot, cx);
+                        });
+                    }
+                })
+                .detach();
+            }
+            HostBackend::RemoteIpc { unreachable: true } => {}
+        }
+    }
+
+    fn clear_support_chat(&mut self, cx: &mut Context<Self>) {
+        if self.service_lacks_attended_support_ipc() {
+            self.show_toast("Update the SYSTEM service to clear support chat", true, cx);
+            return;
+        }
+        match &self.backend {
+            HostBackend::Local(shared) => {
+                if shared.clear_support_chat() {
+                    self.sync_local_state(cx);
+                    self.show_toast("Cleared support chat", false, cx);
+                }
+            }
+            HostBackend::RemoteIpc { .. } => {
+                self.dispatch_remote_mutation(
+                    IpcRequest::ClearSupportChat,
+                    Some(("Cleared support chat".to_string(), false)),
+                    false,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn has_human_client(&self) -> bool {
+        self.snapshot
+            .clients
+            .iter()
+            .any(|c| c.token_role != TokenRole::AiAgent)
+    }
+
+    fn send_support_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_sending {
+            return;
+        }
+        if self.backend.is_unreachable() {
+            self.show_toast("Host service unavailable", true, cx);
+            return;
+        }
+        if self.service_lacks_attended_support_ipc() {
+            self.show_toast(
+                "Update the SYSTEM service to v0.1.27+ to use Attended Support chat",
+                true,
+                cx,
+            );
+            return;
+        }
+        if !self.snapshot.allow_attended_support {
+            self.show_toast("Enable Attended Support in Settings to chat", true, cx);
+            return;
+        }
+        if !self.has_human_client() {
+            self.show_toast("Connect a human client before sending chat messages", true, cx);
+            return;
+        }
+        let raw = self.chat_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        match &self.backend {
+            HostBackend::Local(shared) => match shared.send_host_support_chat(raw) {
+                Ok(_) => {
+                    self.chat_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    self.chat_scroll.set_offset(point(px(0.), px(-1_000_000.)));
+                    self.sync_local_state(cx);
+                }
+                Err(err) => self.show_toast(err, true, cx),
+            },
+            HostBackend::RemoteIpc { .. } => {
+                self.chat_sending = true;
+                cx.notify();
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            ipc::send_ipc_request(&IpcRequest::SendSupportChat { text: raw })
+                        })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        this.chat_sending = false;
+                        match res {
+                            Ok(IpcResponse::State { snapshot, .. }) => {
+                                this.backend = HostBackend::RemoteIpc { unreachable: false };
+                                this.pending_clear_chat_input = true;
+                                this.chat_scroll
+                                    .set_offset(point(px(0.), px(-1_000_000.)));
+                                this.apply_snapshot(*snapshot, cx);
+                            }
+                            Ok(IpcResponse::Error { message }) => {
+                                this.show_toast(message, true, cx);
+                            }
+                            Ok(IpcResponse::Log { .. } | IpcResponse::PairingLink { .. }) => {
+                                this.show_toast("Unexpected service response", true, cx);
+                            }
+                            Err(err) => {
+                                this.backend = HostBackend::RemoteIpc { unreachable: true };
+                                this.show_toast(err, true, cx);
+                            }
+                        }
+                    });
+                })
+                .detach();
             }
         }
     }
@@ -2617,6 +2873,15 @@ impl HostCardView {
 
     pub(crate) fn service_lacks_m10_access_ipc(&self) -> bool {
         update_ui::service_lacks_m10_access_ipc(
+            self.backend.is_remote(),
+            !self.backend.is_unreachable(),
+            &self.snapshot.host_version,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
+    pub(crate) fn service_lacks_attended_support_ipc(&self) -> bool {
+        update_ui::service_lacks_attended_support_ipc(
             self.backend.is_remote(),
             !self.backend.is_unreachable(),
             &self.snapshot.host_version,
@@ -3627,6 +3892,12 @@ impl Render for HostCardView {
         };
         let short_fp = short_fingerprint(&self.snapshot.cert_fp);
 
+        if self.pending_clear_chat_input {
+            self.pending_clear_chat_input = false;
+            self.chat_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+
         let allow_input = self.snapshot.allow_input;
         let allow_clipboard = self.snapshot.allow_clipboard;
         let allow_files = self.snapshot.allow_files;
@@ -3835,6 +4106,80 @@ impl Render for HostCardView {
                                     .child("Overview")
                             })
                             .child({
+                                let active = self.active_tab == HostCardTab::Chat;
+                                let unread = self.snapshot.support_chat_unread;
+                                let chat_count = self.snapshot.support_chat_messages.len();
+                                div()
+                                    .id("host-tab-chat")
+                                    .flex_1()
+                                    .h_full()
+                                    .rounded(px(RADIUS_XS))
+                                    .bg(if active {
+                                        bg_elevated()
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    })
+                                    .when(active, |el| el.border_1().border_color(border_hairline()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(4.))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if active {
+                                        text_white()
+                                    } else {
+                                        text_muted()
+                                    })
+                                    .hover(|s| {
+                                        if active {
+                                            s
+                                        } else {
+                                            s.bg(bg_hover()).text_color(text_primary())
+                                        }
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_active_tab(HostCardTab::Chat, cx);
+                                    }))
+                                    .child("Chat")
+                                    .when(unread > 0 && !unreachable, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(4.))
+                                                .rounded(px(RADIUS_XS))
+                                                .bg(amber_bg())
+                                                .border_1()
+                                                .border_color(amber_border())
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(amber_text())
+                                                .child(unread.min(99).to_string()),
+                                        )
+                                    })
+                                    .when(unread == 0 && chat_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(4.))
+                                                .rounded(px(RADIUS_XS))
+                                                .bg(if active { bg_card() } else { bg_elevated() })
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(10.))
+                                                .text_color(if active {
+                                                    text_secondary()
+                                                } else {
+                                                    text_dim()
+                                                })
+                                                .child(chat_count.to_string()),
+                                        )
+                                    })
+                            })
+                            .child({
                                 let active = self.active_tab == HostCardTab::Access;
                                 div()
                                     .id("host-tab-access")
@@ -3956,6 +4301,9 @@ impl Render for HostCardView {
             // ==================== 2. SCROLL-SAFE FLAT BODY ====================
             // CRITICAL GPUI/Taffy invariant: `.flex().flex_col().overflow_hidden()` around `.overflow_y_scrollbar()`.
             .child(match self.active_tab {
+                HostCardTab::Chat => self
+                    .render_chat_view(unreachable, cx)
+                    .into_any_element(),
                 HostCardTab::Activity => self
                     .render_activity_view(delta_secs, unreachable, cx)
                     .into_any_element(),
@@ -3999,6 +4347,99 @@ impl Render for HostCardView {
                                                 .child(banner),
                                         )
                                     })
+                                    // ---- ACTIVE ON-SCREEN ANNOTATIONS STATUS STRIP ----
+                                    .when(
+                                        !unreachable
+                                            && !self.service_lacks_attended_support_ipc()
+                                            && self.snapshot.annotations_active,
+                                        |col| {
+                                            col.child(
+                                                div()
+                                                    .w_full()
+                                                    .px(px(16.))
+                                                    .pt(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .px(px(10.))
+                                                            .py(px(7.))
+                                                            .rounded(px(RADIUS_SM))
+                                                            .bg(amber_bg())
+                                                            .border_1()
+                                                            .border_color(amber_border())
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(8.))
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .gap(px(1.))
+                                                                    .child(
+                                                                        div()
+                                                                            .w_full()
+                                                                            .truncate()
+                                                                            .text_size(px(11.5))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(amber_text())
+                                                                            .child(
+                                                                                "Annotations Active",
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .w_full()
+                                                                            .truncate()
+                                                                            .text_size(px(10.5))
+                                                                            .text_color(
+                                                                                text_secondary(),
+                                                                            )
+                                                                            .child(
+                                                                                "Click-through support overlay shown on screen",
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id("host-clear-annotations-btn")
+                                                                    .flex_none()
+                                                                    .h(px(24.))
+                                                                    .px(px(8.))
+                                                                    .rounded(px(RADIUS_XS))
+                                                                    .bg(bg_card())
+                                                                    .border_1()
+                                                                    .border_color(border_hairline())
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .cursor_pointer()
+                                                                    .hover(|s| {
+                                                                        s.bg(bg_card_hover())
+                                                                            .border_color(
+                                                                                border_strong(),
+                                                                            )
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.clear_annotations(
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .text_size(px(11.))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(text_white())
+                                                                    .child("Clear"),
+                                                            ),
+                                                    ),
+                                            )
+                                        },
+                                    )
                                     // ---- ACTIVE PRIVACY CURTAIN STATUS STRIP ----
                                     .when(
                                         !unreachable && self.snapshot.privacy_curtain_active,
@@ -5115,6 +5556,326 @@ impl Render for HostCardView {
 }
 
 impl HostCardView {
+    fn render_chat_view(
+        &self,
+        unreachable: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let attended_ipc_unsupported = self.service_lacks_attended_support_ipc();
+        let allowed = !attended_ipc_unsupported && self.snapshot.allow_attended_support;
+        let has_client = self.has_human_client();
+        let messages = self.snapshot.support_chat_messages.clone();
+        let has_messages = !messages.is_empty();
+        let can_send =
+            !unreachable && !attended_ipc_unsupported && allowed && has_client && !self.chat_sending;
+
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            // Compact header bar
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .px(px(16.))
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(border_subtle())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text_white())
+                                    .child("Attended Support Chat"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(if attended_ipc_unsupported {
+                                        amber_text()
+                                    } else {
+                                        text_dim()
+                                    })
+                                    .child(if attended_ipc_unsupported {
+                                        "Update SYSTEM service to v0.1.27+ to enable Host Chat"
+                                    } else if !allowed {
+                                        "Disabled in Settings · ephemeral, never written to disk"
+                                    } else if has_client {
+                                        "Live session · messages stay in RAM only"
+                                    } else {
+                                        "Waiting for a connected human client · RAM only"
+                                    }),
+                            ),
+                    )
+                    .when(has_messages && !unreachable && !attended_ipc_unsupported, |row| {
+                        row.child(
+                            div()
+                                .id("host-chat-clear-btn")
+                                .flex_none()
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(RADIUS_XS))
+                                .bg(bg_card())
+                                .border_1()
+                                .border_color(border_hairline())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(bg_card_hover())
+                                        .border_color(border_strong())
+                                        .text_color(text_white())
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_support_chat(cx);
+                                }))
+                                .text_size(px(11.))
+                                .text_color(text_secondary())
+                                .child("Clear"),
+                        )
+                    }),
+            )
+            // Scrollable message feed (flex_1 + min_h(0) + flex_col + overflow_hidden!)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .relative()
+                    .child(
+                        div()
+                            .id("host-chat-messages-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.chat_scroll)
+                            .child(if attended_ipc_unsupported {
+                                div()
+                                    .w_full()
+                                    .px(px(20.))
+                                    .py(px(36.))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(amber_text())
+                                            .child("SYSTEM service update required"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(text_dim())
+                                            .child(
+                                                "Update VersyxDeskHost to v0.1.27+ for Attended Support chat & annotations.",
+                                            ),
+                                    )
+                                    .into_any_element()
+                            } else if messages.is_empty() {
+                                div()
+                                    .w_full()
+                                    .px(px(20.))
+                                    .py(px(36.))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(text_secondary())
+                                            .child("No chat messages yet"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(text_dim())
+                                            .child(
+                                                "Chat with the connected VersyxDesk operator here.",
+                                            ),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w_full()
+                                    .p(px(12.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .children(messages.into_iter().map(|m| {
+                                        let is_host = m.sender == SupportChatSender::Host;
+                                        let time_str = chrono::DateTime::from_timestamp_millis(
+                                            m.timestamp_ms,
+                                        )
+                                        .map(|dt| {
+                                            dt.with_timezone(&chrono::Local)
+                                                .format("%H:%M")
+                                                .to_string()
+                                        })
+                                        .unwrap_or_default();
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_col()
+                                            .when(is_host, |d| d.items_end())
+                                            .when(!is_host, |d| d.items_start())
+                                            .child(
+                                                div()
+                                                    .max_w(px(310.))
+                                                    .px(px(10.))
+                                                    .py(px(7.))
+                                                    .rounded(px(RADIUS_MD))
+                                                    .bg(if is_host {
+                                                        bg_selected()
+                                                    } else {
+                                                        bg_elevated()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if is_host {
+                                                        border_strong()
+                                                    } else {
+                                                        border_subtle()
+                                                    })
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(3.))
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(8.))
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_size(px(10.))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(if is_host {
+                                                                        live_text()
+                                                                    } else {
+                                                                        amber_text()
+                                                                    })
+                                                                    .child(if is_host {
+                                                                        "You (Host)".to_string()
+                                                                    } else {
+                                                                        m.sender_name
+                                                                    }),
+                                                            )
+                                                            .when(!time_str.is_empty(), |r| {
+                                                                r.child(
+                                                                    div()
+                                                                        .flex_none()
+                                                                        .font_family(MONO_FONT)
+                                                                        .text_size(px(9.5))
+                                                                        .text_color(text_dim())
+                                                                        .child(time_str),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .text_size(px(12.))
+                                                            .text_color(text_primary())
+                                                            .child(m.text),
+                                                    ),
+                                            )
+                                    }))
+                                    .into_any_element()
+                            }),
+                    )
+                    .vertical_scrollbar(&self.chat_scroll),
+            )
+            // Composer footer
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .border_t_1()
+                    .border_color(border_subtle())
+                    .bg(bg_topbar())
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                <Input as gpui::Styled>::h(
+                                    Input::new(&self.chat_input).disabled(!can_send),
+                                    px(30.),
+                                )
+                                .bg(bg_field())
+                                .text_size(px(12.))
+                                .text_color(text_primary()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("host-chat-send-btn")
+                            .flex_none()
+                            .h(px(30.))
+                            .px(px(11.))
+                            .rounded(px(RADIUS_SM))
+                            .bg(if can_send { bg_selected() } else { bg_card() })
+                            .border_1()
+                            .border_color(if can_send {
+                                border_strong()
+                            } else {
+                                border_subtle()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if can_send { text_white() } else { text_dim() })
+                            .when(can_send, |btn| {
+                                btn.cursor_pointer()
+                                    .hover(|s| s.bg(bg_white_06()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send_support_chat(window, cx);
+                                    }))
+                            })
+                            .child("Send"),
+                    ),
+            )
+    }
+
     fn render_activity_view(
         &self,
         delta_secs: u64,
@@ -7071,6 +7832,65 @@ impl HostCardView {
                         unreachable,
                     )),
             )
+            // Row 2c4: Attended Support Tools (click-through laser pointer, annotations & chat)
+            .child({
+                let attended_ipc_unsupported = self.service_lacks_attended_support_ipc();
+                let allow_attended = self.snapshot.allow_attended_support;
+                div()
+                    .id("settings-allow-attended-support")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .when(!unreachable && !attended_ipc_unsupported, |row| {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(bg_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_permission(PermissionKind::AttendedSupport, cx);
+                            }))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(text_primary())
+                                    .child("Attended Support"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(if attended_ipc_unsupported {
+                                        amber_text()
+                                    } else {
+                                        text_dim()
+                                    })
+                                    .child(if attended_ipc_unsupported {
+                                        "Update SYSTEM service"
+                                    } else {
+                                        "Laser pointer, annotations & host chat"
+                                    }),
+                            ),
+                    )
+                    .child(toggle_switch(
+                        allow_attended && !attended_ipc_unsupported,
+                        attended_ipc_unsupported,
+                        unreachable,
+                    ))
+            })
             // Row 2d: Headless / Windows Virtual Display Driver (VDD) status & quick-setup hint
             .child(
                 div()

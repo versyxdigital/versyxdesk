@@ -239,6 +239,12 @@ pub fn render_host_modal(
                                                         ),
                                                     ))),
                                             )
+                                            .when(!is_sandbox, |col| {
+                                                col.child(field_group(
+                                                    "Tags (comma-separated, max 8)",
+                                                    theme::styled_input(&wb.host_modal_inputs.tags),
+                                                ))
+                                            })
                                             .child(
                                                 div()
                                                     .flex()

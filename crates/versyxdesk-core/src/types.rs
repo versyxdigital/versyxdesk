@@ -4,12 +4,14 @@ pub use crate::store::vault::{
 pub use crate::desktop::discovery::{DiscoveredHost, DiscoverySource, PairingUri};
 pub use crate::desktop::hdr::HdrToneMapOperator;
 pub use crate::desktop::native_proto::{
-    ActiveVideoCodec, AuthPendingPayload, DisplayModeEntry, DisplayModeErrorCode, DisplayModeOp,
+    ActiveVideoCodec, AnnotationEventPayload, AnnotationPoint, AnnotationStatusPayload,
+    AuthPendingPayload, DisplayModeEntry, DisplayModeErrorCode, DisplayModeOp,
     DisplayModeRequestPayload, DisplayModeResponsePayload, HeadlessDisplayStatus, HostInstallMode,
     HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload, NativePenEvent,
     NativePinchGestureEvent, NativeVideoFrame, PenPhase, PinchPhase, PrivacyCurtainRequestPayload,
-    PrivacyCurtainStatusPayload, TokenPermissions, TokenRole, VideoCodecConfigPayload,
-    VideoCodecMode, VideoCodecStatusPayload,
+    PrivacyCurtainStatusPayload, SupportChatEventPayload, SupportChatMessagePayload,
+    SupportChatSender, TokenPermissions, TokenRole, VideoCodecConfigPayload, VideoCodecMode,
+    VideoCodecStatusPayload,
 };
 pub use crate::desktop::ui_tree::{
     OcrFallbackMode, OcrLine, OcrWord, ResolvedUiTarget, UiElementNode, UiElementSelector,
@@ -69,6 +71,17 @@ pub enum MonitorPreset {
 pub enum ResizeMethod {
     DisplayUpdate,
     Reconnect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyDeckEntry {
+    #[serde(default)]
+    pub id: String,
+    pub label: String,
+    pub keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -238,6 +251,9 @@ pub struct HostConfig {
     pub saved_regions: Option<Vec<SavedRegion>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guardrails: Option<HostGuardrails>,
+    /// Optional per-host custom Windows Key Deck shortcuts (displayed alongside the global Key Deck).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_deck: Option<Vec<KeyDeckEntry>>,
     /// Optional pure-Rust SSH jump-host / bastion tunnel (`direct-tcpip`) wrapping this host's transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_tunnel: Option<SshTunnelConfig>,
@@ -295,6 +311,9 @@ pub struct HostPublicConfig {
     pub color_depth: Option<u8>,
     pub saved_regions: Vec<SavedRegion>,
     pub guardrails: HostGuardrails,
+    /// Per-host custom Windows Key Deck shortcuts.
+    #[serde(default)]
+    pub key_deck: Vec<KeyDeckEntry>,
     /// Optional sanitized SSH jump-host / bastion tunnel configuration (secrets masked).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_tunnel: Option<SshTunnelPublicConfig>,
@@ -744,6 +763,10 @@ pub struct UiPreferences {
     pub relative_mouse_sensitivity_pct: u16,
     #[serde(default, deserialize_with = "deserialize_pinch_gesture_mode_or_default")]
     pub pinch_gesture_mode: PinchGestureMode,
+    #[serde(default = "default_true")]
+    pub probe_host_reachability: bool,
+    #[serde(default)]
+    pub mission_control_group_by_tag: bool,
 }
 
 impl Default for UiPreferences {
@@ -760,8 +783,82 @@ impl Default for UiPreferences {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: RELATIVE_MOUSE_SENSITIVITY_DEFAULT_PCT,
             pinch_gesture_mode: PinchGestureMode::default(),
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     }
+}
+
+pub const MAX_HOST_TAGS: usize = 8;
+pub const MAX_HOST_TAG_CHARS: usize = 24;
+
+/// Sanitizes an optional host tag list: trims whitespace, strips control & BiDi override
+/// characters, caps each tag to `MAX_HOST_TAG_CHARS` Unicode scalar values, deduplicates
+/// case-insensitively (preserving first-seen casing), and caps count to `MAX_HOST_TAGS`.
+/// Returns `None` if the resulting list is empty.
+pub fn sanitize_host_tags(raw: Option<Vec<String>>) -> Option<Vec<String>> {
+    let items = raw?;
+    let mut out: Vec<String> = Vec::new();
+    let mut seen_lower: Vec<String> = Vec::new();
+    for tag in items {
+        let cleaned: String = tag
+            .chars()
+            .filter(|&c| {
+                !c.is_control()
+                    && !matches!(
+                        c,
+                        '\u{061C}'
+                            | '\u{200E}'
+                            | '\u{200F}'
+                            | '\u{202A}'..='\u{202E}'
+                            | '\u{2066}'..='\u{2069}'
+                    )
+            })
+            .collect();
+        let trimmed: String = cleaned.trim().chars().take(MAX_HOST_TAG_CHARS).collect();
+        let trimmed = trimmed.trim().to_string();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        if seen_lower.contains(&lower) {
+            continue;
+        }
+        seen_lower.push(lower);
+        out.push(trimmed);
+        if out.len() >= MAX_HOST_TAGS {
+            break;
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Parses a comma-separated tag input string into a sanitized tag list (max `MAX_HOST_TAGS`).
+pub fn parse_host_tags_csv(raw: &str) -> Vec<String> {
+    let parts: Vec<String> = raw.split(',').map(|s| s.to_string()).collect();
+    sanitize_host_tags(Some(parts)).unwrap_or_default()
+}
+
+/// Live TCP reachability classification for Mission Control saved host cards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostReachabilityState {
+    #[default]
+    Unknown,
+    Online,
+    Sleeping,
+    Offline,
+}
+
+/// Per-host reachability probe result returned by `POST /api/hosts/reachability`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostReachabilityInfo {
+    pub host_id: String,
+    pub state: HostReachabilityState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    pub checked_at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -838,6 +935,9 @@ pub struct AppConfig {
     pub vault: VaultConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub playbooks: Vec<Playbook>,
+    /// Optional customized global Windows Key Deck shortcuts (`None` uses built-in `WINDOWS_SHORTCUTS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_deck: Option<Vec<KeyDeckEntry>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -930,6 +1030,8 @@ pub struct SanitizedConfig {
     pub updates: UpdatePreferences,
     #[serde(default)]
     pub ui: UiPreferences,
+    #[serde(default)]
+    pub key_deck: Vec<KeyDeckEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2072,6 +2174,76 @@ pub struct ApprovalPendingStatus {
     pub expires_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionRecordingFormat {
+    #[default]
+    Mp4,
+    Mkv,
+}
+
+impl SessionRecordingFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mp4 => "MP4",
+            Self::Mkv => "MKV",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRecordingOptions {
+    #[serde(default)]
+    pub format: SessionRecordingFormat,
+    #[serde(default = "default_true")]
+    pub include_audio: bool,
+}
+
+impl Default for SessionRecordingOptions {
+    fn default() -> Self {
+        Self {
+            format: SessionRecordingFormat::Mp4,
+            include_audio: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRecordingStatus {
+    pub recording: bool,
+    pub awaiting_keyframe: bool,
+    pub format: SessionRecordingFormat,
+    pub include_audio: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<ActiveVideoCodec>,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    pub duration_ms: u64,
+    pub video_frames: u64,
+    pub audio_frames: u64,
+    pub bytes_written: u64,
+    pub dropped_packets: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_completed_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
@@ -2193,6 +2365,27 @@ pub struct SessionInfo {
     /// When tunneled through an SSH jump host, carries `"user@jump-host:port"` (zero secrets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_jump_via: Option<String>,
+    /// Live zero-re-encode MP4/MKV session video recording status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_recording: Option<SessionRecordingStatus>,
+    /// Post-auth attended support on-screen annotation capability (`0x39`/`0x47`).
+    #[serde(default)]
+    pub annotations_supported: bool,
+    #[serde(default)]
+    pub annotations_allowed: bool,
+    #[serde(default)]
+    pub annotations_active: bool,
+    #[serde(default)]
+    pub annotations_captured_in_video: bool,
+    /// Post-auth attended support Host ↔ Client ephemeral chat capability (`0x3A`/`0x48`).
+    #[serde(default)]
+    pub support_chat_supported: bool,
+    #[serde(default)]
+    pub support_chat_allowed: bool,
+    #[serde(default)]
+    pub support_chat_count: usize,
+    #[serde(default)]
+    pub support_chat_last_id: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2282,6 +2475,20 @@ pub enum SessionStreamEvent {
     VideoCodecStatus {
         status: VideoCodecStatusPayload,
     },
+    #[serde(rename = "recording_status")]
+    RecordingStatus {
+        status: Box<SessionRecordingStatus>,
+    },
+    #[serde(rename = "annotation_status")]
+    AnnotationStatus {
+        status: AnnotationStatusPayload,
+    },
+    #[serde(rename = "support_chat_message")]
+    SupportChatMessage {
+        message: Box<SupportChatEventPayload>,
+    },
+    #[serde(rename = "support_chat_cleared")]
+    SupportChatCleared,
     #[serde(rename = "region_watcher_update")]
     RegionWatcherUpdate {
         watcher: Box<RegionWatcherInfo>,

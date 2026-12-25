@@ -1,0 +1,1491 @@
+//! Global `Ctrl+K` Command Palette for VersyxDesk.
+//!
+//! Pure-Rust fuzzy matcher (`score_command_match`) + dynamic command builder spanning:
+//! - Open Sessions (attach / switch / return to Mission Control)
+//! - Saved Targets (connect + 1-click Wake-on-LAN for MAC-configured hosts)
+//! - Live Session Controls (Video Recording, Laser/Draw/Clear, Host Chat, Privacy Curtain,
+//!   Grid Overlay, Keyboard Grab, Relative Mouse, Scale Mode, Control Mode, Fullscreen, Audio,
+//!   Keyframe, Match Viewport Resolution, Reconnect)
+//! - Custom Key Deck Chords (global + active host overrides)
+//! - Playbooks (global + active host scoped)
+//! - Workbench Navigation & Utilities (Add PC, Fleet Playbook, Sidebar tabs, Reachability,
+//!   Security Vault, Updates, Help & Docs)
+
+use crate::assets::VersyxIcon;
+use crate::state::{AnnotationToolMode, VaultModalTab, VersyxDeskWorkbench, format_host_port};
+use crate::theme::{self, ScaleMode, SidebarTab};
+use crate::{ViewportShiftTab, ViewportTab};
+use gpui::{
+    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, point,
+    prelude::FluentBuilder as _, px, rgba,
+};
+use gpui_component::input::Input;
+use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::{Icon, IconName};
+use versyxdesk_core::desktop::keysyms::format_key_deck_combo;
+use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
+use versyxdesk_core::types::{
+    ControlMode, HostProtocol, HostReachabilityState, Playbook, SessionInfo,
+};
+
+pub const PALETTE_ROW_HEIGHT: f32 = 44.0;
+pub const PALETTE_LIST_MAX_HEIGHT: f32 = 380.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteCategory {
+    Session,
+    Target,
+    Control,
+    KeyDeck,
+    Playbook,
+    Workbench,
+}
+
+impl PaletteCategory {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Session => "SESSION",
+            Self::Target => "TARGET",
+            Self::Control => "CONTROL",
+            Self::KeyDeck => "KEY DECK",
+            Self::Playbook => "PLAYBOOK",
+            Self::Workbench => "WORKBENCH",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PaletteAction {
+    AttachSession(String),
+    DetachToMissionControl,
+    ConnectHost(String),
+    WakeHost(String),
+    ToggleVideoRecording,
+    EnterAnnotation(AnnotationToolMode),
+    ExitAnnotation,
+    ClearAnnotations,
+    ToggleSupportChat,
+    TogglePrivacyCurtain,
+    ToggleGridOverlay,
+    ToggleKeyboardGrab,
+    ToggleRelativeMouse,
+    CycleScaleMode,
+    SetControlMode(ControlMode),
+    ToggleFullscreen,
+    ToggleAudioMute,
+    RequestKeyframe,
+    MatchViewportResolution,
+    ReconnectSession,
+    SendKeyDeckChord { keys: Vec<String> },
+    TriggerPlaybook(Box<Playbook>),
+    OpenAddHost,
+    OpenFleetPlaybook,
+    ToggleSidebar,
+    SelectSidebarTab(SidebarTab),
+    RefreshReachability,
+    OpenVaultModal,
+    CheckUpdates,
+    OpenHelpDocs,
+}
+
+#[derive(Debug, Clone)]
+pub struct PaletteItem {
+    pub id: String,
+    pub category: PaletteCategory,
+    pub title: String,
+    pub subtitle: String,
+    pub keywords: String,
+    pub shortcut_hint: Option<String>,
+    pub badge_override: Option<String>,
+    pub reachability: Option<HostReachabilityState>,
+    pub action: PaletteAction,
+}
+
+/// Pure-Rust case-insensitive tokenized fuzzy matcher.
+///
+/// - Empty/whitespace query matches every item with score `0` (preserving natural section order).
+/// - Every whitespace-separated query token must match `title`, `subtitle`, or `keywords`.
+/// - Prefers exact prefix > word-boundary prefix > contiguous substring > ordered subsequence,
+///   with a 2× bonus for matches inside `title`.
+pub fn score_command_match(
+    query: &str,
+    title: &str,
+    subtitle: &str,
+    keywords: &str,
+) -> Option<i32> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+
+    let title_l = title.to_lowercase();
+    let sub_l = subtitle.to_lowercase();
+    let kw_l = keywords.to_lowercase();
+
+    let mut total = 0i32;
+    for tok in trimmed.split_whitespace() {
+        let tok_l = tok.to_lowercase();
+        if tok_l.is_empty() {
+            continue;
+        }
+        let s_title = score_token_in_field(&tok_l, &title_l).map(|s| s * 2 + 25);
+        let s_sub = score_token_in_field(&tok_l, &sub_l);
+        let s_kw = score_token_in_field(&tok_l, &kw_l).map(|s| s - 10);
+        let best = [s_title, s_sub, s_kw].into_iter().flatten().max()?;
+        total = total.saturating_add(best);
+    }
+    Some(total)
+}
+
+fn score_token_in_field(token: &str, field: &str) -> Option<i32> {
+    if field.is_empty() {
+        return None;
+    }
+    if field == token {
+        return Some(200);
+    }
+    if field.starts_with(token) {
+        return Some(140);
+    }
+    if let Some(pos) = field.find(token) {
+        let prev = field[..pos].chars().next_back();
+        let boundary = prev.is_none_or(|c| !c.is_alphanumeric());
+        let base = if boundary { 105 } else { 70 };
+        let pos_penalty = (pos as i32).min(40);
+        return Some(base - pos_penalty);
+    }
+    // Ordered subsequence fuzzy match
+    let mut t_chars = token.chars();
+    let mut current = t_chars.next()?;
+    let mut first_hit: Option<usize> = None;
+    let mut prev_hit: Option<usize> = None;
+    let mut gap_sum = 0usize;
+    let mut consecutive_bonus = 0i32;
+    for (idx, ch) in field.chars().enumerate() {
+        if ch == current {
+            if first_hit.is_none() {
+                first_hit = Some(idx);
+            }
+            if let Some(p) = prev_hit {
+                let gap = idx.saturating_sub(p + 1);
+                if gap == 0 {
+                    consecutive_bonus += 6;
+                } else {
+                    gap_sum = gap_sum.saturating_add(gap);
+                }
+            }
+            prev_hit = Some(idx);
+            match t_chars.next() {
+                Some(next) => current = next,
+                None => {
+                    let score = 36 + consecutive_bonus
+                        - (gap_sum as i32 * 2).min(30)
+                        - (first_hit.unwrap_or(0) as i32).min(15);
+                    return Some(score.max(4));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Filters and ranks a slice of `PaletteItem`s against `query`, preserving original order on ties.
+pub fn filter_palette_items(items: Vec<PaletteItem>, query: &str) -> Vec<PaletteItem> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return items;
+    }
+    let mut scored: Vec<(i32, usize, PaletteItem)> = items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(ix, item)| {
+            score_command_match(trimmed, &item.title, &item.subtitle, &item.keywords)
+                .map(|score| (score, ix, item))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, item)| item).collect()
+}
+
+/// Builds the full dynamic Command Palette catalog for the current workbench & session state.
+pub fn build_palette_items(
+    wb: &VersyxDeskWorkbench,
+    active_info: Option<&SessionInfo>,
+) -> Vec<PaletteItem> {
+    let mut items: Vec<PaletteItem> = Vec::with_capacity(64);
+
+    // 1. Open Sessions
+    if let Some(info) = active_info {
+        items.push(PaletteItem {
+            id: "sess:detach".into(),
+            category: PaletteCategory::Session,
+            title: "Return to Mission Control".into(),
+            subtitle: format!("Detach {} (keeps session running in background)", info.host_name),
+            keywords: "home launcher mission control detach sessions overview".into(),
+            shortcut_hint: None,
+            badge_override: None,
+            reachability: None,
+            action: PaletteAction::DetachToMissionControl,
+        });
+    }
+    for sess in &wb.sessions {
+        if active_info.is_some_and(|a| a.id == sess.id) {
+            continue;
+        }
+        let status = if sess.connected {
+            "Connected"
+        } else if sess.reconnect.is_some() {
+            "Reconnecting"
+        } else {
+            "Disconnected"
+        };
+        let unread = wb.support_chat_unread.get(&sess.id).copied().unwrap_or(0);
+        let subtitle = if unread > 0 {
+            format!("{status} · {}×{} · {unread} unread chat", sess.width, sess.height)
+        } else {
+            format!("{status} · {}×{} · {}", sess.width, sess.height, sess.id)
+        };
+        items.push(PaletteItem {
+            id: format!("sess:attach:{}", sess.id),
+            category: PaletteCategory::Session,
+            title: format!("Switch to {}", sess.host_name),
+            subtitle,
+            keywords: format!("session switch tab attach {} {}", sess.host_name, sess.id),
+            shortcut_hint: Some("Ctrl+Tab".into()),
+            badge_override: Some("OPEN".into()),
+            reachability: Some(if sess.connected {
+                HostReachabilityState::Online
+            } else {
+                HostReachabilityState::Offline
+            }),
+            action: PaletteAction::AttachSession(sess.id.clone()),
+        });
+    }
+
+    // 2. Live Session Controls (only when attached)
+    if let Some(info) = active_info {
+        let is_native = info.protocol == HostProtocol::Native;
+        let can_record = info.connected && is_native && info.video_codec_supported;
+        if can_record {
+            let recording = info.video_recording.as_ref().is_some_and(|r| r.recording);
+            items.push(PaletteItem {
+                id: "ctrl:record-video".into(),
+                category: PaletteCategory::Control,
+                title: if recording {
+                    "Stop Session Video Recording".into()
+                } else {
+                    format!(
+                        "Start Session Video Recording ({})",
+                        wb.recording_format.extension().to_uppercase()
+                    )
+                },
+                subtitle: "Zero-re-encode MP4 / MKV recording to local disk".into(),
+                keywords: "record video mp4 mkv rec capture stream save".into(),
+                shortcut_hint: None,
+                badge_override: if recording { Some("REC".into()) } else { None },
+                reachability: None,
+                action: PaletteAction::ToggleVideoRecording,
+            });
+        }
+
+        if is_native && info.connected && info.annotations_supported && info.annotations_allowed {
+            if wb.annotation_mode.is_some() {
+                items.push(PaletteItem {
+                    id: "ctrl:annot-exit".into(),
+                    category: PaletteCategory::Control,
+                    title: "Exit Laser / Annotation Mode".into(),
+                    subtitle: "Return normal remote mouse control".into(),
+                    keywords: "laser pointer annotate draw stop exit".into(),
+                    shortcut_hint: Some("Esc".into()),
+                    badge_override: None,
+                    reachability: None,
+                    action: PaletteAction::ExitAnnotation,
+                });
+            }
+            items.push(PaletteItem {
+                id: "ctrl:annot-laser".into(),
+                category: PaletteCategory::Control,
+                title: "Laser Pointer (Click-Through Overlay)".into(),
+                subtitle: "Highlight elements on the remote screen without clicking".into(),
+                keywords: "laser pointer annotate attended support highlight".into(),
+                shortcut_hint: None,
+                badge_override: None,
+                reachability: None,
+                action: PaletteAction::EnterAnnotation(AnnotationToolMode::Laser),
+            });
+            items.push(PaletteItem {
+                id: "ctrl:annot-draw".into(),
+                category: PaletteCategory::Control,
+                title: "Freehand Screen Annotation (Draw)".into(),
+                subtitle: "Draw fading callout strokes on the remote monitor".into(),
+                keywords: "draw ink pen annotate callout attended support".into(),
+                shortcut_hint: None,
+                badge_override: None,
+                reachability: None,
+                action: PaletteAction::EnterAnnotation(AnnotationToolMode::Draw),
+            });
+            items.push(PaletteItem {
+                id: "ctrl:annot-clear".into(),
+                category: PaletteCategory::Control,
+                title: "Clear On-Screen Annotations".into(),
+                subtitle: "Remove all active laser and drawn strokes immediately".into(),
+                keywords: "clear erase annotations laser draw".into(),
+                shortcut_hint: None,
+                badge_override: None,
+                reachability: None,
+                action: PaletteAction::ClearAnnotations,
+            });
+        }
+
+        if is_native
+            && info.connected
+            && info.support_chat_supported
+            && (info.support_chat_allowed || wb.support_chat_open)
+        {
+            items.push(PaletteItem {
+                id: "ctrl:support-chat".into(),
+                category: PaletteCategory::Control,
+                title: if wb.support_chat_open {
+                    "Close Host ↔ Client Support Chat".into()
+                } else {
+                    "Open Host ↔ Client Support Chat".into()
+                },
+                subtitle: "Ephemeral attended support messaging with the remote Host Card".into(),
+                keywords: "chat message support talk host card".into(),
+                shortcut_hint: None,
+                badge_override: None,
+                reachability: None,
+                action: PaletteAction::ToggleSupportChat,
+            });
+        }
+
+        if is_native
+            && info.connected
+            && info.privacy_curtain_supported
+            && info.privacy_curtain_allowed
+        {
+            items.push(PaletteItem {
+                id: "ctrl:curtain".into(),
+                category: PaletteCategory::Control,
+                title: if info.privacy_curtain_active {
+                    "Disable Privacy Curtain".into()
+                } else {
+                    "Enable Privacy Curtain (Blackout Remote Monitor)".into()
+                },
+                subtitle: "Blank physical remote display while keeping your stream live".into(),
+                keywords: "privacy curtain blackout blank screen shield".into(),
+                shortcut_hint: None,
+                badge_override: None,
+                reachability: None,
+                action: PaletteAction::TogglePrivacyCurtain,
+            });
+        }
+
+        items.push(PaletteItem {
+            id: "ctrl:grid".into(),
+            category: PaletteCategory::Control,
+            title: if wb.show_grid {
+                "Hide Coordinate Grid Overlay".into()
+            } else {
+                "Show Coordinate Grid Overlay".into()
+            },
+            subtitle: "Toggle visual pixel coordinate grid over remote viewport".into(),
+            keywords: "grid coordinates vision overlay ruler".into(),
+            shortcut_hint: None,
+            badge_override: None,
+            reachability: None,
+            action: PaletteAction::ToggleGridOverlay,
+        });
+
+        items.push(PaletteItem {
+            id: "ctrl:grab".into(),
+            category: PaletteCategory::Control,
+            title: if wb.keyboard_grab_enabled {
+                "Disable Grab All Keys".into()
+            } else {
+                "Enable Grab All Keys (Forward Win / Alt+Tab)".into()
+            },
+            subtitle: "Forward Windows system hotkeys directly to the remote PC".into(),
+            keywords: "keyboard grab keys alt tab win shortcut".into(),
+            shortcut_hint: None,
+            badge_override: None,
+            reachability: None,
+            action: PaletteAction::ToggleKeyboardGrab,
+        });
+
+        if is_native
+            && info.connected
+            && info.relative_mouse_supported
+            && (info.input_allowed || wb.relative_mouse_locked)
+        {
+            items.push(PaletteItem {
+                id: "ctrl:rel-mouse".into(),
+                category: PaletteCategory::Control,
+                title: if wb.relative_mouse_locked {
+                    "Unlock Relative Mouse (3D / FPS Mode)".into()
+                } else {
+                    "Lock Relative Mouse (3D / CAD / Game Mode)".into()
+                },
+                subtitle: "Raw WM_INPUT mouse deltas locked to the viewport".into(),
+                keywords: "relative mouse lock raw 3d cad fps".into(),
+                shortcut_hint: None,
+                badge_override: None,
+                reachability: None,
+                action: PaletteAction::ToggleRelativeMouse,
+            });
+        }
+
+        let next_scale = match wb.scale_mode {
+            ScaleMode::Fit => "Fill",
+            ScaleMode::Fill => "1:1 Native",
+            ScaleMode::Native => "Fit",
+        };
+        items.push(PaletteItem {
+            id: "ctrl:scale".into(),
+            category: PaletteCategory::Control,
+            title: format!("Cycle Viewport Scale Mode → {next_scale}"),
+            subtitle: format!("Current: {:?}", wb.scale_mode),
+            keywords: "scale fit fill 1:1 native zoom viewport".into(),
+            shortcut_hint: None,
+            badge_override: None,
+            reachability: None,
+            action: PaletteAction::CycleScaleMode,
+        });
+
+        for (mode, label, desc) in [
+            (ControlMode::Human, "Control Mode: Human", "Full human input, AI paused"),
+            (
+                ControlMode::Copilot,
+                "Control Mode: Co-Pilot",
+                "Human + AI share control with automatic yield",
+            ),
+            (ControlMode::Watch, "Control Mode: Watch", "View-only remote desktop"),
+            (
+                ControlMode::Autonomous,
+                "Control Mode: Autonomous",
+                "AI agent operates remote desktop",
+            ),
+        ] {
+            if info.control_mode != mode && (mode == ControlMode::Watch || info.input_allowed) {
+                items.push(PaletteItem {
+                    id: format!("ctrl:mode:{mode:?}"),
+                    category: PaletteCategory::Control,
+                    title: label.into(),
+                    subtitle: desc.into(),
+                    keywords: format!("control mode {label} human copilot watch autonomous"),
+                    shortcut_hint: None,
+                    badge_override: None,
+                    reachability: None,
+                    action: PaletteAction::SetControlMode(mode),
+                });
+            }
+        }
+
+        items.push(PaletteItem {
+            id: "ctrl:fullscreen".into(),
+            category: PaletteCategory::Control,
+            title: if wb.is_fullscreen {
+                "Exit Fullscreen".into()
+            } else {
+                "Enter Fullscreen".into()
+            },
+            subtitle: "Toggle borderless fullscreen remote desktop view".into(),
+            keywords: "fullscreen f11 maximize".into(),
+            shortcut_hint: Some("F11".into()),
+            badge_override: None,
+            reachability: None,
+            action: PaletteAction::ToggleFullscreen,
+        });
+
+        if info.audio_supported {
+            items.push(PaletteItem {
+                id: "ctrl:audio".into(),
+                category: PaletteCategory::Control,
+                title: if wb.audio_muted {
+                    "Unmute Remote System Audio".into()
+                } else {
+                    "Mute Remote System Audio".into()
+                },
+                subtitle: format!("Volume: {}%", wb.audio_volume_percent),
+                keywords: "audio sound mute unmute volume speaker".into(),
+                shortcut_hint: None,
+                badge_override: None,
+                reachability: None,
+                action: PaletteAction::ToggleAudioMute,
+            });
+        }
+
+        if is_native && info.connected {
+            items.push(PaletteItem {
+                id: "ctrl:keyframe".into(),
+                category: PaletteCategory::Control,
+                title: "Request Video Keyframe (Refresh Screen)".into(),
+                subtitle: "Force fresh IDR / full-screen refresh from remote host".into(),
+                keywords: "keyframe idr refresh frame video".into(),
+                shortcut_hint: None,
+                badge_override: None,
+                reachability: None,
+                action: PaletteAction::RequestKeyframe,
+            });
+            if info.display_resize_supported && info.display_resize_allowed {
+                items.push(PaletteItem {
+                    id: "ctrl:match-res".into(),
+                    category: PaletteCategory::Control,
+                    title: "Match Remote Display Resolution to Viewport".into(),
+                    subtitle: "Resize remote monitor dynamically to fit this window".into(),
+                    keywords: "display resolution resize match viewport dpi".into(),
+                    shortcut_hint: None,
+                    badge_override: None,
+                    reachability: None,
+                    action: PaletteAction::MatchViewportResolution,
+                });
+            }
+        }
+
+        items.push(PaletteItem {
+            id: "ctrl:reconnect".into(),
+            category: PaletteCategory::Control,
+            title: format!("Reconnect {}", info.host_name),
+            subtitle: "Tear down and re-establish transport connection".into(),
+            keywords: "reconnect restart connection refresh".into(),
+            shortcut_hint: None,
+            badge_override: None,
+            reachability: None,
+            action: PaletteAction::ReconnectSession,
+        });
+    }
+
+    // 3. Saved Windows Targets (+ 1-click Wake-on-LAN)
+    for host in &wb.hosts {
+        if host.protocol == HostProtocol::Sandbox && !wb.is_sandbox_enabled() {
+            continue;
+        }
+        let reach = wb
+            .host_reachability
+            .get(&host.id)
+            .map(|r| r.state);
+        let tags_joined = host
+            .tags
+            .as_deref()
+            .map(|t| t.join(", "))
+            .unwrap_or_default();
+        let tags_hash_kw = host
+            .tags
+            .as_deref()
+            .map(|t| {
+                t.iter()
+                    .map(|tag| format!("#{tag}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let addr = if host.protocol == HostProtocol::Sandbox {
+            "Built-in Windows 11 Simulator".to_string()
+        } else {
+            format_host_port(&host.hostname, host.port)
+        };
+        let subtitle = if tags_joined.is_empty() {
+            format!("{:?} · {addr}", host.protocol)
+        } else {
+            format!("{:?} · {addr} · [{tags_joined}]", host.protocol)
+        };
+        items.push(PaletteItem {
+            id: format!("host:connect:{}", host.id),
+            category: PaletteCategory::Target,
+            title: format!("Connect to {}", host.name),
+            subtitle,
+            keywords: format!(
+                "connect host pc target {} {} {} {} {} {:?}",
+                host.name,
+                host.hostname,
+                addr,
+                tags_joined,
+                tags_hash_kw,
+                host.protocol
+            ),
+            shortcut_hint: None,
+            badge_override: reach.and_then(|st| match st {
+                HostReachabilityState::Online => Some("ONLINE".into()),
+                HostReachabilityState::Sleeping => Some("SLEEPING".into()),
+                HostReachabilityState::Offline => Some("OFFLINE".into()),
+                HostReachabilityState::Unknown => None,
+            }),
+            reachability: reach,
+            action: PaletteAction::ConnectHost(host.id.clone()),
+        });
+
+        if host.protocol != HostProtocol::Sandbox && host.mac_address.is_some() {
+            items.push(PaletteItem {
+                id: format!("host:wake:{}", host.id),
+                category: PaletteCategory::Target,
+                title: format!("Wake {} (Wake-on-LAN)", host.name),
+                subtitle: format!("Send Magic Packet to {}", host.name),
+                keywords: format!(
+                    "wake wol power on magic packet {} {} {}",
+                    host.name, tags_joined, tags_hash_kw
+                ),
+                shortcut_hint: None,
+                badge_override: Some("WOL".into()),
+                reachability: reach,
+                action: PaletteAction::WakeHost(host.id.clone()),
+            });
+        }
+    }
+
+    // 4. Custom Key Deck Chords (when connected to an active session in a human input mode)
+    if let Some(info) = active_info
+        && info.connected
+        && info.input_allowed
+        && VersyxDeskWorkbench::is_human_input_mode(info.control_mode)
+    {
+        for (entry, is_host_override) in wb.effective_key_deck_entries() {
+            let combo = format_key_deck_combo(&entry.keys);
+            let scope_tag = if is_host_override { "Host Key Deck" } else { "Key Deck" };
+            let subtitle = match entry.description.as_deref().filter(|d| !d.is_empty()) {
+                Some(d) => format!("{scope_tag} · {d}"),
+                None => format!("{scope_tag} · Send {combo} to {}", info.host_name),
+            };
+            items.push(PaletteItem {
+                id: format!(
+                    "keydeck:{}:{}",
+                    if is_host_override { "host" } else { "global" },
+                    entry.id
+                ),
+                category: PaletteCategory::KeyDeck,
+                title: format!("Send Key Chord: {}", entry.label),
+                subtitle,
+                keywords: format!("key deck hotkey shortcut chord {} {combo}", entry.label),
+                shortcut_hint: Some(combo),
+                badge_override: None,
+                reachability: None,
+                action: PaletteAction::SendKeyDeckChord { keys: entry.keys },
+            });
+        }
+    }
+
+    // 5. Playbooks (global + active host scoped when attached)
+    let active_host_id = wb.active_session.as_ref().map(|s| s.host.id.as_str());
+    for pb in &wb.playbooks {
+        if let Some(ref hid) = pb.host_id
+            && active_host_id != Some(hid.as_str())
+        {
+            continue;
+        }
+        let tags_kw = pb.tags.join(" ");
+        items.push(PaletteItem {
+            id: format!("pb:{}", pb.id),
+            category: PaletteCategory::Playbook,
+            title: format!("Run Playbook: {}", pb.name),
+            subtitle: pb
+                .description
+                .clone()
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| "Execute reusable AI or deterministic action playbook".into()),
+            keywords: format!("playbook macro workflow run {} {tags_kw}", pb.name),
+            shortcut_hint: None,
+            badge_override: None,
+            reachability: None,
+            action: PaletteAction::TriggerPlaybook(Box::new(pb.clone())),
+        });
+    }
+
+    // 6. Workbench Navigation & Utilities
+    items.push(PaletteItem {
+        id: "wb:add-host".into(),
+        category: PaletteCategory::Workbench,
+        title: "Add Windows Target".into(),
+        subtitle: "Configure a new Versyx Native, RDP, or VNC target".into(),
+        keywords: "add new pc host target pair".into(),
+        shortcut_hint: None,
+        badge_override: None,
+        reachability: None,
+        action: PaletteAction::OpenAddHost,
+    });
+    items.push(PaletteItem {
+        id: "wb:fleet".into(),
+        category: PaletteCategory::Workbench,
+        title: "Fleet Playbook Dispatch".into(),
+        subtitle: "Run a playbook concurrently across multiple Windows PCs".into(),
+        keywords: "fleet multi host batch playbook dispatch".into(),
+        shortcut_hint: None,
+        badge_override: None,
+        reachability: None,
+        action: PaletteAction::OpenFleetPlaybook,
+    });
+    items.push(PaletteItem {
+        id: "wb:sidebar-toggle".into(),
+        category: PaletteCategory::Workbench,
+        title: if wb.show_sidebar {
+            "Hide AI Co-Pilot Sidebar".into()
+        } else {
+            "Show AI Co-Pilot Sidebar".into()
+        },
+        subtitle: "Toggle the right-hand Agent / DVR / Controls / Providers panel".into(),
+        keywords: "sidebar panel toggle ai copilot".into(),
+        shortcut_hint: None,
+        badge_override: None,
+        reachability: None,
+        action: PaletteAction::ToggleSidebar,
+    });
+    for (tab, name, kw) in [
+        (SidebarTab::Agent, "Open Agent Sidebar Tab", "agent ai chat playbooks"),
+        (SidebarTab::Dvr, "Open DVR Timeline Tab", "dvr replay timeline export"),
+        (
+            SidebarTab::Controls,
+            "Open Controls & Key Deck Tab",
+            "controls key deck recording display regions zones",
+        ),
+        (
+            SidebarTab::Providers,
+            "Open AI Providers & MCP Tab",
+            "providers models mcp ollama anthropic openai gemini",
+        ),
+    ] {
+        items.push(PaletteItem {
+            id: format!("wb:tab:{tab:?}"),
+            category: PaletteCategory::Workbench,
+            title: name.into(),
+            subtitle: "Show sidebar and focus this tab".into(),
+            keywords: format!("sidebar tab {kw}"),
+            shortcut_hint: None,
+            badge_override: None,
+            reachability: None,
+            action: PaletteAction::SelectSidebarTab(tab),
+        });
+    }
+    items.push(PaletteItem {
+        id: "wb:reachability".into(),
+        category: PaletteCategory::Workbench,
+        title: "Refresh Host Reachability Status".into(),
+        subtitle: "Run bounded TCP liveness probe across saved Windows targets".into(),
+        keywords: "reachability probe ping online sleeping offline refresh status".into(),
+        shortcut_hint: None,
+        badge_override: None,
+        reachability: None,
+        action: PaletteAction::RefreshReachability,
+    });
+    items.push(PaletteItem {
+        id: "wb:vault".into(),
+        category: PaletteCategory::Workbench,
+        title: "Open Security Vault & Encrypted Backup".into(),
+        subtitle: "Manage DPAPI / Windows Hello / Passphrase Vault Lock & .vxdbackup".into(),
+        keywords: "vault security lock password backup export import".into(),
+        shortcut_hint: None,
+        badge_override: None,
+        reachability: None,
+        action: PaletteAction::OpenVaultModal,
+    });
+    items.push(PaletteItem {
+        id: "wb:updates".into(),
+        category: PaletteCategory::Workbench,
+        title: "Check for VersyxDesk Updates".into(),
+        subtitle: "Query official GitHub Releases and verify SHA-256 checksums".into(),
+        keywords: "update upgrade version release".into(),
+        shortcut_hint: None,
+        badge_override: None,
+        reachability: None,
+        action: PaletteAction::CheckUpdates,
+    });
+    items.push(PaletteItem {
+        id: "wb:help".into(),
+        category: PaletteCategory::Workbench,
+        title: "Open Help & Keyboard Shortcuts".into(),
+        subtitle: "View docs, MCP setup snippets, and diagnostics bundle export".into(),
+        keywords: "help docs shortcuts diagnostics mcp".into(),
+        shortcut_hint: None,
+        badge_override: None,
+        reachability: None,
+        action: PaletteAction::OpenHelpDocs,
+    });
+
+    items
+}
+
+/// Executes a selected `PaletteAction` on the workbench after dismissing the Command Palette.
+pub fn execute_palette_action(
+    wb: &mut VersyxDeskWorkbench,
+    action: PaletteAction,
+    window: &mut Window,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) {
+    // Dismiss palette flags first without eagerly restoring viewport focus or re-arming
+    // `WH_KEYBOARD_LL` grab before the target action (which may switch to Watch/Autonomous or
+    // open another modal) finishes updating state.
+    wb.command_palette_open = false;
+    wb.command_palette_selected = 0;
+    let mut deferred_restore_focus = true;
+    match action {
+        PaletteAction::AttachSession(sid) => {
+            if let Some(s) = SESSION_MANAGER.get_session(&sid) {
+                wb.attach_session(s, window, cx);
+                deferred_restore_focus = false;
+            }
+        }
+        PaletteAction::DetachToMissionControl => {
+            wb.detach_session(window, cx);
+            deferred_restore_focus = false;
+        }
+        PaletteAction::ConnectHost(hid) => {
+            wb.launch_host(&hid, window, cx);
+            deferred_restore_focus = false;
+        }
+        PaletteAction::WakeHost(hid) => {
+            wb.wake_saved_host(&hid, cx);
+        }
+        PaletteAction::ToggleVideoRecording => {
+            wb.toggle_session_video_recording(cx);
+        }
+        PaletteAction::EnterAnnotation(tool) => {
+            if wb.annotation_mode.is_none() {
+                wb.toggle_annotation_mode(window, cx);
+            }
+            if wb.annotation_mode.is_some() {
+                wb.set_annotation_tool(tool, cx);
+            }
+        }
+        PaletteAction::ExitAnnotation => {
+            if wb.annotation_mode.is_some() {
+                wb.exit_annotation_mode(window, cx);
+            }
+        }
+        PaletteAction::ClearAnnotations => {
+            wb.clear_annotations(cx);
+        }
+        PaletteAction::ToggleSupportChat => {
+            wb.toggle_support_chat(window, cx);
+            deferred_restore_focus = false;
+        }
+        PaletteAction::TogglePrivacyCurtain => {
+            wb.toggle_privacy_curtain(cx);
+        }
+        PaletteAction::ToggleGridOverlay => {
+            wb.show_grid = !wb.show_grid;
+        }
+        PaletteAction::ToggleKeyboardGrab => {
+            wb.toggle_keyboard_grab(window, cx);
+        }
+        PaletteAction::ToggleRelativeMouse => {
+            wb.toggle_relative_mouse_lock(window, cx);
+        }
+        PaletteAction::CycleScaleMode => {
+            wb.scale_mode = match wb.scale_mode {
+                ScaleMode::Fit => ScaleMode::Fill,
+                ScaleMode::Fill => ScaleMode::Native,
+                ScaleMode::Native => ScaleMode::Fit,
+            };
+        }
+        PaletteAction::SetControlMode(mode) => {
+            if let Some(s) = wb.active_session.clone() {
+                if mode != ControlMode::Watch && !s.get_info().input_allowed {
+                    wb.show_toast(
+                        "View-only access token: session is locked to Watch mode",
+                        "warning",
+                        cx,
+                    );
+                } else {
+                    if !VersyxDeskWorkbench::is_human_input_mode(mode) {
+                        wb.disarm_keyboard_grab_and_release(cx);
+                    }
+                    s.set_control_mode(mode);
+                    wb.refresh_all_snapshots(cx);
+                }
+            }
+        }
+        PaletteAction::ToggleFullscreen => {
+            wb.toggle_fullscreen_mode(window, cx);
+        }
+        PaletteAction::ToggleAudioMute => {
+            wb.toggle_audio_mute(cx);
+        }
+        PaletteAction::RequestKeyframe => {
+            if let Some(ref s) = wb.active_session
+                && s.request_keyframe()
+            {
+                wb.show_toast("Requested fresh video keyframe", "info", cx);
+            }
+        }
+        PaletteAction::MatchViewportResolution => {
+            wb.match_viewport_display_resolution(window, cx);
+        }
+        PaletteAction::ReconnectSession => {
+            wb.reconnect_active_session(window, cx);
+            deferred_restore_focus = false;
+        }
+        PaletteAction::SendKeyDeckChord { keys } => {
+            wb.send_human_hotkey_strings(&keys, cx);
+        }
+        PaletteAction::TriggerPlaybook(pb) => {
+            wb.show_sidebar = true;
+            wb.sidebar_tab = SidebarTab::Agent;
+            wb.trigger_playbook(&pb, window, cx);
+            deferred_restore_focus = false;
+        }
+        PaletteAction::OpenAddHost => {
+            wb.open_new_host_modal(window, cx);
+            deferred_restore_focus = false;
+        }
+        PaletteAction::OpenFleetPlaybook => {
+            if wb.active_session.is_some() {
+                wb.detach_session(window, cx);
+            }
+            wb.open_fleet_dispatch(None, window, cx);
+            deferred_restore_focus = false;
+        }
+        PaletteAction::ToggleSidebar => {
+            wb.show_sidebar = !wb.show_sidebar;
+            if !wb.show_sidebar {
+                wb.hovered_overlay = None;
+            }
+        }
+        PaletteAction::SelectSidebarTab(tab) => {
+            wb.show_sidebar = true;
+            wb.sidebar_tab = tab;
+        }
+        PaletteAction::RefreshReachability => {
+            wb.refresh_host_reachability_async(true, cx);
+        }
+        PaletteAction::OpenVaultModal => {
+            wb.open_vault_modal(VaultModalTab::VaultLock, window, cx);
+            deferred_restore_focus = false;
+        }
+        PaletteAction::CheckUpdates => {
+            wb.open_update_modal_from_menu(window, cx);
+            deferred_restore_focus = false;
+        }
+        PaletteAction::OpenHelpDocs => {
+            wb.open_help_drawer(crate::state::HelpDrawerTab::About, window, cx);
+            deferred_restore_focus = false;
+        }
+    }
+    if deferred_restore_focus {
+        wb.restore_viewport_focus_if_unblocked(window, cx);
+    }
+    wb.sync_keyboard_grab_arming(window);
+    cx.notify();
+}
+
+const PALETTE_LIST_PAD_Y: f32 = 4.0;
+
+/// Ensures the currently selected Command Palette row stays inside the visible scroll window.
+pub fn scroll_palette_selection_into_view(
+    scroll: &gpui::ScrollHandle,
+    selected: usize,
+    total_items: usize,
+) {
+    if total_items == 0 {
+        scroll.set_offset(point(px(0.), px(0.)));
+        return;
+    }
+    let idx = selected.min(total_items.saturating_sub(1));
+    let viewport_h_raw: f32 = scroll.bounds().size.height.into();
+    let viewport_h = if viewport_h_raw > 1.0 {
+        viewport_h_raw
+    } else {
+        PALETTE_LIST_MAX_HEIGHT
+    };
+    let row_top = PALETTE_LIST_PAD_Y + idx as f32 * PALETTE_ROW_HEIGHT;
+    let row_bottom = row_top + PALETTE_ROW_HEIGHT;
+    let current_offset_y: f32 = scroll.offset().y.into();
+    let visible_top = (-current_offset_y).max(0.0);
+    let visible_bottom = visible_top + viewport_h;
+    if row_top < visible_top {
+        let next_top = if idx == 0 { 0.0 } else { row_top };
+        scroll.set_offset(point(px(0.), px(-next_top)));
+    } else if row_bottom > visible_bottom {
+        let next_top = (row_bottom + PALETTE_LIST_PAD_Y - viewport_h).max(0.0);
+        scroll.set_offset(point(px(0.), px(-next_top)));
+    }
+}
+
+pub fn render_command_palette(
+    wb: &VersyxDeskWorkbench,
+    active_info: Option<&SessionInfo>,
+    _window: &mut Window,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> Option<AnyElement> {
+    if !wb.command_palette_open {
+        return None;
+    }
+
+    let query = wb.command_palette_input.read(cx).value().to_string();
+    let all_items = build_palette_items(wb, active_info);
+    let filtered = filter_palette_items(all_items, &query);
+    let total = filtered.len();
+    let selected_idx = if total == 0 {
+        0
+    } else {
+        wb.command_palette_selected.min(total - 1)
+    };
+
+    Some(
+        div()
+            .id("command-palette-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x000000b8))
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(68.))
+            .px(px(16.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_command_palette(window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    this.close_command_palette(window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_action(|_: &ViewportTab, _, cx| cx.stop_propagation())
+            .on_action(|_: &ViewportShiftTab, _, cx| cx.stop_propagation())
+            .on_key_down(|evt: &gpui::KeyDownEvent, _, cx| {
+                if !evt.keystroke.key.eq_ignore_ascii_case("escape") {
+                    cx.stop_propagation();
+                }
+            })
+            .on_key_up(|_, _, cx| cx.stop_propagation())
+            .on_modifiers_changed(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("command-palette-card")
+                    .w(px(580.))
+                    .max_w_full()
+                    .max_h(px(500.))
+                    .rounded(px(theme::RADIUS_MD))
+                    .bg(theme::bg_modal())
+                    .border_1()
+                    .border_color(theme::border_strong())
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    // Search header
+                    .child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .border_b_1()
+                            .border_color(theme::border_hairline())
+                            .bg(theme::bg_topbar())
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .size(px(15.))
+                                    .text_color(theme::text_muted()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        <Input as gpui::Styled>::h(
+                                            Input::new(&wb.command_palette_input)
+                                                .appearance(false),
+                                            px(30.),
+                                        )
+                                        .text_size(px(theme::TEXT_BASE))
+                                        .text_color(theme::text_white()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::bg_card())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(theme::text_dim())
+                                    .child("ESC"),
+                            ),
+                    )
+                    // Results scroll area (critical GPUI/Taffy flex_col + overflow_hidden wrapper)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .max_h(px(PALETTE_LIST_MAX_HEIGHT))
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .relative()
+                            .child(
+                                div()
+                                    .id("command-palette-scroll")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&wb.command_palette_scroll)
+                                    .child(if filtered.is_empty() {
+                                        div()
+                                            .w_full()
+                                            .px(px(20.))
+                                            .py(px(32.))
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(theme::TEXT_SM))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::text_secondary())
+                                                    .child("No matching commands"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(theme::TEXT_XS))
+                                                    .text_color(theme::text_dim())
+                                                    .child(
+                                                        "Try searching a target name, tag, playbook, or control action.",
+                                                    ),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .w_full()
+                                            .py(px(4.))
+                                            .flex()
+                                            .flex_col()
+                                            .children(filtered.into_iter().enumerate().map(
+                                                |(ix, item)| {
+                                                    let is_selected = ix == selected_idx;
+                                                    let action = item.action.clone();
+                                                    let badge_text = item
+                                                        .badge_override
+                                                        .clone()
+                                                        .unwrap_or_else(|| {
+                                                            item.category.badge().to_string()
+                                                        });
+                                                    let dot_col = item.reachability.map(|r| match r {
+                                                        HostReachabilityState::Online => {
+                                                            theme::signal_live()
+                                                        }
+                                                        HostReachabilityState::Sleeping => {
+                                                            theme::amber_400()
+                                                        }
+                                                        HostReachabilityState::Offline => {
+                                                            theme::text_dim()
+                                                        }
+                                                        HostReachabilityState::Unknown => {
+                                                            theme::border_strong()
+                                                        }
+                                                    });
+
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "cmd-pal-{}",
+                                                            item.id
+                                                        )))
+                                                        .w_full()
+                                                        .h(px(PALETTE_ROW_HEIGHT))
+                                                        .px(px(12.))
+                                                        .bg(if is_selected {
+                                                            theme::bg_selected()
+                                                        } else {
+                                                            rgba(0x00000000).into()
+                                                        })
+                                                        .border_l_2()
+                                                        .border_color(if is_selected {
+                                                            theme::text_white()
+                                                        } else {
+                                                            rgba(0x00000000).into()
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(10.))
+                                                        .cursor_pointer()
+                                                        .hover(|s| {
+                                                            if is_selected {
+                                                                s
+                                                            } else {
+                                                                s.bg(theme::bg_hover())
+                                                            }
+                                                        })
+                                                        .on_mouse_move(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if this.command_palette_selected != ix
+                                                                {
+                                                                    this.command_palette_selected = ix;
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                execute_palette_action(
+                                                                    this,
+                                                                    action.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(9.))
+                                                                .child(render_category_icon(
+                                                                    item.category,
+                                                                    is_selected,
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .flex()
+                                                                        .flex_col()
+                                                                        .gap(px(1.))
+                                                                        .child(
+                                                                            div()
+                                                                                .w_full()
+                                                                                .truncate()
+                                                                                .text_size(px(
+                                                                                    theme::TEXT_SM,
+                                                                                ))
+                                                                                .font_weight(
+                                                                                    if is_selected {
+                                                                                        gpui::FontWeight::SEMIBOLD
+                                                                                    } else {
+                                                                                        gpui::FontWeight::MEDIUM
+                                                                                    },
+                                                                                )
+                                                                                .text_color(
+                                                                                    if is_selected {
+                                                                                        theme::text_white()
+                                                                                    } else {
+                                                                                        theme::text_primary()
+                                                                                    },
+                                                                                )
+                                                                                .child(item.title),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .w_full()
+                                                                                .truncate()
+                                                                                .text_size(px(
+                                                                                    theme::TEXT_2XS,
+                                                                                ))
+                                                                                .text_color(
+                                                                                    theme::text_dim(),
+                                                                                )
+                                                                                .child(item.subtitle),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_none()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(6.))
+                                                                .when_some(
+                                                                    item.shortcut_hint,
+                                                                    |row, hint| {
+                                                                        row.child(
+                                                                            div()
+                                                                                .px(px(5.))
+                                                                                .py(px(1.5))
+                                                                                .rounded(px(
+                                                                                    theme::RADIUS_XS,
+                                                                                ))
+                                                                                .bg(theme::bg_input())
+                                                                                .border_1()
+                                                                                .border_color(
+                                                                                    theme::border_subtle(),
+                                                                                )
+                                                                                .font_family(
+                                                                                    theme::MONO_FONT,
+                                                                                )
+                                                                                .text_size(px(9.5))
+                                                                                .text_color(
+                                                                                    theme::text_secondary(),
+                                                                                )
+                                                                                .child(hint),
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .when_some(dot_col, |row, col| {
+                                                                    row.child(
+                                                                        div()
+                                                                            .size(px(6.))
+                                                                            .rounded_full()
+                                                                            .bg(col),
+                                                                    )
+                                                                })
+                                                                .child(
+                                                                    div()
+                                                                        .px(px(5.))
+                                                                        .py(px(1.5))
+                                                                        .rounded(px(
+                                                                            theme::RADIUS_XS,
+                                                                        ))
+                                                                        .bg(theme::bg_card())
+                                                                        .border_1()
+                                                                        .border_color(
+                                                                            theme::border_subtle(),
+                                                                        )
+                                                                        .font_family(
+                                                                            theme::MONO_FONT,
+                                                                        )
+                                                                        .text_size(px(9.))
+                                                                        .text_color(
+                                                                            theme::text_muted(),
+                                                                        )
+                                                                        .child(badge_text),
+                                                                ),
+                                                        )
+                                                },
+                                            ))
+                                            .into_any_element()
+                                    }),
+                            )
+                            .vertical_scrollbar(&wb.command_palette_scroll),
+                    )
+                    // Keyboard hint footer
+                    .child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .border_t_1()
+                            .border_color(theme::border_subtle())
+                            .bg(theme::bg_topbar())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(theme::text_dim())
+                                    .child("↑↓ / Ctrl+N,P Navigate · Enter Execute · Esc Close"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(theme::text_dim())
+                                    .child(format!("{total} command{}", if total == 1 { "" } else { "s" })),
+                            ),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
+fn render_category_icon(cat: PaletteCategory, selected: bool) -> AnyElement {
+    let col = if selected {
+        theme::text_white()
+    } else {
+        theme::text_muted()
+    };
+    match cat {
+        PaletteCategory::Session => Icon::new(IconName::Globe)
+            .size(px(13.))
+            .text_color(col)
+            .into_any_element(),
+        PaletteCategory::Target => Icon::new(IconName::LayoutDashboard)
+            .size(px(13.))
+            .text_color(col)
+            .into_any_element(),
+        PaletteCategory::Control => Icon::new(IconName::Settings2)
+            .size(px(13.))
+            .text_color(col)
+            .into_any_element(),
+        PaletteCategory::KeyDeck => Icon::new(VersyxIcon::Keyboard)
+            .size(px(13.))
+            .text_color(col)
+            .into_any_element(),
+        PaletteCategory::Playbook => Icon::new(IconName::Bot)
+            .size(px(13.))
+            .text_color(col)
+            .into_any_element(),
+        PaletteCategory::Workbench => Icon::new(IconName::SquareTerminal)
+            .size(px(13.))
+            .text_color(col)
+            .into_any_element(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy_score_ranks_prefix_over_substring_over_subsequence_and_multi_token() {
+        assert_eq!(score_command_match("", "Connect to Prod", "sub", "kw"), Some(0));
+        assert_eq!(score_command_match("   ", "Connect to Prod", "sub", "kw"), Some(0));
+
+        let exact_prefix = score_command_match("laser", "Laser Pointer", "sub", "").unwrap();
+        let word_boundary = score_command_match("pointer", "Laser Pointer", "sub", "").unwrap();
+        let subsequence = score_command_match("lsrp", "Laser Pointer", "sub", "").unwrap();
+        assert!(exact_prefix > word_boundary);
+        assert!(word_boundary > subsequence);
+
+        // Multi-token AND matching across title + #tags/keywords
+        assert!(score_command_match("prod wol", "Wake Prod-GPU", "Send Magic Packet", "wol prod #prod").is_some());
+        assert!(score_command_match("#prod wol", "Wake Prod-GPU", "Send Magic Packet", "wol prod #prod").is_some());
+        assert!(score_command_match("prod nonexistent", "Wake Prod-GPU", "Send Magic Packet", "wol prod #prod").is_none());
+    }
+
+    #[test]
+    fn filter_palette_items_matches_tags_keywords_and_preserves_order_on_empty_query() {
+        let mk = |id: &str, title: &str, kw: &str| PaletteItem {
+            id: id.into(),
+            category: PaletteCategory::Target,
+            title: title.into(),
+            subtitle: "Native · 192.0.2.10:4685".into(),
+            keywords: kw.into(),
+            shortcut_hint: None,
+            badge_override: None,
+            reachability: None,
+            action: PaletteAction::OpenAddHost,
+        };
+        let items = vec![
+            mk("1", "Connect to Lab-A", "gpu lab"),
+            mk("2", "Connect to Prod-DB", "prod database"),
+            mk("3", "Laser Pointer", "annotate laser"),
+        ];
+
+        let all = filter_palette_items(items.clone(), "");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].id, "1");
+        assert_eq!(all[2].id, "3");
+
+        let by_tag = filter_palette_items(items.clone(), "database");
+        assert_eq!(by_tag.len(), 1);
+        assert_eq!(by_tag[0].id, "2");
+
+        let by_subseq = filter_palette_items(items, "lsrptr");
+        assert_eq!(by_subseq.len(), 1);
+        assert_eq!(by_subseq[0].id, "3");
+    }
+}

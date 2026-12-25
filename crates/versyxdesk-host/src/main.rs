@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod annotations;
 mod assets;
 mod audio;
 mod audit;
@@ -35,7 +36,7 @@ use crate::input::{InputThreadHandle, enable_per_monitor_dpi_awareness};
 use crate::ui_automation::UiAutomationHandle;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -52,25 +53,27 @@ use tokio_rustls::TlsAcceptor;
 use versyxdesk_core::desktop::audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 use versyxdesk_core::desktop::canvas::{RgbaCanvas, TextAlign};
 use versyxdesk_core::desktop::native_proto::{
-    AudioStatusPayload, AuthPendingPayload, AuthResultPayload, ClientAuthPayload,
-    DISPLAY_MODE_CONFIRM_TIMEOUT_SECS, DisconnectNoticePayload, DisplayModeErrorCode,
-    DisplayModeOp, DisplayModeRequestPayload, DisplayModeResponsePayload, FILE_CHUNK_SIZE,
-    FileChunkPayload, FileListRequestPayload, FileListResponsePayload, FileTransferAckPayload,
-    FileTransferBeginPayload, FileTransferCancelPayload, FileTransferDirection,
-    FileTransferEventPayload, FileTransferPhase, HeadlessDisplayStatus, HostTelemetryPayload,
-    HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload, IncrementalSha256,
-    KNOCK_APPROVAL_TIMEOUT_SECS, MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS,
-    MAX_FILE_CHUNK_BYTES, MAX_PREAUTH_PACKET_BYTES, MAX_REMOTE_FILE_LIST_ENTRIES,
-    MonitorsChangedPayload, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame,
-    NativeClipboardImage, NativeFrameUpdate, NativeMessage, NativeVideoFrame, PowerActionKind,
-    PowerActionRequestPayload, PowerActionResultPayload, PrivacyCurtainRequestPayload,
-    PrivacyCurtainStatusPayload, RemoteFileEntry, ServerHelloPayload, StandardCursorKind,
-    TileEncodeScratch, TokenPermissions, TokenRole, VideoCodecConfigPayload, WindowControlAction,
-    WindowControlRequestPayload, WindowControlResponsePayload, build_server_tls_config,
-    build_standard_cursor_update, cert_sha256_bytes, cleanup_stale_part_files,
-    compute_server_auth_hmac, constant_time_hex_eq, encode_dirty_tile_from_bgra_with_scratch,
-    encode_dirty_tile_from_rgba, is_disallowed_reparse_path, load_or_generate_host_cert,
-    read_native_message_or_eof, read_native_message_with_limit, sanitize_native_filename,
+    AnnotationStatusPayload, AudioStatusPayload, AuthPendingPayload, AuthResultPayload, ClientAuthPayload, DISPLAY_MODE_CONFIRM_TIMEOUT_SECS,
+    DisconnectNoticePayload, DisplayModeErrorCode, DisplayModeOp, DisplayModeRequestPayload,
+    DisplayModeResponsePayload, FILE_CHUNK_SIZE, FileChunkPayload, FileListRequestPayload,
+    FileListResponsePayload, FileTransferAckPayload, FileTransferBeginPayload,
+    FileTransferCancelPayload, FileTransferDirection, FileTransferEventPayload, FileTransferPhase,
+    HeadlessDisplayStatus, HostTelemetryPayload, HostUpdatePhase, HostUpdateRequestPayload,
+    HostUpdateStatusPayload, IncrementalSha256, KNOCK_APPROVAL_TIMEOUT_SECS,
+    MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS, MAX_FILE_CHUNK_BYTES,
+    MAX_PREAUTH_PACKET_BYTES, MAX_REMOTE_FILE_LIST_ENTRIES, MAX_SUPPORT_CHAT_HISTORY,
+    MAX_SUPPORT_CHAT_TEXT_CHARS, MonitorsChangedPayload, NATIVE_DEFAULT_PORT,
+    NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeClipboardImage, NativeFrameUpdate,
+    NativeMessage, NativeVideoFrame, PowerActionKind, PowerActionRequestPayload,
+    PowerActionResultPayload, PrivacyCurtainRequestPayload, PrivacyCurtainStatusPayload,
+    RemoteFileEntry, ServerHelloPayload, StandardCursorKind, SupportChatEventPayload,
+    SupportChatMessagePayload, SupportChatSender, TileEncodeScratch, TokenPermissions, TokenRole,
+    VideoCodecConfigPayload, WindowControlAction, WindowControlRequestPayload,
+    WindowControlResponsePayload, build_server_tls_config, build_standard_cursor_update,
+    cert_sha256_bytes, cleanup_stale_part_files, compute_server_auth_hmac, constant_time_hex_eq,
+    encode_dirty_tile_from_bgra_with_scratch, encode_dirty_tile_from_rgba,
+    is_disallowed_reparse_path, load_or_generate_host_cert, read_native_message_or_eof,
+    read_native_message_with_limit, sanitize_native_filename, sanitize_support_chat_text,
     validate_dir_chain_no_disallowed_reparse, validate_opened_regular_file_in_dir,
     verify_client_auth_hmac, write_native_message,
 };
@@ -216,6 +219,10 @@ struct HostAgentConfig {
     /// (`0x41 AuthPending`). Defaults to `false`.
     #[serde(default)]
     require_approval_to_connect: bool,
+    /// Policy governing Attended Support tools (click-through laser pointer, freehand annotations,
+    /// and ephemeral Host ↔ Client chat). Defaults to `true` (always disabled for `AiAgent` tokens).
+    #[serde(default = "default_true")]
+    allow_attended_support: bool,
     /// Additional scoped & expiring guest access tokens (DPAPI-sealed on disk).
     #[serde(default)]
     scoped_tokens: Vec<ScopedAccessToken>,
@@ -255,6 +262,8 @@ struct CliArgs {
     no_privacy_curtain: bool,
     require_approval: bool,
     no_require_approval: bool,
+    allow_attended_support: bool,
+    no_attended_support: bool,
     run_service: bool,
     session_worker: bool,
     install_service: bool,
@@ -303,6 +312,8 @@ where
         no_privacy_curtain: false,
         require_approval: false,
         no_require_approval: false,
+        allow_attended_support: false,
+        no_attended_support: false,
         run_service: false,
         session_worker: false,
         install_service: false,
@@ -405,6 +416,14 @@ where
             "--no-require-approval" => {
                 out.no_require_approval = true;
                 out.require_approval = false;
+            }
+            "--allow-attended-support" => {
+                out.allow_attended_support = true;
+                out.no_attended_support = false;
+            }
+            "--no-attended-support" => {
+                out.no_attended_support = true;
+                out.allow_attended_support = false;
             }
             "--service" => out.run_service = true,
             "--session-worker" => out.session_worker = true,
@@ -553,6 +572,8 @@ OPTIONS:
   --no-display-resize     Block remote display resolution & DPI changes (default)
   --allow-privacy-curtain Allow authenticated human operators to enable Privacy Curtain blackout mode
   --no-privacy-curtain    Block Privacy Curtain blackout mode (default)
+  --allow-attended-support Allow authenticated human operators to use laser pointer, annotations & chat (default)
+  --no-attended-support   Block on-screen laser pointer, annotations & host chat
   --require-approval      Require local Host Card Approve/Deny (Knock to Connect) after HMAC auth
   --no-require-approval   Allow unattended connections with valid Access Token (default)
   --allow-discovery       Enable zero-idle-CPU LAN mDNS discovery (_versyxdesk._tcp.local.)
@@ -716,6 +737,7 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
                 allow_display_resize: false,
                 allow_privacy_curtain: false,
                 require_approval_to_connect: false,
+                allow_attended_support: true,
                 scoped_tokens: Vec::new(),
             })
     } else {
@@ -734,6 +756,7 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
             allow_display_resize: false,
             allow_privacy_curtain: false,
             require_approval_to_connect: false,
+            allow_attended_support: true,
             scoped_tokens: Vec::new(),
         }
     };
@@ -890,6 +913,15 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
         }
     } else if cli.require_approval && !cfg.require_approval_to_connect {
         cfg.require_approval_to_connect = true;
+        dirty = true;
+    }
+    if cli.no_attended_support {
+        if cfg.allow_attended_support {
+            cfg.allow_attended_support = false;
+            dirty = true;
+        }
+    } else if cli.allow_attended_support && !cfg.allow_attended_support {
+        cfg.allow_attended_support = true;
         dirty = true;
     }
 
@@ -1369,6 +1401,68 @@ pub struct ConnectedClientInfo {
     pub token_role: TokenRole,
 }
 
+const SUPPORT_CHAT_RATE_WINDOW: Duration = Duration::from_secs(10);
+const SUPPORT_CHAT_MAX_PER_WINDOW: usize = 20;
+
+/// Ephemeral in-memory Host ↔ Client support chat ring (never persisted to disk) with per-client
+/// sliding-window rate limiting (`20` messages / `10` seconds).
+#[derive(Default)]
+struct SupportChatState {
+    next_id: u64,
+    messages: VecDeque<SupportChatEventPayload>,
+    unread_from_clients: u32,
+    client_rate_windows: HashMap<u64, VecDeque<Instant>>,
+}
+
+impl SupportChatState {
+    fn check_and_record_client_rate(&mut self, client_id: u64, now: Instant) -> bool {
+        let win = self.client_rate_windows.entry(client_id).or_default();
+        while let Some(&front) = win.front() {
+            if now.saturating_duration_since(front) >= SUPPORT_CHAT_RATE_WINDOW {
+                win.pop_front();
+            } else {
+                break;
+            }
+        }
+        if win.len() >= SUPPORT_CHAT_MAX_PER_WINDOW {
+            return false;
+        }
+        win.push_back(now);
+        true
+    }
+
+    fn push_message(
+        &mut self,
+        sender: SupportChatSender,
+        sender_name: String,
+        text: String,
+        client_msg_id: Option<String>,
+    ) -> SupportChatEventPayload {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let ev = SupportChatEventPayload {
+            id: self.next_id,
+            sender,
+            sender_name,
+            text,
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            client_msg_id,
+        }
+        .sanitized();
+        while self.messages.len() >= MAX_SUPPORT_CHAT_HISTORY {
+            self.messages.pop_front();
+        }
+        self.messages.push_back(ev.clone());
+        if sender == SupportChatSender::Client {
+            self.unread_from_clients = self.unread_from_clients.saturating_add(1);
+        }
+        ev
+    }
+
+    fn remove_client_rate_window(&mut self, client_id: u64) {
+        self.client_rate_windows.remove(&client_id);
+    }
+}
+
 pub struct SharedHostState {
     pub host_name: String,
     connect_ip: RwLock<String>,
@@ -1395,6 +1489,10 @@ pub struct SharedHostState {
     pub curtain_manager: Arc<curtain::HostCurtainManager>,
     pub privacy_curtain_status_tx: broadcast::Sender<PrivacyCurtainStatusPayload>,
     privacy_curtain_policy_lock: Mutex<()>,
+    pub annotation_manager: Arc<annotations::HostAnnotationManager>,
+    pub annotation_status_tx: broadcast::Sender<AnnotationStatusPayload>,
+    support_chat: Mutex<SupportChatState>,
+    pub support_chat_tx: broadcast::Sender<SupportChatEventPayload>,
     pub power_action_policy_tx: broadcast::Sender<PowerActionResultPayload>,
     pending_knocks: Mutex<PendingKnockManager>,
 
@@ -1448,6 +1546,7 @@ pub struct SharedHostState {
     pub allow_display_resize: Arc<AtomicBool>,
     pub allow_privacy_curtain: Arc<AtomicBool>,
     pub require_approval_to_connect: Arc<AtomicBool>,
+    pub allow_attended_support: Arc<AtomicBool>,
     pub pause_screen: Arc<AtomicBool>,
 
     disconnect_tx: broadcast::Sender<DisconnectSignal>,
@@ -2123,6 +2222,7 @@ impl SharedHostState {
         let allow_display_resize = self.allow_display_resize.load(Ordering::Acquire);
         let allow_privacy_curtain = self.allow_privacy_curtain.load(Ordering::Acquire);
         let require_approval_to_connect = self.require_approval_to_connect.load(Ordering::Acquire);
+        let allow_attended_support = self.allow_attended_support.load(Ordering::Acquire);
         let mut cfg = self
             .config_snapshot
             .lock()
@@ -2133,6 +2233,7 @@ impl SharedHostState {
         cfg.allow_display_resize = allow_display_resize;
         cfg.allow_privacy_curtain = allow_privacy_curtain;
         cfg.require_approval_to_connect = require_approval_to_connect;
+        cfg.allow_attended_support = allow_attended_support;
         let json = serialize_host_config_for_disk(&cfg)?;
         self.persist_config_json(json.as_bytes())
     }
@@ -2238,6 +2339,117 @@ impl SharedHostState {
         tracing::info!("Attended Knock-to-Connect policy set to {require}");
     }
 
+    pub fn set_allow_attended_support(&self, allow: bool) {
+        self.allow_attended_support.store(allow, Ordering::SeqCst);
+        if let Err(err) = self.persist_policy_from_atomics() {
+            tracing::warn!("Failed persisting allowAttendedSupport={allow}: {err}");
+        }
+        let cleared_broadcast = !allow
+            && self
+                .annotation_manager
+                .clear(Some("Attended support disabled by host owner.".into()));
+        if !cleared_broadcast {
+            let status = self.annotation_manager.snapshot(allow);
+            let _ = self.annotation_status_tx.send(status);
+            self.ui_notify.notify_waiters();
+        }
+        tracing::info!("Attended Support (annotations & chat) policy set to {allow}");
+    }
+
+    pub fn clear_annotations_now(&self, reason: Option<String>) -> bool {
+        // `annotation_manager.clear(reason)` already invokes the registered status callback
+        // (broadcasting `0x47 AnnotationStatus` and waking `ui_notify`) when `was_active == true`.
+        let was_active = self.annotation_manager.clear(reason);
+        if !was_active {
+            self.ui_notify.notify_waiters();
+        }
+        was_active
+    }
+
+    pub fn support_chat_snapshot(&self) -> (Vec<SupportChatEventPayload>, u32) {
+        let guard = self.support_chat.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.messages.iter().cloned().collect(),
+            guard.unread_from_clients,
+        )
+    }
+
+    pub fn mark_support_chat_read(&self) {
+        let mut changed = false;
+        if let Ok(mut guard) = self.support_chat.lock()
+            && guard.unread_from_clients > 0
+        {
+            guard.unread_from_clients = 0;
+            changed = true;
+        }
+        if changed {
+            self.ui_notify.notify_waiters();
+        }
+    }
+
+    pub fn clear_support_chat(&self) -> bool {
+        let mut guard = self.support_chat.lock().unwrap_or_else(|e| e.into_inner());
+        let had = !guard.messages.is_empty() || guard.unread_from_clients > 0;
+        guard.messages.clear();
+        guard.unread_from_clients = 0;
+        drop(guard);
+        if had {
+            self.ui_notify.notify_waiters();
+        }
+        had
+    }
+
+    pub fn send_host_support_chat(&self, raw_text: String) -> Result<SupportChatEventPayload, String> {
+        if !self.allow_attended_support.load(Ordering::Acquire) {
+            return Err("Attended support chat is disabled in Host Access settings.".into());
+        }
+        let clean = sanitize_support_chat_text(&raw_text, MAX_SUPPORT_CHAT_TEXT_CHARS);
+        if clean.is_empty() {
+            return Err("Chat message cannot be empty.".into());
+        }
+        let ev = {
+            let mut guard = self.support_chat.lock().unwrap_or_else(|e| e.into_inner());
+            guard.unread_from_clients = 0;
+            guard.push_message(SupportChatSender::Host, self.host_name.clone(), clean, None)
+        };
+        let _ = self.support_chat_tx.send(ev.clone());
+        self.ui_notify.notify_waiters();
+        Ok(ev)
+    }
+
+    fn receive_client_support_chat(
+        &self,
+        client_id: u64,
+        fallback_name: &str,
+        msg: SupportChatMessagePayload,
+    ) -> Result<SupportChatEventPayload, String> {
+        if !self.allow_attended_support.load(Ordering::Acquire) {
+            return Err("Attended support chat is disabled on this host.".into());
+        }
+        let validated = msg.validated()?;
+        let sender_name = fallback_name.trim();
+        let display_name = if sender_name.is_empty() {
+            "Remote Support".to_string()
+        } else {
+            sender_name.chars().take(48).collect()
+        };
+        let ev = {
+            let mut guard = self.support_chat.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.check_and_record_client_rate(client_id, Instant::now()) {
+                return Err("Support chat rate limit exceeded (max 20 messages per 10 seconds).".into());
+            }
+            guard.push_message(
+                SupportChatSender::Client,
+                display_name,
+                validated.text,
+                validated.client_msg_id,
+            )
+        };
+        let _ = self.support_chat_tx.send(ev.clone());
+        self.ui_notify.notify_waiters();
+        Ok(ev)
+    }
+
     pub fn disable_privacy_curtain_now(&self, reason: &str) -> bool {
         let was_active = self.curtain_manager.disable();
         let allow = self.allow_privacy_curtain.load(Ordering::Acquire);
@@ -2285,6 +2497,8 @@ impl SharedHostState {
         let (remote_update_status_tx, _) = broadcast::channel::<HostUpdateStatusPayload>(16);
         let (display_mode_event_tx, _) = broadcast::channel::<DisplayModeResponsePayload>(16);
         let (privacy_curtain_status_tx, _) = broadcast::channel::<PrivacyCurtainStatusPayload>(16);
+        let (annotation_status_tx, _) = broadcast::channel::<AnnotationStatusPayload>(16);
+        let (support_chat_tx, _) = broadcast::channel::<SupportChatEventPayload>(64);
         let (power_action_policy_tx, _) = broadcast::channel::<PowerActionResultPayload>(16);
         let (disconnect_tx, _) = broadcast::channel::<DisconnectSignal>(32);
         let (shutdown_tx, _) = watch::channel(false);
@@ -2315,6 +2529,10 @@ impl SharedHostState {
             curtain_manager: Arc::new(curtain::HostCurtainManager::new()),
             privacy_curtain_status_tx,
             privacy_curtain_policy_lock: Mutex::new(()),
+            annotation_manager: Arc::new(annotations::HostAnnotationManager::new()),
+            annotation_status_tx,
+            support_chat: Mutex::new(SupportChatState::default()),
+            support_chat_tx,
             power_action_policy_tx,
             pending_knocks: Mutex::new(PendingKnockManager::default()),
             access_token: RwLock::new("VXD-DEMO-1111-2222-3333".into()),
@@ -2335,6 +2553,7 @@ impl SharedHostState {
                 allow_display_resize: false,
                 allow_privacy_curtain: false,
                 require_approval_to_connect: false,
+                allow_attended_support: true,
                 scoped_tokens: Vec::new(),
             }),
             persist_config: false,
@@ -2381,6 +2600,7 @@ impl SharedHostState {
             allow_display_resize: Arc::new(AtomicBool::new(false)),
             allow_privacy_curtain: Arc::new(AtomicBool::new(false)),
             require_approval_to_connect: Arc::new(AtomicBool::new(false)),
+            allow_attended_support: Arc::new(AtomicBool::new(true)),
             pause_screen: Arc::new(AtomicBool::new(false)),
             disconnect_tx,
             shutdown_tx,
@@ -2838,6 +3058,8 @@ impl SharedHostState {
             .disconnect_tx
             .send(DisconnectSignal::all(HostDisconnectKind::OwnerKicked));
         let _ = self.disable_privacy_curtain_now("Privacy Curtain disabled on Disconnect All.");
+        let _ = self.clear_annotations_now(Some("Annotations cleared on Disconnect All.".into()));
+        self.clear_support_chat();
         self.input.release_all();
     }
 
@@ -2850,6 +3072,7 @@ impl SharedHostState {
         // Non-blocking stop signal here so GPUI UI / Tokio threads never block on Win32 thread join;
         // final shutdown in `main()` awaits blocking `curtain_manager.disable()` inside `spawn_blocking`.
         self.curtain_manager.signal_stop();
+        self.annotation_manager.clear(None);
         let _ = self
             .disconnect_tx
             .send(DisconnectSignal::all(HostDisconnectKind::HostShutdown));
@@ -3619,6 +3842,13 @@ fn main() -> anyhow::Result<()> {
     } else {
         cfg.require_approval_to_connect
     };
+    let initial_allow_attended_support = if cli.no_attended_support {
+        false
+    } else if cli.allow_attended_support {
+        true
+    } else {
+        cfg.allow_attended_support
+    };
     let initial_headless_display = display::detect_headless_display_status();
     let remote_update_eligible = compute_remote_update_eligible(running_as_service);
     let (clipboard_tx, _) = broadcast::channel::<String>(16);
@@ -3637,6 +3867,8 @@ fn main() -> anyhow::Result<()> {
     let (remote_update_status_tx, _) = broadcast::channel::<HostUpdateStatusPayload>(16);
     let (display_mode_event_tx, _) = broadcast::channel::<DisplayModeResponsePayload>(16);
     let (privacy_curtain_status_tx, _) = broadcast::channel::<PrivacyCurtainStatusPayload>(16);
+    let (annotation_status_tx, _) = broadcast::channel::<AnnotationStatusPayload>(16);
+    let (support_chat_tx, _) = broadcast::channel::<SupportChatEventPayload>(64);
     let (power_action_policy_tx, _) = broadcast::channel::<PowerActionResultPayload>(16);
     let (disconnect_tx, _) = broadcast::channel::<DisconnectSignal>(32);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -3672,6 +3904,10 @@ fn main() -> anyhow::Result<()> {
         curtain_manager: Arc::new(curtain::HostCurtainManager::new()),
         privacy_curtain_status_tx,
         privacy_curtain_policy_lock: Mutex::new(()),
+        annotation_manager: Arc::new(annotations::HostAnnotationManager::new()),
+        annotation_status_tx,
+        support_chat: Mutex::new(SupportChatState::default()),
+        support_chat_tx,
         power_action_policy_tx,
         pending_knocks: Mutex::new(PendingKnockManager::default()),
         access_token: RwLock::new(cfg.token.clone()),
@@ -3722,12 +3958,34 @@ fn main() -> anyhow::Result<()> {
         allow_display_resize: Arc::new(AtomicBool::new(initial_allow_display_resize)),
         allow_privacy_curtain: Arc::new(AtomicBool::new(initial_allow_privacy_curtain)),
         require_approval_to_connect: Arc::new(AtomicBool::new(initial_require_approval)),
+        allow_attended_support: Arc::new(AtomicBool::new(initial_allow_attended_support)),
         pause_screen: Arc::new(AtomicBool::new(false)),
         disconnect_tx,
         shutdown_tx,
         discovery_notify: Arc::new(Notify::new()),
         ui_notify: Arc::new(Notify::new()),
     });
+
+    // Broadcast host annotation overlay transitions (WDA_EXCLUDEFROMCAPTURE status, auto-fade
+    // completion, Secure Desktop teardown) to connected attended-support clients and Host Card.
+    {
+        let cb_shared = Arc::downgrade(&shared);
+        shared.annotation_manager.set_status_callback(Arc::new(
+            move |active, captured_in_video, message| {
+                if let Some(sh) = cb_shared.upgrade() {
+                    let allow = sh.allow_attended_support.load(Ordering::Acquire);
+                    let _ = sh.annotation_status_tx.send(AnnotationStatusPayload {
+                        allowed: allow,
+                        active,
+                        captured_in_video,
+                        message,
+                        error: None,
+                    });
+                    sh.ui_notify.notify_waiters();
+                }
+            },
+        ));
+    }
 
     // Sweep orphaned `.vxd-part-*.tmp` staging files older than 24h off the startup thread.
     {
@@ -3895,9 +4153,11 @@ fn main() -> anyhow::Result<()> {
             // `close_notify` cleanly before dropping the Tokio runtime.
             wait_for_clients_drain(&shared, Duration::from_millis(1200)).await;
             let cm = shared.curtain_manager.clone();
+            let am = shared.annotation_manager.clone();
             let dm = shared.display_manager.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = cm.disable();
+                am.shutdown_sync();
                 dm.restore_on_disconnect_or_shutdown(true)
             })
             .await;
@@ -3913,9 +4173,11 @@ fn main() -> anyhow::Result<()> {
             }
             wait_for_clients_drain(&shared, Duration::from_millis(1200)).await;
             let cm = shared.curtain_manager.clone();
+            let am = shared.annotation_manager.clone();
             let dm = shared.display_manager.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = cm.disable();
+                am.shutdown_sync();
                 dm.restore_on_disconnect_or_shutdown(true)
             })
             .await;
@@ -5279,6 +5541,10 @@ fn rejected_auth_result(message: String) -> AuthResultPayload {
         relative_mouse_supported: false,
         pen_input_supported: false,
         precision_gesture_supported: false,
+        annotations_supported: false,
+        annotations_allowed: false,
+        support_chat_supported: false,
+        support_chat_allowed: false,
     }
 }
 
@@ -5838,6 +6104,16 @@ async fn handle_client(
             relative_mouse_supported: host_relative_mouse_supported,
             pen_input_supported: host_pen_input_supported,
             precision_gesture_supported: host_precision_gesture_supported,
+            annotations_supported: client_auth.attended_support_capable
+                && client_scope.token_role != TokenRole::AiAgent,
+            annotations_allowed: client_auth.attended_support_capable
+                && client_scope.token_role != TokenRole::AiAgent
+                && shared.allow_attended_support.load(Ordering::Acquire),
+            support_chat_supported: client_auth.attended_support_capable
+                && client_scope.token_role != TokenRole::AiAgent,
+            support_chat_allowed: client_auth.attended_support_capable
+                && client_scope.token_role != TokenRole::AiAgent
+                && shared.allow_attended_support.load(Ordering::Acquire),
         }),
     )
     .await?;
@@ -5870,6 +6146,8 @@ async fn handle_client(
         negotiate_client_pen_input(&client_auth, host_pen_input_supported);
     let client_precision_gesture_capable =
         negotiate_client_precision_gesture(&client_auth, host_precision_gesture_supported);
+    let scope_allow_attended_support = client_scope.token_role != TokenRole::AiAgent;
+    let client_attended_support_capable = client_auth.attended_support_capable;
     let client_remote_update_rx = client_remote_update_capable
         .then(|| shared.remote_update_status_tx.subscribe());
     let client_display_mode_rx = client_display_mode_capable
@@ -5878,6 +6156,11 @@ async fn handle_client(
         .then(|| shared.privacy_curtain_status_tx.subscribe());
     let client_power_policy_rx = client_power_actions_capable
         .then(|| shared.power_action_policy_tx.subscribe());
+    let client_annotation_status_rx =
+        (client_attended_support_capable && scope_allow_attended_support)
+            .then(|| shared.annotation_status_tx.subscribe());
+    let client_support_chat_rx = (client_attended_support_capable && scope_allow_attended_support)
+        .then(|| shared.support_chat_tx.subscribe());
 
     let audio_listener_guard = Arc::new(AudioListenerGuard::new(
         shared.audio_listeners.clone(),
@@ -6179,6 +6462,27 @@ async fn handle_client(
         ))
     });
 
+    // Task C4e: Per-client subscriber to `0x47 AnnotationStatus` broadcasts (policy toggle, overlay
+    // WDA_EXCLUDEFROMCAPTURE status, auto-fade/clear). Never emits `0x47` to legacy `<= v0.1.26`.
+    let annotation_status_event_task = client_annotation_status_rx.map(|a_rx| {
+        tokio::spawn(run_client_annotation_status_event_task(
+            ctrl_tx.clone(),
+            shutdown_rx.clone(),
+            a_rx,
+            scope_allow_attended_support,
+        ))
+    });
+
+    // Task C4f: Per-client subscriber to `0x48 SupportChatEvent` broadcasts (human clients only;
+    // strictly excluded for `TokenRole::AiAgent` and legacy `<= v0.1.26` clients).
+    let support_chat_event_task = client_support_chat_rx.map(|c_rx| {
+        tokio::spawn(run_client_support_chat_event_task(
+            ctrl_tx.clone(),
+            shutdown_rx.clone(),
+            c_rx,
+        ))
+    });
+
     // Task C5: Autonomous secondary-capture topology reconciler (wakes when `run_capture_thread`
     // detects monitor hot-unplug/replug or primary fallback without placing the inbound TCP reader
     // inside `tokio::select!`). Serialized with `reader_task` via `reconcile_lock`.
@@ -6277,6 +6581,7 @@ async fn handle_client(
     let client_curtain_sem = Arc::new(Semaphore::new(1));
     let client_curtain_fast_err_sem = Arc::new(Semaphore::new(4));
     let client_file_list_sem = Arc::new(Semaphore::new(2));
+    let reader_client_name = safe_client_name.clone();
     let reader_task = tokio::spawn(async move {
         let last_err: Option<String> = loop {
             let next_msg = match tokio::time::timeout(
@@ -6861,6 +7166,64 @@ async fn handle_client(
                         let _ = video_config_tx.send(Some(cfg.sanitized()));
                     }
                 }
+                Ok(Some(NativeMessage::AnnotationEvent(ev))) => {
+                    if !client_attended_support_capable {
+                        continue;
+                    }
+                    if !scope_allow_attended_support
+                        || !reader_shared.allow_attended_support.load(Ordering::Acquire)
+                    {
+                        let mut st = reader_shared.annotation_manager.snapshot(false);
+                        st.error = Some(if !scope_allow_attended_support {
+                            "On-screen annotations are not permitted for AI Agent tokens.".into()
+                        } else {
+                            "Attended support annotations are disabled on this host.".into()
+                        });
+                        let _ = reader_ctrl_tx.try_send(NativeMessage::AnnotationStatus(st));
+                    } else {
+                        reader_shared.annotation_manager.apply_event(ev);
+                    }
+                }
+                Ok(Some(NativeMessage::SupportChatMessage(msg))) => {
+                    if !client_attended_support_capable {
+                        continue;
+                    }
+                    let client_msg_id = msg.client_msg_id.clone();
+                    if !scope_allow_attended_support
+                        || !reader_shared.allow_attended_support.load(Ordering::Acquire)
+                    {
+                        let notice = SupportChatEventPayload {
+                            id: 0,
+                            sender: SupportChatSender::System,
+                            sender_name: "Host".into(),
+                            text: if !scope_allow_attended_support {
+                                "Host ↔ Client support chat is not permitted for AI Agent tokens."
+                                    .into()
+                            } else {
+                                "Attended support chat is disabled on this host.".into()
+                            },
+                            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                            client_msg_id,
+                        }
+                        .sanitized();
+                        let _ = reader_ctrl_tx.try_send(NativeMessage::SupportChatEvent(notice));
+                    } else if let Err(err) = reader_shared.receive_client_support_chat(
+                        client_id,
+                        &reader_client_name,
+                        msg,
+                    ) {
+                        let notice = SupportChatEventPayload {
+                            id: 0,
+                            sender: SupportChatSender::System,
+                            sender_name: "Host".into(),
+                            text: err,
+                            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                            client_msg_id,
+                        }
+                        .sanitized();
+                        let _ = reader_ctrl_tx.try_send(NativeMessage::SupportChatEvent(notice));
+                    }
+                }
                 Ok(Some(_)) => {}
                 Err(err) => break Some(err),
             }
@@ -6993,6 +7356,15 @@ async fn handle_client(
     if let Some(t) = power_policy_event_task {
         t.abort();
     }
+    if let Some(t) = annotation_status_event_task {
+        t.abort();
+    }
+    if let Some(t) = support_chat_event_task {
+        t.abort();
+    }
+    if let Ok(mut chat) = shared.support_chat.lock() {
+        chat.remove_client_rate_window(client_id);
+    }
     shared.connected_clients.lock().unwrap().retain(|c| c.id != client_id);
     // Record & durably flush session termination BEFORE decrementing `active_clients` and
     // signaling `ui_notify` so graceful host shutdown (`wait_for_clients_drain`) never exits
@@ -7027,6 +7399,8 @@ async fn handle_client(
                 return 0;
             }
             let _ = dc_shared.disable_privacy_curtain_now("Privacy Curtain disabled on disconnect.");
+            let _ = dc_shared.clear_annotations_now(Some("Annotations cleared on disconnect.".into()));
+            dc_shared.clear_support_chat();
             let count = dm.restore_on_disconnect_or_shutdown(false);
             if count > 0 {
                 let updated_mons = enumerate_monitors();
@@ -9118,6 +9492,7 @@ fn dispatch_client_display_mode_request_scoped(
         if changed_os {
             shared_ref.display_reinit_gen.fetch_add(1, Ordering::SeqCst);
             shared_ref.curtain_manager.sync_geometry();
+            shared_ref.annotation_manager.sync_geometry();
         }
         // Broadcast successful display mode mutations to other connected clients (`request_id: 0`)
         // so multi-operator sessions stay in sync with the host's live resolution/DPI state.
@@ -9174,6 +9549,7 @@ fn dispatch_client_display_mode_request_scoped(
                             .display_reinit_gen
                             .fetch_add(1, Ordering::SeqCst);
                         rollback_shared.curtain_manager.sync_geometry();
+                        rollback_shared.annotation_manager.sync_geometry();
                     }
                     if let Some(ref headless) = reverted_resp.headless_status {
                         rollback_shared.update_headless_display_status(headless.clone());
@@ -9183,6 +9559,72 @@ fn dispatch_client_display_mode_request_scoped(
             });
         }
     });
+}
+
+async fn run_client_annotation_status_event_task(
+    ctrl_tx: mpsc::Sender<NativeMessage>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut status_rx: broadcast::Receiver<AnnotationStatusPayload>,
+    scope_allow_attended_support: bool,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            res = status_rx.recv() => {
+                match res {
+                    Ok(mut status) => {
+                        if !scope_allow_attended_support {
+                            status.allowed = false;
+                        }
+                        if ctrl_tx
+                            .send(NativeMessage::AnnotationStatus(status.sanitized()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn run_client_support_chat_event_task(
+    ctrl_tx: mpsc::Sender<NativeMessage>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut chat_rx: broadcast::Receiver<SupportChatEventPayload>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            res = chat_rx.recv() => {
+                match res {
+                    Ok(ev) => {
+                        if ctrl_tx
+                            .send(NativeMessage::SupportChatEvent(ev.sanitized()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
 }
 
 async fn run_client_privacy_curtain_event_task(
@@ -14753,6 +15195,7 @@ mod tests {
             color_depth: None,
             saved_regions: None,
             guardrails: None,
+            key_deck: None,
             tags: None,
             mac_address: None,
             wol_broadcast: None,
@@ -14892,5 +15335,316 @@ mod tests {
         assert!(negotiate_client_precision_gesture(&auth, true));
         assert!(!negotiate_client_pen_input(&auth, false));
         assert!(!negotiate_client_precision_gesture(&auth, false));
+    }
+
+    #[test]
+    fn attended_support_chat_ring_rate_limit_and_rejected_auth_isolation() {
+        use super::{
+            MAX_SUPPORT_CHAT_HISTORY, SUPPORT_CHAT_MAX_PER_WINDOW, SharedHostState,
+            SupportChatMessagePayload, SupportChatState, rejected_auth_result,
+        };
+        use std::time::{Duration, Instant};
+
+        // 1. Rejected AuthResult must never leak attended support capabilities
+        let rej = rejected_auth_result("denied".into());
+        assert!(!rej.annotations_supported);
+        assert!(!rej.annotations_allowed);
+        assert!(!rej.support_chat_supported);
+        assert!(!rej.support_chat_allowed);
+
+        // 2. Sliding-window rate limit allows 20 msgs / 10s, rejects #21, recovers after 10s
+        let mut st = SupportChatState::default();
+        let t0 = Instant::now();
+        for _ in 0..SUPPORT_CHAT_MAX_PER_WINDOW {
+            assert!(st.check_and_record_client_rate(7, t0));
+        }
+        assert!(!st.check_and_record_client_rate(7, t0 + Duration::from_secs(1)));
+        assert!(st.check_and_record_client_rate(7, t0 + Duration::from_secs(11)));
+
+        // 3. Ephemeral ring buffer caps strictly at MAX_SUPPORT_CHAT_HISTORY (100)
+        let host = SharedHostState::new_test_fixture();
+        for i in 0..(MAX_SUPPORT_CHAT_HISTORY + 15) {
+            let _ = host
+                .send_host_support_chat(format!("msg-{i}"))
+                .expect("host chat send");
+        }
+        let (msgs, unread) = host.support_chat_snapshot();
+        assert_eq!(msgs.len(), MAX_SUPPORT_CHAT_HISTORY);
+        assert_eq!(unread, 0);
+        assert_eq!(msgs.first().unwrap().text, "msg-15");
+        assert_eq!(
+            msgs.last().unwrap().text,
+            format!("msg-{}", MAX_SUPPORT_CHAT_HISTORY + 14)
+        );
+
+        // 4. Client chat increments unread, policy toggle off blocks client chat
+        let ev = host
+            .receive_client_support_chat(
+                42,
+                "Tech-1",
+                SupportChatMessagePayload {
+                    text: "Click OK".into(),
+                    client_msg_id: Some("cid-1".into()),
+                    sender_name: None,
+                },
+            )
+            .expect("client chat allowed");
+        assert_eq!(ev.sender_name, "Tech-1");
+        assert_eq!(host.support_chat_snapshot().1, 1);
+        host.mark_support_chat_read();
+        assert_eq!(host.support_chat_snapshot().1, 0);
+
+        host.set_allow_attended_support(false);
+        assert!(
+            host.receive_client_support_chat(
+                42,
+                "Tech-1",
+                SupportChatMessagePayload {
+                    text: "Should fail".into(),
+                    client_msg_id: None,
+                    sender_name: None,
+                },
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn attended_support_ai_agent_blocked_and_legacy_client_isolated() {
+        use super::{SharedHostState, handle_client};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::sync::Semaphore;
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+        use versyxdesk_core::desktop::native_proto::{
+            AnnotationEventPayload, AnnotationStatusPayload, ClientAuthPayload, NativeMessage,
+            SupportChatMessagePayload, SupportChatSender, TokenPermissions, TokenRole,
+            build_client_tls_config, build_server_tls_config, cert_sha256_bytes,
+            compute_client_auth_hmac, load_or_generate_host_cert, read_native_message,
+            write_native_message,
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "versyxdesk-host-attended-role-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp_dir).unwrap();
+        let cert_sha256 = cert_sha256_bytes(cert_der.as_ref());
+        let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+
+        let mut host = SharedHostState::new_test_fixture();
+        host.cert_sha256 = cert_sha256;
+        host.pause_screen.store(true, std::sync::atomic::Ordering::Release);
+        let shared = Arc::new(host);
+
+        let owner_token = shared.access_token.read().unwrap().clone();
+        let (ai_scoped, _) = shared
+            .create_scoped_token(
+                "AI Bot".into(),
+                TokenRole::AiAgent,
+                TokenPermissions::for_role(TokenRole::AiAgent),
+                None,
+                None,
+            )
+            .expect("create AI agent scoped token");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let preauth_sem = Arc::new(Semaphore::new(8));
+
+        let srv_shared = shared.clone();
+        let srv_acceptor = acceptor.clone();
+        let srv_sem = preauth_sem.clone();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((stream, peer)) = listener.accept().await else {
+                    break;
+                };
+                let permit = srv_sem.clone().acquire_owned().await.unwrap();
+                let s = srv_shared.clone();
+                let a = srv_acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = handle_client(stream, peer, a, s, permit).await;
+                });
+            }
+        });
+
+        let connector = TlsConnector::from(build_client_tls_config());
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+
+        // 1. Connect with `TokenRole::AiAgent` advertising `attended_support_capable: true`
+        let tcp1 = TcpStream::connect(addr).await.unwrap();
+        let tls1 = connector.connect(server_name.clone(), tcp1).await.unwrap();
+        let (mut r1, mut w1) = tokio::io::split(tls1);
+        let NativeMessage::ServerHello(hello1) = read_native_message(&mut r1).await.unwrap() else {
+            panic!("expected ServerHello");
+        };
+        let cnonce1 = [0x11u8; 32];
+        let hmac1 =
+            compute_client_auth_hmac(&ai_scoped.token, &cert_sha256, &hello1.nonce, &cnonce1);
+        write_native_message(
+            &mut w1,
+            &NativeMessage::ClientAuth(ClientAuthPayload {
+                client_name: "AI-Client".into(),
+                client_nonce: cnonce1,
+                hmac_sha256: hmac1,
+                attended_support_capable: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let NativeMessage::AuthResult(res1) = read_native_message(&mut r1).await.unwrap() else {
+            panic!("expected AuthResult");
+        };
+        assert!(res1.ok);
+        assert!(!res1.annotations_supported);
+        assert!(!res1.annotations_allowed);
+        assert!(!res1.support_chat_supported);
+        assert!(!res1.support_chat_allowed);
+
+        // Sending 0x39 & 0x3A as AiAgent must be rejected and never activate annotations or store chat
+        write_native_message(
+            &mut w1,
+            &NativeMessage::AnnotationEvent(AnnotationEventPayload::LaserMove {
+                monitor_index: 0,
+                x: 50,
+                y: 50,
+                color_rgb: 0x00EF_4444,
+            }),
+        )
+        .await
+        .unwrap();
+        write_native_message(
+            &mut w1,
+            &NativeMessage::SupportChatMessage(SupportChatMessagePayload {
+                text: "AI should not chat".into(),
+                client_msg_id: Some("ai-1".into()),
+                sender_name: None,
+            }),
+        )
+        .await
+        .unwrap();
+        // Now broadcast host annotation status + host chat -> AiAgent MUST NOT receive broadcasts!
+        let _ = shared.annotation_status_tx.send(AnnotationStatusPayload {
+            allowed: true,
+            active: true,
+            captured_in_video: false,
+            message: Some("Human-only overlay broadcast".into()),
+            error: None,
+        });
+        let _ = shared.send_host_support_chat("Human-only host chat".into());
+        write_native_message(&mut w1, &NativeMessage::Ping(777))
+            .await
+            .unwrap();
+
+        let mut saw_ai_annot_err = false;
+        let mut saw_ai_chat_err = false;
+        let deadline1 = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline1 {
+            let msg = tokio::time::timeout(Duration::from_secs(2), read_native_message(&mut r1))
+                .await
+                .unwrap()
+                .unwrap();
+            match msg {
+                NativeMessage::AnnotationStatus(st) => {
+                    assert!(
+                        st.error.as_deref().unwrap_or("").contains("AI Agent"),
+                        "AiAgent must never receive human annotation status broadcasts, got: {st:?}"
+                    );
+                    saw_ai_annot_err = true;
+                }
+                NativeMessage::SupportChatEvent(ev) => {
+                    assert_eq!(ev.sender, SupportChatSender::System);
+                    assert!(
+                        ev.text.contains("AI Agent"),
+                        "AiAgent must never receive human chat broadcasts, got: {ev:?}"
+                    );
+                    saw_ai_chat_err = true;
+                }
+                NativeMessage::Pong(777) => break,
+                _ => {}
+            }
+        }
+        assert!(saw_ai_annot_err, "AiAgent 0x39 rejection expected");
+        assert!(saw_ai_chat_err, "AiAgent 0x3A System error expected");
+        assert!(!shared.annotation_manager.is_active());
+        assert_eq!(
+            shared.support_chat_snapshot().0.len(),
+            1,
+            "Only host message stored, AI message never stored"
+        );
+        let _ = w1.shutdown().await;
+
+        // 2. Connect as a legacy `<= v0.1.26` human client (`attended_support_capable: false`)
+        let tcp2 = TcpStream::connect(addr).await.unwrap();
+        let tls2 = connector.connect(server_name, tcp2).await.unwrap();
+        let (mut r2, mut w2) = tokio::io::split(tls2);
+        let NativeMessage::ServerHello(hello2) = read_native_message(&mut r2).await.unwrap() else {
+            panic!("expected ServerHello");
+        };
+        let cnonce2 = [0x22u8; 32];
+        let hmac2 =
+            compute_client_auth_hmac(&owner_token, &cert_sha256, &hello2.nonce, &cnonce2);
+        write_native_message(
+            &mut w2,
+            &NativeMessage::ClientAuth(ClientAuthPayload {
+                client_name: "Legacy-Client".into(),
+                client_nonce: cnonce2,
+                hmac_sha256: hmac2,
+                attended_support_capable: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let NativeMessage::AuthResult(res2) = read_native_message(&mut r2).await.unwrap() else {
+            panic!("expected AuthResult");
+        };
+        assert!(res2.ok);
+        assert!(!res2.annotations_supported);
+        assert!(!res2.support_chat_supported);
+
+        let _ = shared.annotation_status_tx.send(AnnotationStatusPayload {
+            allowed: true,
+            active: true,
+            captured_in_video: false,
+            message: Some("Modern-only broadcast".into()),
+            error: None,
+        });
+        let _ = shared.send_host_support_chat("Modern-only chat".into());
+        write_native_message(&mut w2, &NativeMessage::Ping(888))
+            .await
+            .unwrap();
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline2 {
+            let msg = tokio::time::timeout(Duration::from_secs(2), read_native_message(&mut r2))
+                .await
+                .unwrap()
+                .unwrap();
+            match msg {
+                NativeMessage::AnnotationStatus(st) => {
+                    panic!("Legacy client MUST NEVER receive 0x47 AnnotationStatus: {st:?}");
+                }
+                NativeMessage::SupportChatEvent(ev) => {
+                    panic!("Legacy client MUST NEVER receive 0x48 SupportChatEvent: {ev:?}");
+                }
+                NativeMessage::Pong(888) => break,
+                _ => {}
+            }
+        }
+
+        // Verify Disconnect All clears ephemeral host chat
+        shared.disconnect_all_clients();
+        assert!(shared.support_chat_snapshot().0.is_empty());
+
+        let _ = w2.shutdown().await;
+        shared.request_shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(3), server_task).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

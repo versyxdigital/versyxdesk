@@ -7,17 +7,22 @@ use crate::desktop::coop::{
 };
 use crate::desktop::direct_native::{
     AudioSinkSlot, CursorSinkSlot, DirectNativeEvent, DirectNativeHandle, FileTransferWireMessage,
-    connect_direct_native_with_sinks,
+    connect_direct_native_with_taps,
+};
+use crate::desktop::session_recorder::{
+    ActiveSessionRecorder, RecordingTapSlot, resolve_default_recordings_dir,
+    spawn_tracked_recording_finalizer, wait_for_pending_recording_finalizers,
 };
 use crate::desktop::native_proto::{
-    DisplayModeErrorCode, DisplayModeOp, DisplayModeResponsePayload, FILE_CHUNK_SIZE,
-    FileChunkPayload, FileListResponsePayload, FileTransferBeginPayload, FileTransferDirection,
-    FileTransferPhase, HeadlessDisplayStatus, HostInstallMode, HostUpdatePhase,
-    HostUpdateRequestPayload, HostUpdateStatusPayload, MAX_CONCURRENT_FILE_TRANSFERS,
-    NativeClipboardImage, PowerActionKind, PowerActionResultPayload, RemoteCursorShape,
-    WindowControlAction, WindowControlRequestPayload, cleanup_stale_part_files,
-    is_disallowed_reparse_path, move_file_no_replace, sanitize_native_filename,
-    validate_dir_chain_no_disallowed_reparse,
+    AnnotationEventPayload, DisplayModeErrorCode, DisplayModeOp, DisplayModeResponsePayload,
+    FILE_CHUNK_SIZE, FileChunkPayload, FileListResponsePayload, FileTransferBeginPayload,
+    FileTransferDirection, FileTransferPhase, HeadlessDisplayStatus, HostInstallMode,
+    HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload,
+    MAX_CONCURRENT_FILE_TRANSFERS, MAX_SUPPORT_CHAT_HISTORY, NativeClipboardImage, PowerActionKind,
+    PowerActionResultPayload, RemoteCursorShape, SupportChatEventPayload,
+    SupportChatMessagePayload, WindowControlAction, WindowControlRequestPayload,
+    cleanup_stale_part_files, is_disallowed_reparse_path, move_file_no_replace,
+    sanitize_native_filename, validate_dir_chain_no_disallowed_reparse,
 };
 use crate::desktop::ocr::run_local_windows_ocr;
 use crate::desktop::direct_rdp::{
@@ -56,9 +61,10 @@ use crate::types::{
     CoopBoardKind, DesktopAction, FileTransferProgressInfo, FileTransferState, HostConfig,
     HostProtocol, McpActivityRecord, McpActivityStatus, McpApprovalMode, MonitorInfo,
     MonitorPreset, MouseButton, NewlineMode, ReconnectStatus, RecordedAction, RemoteWindowInfo,
-    RgbaFrame, ScreenRegion, SequenceStepStatus, SessionInfo, SessionStreamEvent,
-    SessionTelemetry, TimelineActionHighlight, TimelineFrame, TransferredFileInfo, TypeMethod,
-    VideoCodecStatusPayload, VisualWaitMode, VisualWaitOptions, VisualWaitResult,
+    RgbaFrame, ScreenRegion, SequenceStepStatus, SessionInfo, SessionRecordingOptions,
+    SessionRecordingStatus, SessionStreamEvent, SessionTelemetry, TimelineActionHighlight,
+    TimelineFrame, TransferredFileInfo, TypeMethod, VideoCodecStatusPayload, VisualWaitMode,
+    VisualWaitOptions, VisualWaitResult,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
@@ -533,6 +539,12 @@ impl std::fmt::Display for TriggerHostUpdateError {
 
 impl std::error::Error for TriggerHostUpdateError {}
 
+enum RecorderSlotState {
+    Idle,
+    Starting,
+    Active(ActiveSessionRecorder),
+}
+
 pub struct DesktopSession {
     pub id: String,
     pub host: HostConfig,
@@ -560,6 +572,12 @@ pub struct DesktopSession {
     cursor_tx: watch::Sender<Option<Arc<RemoteCursorShape>>>,
     cursor_sink: CursorSinkSlot,
     audio_sink: AudioSinkSlot,
+    recording_tap: RecordingTapSlot,
+    active_recorder: Mutex<RecorderSlotState>,
+    recording_stop_epoch: AtomicU64,
+    last_recording_status: Arc<Mutex<Option<SessionRecordingStatus>>>,
+    playback_audio_wanted: AtomicBool,
+    transport_audio_streaming: AtomicBool,
     audio_streaming: AtomicBool,
     timeline_slot: Mutex<Option<PendingTimelineJob>>,
     timeline_notify: Arc<Notify>,
@@ -682,6 +700,13 @@ struct SessionMutableState {
     pub relative_mouse_supported: bool,
     pub pen_input_supported: bool,
     pub precision_gesture_supported: bool,
+    pub annotations_supported: bool,
+    pub annotations_allowed: bool,
+    pub annotations_active: bool,
+    pub annotations_captured_in_video: bool,
+    pub support_chat_supported: bool,
+    pub support_chat_allowed: bool,
+    pub support_chat_messages: VecDeque<SupportChatEventPayload>,
     pub remote_update_supported: bool,
     pub remote_update_allowed: bool,
     pub host_install_mode: Option<HostInstallMode>,
@@ -801,6 +826,13 @@ impl DesktopSession {
                 relative_mouse_supported: false,
                 pen_input_supported: false,
                 precision_gesture_supported: false,
+                annotations_supported: false,
+                annotations_allowed: false,
+                annotations_active: false,
+                annotations_captured_in_video: false,
+                support_chat_supported: false,
+                support_chat_allowed: false,
+                support_chat_messages: VecDeque::new(),
                 remote_update_supported: false,
                 remote_update_allowed: false,
                 host_install_mode: None,
@@ -865,6 +897,12 @@ impl DesktopSession {
             cursor_tx,
             cursor_sink,
             audio_sink: AudioSinkSlot::new(),
+            recording_tap: RecordingTapSlot::new(),
+            active_recorder: Mutex::new(RecorderSlotState::Idle),
+            recording_stop_epoch: AtomicU64::new(0),
+            last_recording_status: Arc::new(Mutex::new(None)),
+            playback_audio_wanted: AtomicBool::new(false),
+            transport_audio_streaming: AtomicBool::new(false),
             audio_streaming: AtomicBool::new(false),
             timeline_slot: Mutex::new(None),
             timeline_notify: Arc::new(Notify::new()),
@@ -1219,6 +1257,25 @@ impl DesktopSession {
             clipboard_allowed: st.clipboard_allowed,
             files_allowed: st.files_allowed,
             ssh_jump_via: crate::desktop::ssh_tunnel::format_ssh_jump_via(&self.host),
+            video_recording: self
+                .last_recording_status
+                .lock()
+                .ok()
+                .and_then(|g| g.clone()),
+            annotations_supported: st.annotations_supported,
+            annotations_allowed: st.annotations_allowed,
+            annotations_active: st.annotations_active,
+            annotations_captured_in_video: st.annotations_captured_in_video,
+            support_chat_supported: st.support_chat_supported,
+            support_chat_allowed: st.support_chat_allowed,
+            support_chat_count: st.support_chat_messages.len(),
+            support_chat_last_id: st
+                .support_chat_messages
+                .iter()
+                .rev()
+                .find(|m| m.id != 0)
+                .map(|m| m.id)
+                .unwrap_or(0),
             created_at: self.created_at.clone(),
             last_activity_at,
             clipboard_text: st.clipboard_text.clone(),
@@ -1609,7 +1666,7 @@ impl DesktopSession {
             return;
         }
         let is_auto = expected_auto_gen.is_some();
-        let (conn_id, info) = {
+        let (conn_id, info, cleared_chat) = {
             let mut st = self.state.lock().unwrap();
             if self.disposed.load(Ordering::Acquire) {
                 return;
@@ -1658,6 +1715,14 @@ impl DesktopSession {
             st.relative_mouse_supported = false;
             st.pen_input_supported = false;
             st.precision_gesture_supported = false;
+            st.annotations_supported = false;
+            st.annotations_allowed = false;
+            st.annotations_active = false;
+            st.annotations_captured_in_video = false;
+            st.support_chat_supported = false;
+            st.support_chat_allowed = false;
+            let cleared_chat = !st.support_chat_messages.is_empty();
+            st.support_chat_messages.clear();
             st.remote_update_supported = false;
             st.remote_update_allowed = false;
             st.host_install_mode = None;
@@ -1699,10 +1764,17 @@ impl DesktopSession {
             st.fps_window_start = Instant::now();
             st.fps_window_frames = 0;
             st.last_frame_at = None;
-            (conn_id, self.build_session_info_locked(&st))
+            (conn_id, self.build_session_info_locked(&st), cleared_chat)
         };
         if !is_auto {
             self.reconnect_notify.notify_waiters();
+        }
+        // Finalize any active recording strictly AFTER invalidating `active_conn_id` and clearing
+        // `connected_atomic` (and BEFORE opening the replacement transport) so a concurrent
+        // `start_video_recording()` can never race across connections and mix frames.
+        self.finalize_video_recording_async();
+        if cleared_chat {
+            self.broadcast_event(SessionStreamEvent::SupportChatCleared);
         }
         self.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
         self.start_remote_transport(conn_id);
@@ -1721,7 +1793,7 @@ impl DesktopSession {
             }
         }
 
-        let Some((info, schedule)) = ({
+        let Some((info, schedule, cleared_chat)) = ({
             let mut st = self.state.lock().unwrap();
             if self.disposed.load(Ordering::Acquire)
                 || self.active_conn_id.load(Ordering::SeqCst) != conn_id
@@ -1751,6 +1823,14 @@ impl DesktopSession {
                 st.relative_mouse_supported = false;
                 st.pen_input_supported = false;
                 st.precision_gesture_supported = false;
+                st.annotations_supported = false;
+                st.annotations_allowed = false;
+                st.annotations_active = false;
+                st.annotations_captured_in_video = false;
+                st.support_chat_supported = false;
+                st.support_chat_allowed = false;
+                let cleared_chat = !st.support_chat_messages.is_empty();
+                st.support_chat_messages.clear();
                 st.remote_update_supported = false;
                 st.remote_update_allowed = false;
                 st.host_install_mode = None;
@@ -1830,12 +1910,18 @@ impl DesktopSession {
                     st.reconnect_attempt = 0;
                     None
                 };
-                Some((self.build_session_info_locked(&st), sched))
+                Some((self.build_session_info_locked(&st), sched, cleared_chat))
             }
         }) else {
             return;
         };
+        if cleared_chat {
+            self.broadcast_event(SessionStreamEvent::SupportChatCleared);
+        }
 
+        // Finalize any active recording strictly AFTER `active_conn_id` was incremented and
+        // `connected_atomic` was cleared above so no concurrent `start_video_recording()` can win.
+        self.finalize_video_recording_async();
         self.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
 
         if let Some((delay, expected_gen)) = schedule {
@@ -1889,6 +1975,8 @@ impl DesktopSession {
     ) {
         if self.disposed.load(Ordering::Acquire) {
             self.audio_sink.detach();
+            self.playback_audio_wanted.store(false, Ordering::SeqCst);
+            self.transport_audio_streaming.store(false, Ordering::SeqCst);
             self.audio_streaming.store(false, Ordering::SeqCst);
             return;
         }
@@ -1902,38 +1990,64 @@ impl DesktopSession {
         self.set_audio_streaming(false);
     }
 
-    /// Enables or disables live remote audio streaming for this session (sends `0x27 SetAudio` on Native
-    /// or toggles O(1) RDPSND audio consumption on Direct RDP).
+    /// Enables or disables live remote audio playback streaming for this session.
+    /// The underlying transport audio stream remains active whenever either local playback OR
+    /// an active audio-enabled session video recording requires Opus packets, while
+    /// `is_audio_streaming()` / `SessionInfo.audio_streaming` strictly reflect local playback.
     pub fn set_audio_streaming(&self, enabled: bool) {
         if self.disposed.load(Ordering::Acquire) {
             self.audio_sink.detach();
+            self.playback_audio_wanted.store(false, Ordering::SeqCst);
+            self.transport_audio_streaming.store(false, Ordering::SeqCst);
             self.audio_streaming.store(false, Ordering::SeqCst);
             return;
         }
-        let connected_without_audio = {
-            let st = self.state.lock().unwrap();
-            st.connected && (!st.audio_supported || (self.host.protocol == HostProtocol::Rdp && !st.audio_allowed))
-        };
-        let protocol_supports_audio =
-            matches!(self.host.protocol, HostProtocol::Native | HostProtocol::Rdp);
-        let effective = enabled && protocol_supports_audio && !connected_without_audio;
-        let (prev, effective) = {
-            // Synchronize with `connect_direct_native_transport` / `connect_direct_rdp_transport`
-            // under `transport_handle` so `initial_audio` and `SetAudio` can never lose an update
-            // during connect/reconnect, and clamp `effective` if an RDP handle disabled RDPSND.
+        self.playback_audio_wanted.store(enabled, Ordering::SeqCst);
+        self.reconcile_audio_streaming();
+    }
+
+    fn reconcile_audio_streaming(&self) {
+        // Acquire `transport_handle` FIRST (strictly matching `transport_handle -> state` lock
+        // ordering) so concurrent `set_audio_streaming`, `start_video_recording`, worker exit, and
+        // `dispose_inner` can never interleave and apply stale `SetAudio` / atomic state.
+        let (prev_playback, applied_playback) = {
             let th = self.transport_handle.lock().unwrap();
-            let applied = match *th {
-                Some((_, ref handle)) if effective => handle.set_audio_enabled(true),
+            if self.disposed.load(Ordering::Acquire) {
+                self.audio_sink.detach();
+                self.playback_audio_wanted.store(false, Ordering::SeqCst);
+                self.transport_audio_streaming
+                    .store(false, Ordering::SeqCst);
+                self.audio_streaming.store(false, Ordering::SeqCst);
+                return;
+            }
+            let playback_wanted = self.playback_audio_wanted.load(Ordering::SeqCst);
+            let recording_wants_audio = self.recording_tap.wants_audio();
+            let transport_wanted = playback_wanted || recording_wants_audio;
+            let connected_without_audio = {
+                let st = self.state.lock().unwrap();
+                st.connected
+                    && (!st.audio_supported
+                        || (self.host.protocol == HostProtocol::Rdp && !st.audio_allowed))
+            };
+            let protocol_supports_audio =
+                matches!(self.host.protocol, HostProtocol::Native | HostProtocol::Rdp);
+            let effective_transport =
+                transport_wanted && protocol_supports_audio && !connected_without_audio;
+            let applied_transport = match *th {
+                Some((_, ref handle)) if effective_transport => handle.set_audio_enabled(true),
                 Some((_, ref handle)) => {
                     handle.set_audio_enabled(false);
                     false
                 }
-                None => effective,
+                None => effective_transport,
             };
-            let prev = self.audio_streaming.swap(applied, Ordering::SeqCst);
-            (prev, applied)
+            self.transport_audio_streaming
+                .store(applied_transport, Ordering::SeqCst);
+            let applied_playback = playback_wanted && applied_transport;
+            let prev_playback = self.audio_streaming.swap(applied_playback, Ordering::SeqCst);
+            (prev_playback, applied_playback)
         };
-        if prev != effective {
+        if prev_playback != applied_playback {
             self.broadcast_event(SessionStreamEvent::SessionUpdate {
                 session: Box::new(self.get_info()),
             });
@@ -2413,14 +2527,16 @@ impl DesktopSession {
                 return;
             }
             let prev = th.take();
-            let initial_audio = self.audio_streaming.load(Ordering::SeqCst);
+            let initial_audio = self.transport_audio_streaming.load(Ordering::SeqCst);
             let scoped_sink = self.audio_sink.scoped(self.active_conn_id.clone(), conn_id);
             let scoped_cursor = self.cursor_sink.scoped(self.active_conn_id.clone(), conn_id);
-            let (handle, ev_rx) = connect_direct_native_with_sinks(
+            let scoped_rec = self.recording_tap.scoped(self.active_conn_id.clone(), conn_id);
+            let (handle, ev_rx) = connect_direct_native_with_taps(
                 latest_host,
                 initial_audio,
                 Some(scoped_sink),
                 Some(scoped_cursor),
+                Some(scoped_rec),
             );
             *th = Some((conn_id, TransportHandle::Native(handle)));
             (ev_rx, prev)
@@ -2505,6 +2621,10 @@ impl DesktopSession {
                         relative_mouse_supported,
                         pen_input_supported,
                         precision_gesture_supported,
+                        annotations_supported,
+                        annotations_allowed,
+                        support_chat_supported,
+                        support_chat_allowed,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
@@ -2542,6 +2662,14 @@ impl DesktopSession {
                                 st.relative_mouse_supported = relative_mouse_supported;
                                 st.pen_input_supported = pen_input_supported;
                                 st.precision_gesture_supported = precision_gesture_supported;
+                                st.annotations_supported = annotations_supported;
+                                st.annotations_allowed =
+                                    annotations_supported && annotations_allowed;
+                                st.annotations_active = false;
+                                st.annotations_captured_in_video = false;
+                                st.support_chat_supported = support_chat_supported;
+                                st.support_chat_allowed =
+                                    support_chat_supported && support_chat_allowed;
                                 st.remote_update_supported = remote_update_supported;
                                 st.remote_update_allowed =
                                     remote_update_supported && remote_update_allowed;
@@ -2630,6 +2758,7 @@ impl DesktopSession {
                                 st.reconnect = None;
                                 st.reconnect_attempt = 0;
                                 if !audio_supported {
+                                    sess.transport_audio_streaming.store(false, Ordering::SeqCst);
                                     sess.audio_streaming.store(false, Ordering::SeqCst);
                                 }
                                 Some((sess.build_session_info_locked(&st), resub))
@@ -2932,6 +3061,59 @@ impl DesktopSession {
                             });
                         }
                     }
+                    DirectNativeEvent::AnnotationStatus(status) => {
+                        let info_opt = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                                || !st.annotations_supported
+                            {
+                                None
+                            } else {
+                                st.annotations_allowed = status.allowed;
+                                st.annotations_active = status.active;
+                                st.annotations_captured_in_video = status.captured_in_video;
+                                if st.support_chat_supported {
+                                    st.support_chat_allowed = status.allowed;
+                                }
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if let Some(info) = info_opt {
+                            sess.broadcast_event(SessionStreamEvent::AnnotationStatus { status });
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: Box::new(info),
+                            });
+                        }
+                    }
+                    DirectNativeEvent::SupportChatEvent(ev) => {
+                        let clean = ev.sanitized();
+                        let accepted = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                                || !st.support_chat_supported
+                                || (clean.id != 0
+                                    && st.support_chat_messages.iter().any(|m| m.id == clean.id))
+                            {
+                                None
+                            } else {
+                                while st.support_chat_messages.len() >= MAX_SUPPORT_CHAT_HISTORY {
+                                    st.support_chat_messages.pop_front();
+                                }
+                                st.support_chat_messages.push_back(clean.clone());
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if let Some(info) = accepted {
+                            sess.broadcast_event(SessionStreamEvent::SupportChatMessage {
+                                message: Box::new(clean),
+                            });
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: Box::new(info),
+                            });
+                        }
+                    }
                     DirectNativeEvent::PowerActionsPolicy(allowed) => {
                         let info_opt = {
                             let mut st = sess.state.lock().unwrap();
@@ -2970,10 +3152,20 @@ impl DesktopSession {
                             }
                         };
                         if let Some(info) = info_opt {
+                            let fell_back_to_tiles = status.active_codec
+                                == crate::desktop::native_proto::ActiveVideoCodec::Tiles;
                             sess.broadcast_event(SessionStreamEvent::VideoCodecStatus { status });
                             sess.broadcast_event(SessionStreamEvent::SessionUpdate {
                                 session: Box::new(info),
                             });
+                            // If a live recording already captured H.264/HEVC frames and the host
+                            // switched/degraded to Tiles mode, finalize cleanly rather than stalling.
+                            if fell_back_to_tiles {
+                                sess.finalize_video_recording_if_started_async(
+                                    "Recording finalized cleanly: remote stream switched to Tiles mode."
+                                        .into(),
+                                );
+                            }
                         }
                     }
                     DirectNativeEvent::DecoderDiag(diag) => {
@@ -2999,7 +3191,7 @@ impl DesktopSession {
                     }
                     DirectNativeEvent::Error(err) => {
                         tracing::warn!("Direct Native session {} error: {err}", sess.id);
-                        let maybe_info = {
+                        let (maybe_info, cleared_chat) = {
                             let mut st = sess.state.lock().unwrap();
                             if sess.disposed.load(Ordering::Acquire)
                                 || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
@@ -3018,6 +3210,14 @@ impl DesktopSession {
                             st.relative_mouse_supported = false;
                             st.pen_input_supported = false;
                             st.precision_gesture_supported = false;
+                            st.annotations_supported = false;
+                            st.annotations_allowed = false;
+                            st.annotations_active = false;
+                            st.annotations_captured_in_video = false;
+                            st.support_chat_supported = false;
+                            st.support_chat_allowed = false;
+                            let cleared_chat = !st.support_chat_messages.is_empty();
+                            st.support_chat_messages.clear();
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -3025,16 +3225,20 @@ impl DesktopSession {
                                 && !is_non_recoverable_disconnect_error(&err)
                                 && st.reconnect_attempt < AUTO_RECONNECT_MAX_ATTEMPTS;
                             if will_auto_reconnect {
-                                None
+                                (None, cleared_chat)
                             } else {
                                 st.reconnect = None;
                                 st.remote_update = None;
-                                Some(sess.build_session_info_locked(&st))
+                                (Some(sess.build_session_info_locked(&st)), cleared_chat)
                             }
                         };
+                        if cleared_chat {
+                            sess.broadcast_event(SessionStreamEvent::SupportChatCleared);
+                        }
                         if let Some(info) = maybe_info {
                             sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
                         }
+                        sess.finalize_video_recording_async();
                     }
                     DirectNativeEvent::Closed => {
                         sess.handle_transport_closed(conn_id);
@@ -3212,6 +3416,12 @@ impl DesktopSession {
                             st.relative_mouse_supported = false;
                             st.pen_input_supported = false;
                             st.precision_gesture_supported = false;
+                            st.annotations_supported = false;
+                            st.annotations_allowed = false;
+                            st.annotations_active = false;
+                            st.annotations_captured_in_video = false;
+                            st.support_chat_supported = false;
+                            st.support_chat_allowed = false;
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -3255,7 +3465,7 @@ impl DesktopSession {
                 return;
             }
             let prev = th.take();
-            let initial_audio = self.audio_streaming.load(Ordering::Acquire);
+            let initial_audio = self.transport_audio_streaming.load(Ordering::SeqCst);
             let scoped_sink = self.audio_sink.scoped(self.active_conn_id.clone(), conn_id);
             let (handle, ev_rx) =
                 connect_direct_rdp_with_audio(rdp_host, initial_audio, Some(scoped_sink));
@@ -3312,6 +3522,7 @@ impl DesktopSession {
                                     None
                                 };
                                 if !audio_allowed {
+                                    sess.transport_audio_streaming.store(false, Ordering::SeqCst);
                                     sess.audio_streaming.store(false, Ordering::SeqCst);
                                 }
                                 st.last_error = None;
@@ -3372,6 +3583,7 @@ impl DesktopSession {
                                 st.audio_active = active;
                                 st.audio_status_message = message;
                                 if disable_audio {
+                                    sess.transport_audio_streaming.store(false, Ordering::SeqCst);
                                     sess.audio_streaming.store(false, Ordering::SeqCst);
                                 }
                                 Some(sess.build_session_info_locked(&st))
@@ -3412,6 +3624,12 @@ impl DesktopSession {
                             st.relative_mouse_supported = false;
                             st.pen_input_supported = false;
                             st.precision_gesture_supported = false;
+                            st.annotations_supported = false;
+                            st.annotations_allowed = false;
+                            st.annotations_active = false;
+                            st.annotations_captured_in_video = false;
+                            st.support_chat_supported = false;
+                            st.support_chat_allowed = false;
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -7885,6 +8103,497 @@ impl DesktopSession {
         handle.set_video_codec_config(config)
     }
 
+    /// Returns the latest zero-re-encode session video recording status (if started or completed).
+    pub fn video_recording_status(&self) -> Option<SessionRecordingStatus> {
+        self.last_recording_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_recording_status(&self, status: Option<SessionRecordingStatus>) {
+        if let Ok(mut g) = self.last_recording_status.lock() {
+            *g = status;
+        }
+    }
+
+    /// Starts zero-re-encode H.264/HEVC + Opus session recording into `%USERPROFILE%\Videos\VersyxDesk`
+    /// (or an explicit validated `output_dir` override for tests).
+    pub fn start_video_recording(
+        self: &Arc<Self>,
+        options: SessionRecordingOptions,
+        output_dir_override: Option<&Path>,
+    ) -> Result<SessionRecordingStatus, SessionRecordingError> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err(SessionRecordingError::Conflict("Session is closed.".into()));
+        }
+        if CONFIG_STORE.is_vault_locked() {
+            return Err(SessionRecordingError::Conflict(
+                "Vault is locked; unlock the vault before recording sessions.".into(),
+            ));
+        }
+        if self.host.protocol != HostProtocol::Native {
+            return Err(SessionRecordingError::Unsupported(
+                "Zero-re-encode session recording requires a Versyx Native H.264/HEVC video stream (use DVR Export for RDP/VNC/Sandbox sessions).".into(),
+            ));
+        }
+
+        // Lock ordering: read `transport_handle` BEFORE `state`.
+        let (handle_conn_id, handle) = {
+            let th = self.transport_handle.lock().unwrap();
+            match th.as_ref() {
+                Some((cid, TransportHandle::Native(h))) => (*cid, h.clone()),
+                _ => {
+                    return Err(SessionRecordingError::Conflict(
+                        "Session is not currently connected to a remote host.".into(),
+                    ));
+                }
+            }
+        };
+        let (switched_from_tiles, current_vcodec_cfg) = {
+            let st = self.state.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire)
+                || !st.connected
+                || self.active_conn_id.load(Ordering::SeqCst) != handle_conn_id
+            {
+                return Err(SessionRecordingError::Conflict(
+                    "Session is not currently connected to a remote host.".into(),
+                ));
+            }
+            if !st.video_codec_supported {
+                return Err(SessionRecordingError::Unsupported(
+                    "Remote host does not support H.264/HEVC video streaming (upgrade VersyxDesk Host to v0.1.17+)."
+                        .into(),
+                ));
+            }
+            let in_tiles = st.video_codec.as_ref().is_none_or(|vc| {
+                vc.active_codec == crate::desktop::native_proto::ActiveVideoCodec::Tiles
+            });
+            let cur_cfg = st.video_codec.as_ref().map(|vc| {
+                crate::desktop::native_proto::VideoCodecConfigPayload {
+                    mode: crate::desktop::native_proto::VideoCodecMode::Auto,
+                    max_bitrate_kbps: vc.target_bitrate_kbps,
+                    lossless_text_refinement: vc.lossless_text_refinement,
+                    hdr_tone_map: vc.hdr_tone_map,
+                }
+            });
+            (in_tiles, cur_cfg)
+        };
+
+        // Atomically claim the `Starting` reservation and snapshot `recording_stop_epoch` so
+        // concurrent `start_video_recording`, `reconnect`, `lock_vault`, or `dispose` calls can
+        // never race across `Starting -> Active`.
+        let (prev_finished, start_epoch) = {
+            let mut rec_guard = self.active_recorder.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire) || CONFIG_STORE.is_vault_locked() {
+                return Err(SessionRecordingError::Conflict(
+                    "Session closed or vault locked.".into(),
+                ));
+            }
+            let epoch = self.recording_stop_epoch.load(Ordering::SeqCst);
+            let old = match &*rec_guard {
+                RecorderSlotState::Starting => {
+                    return Err(SessionRecordingError::Conflict(
+                        "Session recording is already starting.".into(),
+                    ));
+                }
+                RecorderSlotState::Active(existing) if existing.snapshot().recording => {
+                    return Err(SessionRecordingError::Conflict(
+                        "Session recording is already in progress.".into(),
+                    ));
+                }
+                RecorderSlotState::Active(_) => {
+                    let old = std::mem::replace(&mut *rec_guard, RecorderSlotState::Starting);
+                    match old {
+                        RecorderSlotState::Active(r) => Some(r),
+                        _ => None,
+                    }
+                }
+                RecorderSlotState::Idle => {
+                    *rec_guard = RecorderSlotState::Starting;
+                    None
+                }
+            };
+            (old, epoch)
+        };
+
+        struct StartingSlotGuard<'a> {
+            slot: &'a Mutex<RecorderSlotState>,
+            armed: bool,
+        }
+        impl Drop for StartingSlotGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed
+                    && let Ok(mut g) = self.slot.lock()
+                    && matches!(*g, RecorderSlotState::Starting)
+                {
+                    *g = RecorderSlotState::Idle;
+                }
+            }
+        }
+        let mut slot_guard = StartingSlotGuard {
+            slot: &self.active_recorder,
+            armed: true,
+        };
+
+        if let Some(old) = prev_finished {
+            let _ = old.stop_and_finalize();
+        }
+
+        let target_dir = output_dir_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(resolve_default_recordings_dir);
+        let initial_notice = switched_from_tiles
+            .then(|| "Switched stream to Auto video codec for recording.".to_string());
+
+        let status_slot = self.last_recording_status.clone();
+        let event_tx = self.event_tx.clone();
+        let weak_sess = Arc::downgrade(self);
+        let on_status: crate::desktop::session_recorder::RecordingStatusCallback =
+            Arc::new(move |snap| {
+                let ended = !snap.recording;
+                if let Ok(mut g) = status_slot.lock() {
+                    *g = Some(snap.clone());
+                }
+                let _ = event_tx.send(SessionStreamEvent::RecordingStatus {
+                    status: Box::new(snap),
+                });
+                if ended
+                    && let Some(sess) = weak_sess.upgrade()
+                {
+                    sess.reconcile_audio_streaming();
+                }
+            });
+
+        let (recorder, initial_status) = ActiveSessionRecorder::start(
+            self.recording_tap.clone(),
+            &target_dir,
+            &self.host.name,
+            options,
+            initial_notice,
+            on_status,
+        )
+        .map_err(SessionRecordingError::Failed)?;
+
+        // Atomically re-verify liveness, vault unlock, connection ID, and stop epoch UNDER
+        // `active_recorder.lock()` before committing `Starting -> Active`.
+        let aborted_recorder = {
+            let mut rec_guard = self.active_recorder.lock().unwrap();
+            let can_commit = matches!(*rec_guard, RecorderSlotState::Starting)
+                && !self.disposed.load(Ordering::Acquire)
+                && !CONFIG_STORE.is_vault_locked()
+                && self.connected_atomic.load(Ordering::Acquire)
+                && self.active_conn_id.load(Ordering::SeqCst) == handle_conn_id
+                && self.recording_stop_epoch.load(Ordering::SeqCst) == start_epoch;
+            if can_commit {
+                *rec_guard = RecorderSlotState::Active(recorder);
+                slot_guard.armed = false;
+                None
+            } else {
+                if matches!(*rec_guard, RecorderSlotState::Starting) {
+                    *rec_guard = RecorderSlotState::Idle;
+                }
+                slot_guard.armed = false;
+                Some(recorder)
+            }
+        };
+        if let Some(aborted) = aborted_recorder {
+            let _ = aborted.stop_and_finalize();
+            self.reconcile_audio_streaming();
+            return Err(SessionRecordingError::Conflict(
+                "Session disconnected or vault locked while starting recording.".into(),
+            ));
+        }
+
+        // Ensure host sends Opus audio while recording with `include_audio: true` (even if local
+        // speakers are muted or headless via REST API).
+        if options.include_audio {
+            self.reconcile_audio_streaming();
+        }
+
+        // If stream is currently in Tiles mode, switch to Auto video mode, and ALWAYS request
+        // an immediate IDR keyframe so recording begins within ~16 ms.
+        if switched_from_tiles {
+            let cfg = current_vcodec_cfg.unwrap_or_default();
+            let _ = handle.set_video_codec_config(cfg);
+        }
+        handle.request_keyframe();
+
+        self.broadcast_event(SessionStreamEvent::SessionUpdate {
+            session: Box::new(self.get_info()),
+        });
+        Ok(initial_status)
+    }
+
+    /// Requests an immediate IDR keyframe / full refresh on a connected Versyx Native session.
+    pub fn request_keyframe(&self) -> bool {
+        let th = self
+            .transport_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, TransportHandle::Native(h))) = th.as_ref() {
+            h.request_keyframe();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Stops an active zero-re-encode session recording and blocks until the container
+    /// (`moov` / `Cues`) is fully flushed and finalized on disk. Always call off Tokio workers.
+    pub fn stop_video_recording(&self) -> Result<SessionRecordingStatus, SessionRecordingError> {
+        let (recorder, was_active) = {
+            let mut rec_guard = self.active_recorder.lock().unwrap();
+            match &*rec_guard {
+                RecorderSlotState::Starting => {
+                    return Err(SessionRecordingError::Conflict(
+                        "Session recording is currently starting; retry in a moment.".into(),
+                    ));
+                }
+                RecorderSlotState::Idle => (None, false),
+                RecorderSlotState::Active(existing) => {
+                    let is_active = existing.snapshot().recording;
+                    let taken = match std::mem::replace(&mut *rec_guard, RecorderSlotState::Idle) {
+                        RecorderSlotState::Active(r) => Some(r),
+                        _ => None,
+                    };
+                    (taken, is_active)
+                }
+            }
+        };
+        let Some(rec) = recorder else {
+            return Err(SessionRecordingError::Conflict(
+                "No session recording is currently active.".into(),
+            ));
+        };
+        if !was_active {
+            // Reap the already auto-stopped handle cleanly, then report Conflict since no active
+            // recording was running when stop was requested.
+            let _ = rec.stop_and_finalize();
+            self.reconcile_audio_streaming();
+            return Err(SessionRecordingError::Conflict(
+                "No session recording is currently active.".into(),
+            ));
+        }
+        // `stop_and_finalize()` emits the final `RecordingStatus` + updates `last_recording_status`
+        // + reconciles audio streaming inside `on_status`.
+        let final_status = rec.stop_and_finalize();
+        self.reconcile_audio_streaming();
+        self.broadcast_event(SessionStreamEvent::SessionUpdate {
+            session: Box::new(self.get_info()),
+        });
+        Ok(final_status)
+    }
+
+    /// Sends an attended support laser pointer or freehand annotation event (`0x39`) to the
+    /// remote Native host. Strictly human-only (never exposed via MCP or AI Co-Pilot).
+    pub fn send_annotation_event(&self, ev: AnnotationEventPayload) -> Result<(), String> {
+        if self.disposed.load(Ordering::Acquire) || CONFIG_STORE.is_vault_locked() {
+            return Err("Session closed or vault locked.".into());
+        }
+        if self.host.protocol != HostProtocol::Native {
+            return Err("On-screen annotations require a Versyx Native session.".into());
+        }
+        let handle = {
+            let th = self.transport_handle.lock().unwrap();
+            match th.as_ref() {
+                Some((_, TransportHandle::Native(h))) => h.clone(),
+                _ => return Err("Session is not currently connected.".into()),
+            }
+        };
+        {
+            let st = self.state.lock().unwrap();
+            if !st.connected {
+                return Err("Session is not currently connected.".into());
+            }
+            if !st.annotations_supported {
+                return Err(
+                    "Remote host does not support on-screen annotations (upgrade VersyxDesk Host to v0.1.27+)."
+                        .into(),
+                );
+            }
+            if !st.annotations_allowed {
+                return Err(
+                    "On-screen annotations are disabled on this remote host or token scope.".into(),
+                );
+            }
+        }
+        if handle.send_annotation_event(ev.sanitized()) {
+            Ok(())
+        } else {
+            Err("Failed sending annotation event to remote host.".into())
+        }
+    }
+
+    /// Sends `0x39 ClearAll` directly to a connected Native host during Vault Lock teardown
+    /// (after `CONFIG_STORE.is_vault_locked()` has already flipped fail-closed so no concurrent
+    /// callers can race new annotations in).
+    pub(crate) fn clear_annotations_internal(&self) {
+        if self.disposed.load(Ordering::Acquire) || self.host.protocol != HostProtocol::Native {
+            return;
+        }
+        let handle = {
+            let th = self
+                .transport_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match th.as_ref() {
+                Some((_, TransportHandle::Native(h))) => h.clone(),
+                _ => return,
+            }
+        };
+        let allowed = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.connected && st.annotations_supported && st.annotations_allowed
+        };
+        if allowed {
+            let _ = handle.send_annotation_event(AnnotationEventPayload::ClearAll);
+        }
+    }
+
+    /// Returns a snapshot of ephemeral Host ↔ Client support chat messages for this session.
+    pub fn support_chat_messages(&self) -> Vec<SupportChatEventPayload> {
+        self.state
+            .lock()
+            .map(|st| st.support_chat_messages.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Clears the local ephemeral support chat buffer for this session (e.g. on Vault Lock).
+    pub fn clear_support_chat_local(&self) {
+        let info_opt = {
+            let mut st = self.state.lock().unwrap();
+            if st.support_chat_messages.is_empty() {
+                None
+            } else {
+                st.support_chat_messages.clear();
+                Some(self.build_session_info_locked(&st))
+            }
+        };
+        if let Some(info) = info_opt {
+            self.broadcast_event(SessionStreamEvent::SupportChatCleared);
+            self.broadcast_event(SessionStreamEvent::SessionUpdate {
+                session: Box::new(info),
+            });
+        }
+    }
+
+    /// Sends an attended support chat message (`0x3A`) to the remote Versyx Native host.
+    /// Strictly human-only (never exposed via MCP or AI Co-Pilot).
+    pub fn send_support_chat(
+        &self,
+        text: String,
+        client_msg_id: Option<String>,
+    ) -> Result<SupportChatMessagePayload, SupportChatError> {
+        if self.disposed.load(Ordering::Acquire) || CONFIG_STORE.is_vault_locked() {
+            return Err(SupportChatError::Conflict(
+                "Session closed or vault locked.".into(),
+            ));
+        }
+        let validated = SupportChatMessagePayload {
+            text,
+            client_msg_id,
+            sender_name: None,
+        }
+        .validated()
+        .map_err(SupportChatError::Invalid)?;
+
+        if self.host.protocol != HostProtocol::Native {
+            return Err(SupportChatError::Unsupported(
+                "Host ↔ Client support chat requires a Versyx Native session.".into(),
+            ));
+        }
+        let handle = {
+            let th = self.transport_handle.lock().unwrap();
+            match th.as_ref() {
+                Some((_, TransportHandle::Native(h))) => h.clone(),
+                _ => {
+                    return Err(SupportChatError::Conflict(
+                        "Session is not currently connected.".into(),
+                    ));
+                }
+            }
+        };
+        {
+            let st = self.state.lock().unwrap();
+            if !st.connected {
+                return Err(SupportChatError::Conflict(
+                    "Session is not currently connected.".into(),
+                ));
+            }
+            if !st.support_chat_supported {
+                return Err(SupportChatError::Unsupported(
+                    "Remote host does not support Host ↔ Client chat (upgrade VersyxDesk Host to v0.1.27+)."
+                        .into(),
+                ));
+            }
+            if !st.support_chat_allowed {
+                return Err(SupportChatError::Forbidden(
+                    "Attended support chat is disabled on this remote host or token scope.".into(),
+                ));
+            }
+        }
+        handle
+            .send_support_chat(validated.clone())
+            .map_err(SupportChatError::Conflict)?;
+        Ok(validated)
+    }
+
+    /// Non-blocking disconnect/reconnect/Vault-lock cleanup: detaches the tap immediately and
+    /// finalizes the container file on a tracked background thread so Tokio & UI never stall.
+    pub fn finalize_video_recording_async(&self) {
+        self.finalize_video_recording_internal(None, false);
+    }
+
+    fn finalize_video_recording_if_started_async(&self, notice: String) {
+        self.finalize_video_recording_internal(Some(notice), true);
+    }
+
+    fn finalize_video_recording_internal(&self, notice: Option<String>, only_if_frames_started: bool) {
+        let recorder = {
+            let mut rec_guard = self
+                .active_recorder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !only_if_frames_started {
+                // Bump epoch under `active_recorder.lock()` so any concurrent in-flight
+                // `start_video_recording()` fails its commit check and rolls back immediately.
+                self.recording_stop_epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            match &*rec_guard {
+                RecorderSlotState::Active(r) => {
+                    if only_if_frames_started {
+                        let snap = r.snapshot();
+                        if !snap.recording || snap.awaiting_keyframe {
+                            return;
+                        }
+                    }
+                    match std::mem::replace(&mut *rec_guard, RecorderSlotState::Idle) {
+                        RecorderSlotState::Active(rec) => Some(rec),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        let Some(rec) = recorder else {
+            if !only_if_frames_started {
+                self.recording_tap.detach_any();
+            }
+            return;
+        };
+        if let Some(msg) = notice {
+            rec.signal_stop_with_notice(msg);
+        } else {
+            rec.signal_stop();
+        }
+        self.reconcile_audio_streaming();
+        spawn_tracked_recording_finalizer("versyxdesk-rec-finalize", move || {
+            let _ = rec.stop_and_finalize();
+        });
+    }
+
     /// Cancels an active chunked upload or download and notifies the remote host (`0x30`).
     pub fn cancel_transfer(&self, transfer_id: u64) -> bool {
         let signalled = {
@@ -9324,7 +10033,26 @@ impl DesktopSession {
             map.clear();
         }
         self.audio_sink.detach();
+        self.playback_audio_wanted.store(false, Ordering::SeqCst);
+        self.transport_audio_streaming.store(false, Ordering::SeqCst);
         self.audio_streaming.store(false, Ordering::SeqCst);
+        self.recording_tap.detach_any();
+        if let Ok(mut rec_guard) = self.active_recorder.lock() {
+            self.recording_stop_epoch.fetch_add(1, Ordering::SeqCst);
+            if let RecorderSlotState::Active(rec) =
+                std::mem::replace(&mut *rec_guard, RecorderSlotState::Idle)
+            {
+                drop(rec_guard);
+                if sync_cleanup {
+                    let _ = rec.stop_and_finalize();
+                } else {
+                    rec.signal_stop();
+                    spawn_tracked_recording_finalizer("versyxdesk-rec-dispose", move || {
+                        let _ = rec.stop_and_finalize();
+                    });
+                }
+            }
+        }
         let mut released_dvr_files: Vec<Arc<CachedFrameFile>> = Vec::new();
         if let Ok(mut st) = self.state.lock() {
             self.active_conn_id.fetch_add(1, Ordering::SeqCst);
@@ -9352,6 +10080,13 @@ impl DesktopSession {
             st.relative_mouse_supported = false;
             st.pen_input_supported = false;
             st.precision_gesture_supported = false;
+            st.annotations_supported = false;
+            st.annotations_allowed = false;
+            st.annotations_active = false;
+            st.annotations_captured_in_video = false;
+            st.support_chat_supported = false;
+            st.support_chat_allowed = false;
+            st.support_chat_messages.clear();
             st.cursor_shape_supported = false;
             st.multi_monitor_supported = false;
             st.file_transfer_v2_supported = false;
@@ -10089,8 +10824,65 @@ impl SessionManager {
         for sess in all {
             sess.dispose_inner(true);
         }
+        wait_for_pending_recording_finalizers();
         if had_any {
             self.bump_sessions_revision();
+        }
+    }
+
+    /// Non-blocking variant of `dispose_all` for UI threads (e.g., Vault Lock): immediately drains
+    /// the session registry and closes transports while flushing MP4/MKV footers on tracked
+    /// background finalizer threads (always joined before process exit).
+    pub fn dispose_all_nonblocking(&self) {
+        crate::desktop::watchers::REGION_WATCHER_MANAGER.clear_all();
+        crate::fleet::FLEET_DISPATCHER.cancel_all();
+        crate::agent::runner::AGENT_RUNNER.stop_all_runs();
+        let all: Vec<Arc<DesktopSession>> = {
+            let mut reg = self.registry.write().unwrap();
+            reg.latest_session_id = None;
+            reg.sessions.drain().map(|(_, s)| s).collect()
+        };
+        let had_any = !all.is_empty();
+        for sess in all {
+            sess.dispose_inner(false);
+        }
+        if had_any {
+            self.bump_sessions_revision();
+        }
+    }
+
+    /// Finalizes active session video recordings across all open sessions without closing them
+    /// (called on Vault Lock even when `disconnect_sessions_on_lock` is `false`).
+    pub fn stop_all_video_recordings_async(&self) {
+        let sessions: Vec<Arc<DesktopSession>> = {
+            let reg = self.registry.read().unwrap();
+            reg.sessions.values().cloned().collect()
+        };
+        for sess in sessions {
+            sess.finalize_video_recording_async();
+        }
+    }
+
+    /// Wipes every open session's ephemeral Host ↔ Client support chat history (called on Vault Lock).
+    pub fn clear_all_support_chats(&self) {
+        let sessions: Vec<Arc<DesktopSession>> = {
+            let reg = self.registry.read().unwrap();
+            reg.sessions.values().cloned().collect()
+        };
+        for sess in sessions {
+            sess.clear_support_chat_local();
+        }
+    }
+
+    /// Sends `ClearAll` to every connected session that supports remote annotations so no drawn
+    /// strokes linger on remote monitors when the Security Vault locks without disconnecting.
+    pub fn clear_all_annotations(&self) {
+        let sessions: Vec<Arc<DesktopSession>> = {
+            let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+            reg.sessions.values().cloned().collect()
+        };
+        for sess in sessions {
+            sess.clear_annotations_internal();
         }
     }
 
@@ -10116,6 +10908,44 @@ pub enum UploadPathOutcome {
     Chunked(FileTransferProgressInfo),
     Legacy(TransferredFileInfo),
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionRecordingError {
+    Unsupported(String),
+    Conflict(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for SessionRecordingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported(msg) | Self::Conflict(msg) | Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for SessionRecordingError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SupportChatError {
+    Invalid(String),
+    Unsupported(String),
+    Forbidden(String),
+    Conflict(String),
+}
+
+impl std::fmt::Display for SupportChatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(msg)
+            | Self::Unsupported(msg)
+            | Self::Forbidden(msg)
+            | Self::Conflict(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for SupportChatError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TriggerPowerActionError {

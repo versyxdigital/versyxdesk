@@ -14,6 +14,7 @@ const PIN_SVG: &[u8] = include_bytes!("../assets/icons/pin.svg");
 const PIN_OFF_SVG: &[u8] = include_bytes!("../assets/icons/pin-off.svg");
 const LOCK_SVG: &[u8] = include_bytes!("../assets/icons/lock.svg");
 const SHIELD_CHECK_SVG: &[u8] = include_bytes!("../assets/icons/shield-check.svg");
+const MESSAGE_SQUARE_SVG: &[u8] = include_bytes!("../assets/icons/message-square.svg");
 
 const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/circle-help.svg", CIRCLE_HELP_SVG),
@@ -28,6 +29,7 @@ const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/pin-off.svg", PIN_OFF_SVG),
     ("icons/lock.svg", LOCK_SVG),
     ("icons/shield-check.svg", SHIELD_CHECK_SVG),
+    ("icons/message-square.svg", MESSAGE_SQUARE_SVG),
 ];
 
 /// Composite GPUI asset source serving VersyxDesk's bundled Lucide SVG icons
@@ -73,6 +75,7 @@ pub enum VersyxIcon {
     PinOff,
     Lock,
     ShieldCheck,
+    MessageSquare,
 }
 
 impl IconNamed for VersyxIcon {
@@ -90,6 +93,7 @@ impl IconNamed for VersyxIcon {
             Self::PinOff => "icons/pin-off.svg".into(),
             Self::Lock => "icons/lock.svg".into(),
             Self::ShieldCheck => "icons/shield-check.svg".into(),
+            Self::MessageSquare => "icons/message-square.svg".into(),
         }
     }
 }
@@ -113,6 +117,7 @@ mod tests {
             (VersyxIcon::PinOff, "icons/pin-off.svg"),
             (VersyxIcon::Lock, "icons/lock.svg"),
             (VersyxIcon::ShieldCheck, "icons/shield-check.svg"),
+            (VersyxIcon::MessageSquare, "icons/message-square.svg"),
         ];
 
         for (icon, expected_path) in icons {

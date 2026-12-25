@@ -1,8 +1,8 @@
 use crate::assets::VersyxIcon;
 use crate::color_picker;
 use crate::state::{
-    MIN_DRAW_RECT_PX, OverlayHighlightTarget, VersyxDeskWorkbench, ViewportDrawTarget,
-    clip_rect_to_desktop,
+    ANNOTATION_COLOR_PRESETS, AnnotationToolMode, MIN_DRAW_RECT_PX, OverlayHighlightTarget,
+    VersyxDeskWorkbench, ViewportDrawTarget, clip_rect_to_desktop,
 };
 use crate::theme::{self, ScaleMode};
 use crate::{ViewportShiftTab, ViewportTab};
@@ -12,14 +12,15 @@ use versyxdesk_core::types::{
     ActionPreviewMeta, AgentRunState, AgentRunStatus, AgentStepStatus, ControlMode, DesktopAction,
     HostGuardrails, HostProtocol, McpActivityRecord, McpActivityStatus, MonitorInfo,
     MouseButton as CoreMouseButton, RegionWatcherStatus, RemoteWindowInfo, ScreenRegion,
-    SessionInfo, SessionLeaseSnapshot, TypeMethod,
+    SessionInfo, SessionLeaseSnapshot, SupportChatSender, TypeMethod,
 };
 use gpui::{
-    AnyElement, Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, PinchEvent, Pixels, Point,
-    ScrollEvent, StatefulInteractiveElement as _, Styled as _, TouchPhase, Window, canvas, div,
-    fill, point, prelude::FluentBuilder as _, px, rgba, size,
+    AnyElement, Bounds, Context, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, PinchEvent,
+    Pixels, Point, ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TouchPhase, Window, canvas, div, fill, point, prelude::FluentBuilder as _, px, rgba, size,
 };
+use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName};
@@ -2422,21 +2423,29 @@ pub fn render_viewport(
     let pen_clip_primary = wb.viewport_bounds.clone();
     let pen_pill_excl_primary = wb.viewport_pen_exclusion_rects();
     let active_mon_idx = info.active_monitor_index;
+    let is_annotating = wb.annotation_mode.is_some();
 
     let rel_locked = wb.is_relative_mouse_effectively_locked();
-    let apply_remote_cursor = !rel_locked && wb.should_apply_remote_cursor(info);
+    let apply_remote_cursor = !rel_locked && !is_annotating && wb.should_apply_remote_cursor(info);
     wb.remote_cursor_render_ctx
         .set((apply_remote_cursor, remote_w, remote_h));
+    wb.primary_annotation_ctx.set((
+        !info.annotations_captured_in_video,
+        active_mon_idx,
+        remote_w,
+        remote_h,
+    ));
     crate::keyboard_grab::set_window_os_cursor_hidden(
         wb.window_hwnd,
         rel_locked
             || (wb.viewport_canvas_hovered
                 && !is_drawing
+                && !is_annotating
                 && !wb.is_side_by_side_active(info)
                 && apply_remote_cursor
                 && wb.remote_cursor_hide_os),
     );
-    let canvas_cursor = if is_drawing {
+    let canvas_cursor = if is_drawing || is_annotating {
         gpui::CursorStyle::Crosshair
     } else if apply_remote_cursor {
         wb.remote_cursor_style
@@ -2458,6 +2467,7 @@ pub fn render_viewport(
             let hide = this.is_relative_mouse_effectively_locked()
                 || (*hovered
                     && this.viewport_draw.is_none()
+                    && this.annotation_mode.is_none()
                     && this.remote_cursor_hide_os
                     && this.remote_cursor_render_ctx.get().0);
             crate::keyboard_grab::set_window_os_cursor_hidden(this.window_hwnd, hide);
@@ -2504,6 +2514,16 @@ pub fn render_viewport(
             let Some(cb) = cb_move.get() else {
                 return;
             };
+            if this.annotation_mode.is_some() {
+                if let Some((rx, ry)) =
+                    map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
+                {
+                    this.update_hover_coords_throttled(rx, ry, cx);
+                    this.handle_annotation_pointer_move(active_mon_idx, rx, ry, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
             if this.viewport_draw.is_some() {
                 if this.is_viewport_draw_dragging() {
                     if evt.dragging() {
@@ -2547,6 +2567,16 @@ pub fn render_viewport(
                     cx.stop_propagation();
                     return;
                 }
+                if this.annotation_mode.is_some() {
+                    if let Some(cb) = cb_down_l.get()
+                        && let Some((rx, ry)) =
+                            map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
+                    {
+                        this.handle_annotation_pointer_down(active_mon_idx, rx, ry, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.viewport_draw.is_some() {
                     if let Some(cb) = cb_down_l.get()
                         && let Some((rx, ry)) =
@@ -2575,7 +2605,10 @@ pub fn render_viewport(
         .on_mouse_down(
             MouseButton::Middle,
             cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
-                if this.relative_mouse_locked || this.viewport_draw.is_some() {
+                if this.relative_mouse_locked
+                    || this.viewport_draw.is_some()
+                    || this.annotation_mode.is_some()
+                {
                     cx.stop_propagation();
                     return;
                 }
@@ -2598,7 +2631,10 @@ pub fn render_viewport(
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
-                if this.relative_mouse_locked || this.viewport_draw.is_some() {
+                if this.relative_mouse_locked
+                    || this.viewport_draw.is_some()
+                    || this.annotation_mode.is_some()
+                {
                     cx.stop_propagation();
                     return;
                 }
@@ -2622,6 +2658,11 @@ pub fn render_viewport(
             MouseButton::Left,
             cx.listener(move |this, evt: &MouseUpEvent, window, cx| {
                 if this.relative_mouse_locked {
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.annotation_mode.is_some() {
+                    this.handle_annotation_pointer_up(cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -2651,7 +2692,10 @@ pub fn render_viewport(
         .on_mouse_up(
             MouseButton::Middle,
             cx.listener(move |this, evt: &MouseUpEvent, _, cx| {
-                if this.relative_mouse_locked || this.viewport_draw.is_some() {
+                if this.relative_mouse_locked
+                    || this.viewport_draw.is_some()
+                    || this.annotation_mode.is_some()
+                {
                     cx.stop_propagation();
                     return;
                 }
@@ -2671,7 +2715,10 @@ pub fn render_viewport(
         .on_mouse_up(
             MouseButton::Right,
             cx.listener(move |this, evt: &MouseUpEvent, _, cx| {
-                if this.relative_mouse_locked || this.viewport_draw.is_some() {
+                if this.relative_mouse_locked
+                    || this.viewport_draw.is_some()
+                    || this.annotation_mode.is_some()
+                {
                     cx.stop_propagation();
                     return;
                 }
@@ -2691,6 +2738,10 @@ pub fn render_viewport(
         .on_mouse_up_out(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
+                if this.annotation_mode.is_some() {
+                    this.handle_annotation_pointer_up(cx);
+                    return;
+                }
                 // During Draw Mode, let viewport-stage / root handlers finalize the drag using
                 // the live MouseUpEvent position so edge/taskbar drags snap cleanly to 0/max!
                 if this.relative_mouse_locked || this.viewport_draw.is_some() {
@@ -2710,7 +2761,10 @@ pub fn render_viewport(
         .on_mouse_up_out(
             MouseButton::Middle,
             cx.listener(|this, _, _, cx| {
-                if this.relative_mouse_locked || this.viewport_draw.is_some() {
+                if this.relative_mouse_locked
+                    || this.viewport_draw.is_some()
+                    || this.annotation_mode.is_some()
+                {
                     return;
                 }
                 let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Middle);
@@ -2727,7 +2781,10 @@ pub fn render_viewport(
         .on_mouse_up_out(
             MouseButton::Right,
             cx.listener(|this, _, _, cx| {
-                if this.relative_mouse_locked || this.viewport_draw.is_some() {
+                if this.relative_mouse_locked
+                    || this.viewport_draw.is_some()
+                    || this.annotation_mode.is_some()
+                {
                     return;
                 }
                 let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Right);
@@ -2742,7 +2799,7 @@ pub fn render_viewport(
             }),
         )
         .on_scroll(cx.listener(move |this, evt: &ScrollEvent, _, cx| {
-            if this.relative_mouse_locked {
+            if this.relative_mouse_locked || this.annotation_mode.is_some() {
                 cx.stop_propagation();
                 return;
             }
@@ -2763,7 +2820,7 @@ pub fn render_viewport(
             }
         }))
         .on_pinch(cx.listener(move |this, evt: &PinchEvent, _, cx| {
-            if this.relative_mouse_locked {
+            if this.relative_mouse_locked || this.annotation_mode.is_some() {
                 cx.stop_propagation();
                 return;
             }
@@ -2914,6 +2971,16 @@ pub fn render_viewport(
             y_lbl += step;
         }
     }
+
+    // Isolated 0 ms local vector annotation overlay (always mounted regardless of `show_overlays`
+    // so laser pointer & strokes render smoothly whenever `WDA_EXCLUDEFROMCAPTURE` is active,
+    // without triggering Workbench/TopBar/Sidebar repaints!).
+    frame_box = frame_box.child(
+        div()
+            .absolute()
+            .inset_0()
+            .child(wb.primary_annotation_view.clone()),
+    );
 
     // Saved Region, Protected No-Click Zone & Active Region Watcher Overlays + Rubber-Band Draw Canvas
     let session_watchers: Vec<_> = wb
@@ -3543,20 +3610,20 @@ pub fn render_viewport(
                 }
             }),
         )
-        .on_action(cx.listener(|this, _: &ViewportTab, _, cx| {
-            this.handle_viewport_tab(false, cx);
+        .on_action(cx.listener(|this, _: &ViewportTab, window, cx| {
+            this.handle_viewport_tab(false, window, cx);
         }))
-        .on_action(cx.listener(|this, _: &ViewportShiftTab, _, cx| {
-            this.handle_viewport_tab(true, cx);
+        .on_action(cx.listener(|this, _: &ViewportShiftTab, window, cx| {
+            this.handle_viewport_tab(true, window, cx);
         }))
         .on_key_down(cx.listener(|this, evt, window, cx| {
             this.handle_viewport_key_down(evt, window, cx);
         }))
-        .on_key_up(cx.listener(|this, evt, _, cx| {
-            this.handle_viewport_key_up(evt, cx);
+        .on_key_up(cx.listener(|this, evt, window, cx| {
+            this.handle_viewport_key_up(evt, window, cx);
         }))
-        .on_modifiers_changed(cx.listener(|this, evt, _, cx| {
-            this.handle_modifiers_changed(evt, cx);
+        .on_modifiers_changed(cx.listener(|this, evt, window, cx| {
+            this.handle_modifiers_changed(evt, window, cx);
         }))
         .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
             this.stage_dropped_files(paths.paths(), cx);
@@ -5801,6 +5868,562 @@ pub fn render_viewport(
                 )
             }
         })
+        // ---------------- FLOATING ANNOTATION TOOLBAR (TOP-CENTER) ----------------
+        .when_some(wb.annotation_mode, |stage, active_tool| {
+            let cur_color = wb.annotation_color_rgb;
+            let top_px = if window.is_fullscreen() && wb.is_fullscreen_pill_shown() {
+                54.0
+            } else {
+                12.0
+            };
+            stage.child(
+                div()
+                    .absolute()
+                    .top(px(top_px))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("vp-annotation-toolbar")
+                            .occlude()
+                            .cursor_default()
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(theme::RADIUS_MD))
+                            .bg(rgba(0x0e0e0ef4))
+                            .border_1()
+                            .border_color(theme::amber_border())
+                            .shadow_lg()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    this.update_remote_cursor_local_pos(None, cx);
+                                }
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .id("vp-annot-tool-laser")
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(if active_tool == AnnotationToolMode::Laser {
+                                        theme::amber_bg()
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    })
+                                    .border_1()
+                                    .border_color(if active_tool == AnnotationToolMode::Laser {
+                                        theme::amber_border()
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(theme::TEXT_XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if active_tool == AnnotationToolMode::Laser {
+                                        theme::amber_200()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
+                                    .hover(|s| {
+                                        s.bg(theme::bg_hover()).text_color(theme::text_white())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_annotation_tool(AnnotationToolMode::Laser, cx);
+                                    }))
+                                    .child("Laser"),
+                            )
+                            .child(
+                                div()
+                                    .id("vp-annot-tool-draw")
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(if active_tool == AnnotationToolMode::Draw {
+                                        theme::amber_bg()
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    })
+                                    .border_1()
+                                    .border_color(if active_tool == AnnotationToolMode::Draw {
+                                        theme::amber_border()
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(theme::TEXT_XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if active_tool == AnnotationToolMode::Draw {
+                                        theme::amber_200()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
+                                    .hover(|s| {
+                                        s.bg(theme::bg_hover()).text_color(theme::text_white())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_annotation_tool(AnnotationToolMode::Draw, cx);
+                                    }))
+                                    .child("Draw"),
+                            )
+                            .child(div().w(px(1.)).h(px(14.)).bg(theme::border_hairline()))
+                            .children(ANNOTATION_COLOR_PRESETS.iter().enumerate().map(
+                                |(idx, &(rgb, label))| {
+                                    let selected = cur_color == rgb;
+                                    let tip: SharedString = format!("Color: {label}").into();
+                                    div()
+                                        .id(("vp-annot-color", idx))
+                                        .size(px(20.))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .border_1()
+                                        .border_color(if selected {
+                                            theme::text_white()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .cursor_pointer()
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_annotation_color(rgb, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .size(px(12.))
+                                                .rounded_full()
+                                                .bg(rgba((rgb << 8) | 0xFF)),
+                                        )
+                                },
+                            ))
+                            .child(div().w(px(1.)).h(px(14.)).bg(theme::border_hairline()))
+                            .child(
+                                div()
+                                    .id("vp-annot-clear")
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::bg_pill())
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(theme::TEXT_XS))
+                                    .text_color(theme::text_secondary())
+                                    .hover(|s| {
+                                        s.bg(theme::bg_pill_hover())
+                                            .text_color(theme::text_white())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_annotations(cx);
+                                    }))
+                                    .child("Clear"),
+                            )
+                            .child(
+                                div()
+                                    .id("vp-annot-done")
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::bg_selected())
+                                    .border_1()
+                                    .border_color(theme::border_strong())
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(theme::TEXT_XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text_white())
+                                    .hover(|s| s.bg(theme::bg_white_06()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.exit_annotation_mode(window, cx);
+                                    }))
+                                    .child("Done (Esc)"),
+                            ),
+                    ),
+            )
+        })
+        // ---------------- OCCLUDED HOST ↔ CLIENT SUPPORT CHAT PANEL (BOTTOM-RIGHT) ----------------
+        .when(
+            wb.support_chat_open
+                && info.protocol == HostProtocol::Native
+                && info.connected
+                && info.support_chat_supported,
+            |stage| {
+                let msgs = wb
+                    .support_chat_messages
+                    .get(&info.id)
+                    .cloned()
+                    .unwrap_or_default();
+                let chat_allowed = info.support_chat_allowed;
+                let host_label = info.host_name.clone();
+                let drawer_w = (stage_w - 28.0).clamp(240.0, 320.0);
+                let drawer_h = (stage_h - 92.0).clamp(180.0, 360.0);
+                stage.child(
+                    div()
+                        .id("vp-support-chat-drawer")
+                        .occlude()
+                        .cursor_default()
+                        .absolute()
+                        .bottom(px(14.))
+                        .right(px(14.))
+                        .w(px(drawer_w))
+                        .h(px(drawer_h))
+                        .rounded(px(theme::RADIUS_MD))
+                        .bg(rgba(0x0e0e0ef7))
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            if *hovered {
+                                this.update_remote_cursor_local_pos(None, cx);
+                            }
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .on_action(|_: &ViewportTab, _, cx| cx.stop_propagation())
+                        .on_action(|_: &ViewportShiftTab, _, cx| cx.stop_propagation())
+                        .on_key_down(|evt: &gpui::KeyDownEvent, _, cx| {
+                            if !evt.keystroke.key.eq_ignore_ascii_case("escape") {
+                                cx.stop_propagation();
+                            }
+                        })
+                        .on_key_up(|_, _, cx| cx.stop_propagation())
+                        .on_modifiers_changed(|_, _, cx| cx.stop_propagation())
+                        // Header
+                        .child(
+                            div()
+                                .flex_none()
+                                .w_full()
+                                .px(px(12.))
+                                .py(px(8.))
+                                .border_b_1()
+                                .border_color(theme::border_subtle())
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .truncate()
+                                                .text_size(px(theme::TEXT_SM))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme::text_white())
+                                                .child(format!("Host Chat · {host_label}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .truncate()
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .text_color(theme::text_dim())
+                                                .child(if chat_allowed {
+                                                    "Ephemeral attended support · never saved to disk"
+                                                } else {
+                                                    "Disabled on remote host"
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("vp-support-chat-close")
+                                        .flex_none()
+                                        .size(px(22.))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .text_color(theme::text_muted())
+                                        .hover(|s| {
+                                            s.bg(theme::bg_hover())
+                                                .text_color(theme::text_white())
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_support_chat(window, cx);
+                                        }))
+                                        .child(Icon::new(IconName::Close).size(px(12.))),
+                                ),
+                        )
+                        // Scrollable message list (.flex().flex_col().overflow_hidden() wrapper!)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .relative()
+                                .child(
+                                    div()
+                                        .id("vp-support-chat-scroll")
+                                        .size_full()
+                                        .overflow_y_scroll()
+                                        .track_scroll(&wb.support_chat_scroll)
+                                        .child(if msgs.is_empty() {
+                                            div()
+                                                .w_full()
+                                                .px(px(16.))
+                                                .py(px(36.))
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(theme::TEXT_XS))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme::text_secondary())
+                                                        .child("No messages yet"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(theme::TEXT_2XS))
+                                                        .text_color(theme::text_dim())
+                                                        .child(
+                                                            "Messages appear in the remote Host Card Chat tab.",
+                                                        ),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .w_full()
+                                                .p(px(10.))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.))
+                                                .children(msgs.into_iter().map(|m| {
+                                                    let is_own_client = m.sender
+                                                        == SupportChatSender::Client
+                                                        && m.client_msg_id
+                                                            .as_deref()
+                                                            .is_some_and(|cid| {
+                                                                wb.own_support_chat_msg_ids
+                                                                    .contains(cid)
+                                                            });
+                                                    let is_other_client = m.sender
+                                                        == SupportChatSender::Client
+                                                        && !is_own_client;
+                                                    let is_system =
+                                                        m.sender == SupportChatSender::System;
+                                                    let time_str =
+                                                        chrono::DateTime::from_timestamp_millis(
+                                                            m.timestamp_ms,
+                                                        )
+                                                        .map(|dt| {
+                                                            dt.with_timezone(&chrono::Local)
+                                                                .format("%H:%M")
+                                                                .to_string()
+                                                        })
+                                                        .unwrap_or_default();
+                                                    div()
+                                                        .w_full()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .when(is_own_client, |d| d.items_end())
+                                                        .when(!is_own_client, |d| d.items_start())
+                                                        .child(
+                                                            div()
+                                                                .max_w(px((drawer_w - 70.0).max(160.0)))
+                                                                .px(px(9.))
+                                                                .py(px(6.))
+                                                                .rounded(px(theme::RADIUS_SM))
+                                                                .bg(if is_system {
+                                                                    theme::amber_bg()
+                                                                } else if is_own_client {
+                                                                    theme::bg_selected()
+                                                                } else {
+                                                                    theme::bg_elevated()
+                                                                })
+                                                                .border_1()
+                                                                .border_color(if is_system {
+                                                                    theme::amber_border()
+                                                                } else if is_own_client {
+                                                                    theme::border_strong()
+                                                                } else {
+                                                                    theme::border_subtle()
+                                                                })
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(2.))
+                                                                .child(
+                                                                    div()
+                                                                        .w_full()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_between()
+                                                                        .gap(px(8.))
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_1()
+                                                                                .min_w_0()
+                                                                                .truncate()
+                                                                                .text_size(px(
+                                                                                    theme::TEXT_2XS,
+                                                                                ))
+                                                                                .font_weight(
+                                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                                )
+                                                                                .text_color(
+                                                                                    if is_system {
+                                                                                        theme::amber_200()
+                                                                                    } else if is_own_client || is_other_client {
+                                                                                        theme::sky_300()
+                                                                                    } else {
+                                                                                        theme::amber_300()
+                                                                                    },
+                                                                                )
+                                                                                .child(
+                                                                                    if is_system {
+                                                                                        "Host Notice"
+                                                                                            .to_string()
+                                                                                    } else if is_own_client {
+                                                                                        "You"
+                                                                                            .to_string()
+                                                                                    } else {
+                                                                                        m.sender_name
+                                                                                    },
+                                                                                ),
+                                                                        )
+                                                                        .when(
+                                                                            !time_str.is_empty(),
+                                                                            |r| {
+                                                                                r.child(
+                                                                                    div()
+                                                                                        .flex_none()
+                                                                                        .font_family(
+                                                                                            theme::MONO_FONT,
+                                                                                        )
+                                                                                        .text_size(
+                                                                                            px(9.5),
+                                                                                        )
+                                                                                        .text_color(
+                                                                                            theme::text_dim(),
+                                                                                        )
+                                                                                        .child(
+                                                                                            time_str,
+                                                                                        ),
+                                                                                )
+                                                                            },
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .w_full()
+                                                                        .text_size(px(theme::TEXT_XS))
+                                                                        .text_color(
+                                                                            theme::text_primary(),
+                                                                        )
+                                                                        .child(m.text),
+                                                                ),
+                                                        )
+                                                }))
+                                                .into_any_element()
+                                        }),
+                                )
+                                .vertical_scrollbar(&wb.support_chat_scroll),
+                        )
+                        // Composer footer
+                        .child(
+                            div()
+                                .flex_none()
+                                .w_full()
+                                .p(px(8.))
+                                .border_t_1()
+                                .border_color(theme::border_subtle())
+                                .bg(theme::bg_topbar())
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            <Input as gpui::Styled>::h(
+                                                Input::new(&wb.support_chat_input)
+                                                    .disabled(!chat_allowed),
+                                                px(28.),
+                                            )
+                                            .bg(theme::bg_input())
+                                            .text_size(px(theme::TEXT_XS))
+                                            .text_color(theme::text_primary()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("vp-support-chat-send")
+                                        .flex_none()
+                                        .h(px(28.))
+                                        .px(px(10.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if chat_allowed {
+                                            theme::bg_selected()
+                                        } else {
+                                            theme::bg_card()
+                                        })
+                                        .border_1()
+                                        .border_color(if chat_allowed {
+                                            theme::border_strong()
+                                        } else {
+                                            theme::border_subtle()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if chat_allowed {
+                                            theme::text_white()
+                                        } else {
+                                            theme::text_dim()
+                                        })
+                                        .when(chat_allowed, |btn| {
+                                            btn.cursor_pointer()
+                                                .hover(|s| s.bg(theme::bg_white_06()))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.send_support_chat_message(window, cx);
+                                                }))
+                                        })
+                                        .child("Send"),
+                                ),
+                        ),
+                )
+            },
+        )
 }
 
 /// Renders 2..=4 remote displays simultaneously in Side-by-Side (2 displays) or 2×2 grid (3–4
@@ -5837,11 +6460,14 @@ fn render_side_by_side_stage(
     let canvas_avail_h = (cell_h - tile_hdr_h - 4.0).max(60.0);
     let canvas_avail_w = (cell_w - 4.0).max(80.0);
 
-    let apply_cursor = wb.should_apply_remote_cursor(info);
+    let is_annotating = wb.annotation_mode.is_some();
+    let apply_cursor = !is_annotating && wb.should_apply_remote_cursor(info);
     // Side-by-Side does not mount the single-monitor `RemoteCursorView` bitmap overlay, so
     // fall back to `Arrow` whenever the remote PC is showing a custom bitmap cursor (avoiding
     // hiding the local OS pointer with no replacement bitmap!).
-    let canvas_cursor = if apply_cursor && !wb.remote_cursor_has_custom_image {
+    let canvas_cursor = if is_annotating {
+        gpui::CursorStyle::Crosshair
+    } else if apply_cursor && !wb.remote_cursor_has_custom_image {
         wb.remote_cursor_style
     } else {
         gpui::CursorStyle::Arrow
@@ -5872,6 +6498,20 @@ fn render_side_by_side_stage(
             Some(wb.desktop_frame_view.clone())
         } else {
             wb.secondary_frame_views.get(&mon_idx).cloned()
+        };
+        let annot_entity = if is_primary {
+            wb.primary_annotation_ctx.set((
+                !info.annotations_captured_in_video,
+                mon_idx,
+                rw,
+                rh,
+            ));
+            Some(wb.primary_annotation_view.clone())
+        } else {
+            wb.secondary_annotation_views.get(&mon_idx).map(|(av, ctx)| {
+                ctx.set((!info.annotations_captured_in_video, mon_idx, rw, rh));
+                av.clone()
+            })
         };
         let bounds_cell = if is_primary {
             wb.viewport_canvas_bounds.clone()
@@ -6053,6 +6693,9 @@ fn render_side_by_side_stage(
                     .when_some(frame_entity, |box_div, fv| {
                         box_div.child(div().absolute().inset_0().child(fv))
                     })
+                    .when_some(annot_entity, |box_div, av| {
+                        box_div.child(div().absolute().inset_0().child(av))
+                    })
                     .when(is_primary, |box_div| {
                         box_div
                             .when_some(
@@ -6092,6 +6735,16 @@ fn render_side_by_side_stage(
                         let Some(cb) = cb_move.get() else {
                             return;
                         };
+                        if this.annotation_mode.is_some() {
+                            if let Some((rx, ry)) =
+                                map_canvas_point_to_remote(evt.position, cb, rw, rh)
+                            {
+                                this.update_hover_coords_throttled(rx, ry, cx);
+                                this.handle_annotation_pointer_move(mon_idx, rx, ry, cx);
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
                         if let Some((rx, ry)) = map_canvas_point_to_remote(evt.position, cb, rw, rh)
                         {
                             this.handle_side_by_side_mouse_move(mon_idx, rx, ry, cx);
@@ -6101,6 +6754,16 @@ fn render_side_by_side_stage(
                         MouseButton::Left,
                         cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
                             if this.relative_mouse_locked {
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if this.annotation_mode.is_some() {
+                                if let Some(cb) = cb_down_l.get()
+                                    && let Some((rx, ry)) =
+                                        map_canvas_point_to_remote(evt.position, cb, rw, rh)
+                                {
+                                    this.handle_annotation_pointer_down(mon_idx, rx, ry, cx);
+                                }
                                 cx.stop_propagation();
                                 return;
                             }
@@ -6138,7 +6801,7 @@ fn render_side_by_side_stage(
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
-                            if this.relative_mouse_locked {
+                            if this.relative_mouse_locked || this.annotation_mode.is_some() {
                                 cx.stop_propagation();
                                 return;
                             }
@@ -6176,7 +6839,7 @@ fn render_side_by_side_stage(
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
-                            if this.relative_mouse_locked {
+                            if this.relative_mouse_locked || this.annotation_mode.is_some() {
                                 cx.stop_propagation();
                                 return;
                             }
@@ -6218,6 +6881,11 @@ fn render_side_by_side_stage(
                                 cx.stop_propagation();
                                 return;
                             }
+                            if this.annotation_mode.is_some() {
+                                this.handle_annotation_pointer_up(cx);
+                                cx.stop_propagation();
+                                return;
+                            }
                             this.pressed_mouse_mask &=
                                 !VersyxDeskWorkbench::mouse_button_bit(MouseButton::Left);
                             if let (Some(cb), Some(s)) = (cb_up_l.get(), &this.active_session)
@@ -6241,7 +6909,7 @@ fn render_side_by_side_stage(
                     .on_mouse_up(
                         MouseButton::Middle,
                         cx.listener(move |this, evt: &MouseUpEvent, _, cx| {
-                            if this.relative_mouse_locked {
+                            if this.relative_mouse_locked || this.annotation_mode.is_some() {
                                 cx.stop_propagation();
                                 return;
                             }
@@ -6273,7 +6941,7 @@ fn render_side_by_side_stage(
                     .on_mouse_up(
                         MouseButton::Right,
                         cx.listener(move |this, evt: &MouseUpEvent, _, cx| {
-                            if this.relative_mouse_locked {
+                            if this.relative_mouse_locked || this.annotation_mode.is_some() {
                                 cx.stop_propagation();
                                 return;
                             }
@@ -6300,6 +6968,10 @@ fn render_side_by_side_stage(
                     .on_mouse_up_out(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
+                            if this.annotation_mode.is_some() {
+                                this.handle_annotation_pointer_up(cx);
+                                return;
+                            }
                             // Only release on this tile if it was the last hovered tile — prevents
                             // cross-tile drags from warping button-up back onto the origin monitor!
                             if this.relative_mouse_locked
@@ -6336,6 +7008,7 @@ fn render_side_by_side_stage(
                         MouseButton::Middle,
                         cx.listener(move |this, _, _, cx| {
                             if this.relative_mouse_locked
+                                || this.annotation_mode.is_some()
                                 || !this.hovered_monitor_index.is_none_or(|m| m == mon_idx)
                             {
                                 return;
@@ -6369,6 +7042,7 @@ fn render_side_by_side_stage(
                         MouseButton::Right,
                         cx.listener(move |this, _, _, cx| {
                             if this.relative_mouse_locked
+                                || this.annotation_mode.is_some()
                                 || !this.hovered_monitor_index.is_none_or(|m| m == mon_idx)
                             {
                                 return;
@@ -6399,7 +7073,7 @@ fn render_side_by_side_stage(
                         }),
                     )
                     .on_scroll(cx.listener(move |this, evt: &ScrollEvent, _, cx| {
-                        if this.relative_mouse_locked {
+                        if this.relative_mouse_locked || this.annotation_mode.is_some() {
                             cx.stop_propagation();
                             return;
                         }
@@ -6416,7 +7090,7 @@ fn render_side_by_side_stage(
                         }
                     }))
                     .on_pinch(cx.listener(move |this, evt: &PinchEvent, _, cx| {
-                        if this.relative_mouse_locked {
+                        if this.relative_mouse_locked || this.annotation_mode.is_some() {
                             cx.stop_propagation();
                             return;
                         }

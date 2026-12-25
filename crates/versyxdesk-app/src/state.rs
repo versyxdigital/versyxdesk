@@ -41,17 +41,23 @@ use versyxdesk_core::desktop::dvr_export::{
     paired_markdown_path, render_dvr_markdown_audit, write_export_bytes_atomic,
 };
 use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
-use versyxdesk_core::desktop::keysyms::{hotkey_to_key_events, keysym};
+use versyxdesk_core::desktop::keysyms::{
+    MAX_KEY_DECK_ENTRIES, format_key_deck_combo, hotkey_to_key_events, keysym,
+    parse_key_deck_chord,
+};
 use versyxdesk_core::desktop::native_proto::{
-    DisplayModeEntry, DisplayModeResponsePayload, FileTransferDirection, HostUpdatePhase,
-    HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES, MAX_SUBSCRIBED_MONITORS,
-    NativePinchGestureEvent, PINCH_FLAG_PREFER_TOUCH, PINCH_SCALE_DELTA_PPM_MAX, PinchPhase,
-    PinchWheelAccumulator, PowerActionKind, PrecisionScrollAccumulator, RemoteFileEntry,
-    StandardCursorKind, pick_closest_display_mode,
+    AnnotationEventPayload, AnnotationPoint, DEFAULT_ANNOTATION_COLOR_RGB,
+    DEFAULT_ANNOTATION_THICKNESS_PX, DisplayModeEntry, DisplayModeResponsePayload,
+    FileTransferDirection, HostUpdatePhase, HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES,
+    MAX_SUBSCRIBED_MONITORS, MAX_SUPPORT_CHAT_HISTORY, NativePinchGestureEvent,
+    PINCH_FLAG_PREFER_TOUCH, PINCH_SCALE_DELTA_PPM_MAX, PinchPhase, PinchWheelAccumulator,
+    PowerActionKind, PrecisionScrollAccumulator, RemoteFileEntry, StandardCursorKind,
+    SupportChatEventPayload, SupportChatSender, pick_closest_display_mode,
 };
 use versyxdesk_core::desktop::power::{
     parse_and_normalize_mac, send_wol_magic_packet, validate_wol_broadcast,
 };
+use versyxdesk_core::desktop::reachability::probe_hosts_reachability;
 use versyxdesk_core::desktop::session_manager::{
     DesktopSession, SESSION_MANAGER, UploadPathOutcome, resolve_default_downloads_dir,
 };
@@ -89,15 +95,17 @@ use versyxdesk_core::types::{
     AutonomyMode, ControlMode, CoopBoardKind, DesktopAction, DvrExportFormat, DvrExportOptions,
     FileTransferProgressInfo, FileTransferState, FleetDispatchRun, FleetDispatchStatus,
     HarnessMode, HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig,
+    HostReachabilityInfo, KeyDeckEntry,
     KeyboardGrabEscapeChord, McpActivityRecord, MonitorInfo, MouseButton as CoreMouseButton,
     NewlineMode, OcrFallbackMode, OcrMatchMode, OpenAISubMode, PendingApprovalItem,
     PendingApprovalKind, PinchGestureMode, Playbook, PlaybookKind, PlaybookParam, ProtectedZone,
     ProviderId,
     RdpSecurity, RecordedAction, RegionWatcherAlert, RegionWatcherInfo, RegionWatcherTrigger,
     RemoteWindowInfo, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion,
-    SessionCoopSnapshot, SessionInfo, SessionStreamEvent, SshAuthMethod, SshTunnelConfig,
+    SessionCoopSnapshot, SessionInfo, SessionRecordingFormat, SessionRecordingOptions,
+    SessionStreamEvent, SshAuthMethod, SshTunnelConfig,
     TimelineFrame, TransferredFileInfo, TypeMethod, UiInspectOptions, UiInspectScope,
-    VaultLockMode, VaultPublicStatus, WindowsHelloAvailability,
+    VaultLockMode, VaultPublicStatus, WindowsHelloAvailability, parse_host_tags_csv,
 };
 use versyxdesk_core::updater::{
     self, DownloadProgress, DownloadStage, InstallEligibility, SemVer, StagedUpdate,
@@ -106,9 +114,9 @@ use versyxdesk_core::updater::{
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Corners, CursorStyle, Entity,
     FocusHandle, Focusable as _, IntoElement, KeyDownEvent, KeyUpEvent, Modifiers,
-    ModifiersChangedEvent, MouseButton, ParentElement as _, Pixels, Point, Render, RenderImage,
-    ScrollHandle, Styled as _, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas,
-    div, point, px, rgba, size,
+    ModifiersChangedEvent, MouseButton, ParentElement as _, PathBuilder, Pixels, Point, Render,
+    RenderImage, ScrollHandle, Styled as _, Task, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, canvas, div, fill, point, px, rgba, size,
 };
 use gpui_component::Root;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
@@ -661,6 +669,276 @@ pub enum RegionWatcherTriggerMode {
     OcrMatch,
 }
 
+/// Local attended-support annotation tool mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnotationToolMode {
+    Laser,
+    Draw,
+}
+
+/// Curated 4-color preset palette for on-screen laser pointer and freehand callout strokes.
+pub const ANNOTATION_COLOR_PRESETS: [(u32, &str); 4] = [
+    (0x00EF_4444, "Red"),
+    (0x00F5_9E0B, "Amber"),
+    (0x0038_BDF8, "Sky"),
+    (0x0022_C55E, "Green"),
+];
+
+pub const LOCAL_LASER_HOLD_MS: u64 = 350;
+pub const LOCAL_LASER_FADE_MS: u64 = 850;
+pub const LOCAL_STROKE_HOLD_MS: u64 = 10_000;
+pub const LOCAL_STROKE_FADE_MS: u64 = 2_000;
+const LOCAL_MAX_STROKES: usize = 64;
+const LOCAL_MAX_POINTS_PER_STROKE: usize = 512;
+
+#[derive(Debug, Clone)]
+pub struct LocalLaserOverlay {
+    pub monitor_index: u32,
+    pub x: i32,
+    pub y: i32,
+    pub color_rgb: u32,
+    pub updated_at: Instant,
+}
+
+impl LocalLaserOverlay {
+    pub fn opacity_at(&self, now: Instant) -> f32 {
+        let ms = now.saturating_duration_since(self.updated_at).as_millis() as u64;
+        if ms <= LOCAL_LASER_HOLD_MS {
+            1.0
+        } else if ms < LOCAL_LASER_HOLD_MS + LOCAL_LASER_FADE_MS {
+            (1.0 - (ms - LOCAL_LASER_HOLD_MS) as f32 / (LOCAL_LASER_FADE_MS as f32)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalStrokeOverlay {
+    pub stroke_id: u64,
+    pub monitor_index: u32,
+    pub color_rgb: u32,
+    pub thickness_px: u8,
+    pub points: Vec<AnnotationPoint>,
+    pub updated_at: Instant,
+    pub finished: bool,
+}
+
+impl LocalStrokeOverlay {
+    pub fn opacity_at(&self, now: Instant) -> f32 {
+        let ms = now.saturating_duration_since(self.updated_at).as_millis() as u64;
+        let hold = if self.finished {
+            LOCAL_STROKE_HOLD_MS
+        } else {
+            15_000
+        };
+        if ms <= hold {
+            1.0
+        } else if ms < hold + LOCAL_STROKE_FADE_MS {
+            (1.0 - (ms - hold) as f32 / (LOCAL_STROKE_FADE_MS as f32)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Shared local annotation scene rendered by isolated `LocalAnnotationOverlayView` entities.
+#[derive(Default)]
+pub struct LocalAnnotationScene {
+    pub laser: Option<LocalLaserOverlay>,
+    pub strokes: std::collections::VecDeque<LocalStrokeOverlay>,
+}
+
+impl LocalAnnotationScene {
+    pub fn is_empty(&self) -> bool {
+        self.laser.is_none() && self.strokes.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.laser = None;
+        self.strokes.clear();
+    }
+}
+
+/// `(enabled, monitor_index, remote_w, remote_h)` updated lock-free on viewport render.
+pub type LocalAnnotationRenderCtx = Rc<Cell<(bool, u32, u32, u32)>>;
+
+/// Isolated GPUI view entity for 0 ms local vector rendering of laser pointer & freehand callout
+/// strokes whenever `WDA_EXCLUDEFROMCAPTURE` excludes the host overlay from capture.
+/// Keeps 60 Hz laser/draw pointer movement & fade animations completely decoupled from
+/// Workbench, TopBar, Sidebar, and Markdown repaints!
+pub struct LocalAnnotationOverlayView {
+    scene: Rc<RefCell<LocalAnnotationScene>>,
+    render_ctx: LocalAnnotationRenderCtx,
+}
+
+impl LocalAnnotationOverlayView {
+    pub fn new(
+        scene: Rc<RefCell<LocalAnnotationScene>>,
+        render_ctx: LocalAnnotationRenderCtx,
+    ) -> Self {
+        Self { scene, render_ctx }
+    }
+}
+
+impl Render for LocalAnnotationOverlayView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let (enabled, mon_idx, remote_w, remote_h) = self.render_ctx.get();
+        if !enabled || remote_w == 0 || remote_h == 0 {
+            return div().into_any_element();
+        }
+        let now_paint = Instant::now();
+        let scene = self.scene.borrow();
+        let laser_snap = scene
+            .laser
+            .as_ref()
+            .filter(|l| l.monitor_index == mon_idx)
+            .map(|l| (l.x as f32, l.y as f32, l.color_rgb, l.opacity_at(now_paint)))
+            .filter(|(_, _, _, op)| *op > 0.001);
+        struct LocalStrokePaint {
+            rgb: u32,
+            thick: f32,
+            opacity: f32,
+            pts: Vec<(f32, f32)>,
+        }
+        let strokes_snap: Vec<LocalStrokePaint> = scene
+            .strokes
+            .iter()
+            .filter(|st| st.monitor_index == mon_idx && !st.points.is_empty())
+            .filter_map(|st| {
+                let opacity = st.opacity_at(now_paint);
+                if opacity <= 0.001 {
+                    return None;
+                }
+                let pts: Vec<(f32, f32)> =
+                    st.points.iter().map(|p| (p.x as f32, p.y as f32)).collect();
+                Some(LocalStrokePaint {
+                    rgb: st.color_rgb,
+                    thick: f32::from(st.thickness_px),
+                    opacity,
+                    pts,
+                })
+            })
+            .collect();
+        drop(scene);
+
+        if laser_snap.is_none() && strokes_snap.is_empty() {
+            return div().into_any_element();
+        }
+
+        canvas(
+            move |bounds, _, _| bounds,
+            move |bounds, _, window, _cx| {
+                let ox: f32 = bounds.origin.x.into();
+                let oy: f32 = bounds.origin.y.into();
+                let bw: f32 = bounds.size.width.into();
+                let bh: f32 = bounds.size.height.into();
+                if bw <= 1.0 || bh <= 1.0 {
+                    return;
+                }
+                let actual_sx = bw / remote_w as f32;
+                let actual_sy = bh / remote_h as f32;
+                let avg_s = ((actual_sx + actual_sy) * 0.5).clamp(0.35, 2.5);
+                let rgb_alpha = |rgb: u32, a: f32| {
+                    let aa = (a.clamp(0.0, 1.0) * 255.0).round() as u32;
+                    rgba(((rgb & 0x00FF_FFFF) << 8) | (aa & 0xFF))
+                };
+
+                for stroke in &strokes_snap {
+                    let (rgb, thick, op, pts) =
+                        (stroke.rgb, stroke.thick, stroke.opacity, &stroke.pts);
+                    let stroke_w = (thick * avg_s).max(2.0);
+                    if pts.len() == 1 {
+                        let cx_p = ox + pts[0].0 * actual_sx;
+                        let cy_p = oy + pts[0].1 * actual_sy;
+                        let r = (stroke_w * 0.6).max(2.0);
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(
+                                    point(px(cx_p - r), px(cy_p - r)),
+                                    size(px(r * 2.0), px(r * 2.0)),
+                                ),
+                                rgb_alpha(rgb, 0.94 * op),
+                            )
+                            .corner_radii(Corners::all(px(r))),
+                        );
+                    } else {
+                        let mut halo = PathBuilder::stroke(px(stroke_w + 2.5));
+                        halo.move_to(point(
+                            px(ox + pts[0].0 * actual_sx),
+                            px(oy + pts[0].1 * actual_sy),
+                        ));
+                        for p in &pts[1..] {
+                            halo.line_to(point(
+                                px(ox + p.0 * actual_sx),
+                                px(oy + p.1 * actual_sy),
+                            ));
+                        }
+                        if let Ok(path) = halo.build() {
+                            window.paint_path(path, rgb_alpha(0x000C_0C0E, 0.42 * op));
+                        }
+
+                        let mut pb = PathBuilder::stroke(px(stroke_w));
+                        pb.move_to(point(
+                            px(ox + pts[0].0 * actual_sx),
+                            px(oy + pts[0].1 * actual_sy),
+                        ));
+                        for p in &pts[1..] {
+                            pb.line_to(point(
+                                px(ox + p.0 * actual_sx),
+                                px(oy + p.1 * actual_sy),
+                            ));
+                        }
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, rgb_alpha(rgb, 0.94 * op));
+                        }
+                    }
+                }
+
+                if let Some((lx, ly, rgb, op)) = laser_snap {
+                    let cx_p = ox + lx * actual_sx;
+                    let cy_p = oy + ly * actual_sy;
+                    let outer_r = (16.0 * avg_s).clamp(10.0, 24.0);
+                    let ring_r = (7.0 * avg_s).clamp(4.5, 11.0);
+                    let core_r = (3.2 * avg_s).clamp(2.2, 5.5);
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(px(cx_p - outer_r), px(cy_p - outer_r)),
+                                size(px(outer_r * 2.0), px(outer_r * 2.0)),
+                            ),
+                            rgb_alpha(rgb, 0.28 * op),
+                        )
+                        .corner_radii(Corners::all(px(outer_r))),
+                    );
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(px(cx_p - ring_r), px(cy_p - ring_r)),
+                                size(px(ring_r * 2.0), px(ring_r * 2.0)),
+                            ),
+                            rgb_alpha(rgb, 0.90 * op),
+                        )
+                        .corner_radii(Corners::all(px(ring_r))),
+                    );
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(px(cx_p - core_r), px(cy_p - core_r)),
+                                size(px(core_r * 2.0), px(core_r * 2.0)),
+                            ),
+                            rgb_alpha(0x00FF_FFFF, 0.95 * op),
+                        )
+                        .corner_radii(Corners::all(px(core_r))),
+                    );
+                }
+            },
+        )
+        .size_full()
+        .into_any_element()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ViewportDrawTarget {
     SavedRegion {
@@ -926,6 +1204,7 @@ pub struct HostModalInputs {
     pub pairing_uri: Entity<InputState>,
     pub name: Entity<InputState>,
     pub description: Entity<InputState>,
+    pub tags: Entity<InputState>,
     pub hostname: Entity<InputState>,
     pub port: Entity<InputState>,
     pub username: Entity<InputState>,
@@ -960,6 +1239,15 @@ pub struct ControlInputs {
     pub blocked_hotkey: Entity<InputState>,
     pub watcher_name: Entity<InputState>,
     pub watcher_ocr_pattern: Entity<InputState>,
+    pub key_deck_label: Entity<InputState>,
+    pub key_deck_chord: Entity<InputState>,
+    pub key_deck_desc: Entity<InputState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyDeckScope {
+    Global,
+    ThisHost,
 }
 
 pub struct ProviderInputs {
@@ -1268,6 +1556,8 @@ pub struct VersyxDeskWorkbench {
     pending_monitor_windows: HashMap<(String, u32), usize>,
     pub side_by_side_monitors: Vec<u32>,
     pub secondary_frame_views: HashMap<u32, Entity<DesktopFrameView>>,
+    pub secondary_annotation_views:
+        HashMap<u32, (Entity<LocalAnnotationOverlayView>, LocalAnnotationRenderCtx)>,
     secondary_frame_tasks: HashMap<u32, Task<()>>,
     pub secondary_canvas_bounds: HashMap<u32, Rc<Cell<Option<Bounds<Pixels>>>>>,
     pub hovered_monitor_index: Option<u32>,
@@ -1359,6 +1649,24 @@ pub struct VersyxDeskWorkbench {
     pub host_switcher_open: bool,
     pub help_popover_open: bool,
     pub audio_popover_open: bool,
+
+    // Mission Control Scale (instant search, tag filtering/grouping, optional reachability probes)
+    pub mc_search_input: Entity<InputState>,
+    pub mc_selected_tag: Option<String>,
+    pub mc_group_by_tag: bool,
+    pub probe_host_reachability: bool,
+    pub host_reachability: HashMap<String, HostReachabilityInfo>,
+    pub reachability_probing: bool,
+    reachability_probe_gen: u64,
+    reachability_probe_abort: Option<tokio::task::AbortHandle>,
+    last_reachability_probe_at: Option<Instant>,
+
+    // Global Ctrl+K Command Palette
+    pub command_palette_open: bool,
+    pub command_palette_input: Entity<InputState>,
+    pub command_palette_selected: usize,
+    pub command_palette_scroll: ScrollHandle,
+    pending_clear_command_palette_input: bool,
     pub audio_volume_dragging: bool,
     pub audio_slider_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub audio_muted: bool,
@@ -1495,6 +1803,27 @@ pub struct VersyxDeskWorkbench {
     pub hud_toast: Option<HudToast>,
     pub copied_badge: Option<(String, Instant)>,
 
+    // Attended support tools (click-through laser pointer, freehand annotations & Host ↔ Client chat)
+    pub annotation_mode: Option<AnnotationToolMode>,
+    pub annotation_color_rgb: u32,
+    pub annotation_thickness_px: u8,
+    pub local_annotation_scene: Rc<RefCell<LocalAnnotationScene>>,
+    pub primary_annotation_view: Entity<LocalAnnotationOverlayView>,
+    pub primary_annotation_ctx: LocalAnnotationRenderCtx,
+    pub active_annotation_stroke_id: Option<u64>,
+    next_annotation_stroke_id: u64,
+    last_laser_send_at: Option<Instant>,
+    last_annotation_repaint_at: Option<Instant>,
+    pub support_chat_open: bool,
+    pub support_chat_messages: HashMap<String, Vec<SupportChatEventPayload>>,
+    pub support_chat_unread: HashMap<String, usize>,
+    support_chat_seen_ids: HashMap<String, u64>,
+    pub own_support_chat_msg_ids: HashSet<String>,
+    own_support_chat_msg_order: std::collections::VecDeque<String>,
+    pub support_chat_scroll: ScrollHandle,
+    pub support_chat_input: Entity<InputState>,
+    pending_clear_support_chat_input: bool,
+
     // Multi-agent collaboration & Shared Coordination Board UI state
     pub selected_agent_run_id: Option<String>,
     pub session_coop_snapshot: Option<SessionCoopSnapshot>,
@@ -1584,6 +1913,14 @@ pub struct VersyxDeskWorkbench {
     pub control_restore_clipboard: bool,
     pub show_video_decoder_diag: bool,
     pub replaying_actions: bool,
+    pub key_deck_edit_open: bool,
+    pub key_deck_scope: KeyDeckScope,
+    pub key_deck_editing_id: Option<String>,
+    pub key_deck_error: Option<String>,
+    pending_clear_key_deck_inputs: bool,
+    pub recording_format: SessionRecordingFormat,
+    pub recording_include_audio: bool,
+    pub recording_busy: HashSet<String>,
     pub control_inputs: ControlInputs,
 
     // Providers tab & telemetry state
@@ -1691,6 +2028,7 @@ impl VersyxDeskWorkbench {
             ),
             name: single_input("e.g. Lab Windows 11 Workstation", "", false, window, cx),
             description: single_input("Optional notes", "", false, window, cx),
+            tags: single_input("e.g. prod, gpu, office", "", false, window, cx),
             hostname: single_input("192.168.1.50", "", false, window, cx),
             port: single_input("3389", "3389", false, window, cx),
             username: single_input("Administrator", "", false, window, cx),
@@ -1731,6 +2069,9 @@ impl VersyxDeskWorkbench {
                 window,
                 cx,
             ),
+            key_deck_label: single_input("Label (e.g. Clipboard History)", "", false, window, cx),
+            key_deck_chord: single_input("Chord (e.g. Win+V, Ctrl+Shift+P)", "", false, window, cx),
+            key_deck_desc: single_input("Optional description", "", false, window, cx),
         };
 
         let p = &cfg.providers;
@@ -1888,6 +2229,7 @@ impl VersyxDeskWorkbench {
         };
 
         let clipboard_input = multi_input("Clipboard text to push to PC…", 4, window, cx);
+        let support_chat_input = single_input("Message remote host user…", "", false, window, cx);
         let resize_w_input = single_input("Width", "1280", false, window, cx);
         let resize_h_input = single_input("Height", "720", false, window, cx);
         let agent_goal_input = multi_input("Describe a task for the agent…", 2, window, cx);
@@ -1950,6 +2292,14 @@ impl VersyxDeskWorkbench {
             )
         });
         let hover_coords_view = cx.new(|_| HoverCoordsView::new());
+        let local_annotation_scene = Rc::new(RefCell::new(LocalAnnotationScene::default()));
+        let primary_annotation_ctx = Rc::new(Cell::new((false, 0u32, 0u32, 0u32)));
+        let primary_annotation_view = cx.new(|_| {
+            LocalAnnotationOverlayView::new(
+                local_annotation_scene.clone(),
+                primary_annotation_ctx.clone(),
+            )
+        });
         let sidebar_resizable = cx.new(|_| ResizableState::default());
         let initial_capslock = window.capslock().on;
 
@@ -1980,7 +2330,12 @@ impl VersyxDeskWorkbench {
         let audio_player = ClientAudioPlayer::new(initial_audio_muted, initial_audio_volume);
         let initial_clipboard_auto_sync = cfg.ui.clipboard_auto_sync;
         let initial_show_overlays = cfg.ui.show_overlays;
+        let initial_probe_reachability = cfg.ui.probe_host_reachability;
+        let initial_mc_group_by_tag = cfg.ui.mission_control_group_by_tag;
         let initial_remote_cursor_sync = cfg.ui.remote_cursor_sync;
+        let mc_search_input = single_input("Search targets or tags…", "", false, window, cx);
+        let command_palette_input =
+            single_input("Jump to session, target, playbook, or action…", "", false, window, cx);
         let initial_escape_chord = cfg.ui.keyboard_grab_escape_chord;
         let initial_auto_grab = cfg.ui.auto_grab_in_fullscreen;
         let initial_pill_pinned = cfg.ui.fullscreen_pill_pinned;
@@ -2105,6 +2460,7 @@ impl VersyxDeskWorkbench {
             pending_monitor_windows: HashMap::new(),
             side_by_side_monitors: Vec::new(),
             secondary_frame_views: HashMap::new(),
+            secondary_annotation_views: HashMap::new(),
             secondary_frame_tasks: HashMap::new(),
             secondary_canvas_bounds: HashMap::new(),
             hovered_monitor_index: None,
@@ -2189,6 +2545,20 @@ impl VersyxDeskWorkbench {
             host_switcher_open: false,
             help_popover_open: false,
             audio_popover_open: false,
+            mc_search_input,
+            mc_selected_tag: None,
+            mc_group_by_tag: initial_mc_group_by_tag,
+            probe_host_reachability: initial_probe_reachability,
+            host_reachability: HashMap::new(),
+            reachability_probing: false,
+            reachability_probe_gen: 0,
+            reachability_probe_abort: None,
+            last_reachability_probe_at: None,
+            command_palette_open: false,
+            command_palette_input,
+            command_palette_selected: 0,
+            command_palette_scroll: ScrollHandle::new(),
+            pending_clear_command_palette_input: false,
             audio_volume_dragging: false,
             audio_slider_bounds: Rc::new(Cell::new(None)),
             audio_muted: initial_audio_muted,
@@ -2297,6 +2667,25 @@ impl VersyxDeskWorkbench {
             agent_cursors: HashMap::new(),
             hud_toast: None,
             copied_badge: None,
+            annotation_mode: None,
+            annotation_color_rgb: DEFAULT_ANNOTATION_COLOR_RGB,
+            annotation_thickness_px: DEFAULT_ANNOTATION_THICKNESS_PX,
+            local_annotation_scene,
+            primary_annotation_view,
+            primary_annotation_ctx,
+            active_annotation_stroke_id: None,
+            next_annotation_stroke_id: 1,
+            last_laser_send_at: None,
+            last_annotation_repaint_at: None,
+            support_chat_open: false,
+            support_chat_messages: HashMap::new(),
+            support_chat_unread: HashMap::new(),
+            support_chat_seen_ids: HashMap::new(),
+            own_support_chat_msg_ids: HashSet::new(),
+            own_support_chat_msg_order: std::collections::VecDeque::new(),
+            support_chat_scroll: ScrollHandle::new(),
+            support_chat_input,
+            pending_clear_support_chat_input: false,
             selected_agent_run_id: None,
             session_coop_snapshot: None,
             session_windows_cache: Vec::new(),
@@ -2367,6 +2756,14 @@ impl VersyxDeskWorkbench {
             control_restore_clipboard: true,
             show_video_decoder_diag: false,
             replaying_actions: false,
+            key_deck_edit_open: false,
+            key_deck_scope: KeyDeckScope::Global,
+            key_deck_editing_id: None,
+            key_deck_error: None,
+            pending_clear_key_deck_inputs: false,
+            recording_format: SessionRecordingFormat::Mp4,
+            recording_include_audio: true,
+            recording_busy: HashSet::new(),
             control_inputs,
             provider_inputs,
             provider_banner: None,
@@ -2505,6 +2902,69 @@ impl VersyxDeskWorkbench {
                 && handled
             {
                 cx.stop_propagation();
+            } else if key.eq_ignore_ascii_case("k")
+                && evt.keystroke.modifiers.control
+                && !evt.keystroke.modifiers.alt
+                && !evt.keystroke.modifiers.shift
+                && !evt.keystroke.modifiers.platform
+                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
+                    if this.command_palette_open {
+                        this.close_command_palette(window, cx);
+                        this.suppressed_keyups.insert("k".to_string());
+                        return true;
+                    }
+                    if this.has_blocking_modal_or_popover()
+                        || this.is_keyboard_grab_armed(window)
+                    {
+                        return false;
+                    }
+                    this.open_command_palette(window, cx);
+                    this.suppressed_keyups.insert("k".to_string());
+                    true
+                })
+                && handled
+            {
+                cx.stop_propagation();
+            } else if wb_weak_keys
+                .update(cx, |this, _| this.command_palette_open)
+                .unwrap_or(false)
+            {
+                let is_up = key.eq_ignore_ascii_case("up")
+                    || key.eq_ignore_ascii_case("arrowup")
+                    || (key.eq_ignore_ascii_case("p")
+                        && evt.keystroke.modifiers.control
+                        && !evt.keystroke.modifiers.alt
+                        && !evt.keystroke.modifiers.shift
+                        && !evt.keystroke.modifiers.platform);
+                let is_down = key.eq_ignore_ascii_case("down")
+                    || key.eq_ignore_ascii_case("arrowdown")
+                    || (key.eq_ignore_ascii_case("n")
+                        && evt.keystroke.modifiers.control
+                        && !evt.keystroke.modifiers.alt
+                        && !evt.keystroke.modifiers.shift
+                        && !evt.keystroke.modifiers.platform);
+                let is_enter = (key.eq_ignore_ascii_case("enter")
+                    || key.eq_ignore_ascii_case("return"))
+                    && !evt.keystroke.modifiers.control
+                    && !evt.keystroke.modifiers.alt
+                    && !evt.keystroke.modifiers.platform;
+                if is_up {
+                    let _ = wb_weak_keys
+                        .update(cx, |this, cx| this.move_command_palette_selection(-1, cx));
+                    cx.stop_propagation();
+                } else if is_down {
+                    let _ = wb_weak_keys
+                        .update(cx, |this, cx| this.move_command_palette_selection(1, cx));
+                    cx.stop_propagation();
+                } else if is_enter {
+                    let _ = wb_weak_keys.update(cx, |this, cx| {
+                        this.execute_selected_palette_command(window, cx);
+                        // Suppress orphan Enter key-UP *after* executing the command because
+                        // AttachSession / ConnectHost / ReconnectSession clear `suppressed_keyups`.
+                        this.suppress_enter_keyup();
+                    });
+                    cx.stop_propagation();
+                }
             } else if key.eq_ignore_ascii_case("f11")
                 && !evt.keystroke.modifiers.control
                 && !evt.keystroke.modifiers.alt
@@ -2726,6 +3186,53 @@ impl VersyxDeskWorkbench {
         )
         .detach();
 
+        // Send Host ↔ Client support chat message immediately on Enter inside the chat composer
+        cx.subscribe_in(
+            &wb.support_chat_input,
+            window,
+            |this, _, evt: &InputEvent, window, cx| {
+                if matches!(evt, InputEvent::PressEnter { secondary: false, .. }) {
+                    this.suppress_enter_keyup();
+                    this.send_support_chat_message(window, cx);
+                }
+            },
+        )
+        .detach();
+
+        // Live Mission Control instant search filtering
+        cx.subscribe_in(
+            &wb.mc_search_input,
+            window,
+            |_this, _, evt: &InputEvent, _window, cx| {
+                if matches!(evt, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+
+        // Live Command Palette fuzzy filter reset & Enter execution
+        cx.subscribe_in(
+            &wb.command_palette_input,
+            window,
+            |this, _, evt: &InputEvent, window, cx| match evt {
+                InputEvent::Change if this.command_palette_open => {
+                    this.command_palette_selected = 0;
+                    this.command_palette_scroll
+                        .set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                }
+                InputEvent::PressEnter {
+                    secondary: false, ..
+                } if this.command_palette_open => {
+                    this.execute_selected_palette_command(window, cx);
+                    this.suppress_enter_keyup();
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
         // Live color picker input subscriptions — update the remote grid overlay immediately as values are typed
         cx.subscribe_in(
             &wb.grid_hex_input,
@@ -2745,6 +3252,44 @@ impl VersyxDeskWorkbench {
                     if matches!(evt, InputEvent::Change) {
                         this.on_grid_channels_changed(window, cx);
                     }
+                },
+            )
+            .detach();
+        }
+
+        // Live Key Deck chord preview & Enter-to-save inside the Key Deck editor
+        cx.subscribe_in(
+            &wb.control_inputs.key_deck_chord,
+            window,
+            |this, _, evt: &InputEvent, window, cx| match evt {
+                InputEvent::Change => {
+                    this.key_deck_error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } if this.key_deck_edit_open => {
+                    this.save_key_deck_entry(window, cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        for kd_inp in [
+            &wb.control_inputs.key_deck_label,
+            &wb.control_inputs.key_deck_desc,
+        ] {
+            cx.subscribe_in(
+                kd_inp,
+                window,
+                |this, _, evt: &InputEvent, window, cx| match evt {
+                    InputEvent::Change => {
+                        if this.key_deck_error.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } if this.key_deck_edit_open => {
+                        this.save_key_deck_entry(window, cx);
+                    }
+                    _ => {}
                 },
             )
             .detach();
@@ -2770,6 +3315,9 @@ impl VersyxDeskWorkbench {
         // performs synchronous filesystem probes on the foreground thread.
         wb.refresh_install_eligibility_async(cx);
         wb.refresh_ffmpeg_availability_async(cx);
+        if wb.probe_host_reachability && !wb.vault_status.locked && wb.active_session.is_none() {
+            wb.refresh_host_reachability_async(false, cx);
+        }
 
         // Quiet background update check ~1.5s after launch (never pops modals, error toasts, or downloads).
         if check_updates_on_launch {
@@ -3109,6 +3657,7 @@ impl VersyxDeskWorkbench {
                                     && next_hide_os
                                     && this.side_by_side_monitors.is_empty()
                                     && this.viewport_draw.is_none()
+                                    && this.annotation_mode.is_none()
                                     && this.remote_cursor_render_ctx.get().0);
                             crate::keyboard_grab::set_window_os_cursor_hidden(
                                 this.window_hwnd,
@@ -3135,6 +3684,7 @@ impl VersyxDeskWorkbench {
             && info.headless_ready
             && info.cursor_shape_supported
             && self.viewport_draw.is_none()
+            && self.annotation_mode.is_none()
             && !self.has_blocking_modal_or_popover()
             && !matches!(info.control_mode, ControlMode::Watch)
     }
@@ -3215,6 +3765,7 @@ impl VersyxDeskWorkbench {
             && self.viewport_focus.is_focused(window)
             && !self.has_blocking_modal_or_popover()
             && self.viewport_draw.is_none()
+            && self.annotation_mode.is_none()
             && self.active_session.as_ref().is_some_and(|s| {
                 let info = s.get_info();
                 info.connected && Self::is_human_input_mode(info.control_mode)
@@ -3249,6 +3800,7 @@ impl VersyxDeskWorkbench {
             && self.viewport_focus.is_focused(window)
             && !self.has_blocking_modal_or_popover()
             && self.viewport_draw.is_none()
+            && self.annotation_mode.is_none()
             && self.active_session.as_ref().is_some_and(|s| {
                 let info = s.get_info();
                 info.protocol == HostProtocol::Native
@@ -3309,9 +3861,12 @@ impl VersyxDeskWorkbench {
             );
             return;
         }
-        if self.viewport_draw.is_some() || self.has_blocking_modal_or_popover() {
+        if self.viewport_draw.is_some()
+            || self.annotation_mode.is_some()
+            || self.has_blocking_modal_or_popover()
+        {
             self.show_toast(
-                "Close overlays or exit Draw Mode before locking relative mouse",
+                "Close overlays or exit Draw/Annotation Mode before locking relative mouse",
                 "warning",
                 cx,
             );
@@ -3457,11 +4012,12 @@ impl VersyxDeskWorkbench {
 
     /// Returns logical-pixel exclusion rects covering interactive floating viewport chrome
     /// (pinned or auto-shown fullscreen pill, top-stacked Record-to-Playbook Stop/Cancel pill and
-    /// Region Watcher alert banner, or bottom HUD toast) so Windows Ink stylus taps on those
-    /// controls fall through to GPUI natively.
-    pub fn viewport_pen_exclusion_rects(&self) -> [Option<(f32, f32, f32, f32)>; 2] {
+    /// Region Watcher alert banner, bottom HUD toast, bottom-right Support Chat drawer, or
+    /// top-center Annotation Toolbar) so Windows Ink stylus taps on those controls fall through
+    /// to GPUI natively.
+    pub fn viewport_pen_exclusion_rects(&self) -> [Option<(f32, f32, f32, f32)>; 4] {
         let Some(vb) = self.viewport_bounds.get() else {
-            return [None, None];
+            return [None; 4];
         };
         let ox: f32 = vb.origin.x.into();
         let oy: f32 = vb.origin.y.into();
@@ -3509,7 +4065,39 @@ impl VersyxDeskWorkbench {
         } else {
             None
         };
-        [top_hud, bottom_hud]
+        let chat_drawer = if self.support_chat_open
+            && self.active_session.as_ref().is_some_and(|s| {
+                let info = s.get_info();
+                info.protocol == HostProtocol::Native
+                    && info.connected
+                    && info.support_chat_supported
+            }) {
+            let dw = (w - 28.0).clamp(240.0, 320.0);
+            let dh = (h - 92.0).clamp(180.0, 360.0);
+            let right = ox + w - 14.0;
+            let bottom = oy + h - 14.0;
+            Some((
+                (right - dw).max(ox),
+                (bottom - dh).max(oy),
+                right,
+                bottom,
+            ))
+        } else {
+            None
+        };
+        let annot_toolbar = if self.annotation_mode.is_some() {
+            let half_w = (w * 0.45).min(280.0);
+            let top_off = if show_pill { 52.0 } else { 10.0 };
+            Some((
+                cx - half_w,
+                oy + top_off,
+                cx + half_w,
+                (oy + top_off + 46.0).min(oy + h),
+            ))
+        } else {
+            None
+        };
+        [top_hud, bottom_hud, chat_drawer, annot_toolbar]
     }
 
     /// Processes a GPUI `ScrollEvent` over the primary (`monitor_index == None`) or a specific
@@ -3787,6 +4375,7 @@ impl VersyxDeskWorkbench {
             || !window.is_window_active()
             || self.relative_mouse_locked
             || self.viewport_draw.is_some()
+            || self.annotation_mode.is_some()
             || self.has_blocking_modal_or_popover()
             || self.has_blocking_viewport_hud()
             || self.vault_status.locked
@@ -4396,6 +4985,7 @@ impl VersyxDeskWorkbench {
         for (_, fv) in self.secondary_frame_views.drain() {
             fv.update(cx, |view, cx| view.clear(window, cx));
         }
+        self.secondary_annotation_views.clear();
         self.secondary_canvas_bounds.clear();
         self.hovered_monitor_index = None;
         if let Some(sess) = self.active_session.clone() {
@@ -4740,6 +5330,7 @@ impl VersyxDeskWorkbench {
             if let Some(fv) = self.secondary_frame_views.remove(&idx) {
                 fv.update(cx, |v, cx| v.clear(window, cx));
             }
+            self.secondary_annotation_views.remove(&idx);
             self.secondary_canvas_bounds.remove(&idx);
         }
 
@@ -4750,6 +5341,11 @@ impl VersyxDeskWorkbench {
             }
             let fv = cx.new(|_| DesktopFrameView::new());
             self.secondary_frame_views.insert(idx, fv.clone());
+            let annot_ctx = Rc::new(Cell::new((false, idx, 0u32, 0u32)));
+            let scene_ref = self.local_annotation_scene.clone();
+            let annot_view = cx.new(|_| LocalAnnotationOverlayView::new(scene_ref, annot_ctx.clone()));
+            self.secondary_annotation_views
+                .insert(idx, (annot_view, annot_ctx));
             self.secondary_canvas_bounds
                 .entry(idx)
                 .or_insert_with(|| Rc::new(Cell::new(None)));
@@ -5048,6 +5644,7 @@ impl VersyxDeskWorkbench {
                 .iter()
                 .any(|f| f.status == FleetDispatchStatus::Running)
             || !self.agent_cursors.is_empty()
+            || !self.local_annotation_scene.borrow().is_empty()
             || self.hud_toast.is_some()
             || self.copied_badge.is_some()
             || self.pending_delete_host.is_some()
@@ -5063,6 +5660,7 @@ impl VersyxDeskWorkbench {
         // single active session exists and `sessions_revision` has not changed (falling back to
         // 1 Hz safety reconciliation).
         let mut sessions_polled_changed = false;
+        let mut recording_stop_toasted_this_tick = false;
         let current_sessions_rev = SESSION_MANAGER.sessions_revision();
         let sessions_rev_changed = current_sessions_rev != self.last_seen_sessions_rev;
         let single_active_steady =
@@ -5139,11 +5737,97 @@ impl VersyxDeskWorkbench {
                             || a.files_allowed != b.files_allowed
                             || a.remote_update != b.remote_update
                             || a.reconnect != b.reconnect
+                            || a.video_recording != b.video_recording
+                            || a.annotations_supported != b.annotations_supported
+                            || a.annotations_allowed != b.annotations_allowed
+                            || a.annotations_active != b.annotations_active
+                            || a.annotations_captured_in_video != b.annotations_captured_in_video
+                            || a.support_chat_supported != b.support_chat_supported
+                            || a.support_chat_allowed != b.support_chat_allowed
+                            || a.support_chat_count != b.support_chat_count
+                            || a.support_chat_last_id != b.support_chat_last_id
                     })
             {
+                let prev_active_rec = self.active_session_id.as_ref().is_some_and(|sid| {
+                    self.sessions
+                        .iter()
+                        .find(|s| &s.id == sid)
+                        .and_then(|s| s.video_recording.as_ref())
+                        .is_some_and(|r| r.recording)
+                });
+                let prev_active_captured = self.active_session_id.as_ref().is_some_and(|sid| {
+                    self.sessions
+                        .iter()
+                        .find(|s| &s.id == sid)
+                        .is_some_and(|s| s.annotations_captured_in_video)
+                });
                 self.sessions = next_sessions;
-                // Close any pop-out windows whose session was terminated externally (REST / MCP)
+                let next_active_captured = self.active_session_id.as_ref().is_some_and(|sid| {
+                    self.sessions
+                        .iter()
+                        .find(|s| &s.id == sid)
+                        .is_some_and(|s| s.annotations_captured_in_video)
+                });
+                if next_active_captured != prev_active_captured {
+                    self.notify_local_annotation_views(cx);
+                }
+                if prev_active_rec
+                    && let Some(ref sid) = self.active_session_id
+                    && !self.recording_busy.contains(sid)
+                    && let Some(rec) = self
+                        .sessions
+                        .iter()
+                        .find(|s| &s.id == sid)
+                        .and_then(|s| s.video_recording.as_ref())
+                    && !rec.recording
+                {
+                    if let Some(ref err) = rec.last_error {
+                        self.hud_toast = Some(HudToast {
+                            text: format!("Recording error: {err}"),
+                            kind: "error".into(),
+                            expires_at: Instant::now() + Duration::from_millis(4000),
+                        });
+                        recording_stop_toasted_this_tick = true;
+                    } else if let Some(ref note) = rec.notice {
+                        self.hud_toast = Some(HudToast {
+                            text: note.clone(),
+                            kind: "info".into(),
+                            expires_at: Instant::now() + Duration::from_millis(4000),
+                        });
+                        recording_stop_toasted_this_tick = true;
+                    }
+                }
+                // Close any pop-out windows & prune ephemeral chat buffers for sessions ended externally
                 let live_sids: HashSet<&str> = self.sessions.iter().map(|s| s.id.as_str()).collect();
+                self.support_chat_messages
+                    .retain(|sid, _| live_sids.contains(sid.as_str()));
+                self.support_chat_unread
+                    .retain(|sid, _| live_sids.contains(sid.as_str()));
+                self.support_chat_seen_ids
+                    .retain(|sid, _| live_sids.contains(sid.as_str()));
+                // Track unread support chat counts on background (non-active) session tabs using
+                // monotonic message IDs so unread tracking still advances past the 100-message cap.
+                for sess_info in &self.sessions {
+                    if self.active_session_id.as_deref() == Some(sess_info.id.as_str()) {
+                        continue;
+                    }
+                    let last_id = sess_info.support_chat_last_id;
+                    let prev_id = self
+                        .support_chat_seen_ids
+                        .insert(sess_info.id.clone(), last_id)
+                        .unwrap_or(0);
+                    if sess_info.support_chat_count == 0 || last_id == 0 {
+                        self.support_chat_unread.remove(&sess_info.id);
+                    } else if last_id > prev_id {
+                        let delta = (last_id - prev_id)
+                            .min(sess_info.support_chat_count as u64)
+                            .min(MAX_SUPPORT_CHAT_HISTORY as u64) as usize;
+                        *self
+                            .support_chat_unread
+                            .entry(sess_info.id.clone())
+                            .or_insert(0) += delta;
+                    }
+                }
                 let orphan_sids: Vec<String> = self
                     .open_monitor_windows
                     .keys()
@@ -5164,7 +5848,7 @@ impl VersyxDeskWorkbench {
                         self.disarm_keyboard_grab_and_release(cx);
                         if !active_info.connected {
                             let sid = active_info.id.clone();
-                            self.clear_transient_session_ui_on_disconnect(&sid);
+                            self.clear_transient_session_ui_on_disconnect(&sid, cx);
                         }
                     } else if self.pending_fullscreen_auto_grab
                         && self.is_fullscreen
@@ -5201,10 +5885,18 @@ impl VersyxDeskWorkbench {
                         .agent
                         .max_agents_per_session
                         .clamp(1, MAX_AGENTS_PER_SESSION_HARD_CAP);
-                    if store_max_agents != self.sanitized_config.agent.max_agents_per_session {
-                        self.sanitized_config.agent.max_agents_per_session = store_max_agents;
-                        changed = true;
+                    self.sanitized_config.agent.max_agents_per_session = store_max_agents;
+                    self.sanitized_config.key_deck = CONFIG_STORE.get_global_key_deck();
+                    self.hosts = CONFIG_STORE.list_public_hosts();
+                    self.prune_mission_control_state();
+                    if self.key_deck_scope == KeyDeckScope::ThisHost
+                        && self.active_host().is_none()
+                    {
+                        self.key_deck_scope = KeyDeckScope::Global;
+                        self.key_deck_editing_id = None;
+                        self.key_deck_error = None;
                     }
+                    changed = true;
                 }
                 if self.refresh_playbooks_cache() {
                     changed = true;
@@ -5255,6 +5947,36 @@ impl VersyxDeskWorkbench {
             && let Some(ref s) = self.active_session
         {
             self.active_transfers = s.list_transfers();
+            let sid = s.id.clone();
+            let msgs = s.support_chat_messages();
+            let last_id = msgs
+                .iter()
+                .rev()
+                .find(|m| m.id != 0)
+                .map(|m| m.id)
+                .unwrap_or(0);
+            let prev_id = self
+                .support_chat_seen_ids
+                .insert(sid.clone(), last_id)
+                .unwrap_or(0);
+            if msgs.is_empty() {
+                self.support_chat_messages.remove(&sid);
+                self.support_chat_unread.remove(&sid);
+            } else {
+                let count = msgs.len();
+                self.support_chat_messages.insert(sid.clone(), msgs);
+                if last_id > prev_id {
+                    self.support_chat_scroll
+                        .set_offset(point(px(0.), px(-1_000_000.)));
+                    if !self.support_chat_open {
+                        let delta = (last_id - prev_id)
+                            .min(count as u64)
+                            .min(MAX_SUPPORT_CHAT_HISTORY as u64)
+                            as usize;
+                        *self.support_chat_unread.entry(sid).or_insert(0) += delta;
+                    }
+                }
+            }
         }
 
         for evt in collected {
@@ -5393,7 +6115,7 @@ impl VersyxDeskWorkbench {
                             self.viewport_draw = None;
                         }
                         if !is_connected {
-                            self.clear_transient_session_ui_on_disconnect(&session_id);
+                            self.clear_transient_session_ui_on_disconnect(&session_id, cx);
                             self.remote_files_loaded = false;
                             self.remote_files_error = None;
                         } else if file_transfer_v2_supported
@@ -5555,6 +6277,158 @@ impl VersyxDeskWorkbench {
                         });
                     }
                 }
+                SessionStreamEvent::RecordingStatus { status } => {
+                    if let Some(ref sid) = self.active_session_id
+                        && let Some(existing) = self.sessions.iter_mut().find(|s| &s.id == sid)
+                    {
+                        let was_recording = existing
+                            .video_recording
+                            .as_ref()
+                            .is_some_and(|r| r.recording);
+                        existing.video_recording = Some((*status).clone());
+                        if was_recording
+                            && !status.recording
+                            && !recording_stop_toasted_this_tick
+                            && !self.recording_busy.contains(sid)
+                        {
+                            if let Some(ref err) = status.last_error {
+                                self.hud_toast = Some(HudToast {
+                                    text: format!("Recording error: {err}"),
+                                    kind: "error".into(),
+                                    expires_at: Instant::now() + Duration::from_millis(4000),
+                                });
+                                recording_stop_toasted_this_tick = true;
+                            } else if let Some(ref note) = status.notice {
+                                self.hud_toast = Some(HudToast {
+                                    text: note.clone(),
+                                    kind: "info".into(),
+                                    expires_at: Instant::now() + Duration::from_millis(4000),
+                                });
+                                recording_stop_toasted_this_tick = true;
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+                SessionStreamEvent::AnnotationStatus { status } => {
+                    let mut captured_changed = false;
+                    if let Some(ref sid) = self.active_session_id
+                        && let Some(existing) = self.sessions.iter_mut().find(|s| &s.id == sid)
+                    {
+                        captured_changed =
+                            existing.annotations_captured_in_video != status.captured_in_video;
+                        existing.annotations_allowed = status.allowed;
+                        existing.annotations_active = status.active;
+                        existing.annotations_captured_in_video = status.captured_in_video;
+                        if existing.support_chat_supported {
+                            existing.support_chat_allowed = status.allowed;
+                        }
+                    }
+                    if !status.allowed {
+                        self.annotation_mode = None;
+                        self.active_annotation_stroke_id = None;
+                        self.local_annotation_scene.borrow_mut().clear();
+                        self.notify_local_annotation_views(cx);
+                    } else if !status.active {
+                        if status.message.is_some() || status.error.is_some() {
+                            // Explicit host owner clear, Secure Desktop teardown, or policy error:
+                            // immediately clear local vectors & cancel any live drag.
+                            self.local_annotation_scene.borrow_mut().clear();
+                            self.active_annotation_stroke_id = None;
+                            self.notify_local_annotation_views(cx);
+                        } else {
+                            // Natural host idle fade-out: preserve an in-progress draw drag and
+                            // any fresh strokes/laser updated within the last 600 ms so RTT lag
+                            // never cancels a brand-new stroke mid-drag.
+                            let now = Instant::now();
+                            let recent_cutoff = Duration::from_millis(600);
+                            let mut scene = self.local_annotation_scene.borrow_mut();
+                            let mut cleared_any = false;
+                            if let Some(ref l) = scene.laser
+                                && now.saturating_duration_since(l.updated_at) >= recent_cutoff
+                            {
+                                scene.laser = None;
+                                cleared_any = true;
+                            }
+                            let active_sid = self.active_annotation_stroke_id;
+                            let before = scene.strokes.len();
+                            scene.strokes.retain(|st| {
+                                Some(st.stroke_id) == active_sid
+                                    || now.saturating_duration_since(st.updated_at) < recent_cutoff
+                            });
+                            if scene.strokes.len() != before {
+                                cleared_any = true;
+                            }
+                            drop(scene);
+                            if cleared_any || captured_changed {
+                                self.notify_local_annotation_views(cx);
+                            }
+                        }
+                    } else if captured_changed {
+                        self.notify_local_annotation_views(cx);
+                    }
+                    if let Some(ref err) = status.error {
+                        self.hud_toast = Some(HudToast {
+                            text: err.clone(),
+                            kind: "warning".into(),
+                            expires_at: Instant::now() + Duration::from_millis(3600),
+                        });
+                    } else if let Some(ref msg) = status.message {
+                        self.hud_toast = Some(HudToast {
+                            text: msg.clone(),
+                            kind: "info".into(),
+                            expires_at: Instant::now() + Duration::from_millis(3200),
+                        });
+                    }
+                    changed = true;
+                }
+                SessionStreamEvent::SupportChatMessage { message } => {
+                    if let Some(ref sid) = self.active_session_id {
+                        let sid_owned = sid.clone();
+                        let list = self
+                            .support_chat_messages
+                            .entry(sid_owned.clone())
+                            .or_default();
+                        if message.id == 0 || !list.iter().any(|m| m.id == message.id) {
+                            while list.len() >= MAX_SUPPORT_CHAT_HISTORY {
+                                list.remove(0);
+                            }
+                            list.push((*message).clone());
+                            if message.id != 0 {
+                                self.support_chat_seen_ids
+                                    .insert(sid_owned.clone(), message.id);
+                            }
+                            self.support_chat_scroll
+                                .set_offset(point(px(0.), px(-1_000_000.)));
+                            if message.sender == SupportChatSender::System {
+                                self.hud_toast = Some(HudToast {
+                                    text: message.text.clone(),
+                                    kind: "warning".into(),
+                                    expires_at: Instant::now() + Duration::from_millis(4000),
+                                });
+                            } else if !self.support_chat_open {
+                                *self.support_chat_unread.entry(sid_owned).or_insert(0) += 1;
+                                if message.sender == SupportChatSender::Host {
+                                    let preview: String = message.text.chars().take(60).collect();
+                                    self.hud_toast = Some(HudToast {
+                                        text: format!("{}: {preview}", message.sender_name),
+                                        kind: "info".into(),
+                                        expires_at: Instant::now() + Duration::from_millis(4200),
+                                    });
+                                }
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+                SessionStreamEvent::SupportChatCleared => {
+                    if let Some(ref sid) = self.active_session_id {
+                        self.support_chat_messages.remove(sid);
+                        self.support_chat_unread.remove(sid);
+                        self.support_chat_seen_ids.remove(sid);
+                        changed = true;
+                    }
+                }
                 SessionStreamEvent::RegionWatcherUpdate { .. }
                 | SessionStreamEvent::RegionWatcherTriggered { .. } => {
                     // Handled uniformly across ALL open sessions via `REGION_WATCHER_MANAGER.revision()` below
@@ -5713,6 +6587,9 @@ impl VersyxDeskWorkbench {
         let now = Instant::now();
         if prune_expired_cursors(&mut self.agent_cursors, now) {
             changed = true;
+        }
+        if self.prune_and_animate_local_annotations(now) {
+            self.notify_local_annotation_views(cx);
         }
         if let Some(ref h) = self.hud_toast
             && now >= h.expires_at
@@ -6194,10 +7071,28 @@ impl VersyxDeskWorkbench {
         .detach();
     }
 
+    fn prune_mission_control_state(&mut self) {
+        self.host_reachability
+            .retain(|hid, _| self.hosts.iter().any(|h| h.id == *hid));
+        if let Some(ref sel_tag) = self.mc_selected_tag {
+            let sel_lower = sel_tag.to_lowercase();
+            let tag_still_exists = self.hosts.iter().any(|h| {
+                h.protocol != HostProtocol::Sandbox
+                    && h.tags
+                        .as_deref()
+                        .is_some_and(|tags| tags.iter().any(|t| t.to_lowercase() == sel_lower))
+            });
+            if !tag_still_exists {
+                self.mc_selected_tag = None;
+            }
+        }
+    }
+
     pub fn refresh_all_snapshots(&mut self, cx: &mut Context<Self>) {
         self.hosts = CONFIG_STORE.list_public_hosts();
         self.sessions = SESSION_MANAGER.list_sessions();
         self.sanitized_config = CONFIG_STORE.get_sanitized_config();
+        self.prune_mission_control_state();
         self.agent_ui_automation = self.sanitized_config.agent.ui_automation_for_agent;
         self.last_seen_agent_rev = AGENT_RUNNER.revision();
         self.active_runs = AGENT_RUNNER.list_active_runs();
@@ -6349,6 +7244,31 @@ impl VersyxDeskWorkbench {
         self.clear_session_coop_inputs(window, cx);
         self.viewport_draw = None;
         self.hovered_overlay = None;
+        self.exit_annotation_mode_silent(cx);
+        let initial_chat_supported = sess.get_info().support_chat_supported;
+        if !initial_chat_supported {
+            self.support_chat_open = false;
+        }
+        let existing_chat = sess.support_chat_messages();
+        let existing_last_id = existing_chat
+            .iter()
+            .rev()
+            .find(|m| m.id != 0)
+            .map(|m| m.id)
+            .unwrap_or(0);
+        self.support_chat_seen_ids
+            .insert(sess.id.clone(), existing_last_id);
+        if !existing_chat.is_empty() {
+            self.support_chat_messages
+                .insert(sess.id.clone(), existing_chat);
+        } else {
+            self.support_chat_messages.remove(&sess.id);
+        }
+        if self.support_chat_open {
+            self.support_chat_unread.remove(&sess.id);
+            self.support_chat_scroll
+                .set_offset(point(px(0.), px(-1_000_000.)));
+        }
         self.suppressed_keyups.clear();
         self.dvr_selected_index = None;
         self.dvr_playing = false;
@@ -6361,6 +7281,11 @@ impl VersyxDeskWorkbench {
         self.watcher_draft_region_name = None;
         self.watcher_draft_playbook_id = None;
         self.watcher_form_error = None;
+        if self.key_deck_scope == KeyDeckScope::ThisHost
+            && self.active_host_cache_id.as_deref() != Some(sess.host.id.as_str())
+        {
+            self.cancel_edit_key_deck_entry(window, cx);
+        }
         self.close_topbar_popovers();
         self.close_provider_dropdowns();
         self.pending_delete_host = None;
@@ -6429,7 +7354,7 @@ impl VersyxDeskWorkbench {
         }
     }
 
-    fn clear_transient_session_ui_on_disconnect(&mut self, sid: &str) {
+    fn clear_transient_session_ui_on_disconnect(&mut self, sid: &str, cx: &mut Context<Self>) {
         if self
             .pending_power_action
             .as_ref()
@@ -6465,7 +7390,12 @@ impl VersyxDeskWorkbench {
             if matches!(self.co_agent_scope, CoAgentScopeDraft::Window { .. }) {
                 self.co_agent_scope = CoAgentScopeDraft::FullDesktop;
             }
+            self.exit_annotation_mode_silent(cx);
+            self.support_chat_open = false;
         }
+        self.support_chat_messages.remove(sid);
+        self.support_chat_unread.remove(sid);
+        self.support_chat_seen_ids.remove(sid);
     }
 
     pub fn reconnect_active_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6475,7 +7405,7 @@ impl VersyxDeskWorkbench {
             self.cancel_active_pinch();
             self.pen_input.clear_window(self.window_hwnd);
             self.release_held_modifiers(cx);
-            self.clear_transient_session_ui_on_disconnect(&s.id);
+            self.clear_transient_session_ui_on_disconnect(&s.id, cx);
             self.viewport_draw = None;
             self.hovered_overlay = None;
             self.suppressed_keyups.clear();
@@ -6750,12 +7680,21 @@ impl VersyxDeskWorkbench {
         self.remote_cursor_hide_os = false;
         self.viewport_canvas_hovered = false;
         crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
+        self.exit_annotation_mode_silent(cx);
         self.active_session_id = None;
         self.active_session = None;
         if !had_sbs && let Some(prev) = prev_session.as_ref() {
             self.sync_multi_monitor_subscriptions_for_session(prev);
         }
         self.last_thumbnail_refresh = None;
+        if self.probe_host_reachability
+            && !self.vault_status.locked
+            && self
+                .last_reachability_probe_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            self.refresh_host_reachability_async(false, cx);
+        }
         self.active_host_regions.clear();
         self.active_host_guardrails = HostGuardrails::default();
         self.event_rx = None;
@@ -6766,6 +7705,7 @@ impl VersyxDeskWorkbench {
         self.clear_session_coop_inputs(window, cx);
         self.viewport_draw = None;
         self.hovered_overlay = None;
+        self.support_chat_open = false;
         self.suppressed_keyups.clear();
         self.viewport_canvas_bounds.set(None);
         self.timeline_frames.clear();
@@ -6790,6 +7730,10 @@ impl VersyxDeskWorkbench {
         self.watcher_draft_region_name = None;
         self.watcher_draft_playbook_id = None;
         self.watcher_form_error = None;
+        if self.key_deck_scope == KeyDeckScope::ThisHost {
+            self.key_deck_scope = KeyDeckScope::Global;
+            self.cancel_edit_key_deck_entry(window, cx);
+        }
         if let Some(ref mut rec) = self.playbook_recording {
             rec.recorder.cancel_pending_mouse_press();
         }
@@ -6818,10 +7762,17 @@ impl VersyxDeskWorkbench {
         self.close_popout_windows_for_session(session_id, cx);
         self.pending_remote_updates.remove(session_id);
         self.dismissed_remote_update_status.remove(session_id);
+        self.recording_busy.remove(session_id);
         self.power_actions_in_flight.remove(session_id);
         self.display_mode_in_flight.remove(session_id);
         self.session_curtain_lock_prefs.remove(session_id);
         self.session_video_configs.remove(session_id);
+        self.support_chat_messages.remove(session_id);
+        self.support_chat_unread.remove(session_id);
+        self.support_chat_seen_ids.remove(session_id);
+        if is_active {
+            self.support_chat_open = false;
+        }
         self.display_modes_cache
             .retain(|(sid, _), _| sid != session_id);
         self.display_modes_loading
@@ -6893,8 +7844,21 @@ impl VersyxDeskWorkbench {
             .update(cx, |hv, cx| hv.set_coords(Some((rx, ry)), cx));
     }
 
+    pub fn update_hover_coords_throttled(&mut self, rx: i32, ry: i32, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if self.hover_coords != Some((rx, ry)) {
+            self.hover_coords = Some((rx, ry));
+            if now.duration_since(self.last_hover_notify) >= Duration::from_millis(66) {
+                self.last_hover_notify = now;
+                self.hover_coords_view
+                    .update(cx, |hv, cx| hv.set_coords(Some((rx, ry)), cx));
+            }
+        }
+    }
+
     pub fn focus_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update_modal_open
+        if self.command_palette_open
+            || self.update_modal_open
             || self.help_drawer_open
             || self.vault_modal_open
             || self.vault_status.locked
@@ -6949,9 +7913,21 @@ impl VersyxDeskWorkbench {
             return;
         }
         let is_cad = keys.len() == 3
-            && keys[0].eq_ignore_ascii_case("ctrl")
-            && keys[1].eq_ignore_ascii_case("alt")
-            && (keys[2].eq_ignore_ascii_case("delete") || keys[2].eq_ignore_ascii_case("del"));
+            && keys.iter().any(|k| {
+                matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "ctrl" | "control" | "ctrlr" | "rctrl"
+                )
+            })
+            && keys.iter().any(|k| {
+                matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "alt" | "altr" | "ralt"
+                )
+            })
+            && keys.iter().any(|k| {
+                matches!(k.trim().to_ascii_lowercase().as_str(), "delete" | "del")
+            });
         if is_cad && info.protocol == HostProtocol::Native {
             self.show_toast(
                 "Ctrl+Alt+Del requires Direct RDP (Versyx Native runs in user mode)",
@@ -6964,12 +7940,890 @@ impl VersyxDeskWorkbench {
             s.send_human_key(step.pressed == 1, step.keysym);
         }
         self.record_human_hotkey(keys, cx);
-        self.show_toast(format!("Sent {}", keys.join("+")), "key", cx);
+        self.show_toast(format!("Sent {}", format_key_deck_combo(keys)), "key", cx);
+    }
+
+    pub fn send_human_hotkey_strings(&mut self, keys: &[String], cx: &mut Context<Self>) {
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        self.send_human_hotkey(&refs, cx);
+    }
+
+    pub fn active_host(&self) -> Option<&HostPublicConfig> {
+        let host_id = self.active_session.as_ref()?.host.id.as_str();
+        self.hosts.iter().find(|h| h.id == host_id)
+    }
+
+    pub fn active_host_key_deck(&self) -> Vec<KeyDeckEntry> {
+        self.active_host()
+            .map(|h| h.key_deck.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the active Key Deck entries in display order: host-specific shortcuts pinned first
+    /// (`is_host = true`), followed by global shortcuts (`is_host = false`).
+    pub fn effective_key_deck_entries(&self) -> Vec<(KeyDeckEntry, bool)> {
+        let mut out = Vec::new();
+        for entry in self.active_host_key_deck() {
+            out.push((entry, true));
+        }
+        for entry in &self.sanitized_config.key_deck {
+            out.push((entry.clone(), false));
+        }
+        out
+    }
+
+    fn sync_key_deck_caches(&mut self) {
+        self.hosts = CONFIG_STORE.list_public_hosts();
+        self.sanitized_config.key_deck = CONFIG_STORE.get_global_key_deck();
+    }
+
+    pub fn set_key_deck_scope(
+        &mut self,
+        scope: KeyDeckScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = if scope == KeyDeckScope::ThisHost && self.active_host().is_none() {
+            KeyDeckScope::Global
+        } else {
+            scope
+        };
+        if self.key_deck_scope != next {
+            self.key_deck_scope = next;
+            self.cancel_edit_key_deck_entry(window, cx);
+        }
+    }
+
+    pub fn start_edit_key_deck_entry(
+        &mut self,
+        scope: KeyDeckScope,
+        entry: &KeyDeckEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.key_deck_scope = scope;
+        self.key_deck_edit_open = true;
+        self.key_deck_editing_id = Some(entry.id.clone());
+        self.key_deck_error = None;
+        let label = entry.label.clone();
+        let chord = format_key_deck_combo(&entry.keys);
+        let desc = entry.description.clone().unwrap_or_default();
+        self.control_inputs
+            .key_deck_label
+            .update(cx, |s, cx| s.set_value(label, window, cx));
+        self.control_inputs
+            .key_deck_chord
+            .update(cx, |s, cx| s.set_value(chord, window, cx));
+        self.control_inputs
+            .key_deck_desc
+            .update(cx, |s, cx| s.set_value(desc, window, cx));
+        cx.notify();
+    }
+
+    pub fn cancel_edit_key_deck_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.key_deck_editing_id = None;
+        self.key_deck_error = None;
+        self.control_inputs
+            .key_deck_label
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.control_inputs
+            .key_deck_chord
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.control_inputs
+            .key_deck_desc
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        cx.notify();
+    }
+
+    pub fn apply_key_deck_chord_preset(
+        &mut self,
+        label: &str,
+        chord: &str,
+        desc: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.key_deck_editing_id = None;
+        self.key_deck_error = None;
+        let lbl = label.to_string();
+        let ch = chord.to_string();
+        let d = desc.to_string();
+        self.control_inputs
+            .key_deck_label
+            .update(cx, |s, cx| s.set_value(lbl, window, cx));
+        self.control_inputs
+            .key_deck_chord
+            .update(cx, |s, cx| s.set_value(ch, window, cx));
+        self.control_inputs
+            .key_deck_desc
+            .update(cx, |s, cx| s.set_value(d, window, cx));
+        cx.notify();
+    }
+
+    pub fn save_key_deck_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let label = self.control_inputs.key_deck_label.read(cx).value().trim().to_string();
+        let chord_raw = self.control_inputs.key_deck_chord.read(cx).value().trim().to_string();
+        let desc = self.control_inputs.key_deck_desc.read(cx).value().trim().to_string();
+
+        if label.is_empty() {
+            self.key_deck_error = Some("Enter a shortcut label.".into());
+            cx.notify();
+            return;
+        }
+        let keys = match parse_key_deck_chord(&chord_raw) {
+            Ok(k) => k,
+            Err(err) => {
+                self.key_deck_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+
+        let effective_scope = self.key_deck_scope;
+
+        let mut list = match effective_scope {
+            KeyDeckScope::Global => CONFIG_STORE.get_global_key_deck(),
+            KeyDeckScope::ThisHost => {
+                let Some(host_id) = self.active_host().map(|h| h.id.clone()) else {
+                    self.key_deck_error = Some(
+                        "Connect to a saved host to save per-host shortcuts (or switch to Global)."
+                            .into(),
+                    );
+                    cx.notify();
+                    return;
+                };
+                match CONFIG_STORE.get_host_key_deck(&host_id) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.key_deck_error = Some(err.to_string());
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        };
+
+        let entry = KeyDeckEntry {
+            id: self.key_deck_editing_id.clone().unwrap_or_default(),
+            label: label.clone(),
+            keys,
+            description: (!desc.is_empty()).then_some(desc),
+        };
+
+        if let Some(ref edit_id) = self.key_deck_editing_id {
+            if let Some(slot) = list.iter_mut().find(|e| &e.id == edit_id) {
+                *slot = entry;
+            } else {
+                if list.len() >= MAX_KEY_DECK_ENTRIES {
+                    self.key_deck_error = Some(format!(
+                        "Key Deck supports at most {MAX_KEY_DECK_ENTRIES} shortcuts per scope."
+                    ));
+                    cx.notify();
+                    return;
+                }
+                list.push(entry);
+            }
+        } else {
+            if list.len() >= MAX_KEY_DECK_ENTRIES {
+                self.key_deck_error = Some(format!(
+                    "Key Deck supports at most {MAX_KEY_DECK_ENTRIES} shortcuts per scope."
+                ));
+                cx.notify();
+                return;
+            }
+            list.push(entry);
+        }
+
+        let res = match effective_scope {
+            KeyDeckScope::Global => CONFIG_STORE.set_global_key_deck(list),
+            KeyDeckScope::ThisHost => {
+                let host_id = self.active_host().map(|h| h.id.clone()).unwrap_or_default();
+                CONFIG_STORE.set_host_key_deck(&host_id, list)
+            }
+        };
+
+        match res {
+            Ok(_) => {
+                let was_edit = self.key_deck_editing_id.is_some();
+                self.sync_key_deck_caches();
+                self.cancel_edit_key_deck_entry(window, cx);
+                self.show_toast(
+                    if was_edit {
+                        format!("Updated shortcut \"{label}\"")
+                    } else {
+                        format!("Added shortcut \"{label}\"")
+                    },
+                    "success",
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.key_deck_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn move_key_deck_entry(
+        &mut self,
+        scope: KeyDeckScope,
+        id: &str,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        let mut list = match scope {
+            KeyDeckScope::Global => CONFIG_STORE.get_global_key_deck(),
+            KeyDeckScope::ThisHost => {
+                let Some(host_id) = self.active_host().map(|h| h.id.clone()) else {
+                    return;
+                };
+                match CONFIG_STORE.get_host_key_deck(&host_id) {
+                    Ok(v) => v,
+                    Err(_) => return,
+                }
+            }
+        };
+        let Some(pos) = list.iter().position(|e| e.id == id) else {
+            return;
+        };
+        let target = pos as isize + delta;
+        if target < 0 || (target as usize) >= list.len() {
+            return;
+        }
+        list.swap(pos, target as usize);
+        let save_res = match scope {
+            KeyDeckScope::Global => CONFIG_STORE.set_global_key_deck(list),
+            KeyDeckScope::ThisHost => {
+                let host_id = self.active_host().map(|h| h.id.clone()).unwrap_or_default();
+                CONFIG_STORE.set_host_key_deck(&host_id, list)
+            }
+        };
+        if let Err(err) = save_res {
+            self.show_toast(err.to_string(), "error", cx);
+            return;
+        }
+        self.sync_key_deck_caches();
+        cx.notify();
+    }
+
+    pub fn delete_key_deck_entry(
+        &mut self,
+        scope: KeyDeckScope,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut list = match scope {
+            KeyDeckScope::Global => CONFIG_STORE.get_global_key_deck(),
+            KeyDeckScope::ThisHost => {
+                let Some(host_id) = self.active_host().map(|h| h.id.clone()) else {
+                    return;
+                };
+                match CONFIG_STORE.get_host_key_deck(&host_id) {
+                    Ok(v) => v,
+                    Err(_) => return,
+                }
+            }
+        };
+        let before = list.len();
+        list.retain(|e| e.id != id);
+        if list.len() == before {
+            return;
+        }
+        let save_res = match scope {
+            KeyDeckScope::Global => CONFIG_STORE.set_global_key_deck(list),
+            KeyDeckScope::ThisHost => {
+                let host_id = self.active_host().map(|h| h.id.clone()).unwrap_or_default();
+                CONFIG_STORE.set_host_key_deck(&host_id, list)
+            }
+        };
+        match save_res {
+            Ok(_) => {
+                if self.key_deck_editing_id.as_deref() == Some(id) {
+                    self.cancel_edit_key_deck_entry(window, cx);
+                }
+                self.sync_key_deck_caches();
+                self.show_toast("Shortcut removed from Key Deck", "info", cx);
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), "error", cx);
+            }
+        }
+    }
+
+    pub fn reset_global_key_deck(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match CONFIG_STORE.reset_global_key_deck() {
+            Ok(_) => {
+                self.sync_key_deck_caches();
+                self.cancel_edit_key_deck_entry(window, cx);
+                self.show_toast("Restored default Windows Key Deck", "success", cx);
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), "error", cx);
+            }
+        }
+    }
+
+    pub fn is_active_session_video_recording(&self) -> bool {
+        self.active_session
+            .as_ref()
+            .and_then(|s| s.video_recording_status())
+            .is_some_and(|r| r.recording)
+    }
+
+    pub fn toggle_session_video_recording(&mut self, cx: &mut Context<Self>) {
+        let Some(sess) = self.active_session.clone() else {
+            self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        };
+        let target_sid = sess.id.clone();
+        if self.recording_busy.contains(&target_sid) {
+            return;
+        }
+        let is_rec = sess.video_recording_status().is_some_and(|r| r.recording);
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+
+        if is_rec {
+            self.recording_busy.insert(target_sid.clone());
+            cx.notify();
+            cx.spawn(async move |_, cx| {
+                let res = rt
+                    .spawn_blocking(move || sess.stop_video_recording())
+                    .await
+                    .unwrap_or_else(|e| {
+                        Err(versyxdesk_core::desktop::session_manager::SessionRecordingError::Failed(
+                            format!("Recording finalize task failed: {e}"),
+                        ))
+                    });
+                let _ = weak.update(cx, |this, cx| {
+                    this.recording_busy.remove(&target_sid);
+                    match res {
+                        Ok(status) => {
+                            let latest = SESSION_MANAGER
+                                .get_session(&target_sid)
+                                .and_then(|s| s.video_recording_status())
+                                .unwrap_or_else(|| status.clone());
+                            if let Some(existing) =
+                                this.sessions.iter_mut().find(|s| s.id == target_sid)
+                            {
+                                existing.video_recording = Some(latest);
+                            }
+                            if let Some(ref path) = status.last_completed_path {
+                                let fname = std::path::Path::new(path)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(path.as_str());
+                                this.show_toast(format!("Saved recording: {fname}"), "success", cx);
+                            } else if let Some(ref err) = status.last_error {
+                                this.show_toast(format!("Recording error: {err}"), "error", cx);
+                            } else if let Some(ref note) = status.notice {
+                                this.show_toast(note.clone(), "info", cx);
+                            } else {
+                                this.show_toast("Recording stopped", "info", cx);
+                            }
+                        }
+                        Err(err) => {
+                            this.show_toast(err.to_string(), "error", cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let info = sess.get_info();
+        if info.protocol != HostProtocol::Native {
+            self.show_toast(
+                "Zero-re-encode recording requires Versyx Native (use DVR Export for RDP/VNC/Sandbox)",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        if !info.connected {
+            self.show_toast("Session is not connected", "warning", cx);
+            return;
+        }
+        if !info.video_codec_supported {
+            self.show_toast(
+                "Update VersyxDesk-Host to v0.1.17+ for H.264/HEVC video recording",
+                "warning",
+                cx,
+            );
+            return;
+        }
+
+        let opts = SessionRecordingOptions {
+            format: self.recording_format,
+            include_audio: self.recording_include_audio,
+        };
+        let fmt_lbl = opts.format.label();
+        self.recording_busy.insert(target_sid.clone());
+        cx.notify();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn_blocking(move || sess.start_video_recording(opts, None))
+                .await
+                .unwrap_or_else(|e| {
+                    Err(versyxdesk_core::desktop::session_manager::SessionRecordingError::Failed(
+                        format!("Recording start task failed: {e}"),
+                    ))
+                });
+            let _ = weak.update(cx, |this, cx| {
+                this.recording_busy.remove(&target_sid);
+                match res {
+                    Ok(status) => {
+                        if let Some(cfg) = this.session_video_configs.get_mut(&target_sid)
+                            && cfg.mode == versyxdesk_core::types::VideoCodecMode::Tiles
+                        {
+                            // Keep UI Video Stream mode aligned after `start_video_recording`
+                            // switched the host from `Tiles` -> `Auto` so subsequent bitrate or
+                            // polish tweaks never accidentally bounce back to `Tiles`.
+                            cfg.mode = versyxdesk_core::types::VideoCodecMode::Auto;
+                        }
+                        let latest = SESSION_MANAGER
+                            .get_session(&target_sid)
+                            .and_then(|s| s.video_recording_status())
+                            .unwrap_or(status);
+                        if let Some(existing) =
+                            this.sessions.iter_mut().find(|s| s.id == target_sid)
+                        {
+                            existing.video_recording = Some(latest);
+                        }
+                        this.show_toast(
+                            format!("Recording session ({fmt_lbl}, zero re-encode)…"),
+                            "success",
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        this.show_toast(err.to_string(), "error", cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ==================== Attended Support Tools (Laser, Annotations & Host Chat) ====================
+
+    fn notify_local_annotation_views(&self, cx: &mut Context<Self>) {
+        self.primary_annotation_view.update(cx, |_, cx| cx.notify());
+        for (av, _) in self.secondary_annotation_views.values() {
+            av.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn exit_annotation_mode_silent(&mut self, cx: &mut Context<Self>) {
+        if self.annotation_mode.is_some()
+            && let Some(ref s) = self.active_session
+        {
+            let _ = s.send_annotation_event(AnnotationEventPayload::LaserOff);
+        }
+        self.annotation_mode = None;
+        self.active_annotation_stroke_id = None;
+        self.local_annotation_scene.borrow_mut().clear();
+        self.last_laser_send_at = None;
+        self.last_annotation_repaint_at = None;
+        self.notify_local_annotation_views(cx);
+    }
+
+    fn prune_and_animate_local_annotations(&mut self, now: Instant) -> bool {
+        let mut scene = self.local_annotation_scene.borrow_mut();
+        let mut needs_repaint = false;
+        if let Some(ref l) = scene.laser {
+            let op = l.opacity_at(now);
+            if op <= 0.001 {
+                scene.laser = None;
+                needs_repaint = true;
+            } else if op < 0.999 {
+                needs_repaint = true;
+            }
+        }
+        let before = scene.strokes.len();
+        let mut any_fading = false;
+        scene.strokes.retain(|s| {
+            let op = s.opacity_at(now);
+            if op > 0.001 && op < 0.999 {
+                any_fading = true;
+            }
+            op > 0.001
+        });
+        if scene.strokes.len() != before || any_fading {
+            needs_repaint = true;
+        }
+        needs_repaint
+    }
+
+    pub fn toggle_annotation_mode(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.annotation_mode.is_some() {
+            self.exit_annotation_mode(window, cx);
+            return;
+        }
+        let Some(s) = self.active_session.clone() else {
+            return;
+        };
+        let info = s.get_info();
+        if !info.connected || !info.annotations_supported || !info.annotations_allowed {
+            self.show_toast(
+                "On-screen annotations are unavailable on this session",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        self.unlock_relative_mouse(true, cx);
+        self.cancel_active_pinch();
+        self.pen_input.clear_window(self.window_hwnd);
+        // Release any held remote mouse buttons before intercepting pointer events.
+        if self.pressed_mouse_mask != 0 {
+            let (rx, ry) = self.hover_coords.unwrap_or((0, 0));
+            if let Some(mon_idx) = self.hovered_monitor_index {
+                s.send_human_mouse_on_monitor(mon_idx, rx, ry, 0);
+            } else {
+                s.send_human_mouse(rx, ry, 0);
+            }
+            self.pressed_mouse_mask = 0;
+        }
+        self.viewport_draw = None;
+        self.annotation_mode = Some(AnnotationToolMode::Laser);
+        self.active_annotation_stroke_id = None;
+        self.close_topbar_popovers();
+        crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
+        self.focus_viewport(window, cx);
+        self.sync_keyboard_grab_arming(window);
+        cx.notify();
+    }
+
+    pub fn exit_annotation_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ref s) = self.active_session {
+            let _ = s.send_annotation_event(AnnotationEventPayload::LaserOff);
+        }
+        self.annotation_mode = None;
+        self.active_annotation_stroke_id = None;
+        self.local_annotation_scene.borrow_mut().laser = None;
+        self.last_laser_send_at = None;
+        self.last_annotation_repaint_at = None;
+        self.notify_local_annotation_views(cx);
+        self.restore_viewport_focus_if_unblocked(window, cx);
+        self.sync_keyboard_grab_arming(window);
+        cx.notify();
+    }
+
+    pub fn set_annotation_tool(&mut self, tool: AnnotationToolMode, cx: &mut Context<Self>) {
+        if self.annotation_mode == Some(tool) {
+            return;
+        }
+        if tool == AnnotationToolMode::Draw {
+            self.local_annotation_scene.borrow_mut().laser = None;
+            if let Some(ref s) = self.active_session {
+                let _ = s.send_annotation_event(AnnotationEventPayload::LaserOff);
+            }
+            self.notify_local_annotation_views(cx);
+        } else {
+            self.active_annotation_stroke_id = None;
+        }
+        self.annotation_mode = Some(tool);
+        cx.notify();
+    }
+
+    pub fn set_annotation_color(&mut self, rgb: u32, cx: &mut Context<Self>) {
+        self.annotation_color_rgb = rgb & 0x00FF_FFFF;
+        cx.notify();
+    }
+
+    pub fn clear_annotations(&mut self, cx: &mut Context<Self>) {
+        self.local_annotation_scene.borrow_mut().clear();
+        self.active_annotation_stroke_id = None;
+        if let Some(ref s) = self.active_session {
+            let _ = s.send_annotation_event(AnnotationEventPayload::ClearAll);
+        }
+        self.notify_local_annotation_views(cx);
+        cx.notify();
+    }
+
+    pub fn handle_annotation_pointer_move(
+        &mut self,
+        mon_idx: u32,
+        rx: i32,
+        ry: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mode) = self.annotation_mode else {
+            return;
+        };
+        let Some(ref s) = self.active_session else {
+            return;
+        };
+        let now = Instant::now();
+        let should_repaint = self
+            .last_annotation_repaint_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(16));
+        match mode {
+            AnnotationToolMode::Laser => {
+                self.local_annotation_scene.borrow_mut().laser = Some(LocalLaserOverlay {
+                    monitor_index: mon_idx,
+                    x: rx,
+                    y: ry,
+                    color_rgb: self.annotation_color_rgb,
+                    updated_at: now,
+                });
+                let should_send = self
+                    .last_laser_send_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(16));
+                if should_send {
+                    self.last_laser_send_at = Some(now);
+                    let _ = s.send_annotation_event(AnnotationEventPayload::LaserMove {
+                        monitor_index: mon_idx,
+                        x: rx,
+                        y: ry,
+                        color_rgb: self.annotation_color_rgb,
+                    });
+                }
+                if should_repaint {
+                    self.last_annotation_repaint_at = Some(now);
+                    self.notify_local_annotation_views(cx);
+                }
+            }
+            AnnotationToolMode::Draw => {
+                let Some(stroke_id) = self.active_annotation_stroke_id else {
+                    return;
+                };
+                let pt = AnnotationPoint { x: rx, y: ry };
+                let mut append_send = None;
+                {
+                    let mut scene = self.local_annotation_scene.borrow_mut();
+                    if let Some(stroke) = scene
+                        .strokes
+                        .iter_mut()
+                        .find(|st| st.stroke_id == stroke_id && st.monitor_index == mon_idx)
+                    {
+                        let too_close = stroke.points.last().is_some_and(|last| {
+                            (last.x - rx).abs() < 2 && (last.y - ry).abs() < 2
+                        });
+                        if !too_close && stroke.points.len() < LOCAL_MAX_POINTS_PER_STROKE {
+                            let prev_pt = stroke.points.last().copied();
+                            stroke.points.push(pt);
+                            stroke.updated_at = now;
+                            let mut seg = Vec::with_capacity(2);
+                            if let Some(p) = prev_pt {
+                                seg.push(p);
+                            }
+                            seg.push(pt);
+                            append_send = Some((stroke.color_rgb, stroke.thickness_px, seg));
+                        }
+                    }
+                }
+                if let Some((color_rgb, thickness_px, points)) = append_send {
+                    let _ = s.send_annotation_event(AnnotationEventPayload::StrokeSegment {
+                        stroke_id,
+                        monitor_index: mon_idx,
+                        color_rgb,
+                        thickness_px,
+                        points,
+                        finished: false,
+                    });
+                    if should_repaint {
+                        self.last_annotation_repaint_at = Some(now);
+                        self.notify_local_annotation_views(cx);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn handle_annotation_pointer_down(
+        &mut self,
+        mon_idx: u32,
+        rx: i32,
+        ry: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mode) = self.annotation_mode else {
+            return;
+        };
+        let Some(ref s) = self.active_session else {
+            return;
+        };
+        let now = Instant::now();
+        self.last_annotation_repaint_at = Some(now);
+        match mode {
+            AnnotationToolMode::Laser => {
+                self.local_annotation_scene.borrow_mut().laser = Some(LocalLaserOverlay {
+                    monitor_index: mon_idx,
+                    x: rx,
+                    y: ry,
+                    color_rgb: self.annotation_color_rgb,
+                    updated_at: now,
+                });
+                self.last_laser_send_at = Some(now);
+                let _ = s.send_annotation_event(AnnotationEventPayload::LaserMove {
+                    monitor_index: mon_idx,
+                    x: rx,
+                    y: ry,
+                    color_rgb: self.annotation_color_rgb,
+                });
+                self.notify_local_annotation_views(cx);
+            }
+            AnnotationToolMode::Draw => {
+                let stroke_id = self.next_annotation_stroke_id;
+                self.next_annotation_stroke_id =
+                    self.next_annotation_stroke_id.wrapping_add(1).max(1);
+                self.active_annotation_stroke_id = Some(stroke_id);
+                let pt = AnnotationPoint { x: rx, y: ry };
+                {
+                    let mut scene = self.local_annotation_scene.borrow_mut();
+                    while scene.strokes.len() >= LOCAL_MAX_STROKES {
+                        scene.strokes.pop_front();
+                    }
+                    scene.strokes.push_back(LocalStrokeOverlay {
+                        stroke_id,
+                        monitor_index: mon_idx,
+                        color_rgb: self.annotation_color_rgb,
+                        thickness_px: self.annotation_thickness_px,
+                        points: vec![pt],
+                        updated_at: now,
+                        finished: false,
+                    });
+                }
+                let _ = s.send_annotation_event(AnnotationEventPayload::StrokeSegment {
+                    stroke_id,
+                    monitor_index: mon_idx,
+                    color_rgb: self.annotation_color_rgb,
+                    thickness_px: self.annotation_thickness_px,
+                    points: vec![pt],
+                    finished: false,
+                });
+                self.notify_local_annotation_views(cx);
+            }
+        }
+    }
+
+    pub fn handle_annotation_pointer_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(stroke_id) = self.active_annotation_stroke_id.take() {
+            let mut finish_meta = None;
+            {
+                let mut scene = self.local_annotation_scene.borrow_mut();
+                if let Some(stroke) = scene.strokes.iter_mut().find(|st| st.stroke_id == stroke_id)
+                {
+                    stroke.finished = true;
+                    stroke.updated_at = Instant::now();
+                    finish_meta =
+                        Some((stroke.monitor_index, stroke.color_rgb, stroke.thickness_px));
+                }
+            }
+            if let (Some((mon_idx, color_rgb, thickness_px)), Some(s)) =
+                (finish_meta, &self.active_session)
+            {
+                let _ = s.send_annotation_event(AnnotationEventPayload::StrokeSegment {
+                    stroke_id,
+                    monitor_index: mon_idx,
+                    color_rgb,
+                    thickness_px,
+                    points: Vec::new(),
+                    finished: true,
+                });
+            }
+            self.notify_local_annotation_views(cx);
+        }
+    }
+
+    pub fn toggle_support_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.support_chat_open {
+            self.support_chat_open = false;
+            self.restore_viewport_focus_if_unblocked(window, cx);
+            self.sync_keyboard_grab_arming(window);
+            cx.notify();
+            return;
+        }
+        let Some(ref s) = self.active_session else {
+            return;
+        };
+        let info = s.get_info();
+        if !info.connected || !info.support_chat_supported {
+            self.show_toast(
+                "Host ↔ Client chat requires VersyxDesk Host v0.1.27+",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        let msgs = s.support_chat_messages();
+        let last_id = msgs
+            .iter()
+            .rev()
+            .find(|m| m.id != 0)
+            .map(|m| m.id)
+            .unwrap_or(0);
+        self.support_chat_seen_ids
+            .insert(info.id.clone(), last_id);
+        if msgs.is_empty() {
+            self.support_chat_messages.remove(&info.id);
+        } else {
+            self.support_chat_messages.insert(info.id.clone(), msgs);
+        }
+        self.support_chat_unread.remove(&info.id);
+        self.support_chat_open = true;
+        self.support_chat_scroll
+            .set_offset(point(px(0.), px(-1_000_000.)));
+        self.close_topbar_popovers();
+        if self.pending_clear_support_chat_input {
+            self.pending_clear_support_chat_input = false;
+            self.support_chat_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+        }
+        self.support_chat_input
+            .update(cx, |inp, cx| inp.focus(window, cx));
+        self.sync_keyboard_grab_arming(window);
+        cx.notify();
+    }
+
+    pub fn send_support_chat_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ref s) = self.active_session else {
+            return;
+        };
+        let raw = self.support_chat_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let client_msg_id = format!(
+            "c-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        match s.send_support_chat(raw, Some(client_msg_id.clone())) {
+            Ok(_) => {
+                if self.own_support_chat_msg_ids.insert(client_msg_id.clone()) {
+                    self.own_support_chat_msg_order.push_back(client_msg_id);
+                    while self.own_support_chat_msg_order.len() > 256 {
+                        if let Some(oldest) = self.own_support_chat_msg_order.pop_front() {
+                            self.own_support_chat_msg_ids.remove(&oldest);
+                        }
+                    }
+                }
+                self.support_chat_input
+                    .update(cx, |inp, cx| inp.set_value("", window, cx));
+                self.support_chat_scroll
+                    .set_offset(point(px(0.), px(-1_000_000.)));
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), "warning", cx);
+            }
+        }
     }
 
     /// True when a modal dialog or TopBar popover is open (excluding interactive Draw Mode).
     pub fn has_blocking_modal_or_popover(&self) -> bool {
-        self.host_modal_open
+        self.command_palette_open
+            || self.host_modal_open
             || self.update_modal_open
             || self.help_drawer_open
             || self.vault_modal_open
@@ -6986,8 +8840,197 @@ impl VersyxDeskWorkbench {
             || self.help_popover_open
     }
 
+    // ==================== Mission Control Scale & Global Command Palette ====================
+
+    pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_status.locked {
+            return;
+        }
+        self.unlock_relative_mouse(true, cx);
+        self.cancel_active_pinch();
+        self.pen_input.clear_window(self.window_hwnd);
+        self.release_held_modifiers(cx);
+        self.close_topbar_popovers();
+        self.command_palette_open = true;
+        self.command_palette_selected = 0;
+        self.command_palette_scroll
+            .set_offset(point(px(0.), px(0.)));
+        self.pending_clear_command_palette_input = false;
+        self.command_palette_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.command_palette_input
+            .update(cx, |inp, cx| inp.focus(window, cx));
+        self.sync_keyboard_grab_arming(window);
+        cx.notify();
+    }
+
+    pub fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.command_palette_open {
+            return;
+        }
+        self.command_palette_open = false;
+        self.command_palette_selected = 0;
+        self.restore_viewport_focus_if_unblocked(window, cx);
+        self.sync_keyboard_grab_arming(window);
+        cx.notify();
+    }
+
+    pub fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.command_palette_open {
+            self.close_command_palette(window, cx);
+        } else {
+            self.open_command_palette(window, cx);
+        }
+    }
+
+    pub fn move_command_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.command_palette_open {
+            return;
+        }
+        let active_info = self.active_session.as_ref().map(|s| s.get_info());
+        let query = self.command_palette_input.read(cx).value().to_string();
+        let filtered = crate::command_palette::filter_palette_items(
+            crate::command_palette::build_palette_items(self, active_info.as_ref()),
+            &query,
+        );
+        let len = filtered.len();
+        if len == 0 {
+            self.command_palette_selected = 0;
+            return;
+        }
+        let cur = self.command_palette_selected.min(len - 1) as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        self.command_palette_selected = next;
+        crate::command_palette::scroll_palette_selection_into_view(
+            &self.command_palette_scroll,
+            next,
+            len,
+        );
+        cx.notify();
+    }
+
+    pub fn execute_selected_palette_command(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.command_palette_open {
+            return;
+        }
+        let active_info = self.active_session.as_ref().map(|s| s.get_info());
+        let query = self.command_palette_input.read(cx).value().to_string();
+        let filtered = crate::command_palette::filter_palette_items(
+            crate::command_palette::build_palette_items(self, active_info.as_ref()),
+            &query,
+        );
+        if filtered.is_empty() {
+            return;
+        }
+        let idx = self.command_palette_selected.min(filtered.len() - 1);
+        let action = filtered[idx].action.clone();
+        crate::command_palette::execute_palette_action(self, action, window, cx);
+    }
+
+    pub fn toggle_mc_group_by_tag(&mut self, cx: &mut Context<Self>) {
+        let next = !self.mc_group_by_tag;
+        self.mc_group_by_tag = next;
+        self.sanitized_config.ui = CONFIG_STORE.set_mission_control_group_by_tag(next);
+        cx.notify();
+    }
+
+    pub fn toggle_probe_host_reachability(&mut self, cx: &mut Context<Self>) {
+        let next = !self.probe_host_reachability;
+        self.probe_host_reachability = next;
+        self.sanitized_config.ui = CONFIG_STORE.set_probe_host_reachability(next);
+        if next {
+            self.refresh_host_reachability_async(true, cx);
+        } else {
+            self.reachability_probe_gen = self.reachability_probe_gen.wrapping_add(1);
+            if let Some(abort) = self.reachability_probe_abort.take() {
+                abort.abort();
+            }
+            self.reachability_probing = false;
+            self.host_reachability.clear();
+        }
+        cx.notify();
+    }
+
+    pub fn set_mc_tag_filter(&mut self, tag: Option<String>, cx: &mut Context<Self>) {
+        self.mc_selected_tag = tag;
+        cx.notify();
+    }
+
+    pub fn clear_mc_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mc_selected_tag = None;
+        self.mc_search_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub fn refresh_host_reachability_async(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.vault_status.locked || (!self.probe_host_reachability && !manual) {
+            return;
+        }
+        if manual && !self.probe_host_reachability {
+            self.probe_host_reachability = true;
+            self.sanitized_config.ui = CONFIG_STORE.set_probe_host_reachability(true);
+        }
+        let hosts: Vec<_> = CONFIG_STORE
+            .get_config()
+            .hosts
+            .into_iter()
+            .filter(|h| h.protocol != HostProtocol::Sandbox)
+            .collect();
+        if hosts.is_empty() {
+            if let Some(abort) = self.reachability_probe_abort.take() {
+                abort.abort();
+            }
+            self.host_reachability.clear();
+            self.reachability_probing = false;
+            self.last_reachability_probe_at = Some(Instant::now());
+            cx.notify();
+            return;
+        }
+
+        self.reachability_probe_gen = self.reachability_probe_gen.wrapping_add(1);
+        let my_gen = self.reachability_probe_gen;
+        if let Some(prev_abort) = self.reachability_probe_abort.take() {
+            prev_abort.abort();
+        }
+        self.reachability_probing = true;
+        cx.notify();
+
+        let join_handle = self.tokio_rt.spawn(probe_hosts_reachability(hosts));
+        self.reachability_probe_abort = Some(join_handle.abort_handle());
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let Ok(results) = join_handle.await else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                if this.reachability_probe_gen != my_gen || this.vault_status.locked {
+                    return;
+                }
+                this.reachability_probe_abort = None;
+                this.reachability_probing = false;
+                this.last_reachability_probe_at = Some(Instant::now());
+                let mut map = HashMap::with_capacity(results.len());
+                for info in results {
+                    if this.hosts.iter().any(|h| h.id == info.host_id) {
+                        map.insert(info.host_id.clone(), info);
+                    }
+                }
+                this.host_reachability = map;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn has_active_overlay(&self) -> bool {
-        self.has_blocking_modal_or_popover() || self.viewport_draw.is_some()
+        self.has_blocking_modal_or_popover()
+            || self.viewport_draw.is_some()
+            || self.annotation_mode.is_some()
     }
 
     pub fn restore_viewport_focus_if_unblocked(&self, window: &mut Window, cx: &mut App) {
@@ -7001,8 +9044,13 @@ impl VersyxDeskWorkbench {
         self.suppressed_keyups.insert("return".to_string());
     }
 
-    pub fn handle_viewport_tab(&mut self, shift: bool, cx: &mut Context<Self>) {
-        if self.has_active_overlay() {
+    pub fn handle_viewport_tab(
+        &mut self,
+        shift: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_active_overlay() || !self.viewport_focus.is_focused(window) {
             return;
         }
         let Some(ref s) = self.active_session else {
@@ -7056,6 +9104,30 @@ impl VersyxDeskWorkbench {
                     cx,
                 );
                 self.refresh_all_snapshots(cx);
+                return true;
+            }
+        }
+        if self.annotation_mode.is_some() {
+            self.exit_annotation_mode(window, cx);
+            self.suppressed_keyups.insert("escape".to_string());
+            return true;
+        }
+        if self.support_chat_open {
+            let chat_visible = self.active_session.as_ref().is_some_and(|s| {
+                let info = s.get_info();
+                info.protocol == HostProtocol::Native
+                    && info.connected
+                    && info.support_chat_supported
+            });
+            if !chat_visible {
+                self.support_chat_open = false;
+            } else if !self.viewport_focus.is_focused(window) {
+                self.support_chat_open = false;
+                self.suppressed_keyups.insert("escape".to_string());
+                if self.active_session.is_some() {
+                    self.focus_viewport(window, cx);
+                }
+                cx.notify();
                 return true;
             }
         }
@@ -7114,6 +9186,19 @@ impl VersyxDeskWorkbench {
         }
         if self.show_sidebar
             && self.sidebar_tab == SidebarTab::Controls
+            && self.key_deck_edit_open
+            && !self.viewport_focus.is_focused(window)
+        {
+            self.key_deck_edit_open = false;
+            self.cancel_edit_key_deck_entry(window, cx);
+            self.suppressed_keyups.insert("escape".to_string());
+            if self.active_session.is_some() {
+                self.focus_viewport(window, cx);
+            }
+            return true;
+        }
+        if self.show_sidebar
+            && self.sidebar_tab == SidebarTab::Controls
             && self.watcher_form_open
             && !self.viewport_focus.is_focused(window)
         {
@@ -7133,7 +9218,10 @@ impl VersyxDeskWorkbench {
     /// Restores keyboard focus to the live desktop viewport when the last overlay closes.
     pub fn dismiss_active_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut dismissed = false;
-        if self.update_modal_open {
+        if self.command_palette_open {
+            self.close_command_palette(window, cx);
+            return true;
+        } else if self.update_modal_open {
             if !matches!(self.update_state, UpdateUiState::Installing { .. }) {
                 self.update_modal_open = false;
                 dismissed = true;
@@ -7444,7 +9532,7 @@ impl VersyxDeskWorkbench {
             cx.stop_propagation();
             return;
         }
-        if self.has_active_overlay() {
+        if self.has_active_overlay() || !self.viewport_focus.is_focused(window) {
             return;
         }
 
@@ -7472,7 +9560,12 @@ impl VersyxDeskWorkbench {
         cx.stop_propagation();
     }
 
-    pub fn handle_viewport_key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) {
+    pub fn handle_viewport_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let key_lower = event.keystroke.key.to_ascii_lowercase();
         if key_lower == "f11" {
             self.f11_key_held = false;
@@ -7481,7 +9574,7 @@ impl VersyxDeskWorkbench {
             cx.stop_propagation();
             return;
         }
-        if self.has_active_overlay() {
+        if self.has_active_overlay() || !self.viewport_focus.is_focused(window) {
             return;
         }
         let Some(ref s) = self.active_session else {
@@ -7506,11 +9599,12 @@ impl VersyxDeskWorkbench {
     pub fn handle_modifiers_changed(
         &mut self,
         event: &ModifiersChangedEvent,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let next = event.modifiers;
         let next_caps = event.capslock.on;
-        if self.has_active_overlay() {
+        if self.has_active_overlay() || !self.viewport_focus.is_focused(window) {
             self.prev_mods = next;
             self.prev_capslock = next_caps;
             return;
@@ -8132,6 +10226,7 @@ impl VersyxDeskWorkbench {
         set(&self.host_modal_inputs.pairing_uri, "", window, cx);
         set(&self.host_modal_inputs.name, "", window, cx);
         set(&self.host_modal_inputs.description, "", window, cx);
+        set(&self.host_modal_inputs.tags, "", window, cx);
         set(&self.host_modal_inputs.hostname, "", window, cx);
         set(&self.host_modal_inputs.port, "4685", window, cx);
         set(&self.host_modal_inputs.username, "", window, cx);
@@ -8204,6 +10299,12 @@ impl VersyxDeskWorkbench {
         set(
             &self.host_modal_inputs.description,
             h.description.unwrap_or_default(),
+            window,
+            cx,
+        );
+        set(
+            &self.host_modal_inputs.tags,
+            h.tags.map(|t| t.join(", ")).unwrap_or_default(),
             window,
             cx,
         );
@@ -8622,6 +10723,12 @@ impl VersyxDeskWorkbench {
             }
         };
 
+        let tags = if self.host_modal_protocol == HostProtocol::Sandbox {
+            None
+        } else {
+            Some(parse_host_tags_csv(&get(&self.host_modal_inputs.tags, cx)))
+        };
+
         let saved = CONFIG_STORE.upsert_host(UpsertHostInput {
             id: self.host_modal_edit_id.clone(),
             name,
@@ -8645,11 +10752,14 @@ impl VersyxDeskWorkbench {
             enable_desktop_composition: Some(true),
             enable_audio: Some(self.host_modal_audio),
             color_depth: Some(24),
-            tags: None,
+            tags,
             mac_address,
             wol_broadcast,
             ssh_tunnel,
         });
+        if self.probe_host_reachability && self.active_session.is_none() {
+            self.refresh_host_reachability_async(false, cx);
+        }
 
         // Dispose any stale or protocol/port/TLS-pin/SSH-tunnel-changed sessions for the edited host cleanly via end_session
         // (stops active agent runs, releases held keys, frees GPU textures, and deletes session).
@@ -14506,10 +16616,12 @@ impl VersyxDeskWorkbench {
         .detach();
     }
 
-    pub fn open_update_modal_from_menu(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_update_modal_from_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.disarm_keyboard_grab_and_release(cx);
         self.close_topbar_popovers();
         self.release_held_modifiers(cx);
         self.update_modal_open = true;
+        self.sync_keyboard_grab_arming(window);
         self.refresh_install_eligibility_async(cx);
 
         let should_check = match &self.update_state {
@@ -14913,6 +17025,8 @@ impl VersyxDeskWorkbench {
     ) {
         self.disarm_keyboard_grab_and_release(cx);
         self.close_topbar_popovers();
+        self.command_palette_open = false;
+        self.command_palette_selected = 0;
         self.help_drawer_open = false;
         self.vault_status = CONFIG_STORE.get_vault_status();
         self.vault_draft_mode = self.vault_status.mode;
@@ -14985,6 +17099,13 @@ impl VersyxDeskWorkbench {
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.backup_import_passphrase_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.command_palette_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.mc_search_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.support_chat_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.cancel_edit_key_deck_entry(window, cx);
         self.clear_session_coop_inputs(window, cx);
         self.backup_import_preview = None;
         self.backup_import_path = None;
@@ -14992,6 +17113,9 @@ impl VersyxDeskWorkbench {
         self.backup_import_error = None;
         self.backup_action_gen = self.backup_action_gen.wrapping_add(1);
         self.lock_vault_headless(cx);
+        self.pending_clear_command_palette_input = false;
+        self.pending_clear_support_chat_input = false;
+        self.pending_clear_key_deck_inputs = false;
         if self.vault_status.locked && self.vault_status.mode == VaultLockMode::Passphrase {
             let focus_h = self.vault_unlock_passphrase_input.focus_handle(cx);
             window.focus(&focus_h, cx);
@@ -15011,6 +17135,16 @@ impl VersyxDeskWorkbench {
         // remains exposed while the workbench is locked (re-opening is 1 click after unlock).
         self.close_all_popout_windows(cx);
         self.close_topbar_popovers();
+        self.command_palette_open = false;
+        self.command_palette_selected = 0;
+        self.mc_selected_tag = None;
+        self.pending_clear_command_palette_input = true;
+        self.reachability_probe_gen = self.reachability_probe_gen.wrapping_add(1);
+        if let Some(abort) = self.reachability_probe_abort.take() {
+            abort.abort();
+        }
+        self.reachability_probing = false;
+        self.host_reachability.clear();
         self.help_drawer_open = false;
         self.vault_modal_open = false;
         self.host_modal_open = false;
@@ -15024,6 +17158,19 @@ impl VersyxDeskWorkbench {
         self.watcher_draft_region_name = None;
         self.watcher_draft_playbook_id = None;
         self.watcher_form_error = None;
+        self.key_deck_edit_open = false;
+        self.key_deck_scope = KeyDeckScope::Global;
+        self.key_deck_editing_id = None;
+        self.key_deck_error = None;
+        self.pending_clear_key_deck_inputs = true;
+        self.exit_annotation_mode_silent(cx);
+        self.support_chat_open = false;
+        self.support_chat_messages.clear();
+        self.support_chat_unread.clear();
+        self.support_chat_seen_ids.clear();
+        self.own_support_chat_msg_ids.clear();
+        self.own_support_chat_msg_order.clear();
+        self.pending_clear_support_chat_input = true;
         self.desktop_notifier.clear_last_session();
 
         // Lock the vault FIRST so `is_vault_locked()` flips fail-closed and cancels in-flight
@@ -15032,11 +17179,13 @@ impl VersyxDeskWorkbench {
         match CONFIG_STORE.lock_vault() {
             Ok(status) => {
                 if status.disconnect_sessions_on_lock {
-                    SESSION_MANAGER.dispose_all();
+                    SESSION_MANAGER.dispose_all_nonblocking();
                     self.active_session = None;
                     self.active_session_id = None;
+                    self.active_host_cache_id = None;
                     self.sessions.clear();
                 }
+                self.recording_busy.clear();
                 self.vault_status = status;
                 self.vault_unlock_error = None;
                 self.hosts.clear();
@@ -15076,10 +17225,29 @@ impl VersyxDeskWorkbench {
         if self.pending_clear_coop_inputs {
             self.clear_session_coop_inputs(window, cx);
         }
+        if self.pending_clear_key_deck_inputs {
+            self.pending_clear_key_deck_inputs = false;
+            self.cancel_edit_key_deck_entry(window, cx);
+        }
+        if self.pending_clear_command_palette_input {
+            self.pending_clear_command_palette_input = false;
+            self.command_palette_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.mc_search_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+        }
+        if self.pending_clear_support_chat_input {
+            self.pending_clear_support_chat_input = false;
+            self.support_chat_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+        }
         self.hosts = CONFIG_STORE.list_public_hosts();
         self.sync_provider_inputs_from_config(window, cx);
         self.playbooks = CONFIG_STORE.list_playbooks(None);
         self.refresh_all_snapshots(cx);
+        if self.probe_host_reachability && self.active_session.is_none() {
+            self.refresh_host_reachability_async(false, cx);
+        }
         self.trigger_discovery(cx);
         self.show_toast("Security vault unlocked", "success", cx);
         cx.notify();
@@ -15578,6 +17746,8 @@ impl VersyxDeskWorkbench {
                             if applied.preferences_imported {
                                 let ui_prefs = CONFIG_STORE.get_ui_preferences();
                                 this.show_overlays = ui_prefs.show_overlays;
+                                this.probe_host_reachability = ui_prefs.probe_host_reachability;
+                                this.mc_group_by_tag = ui_prefs.mission_control_group_by_tag;
                                 this.clipboard_auto_sync = ui_prefs.clipboard_auto_sync;
                                 this.clipboard_watcher
                                     .set_auto_sync(ui_prefs.clipboard_auto_sync);
@@ -15588,6 +17758,17 @@ impl VersyxDeskWorkbench {
                                 this.audio_player.set_muted(ui_prefs.audio_muted);
                             }
                             this.refresh_all_snapshots(cx);
+                            if !this.probe_host_reachability {
+                                this.reachability_probe_gen =
+                                    this.reachability_probe_gen.wrapping_add(1);
+                                if let Some(abort) = this.reachability_probe_abort.take() {
+                                    abort.abort();
+                                }
+                                this.reachability_probing = false;
+                                this.host_reachability.clear();
+                            } else if this.active_session.is_none() {
+                                this.refresh_host_reachability_async(false, cx);
+                            }
                             this.show_toast(
                                 format!(
                                     "Restored {} host{} & {} playbook{} (re-sealed to Vault)",

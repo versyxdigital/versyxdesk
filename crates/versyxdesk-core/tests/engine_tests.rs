@@ -2249,6 +2249,7 @@ async fn direct_native_tls_end_to_end_live_session() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -2336,6 +2337,8 @@ async fn direct_native_tls_end_to_end_live_session() {
             | DirectNativeEvent::MonitorFrame { .. }
             | DirectNativeEvent::ApprovalPending { .. }
             | DirectNativeEvent::PrivacyCurtainStatus(_)
+            | DirectNativeEvent::AnnotationStatus(_)
+            | DirectNativeEvent::SupportChatEvent(_)
             | DirectNativeEvent::PowerActionsPolicy(_)
             | DirectNativeEvent::VideoCodecStatus(_) => {}
             DirectNativeEvent::Error(e) => panic!("Unexpected native error: {e}"),
@@ -2578,6 +2581,7 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -4107,6 +4111,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
     assert_eq!(
@@ -4123,6 +4129,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
 
@@ -4142,6 +4150,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
 
@@ -4160,6 +4170,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
     assert_eq!(
@@ -4176,6 +4188,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
     assert!(
@@ -4202,6 +4216,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
     let reloaded2 = ConfigStore::new_at(tmp_dir.clone());
@@ -4219,6 +4235,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
 
@@ -4245,6 +4263,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
 
@@ -4270,6 +4290,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
 
@@ -4300,6 +4322,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
     assert!(!malformed_ui_store.get_update_preferences().check_on_launch);
@@ -4329,6 +4353,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
     let sandbox_count = restore_store
@@ -4698,6 +4724,15 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         clipboard_allowed: true,
         files_allowed: true,
         ssh_jump_via: None,
+        video_recording: None,
+        annotations_supported: false,
+        annotations_allowed: false,
+        annotations_active: false,
+        annotations_captured_in_video: false,
+        support_chat_supported: false,
+        support_chat_allowed: false,
+        support_chat_count: 0,
+        support_chat_last_id: 0,
         remote_update: None,
         reconnect: None,
     };
@@ -4881,6 +4916,7 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -5434,6 +5470,7 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -5746,6 +5783,7 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -6387,6 +6425,7 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -6563,6 +6602,7 @@ async fn auto_reconnect_skips_initial_failure_halts_on_disconnect_notice_and_exh
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -6968,6 +7008,15 @@ fn milestone2_json_camel_case_wire_contract() {
         clipboard_allowed: true,
         files_allowed: true,
         ssh_jump_via: None,
+        video_recording: None,
+        annotations_supported: false,
+        annotations_allowed: false,
+        annotations_active: false,
+        annotations_captured_in_video: false,
+        support_chat_supported: false,
+        support_chat_allowed: false,
+        support_chat_count: 0,
+        support_chat_last_id: 0,
         remote_update: None,
         reconnect: Some(ReconnectStatus {
             attempt: 3,
@@ -7445,6 +7494,7 @@ async fn milestone3_direct_native_ui_tree_roundtrip_and_legacy_gating() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -7956,6 +8006,7 @@ async fn milestone3_reconnect_resets_uia_and_handle_inflight_limits_and_disconne
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -8476,6 +8527,7 @@ async fn m4_pinned_tls_cert_enforced_pre_auth_and_blocks_mitm() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -8739,6 +8791,7 @@ async fn m4_remote_host_update_end_to_end_with_restart_and_auto_reconnect() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -10204,6 +10257,7 @@ async fn direct_native_cursor_shape_sync_negotiates_and_gates_legacy_hosts() {
             color_depth: None,
             saved_regions: None,
             guardrails: None,
+            key_deck: None,
             tags: None,
             mac_address: None,
             wol_broadcast: None,
@@ -10563,6 +10617,7 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -11062,6 +11117,7 @@ async fn desktop_session_multi_monitor_subscribe_frames_mouse_and_legacy_gating(
             color_depth: None,
             saved_regions: None,
             guardrails: None,
+            key_deck: None,
             tags: None,
             mac_address: None,
             wol_broadcast: None,
@@ -11350,6 +11406,7 @@ async fn desktop_session_multi_monitor_auto_resubscribe_and_disconnect_unsubscri
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -11452,6 +11509,7 @@ async fn set_subscribed_monitors_preserves_live_receivers_and_drops_unreferenced
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -11679,6 +11737,7 @@ async fn single_monitor_non_zero_primary_sends_no_subscribe_and_exit_sends_empty
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -11872,6 +11931,7 @@ async fn test_mcp_approval_gate_populates_ghost_action_preview_for_single_and_se
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -16791,6 +16851,7 @@ async fn desktop_session_display_mode_roundtrip_auto_revert_and_legacy_gating() 
         color_depth: None,
         saved_regions: Some(Vec::new()),
         guardrails: Default::default(),
+        key_deck: None,
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
@@ -17090,6 +17151,7 @@ async fn knock_to_connect_approve_deny_cancel_and_privacy_curtain_e2e() {
         color_depth: None,
         saved_regions: Some(Vec::new()),
         guardrails: Default::default(),
+        key_deck: None,
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
@@ -17834,6 +17896,7 @@ async fn desktop_session_video_codec_config_status_and_legacy_gating_e2e() {
         color_depth: None,
         saved_regions: Some(Vec::new()),
         guardrails: Default::default(),
+        key_deck: None,
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
@@ -18375,6 +18438,7 @@ async fn live_power_policy_broadcast_updates_session_info_and_hevc_stepdown_reac
         color_depth: None,
         saved_regions: Some(Vec::new()),
         guardrails: Default::default(),
+        key_deck: None,
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
@@ -18775,6 +18839,7 @@ async fn m10_p2_scoped_token_ready_forces_watch_mode_and_expiry_halts_reconnect(
         color_depth: None,
         saved_regions: Some(Vec::new()),
         guardrails: Default::default(),
+        key_deck: None,
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
@@ -19203,6 +19268,7 @@ async fn m10_p4_ssh_bastion_end_to_end_native_tls_pin_and_secret_sealing() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
@@ -23206,6 +23272,7 @@ async fn milestone12_phase1_review_hardening_and_edge_cases() {
             agent_defaults: Some(bad_defaults),
             ui: None,
             updates: None,
+            key_deck: None,
         };
         hydrated
             .apply_backup(payload, BackupImportMode::Merge)
@@ -24566,6 +24633,7 @@ async fn milestone12_phase2_review_hardening_and_stale_races() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -25188,6 +25256,7 @@ async fn milestone12_phase3_windows_coop_board_and_25_mcp_tools() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -28390,6 +28459,7 @@ async fn direct_native_multi_monitor_video_frames_route_only_when_negotiated_and
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -28677,6 +28747,7 @@ async fn phase3_relative_mouse_protocol_coalescing_legacy_gating_and_human_only_
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -28783,6 +28854,7 @@ async fn phase3_relative_mouse_protocol_coalescing_legacy_gating_and_human_only_
             color_depth: None,
             saved_regions: None,
             guardrails: None,
+            key_deck: None,
             tags: None,
             mac_address: None,
             wol_broadcast: None,
@@ -28925,6 +28997,7 @@ async fn phase3_relative_mouse_protocol_coalescing_legacy_gating_and_human_only_
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -29296,6 +29369,7 @@ async fn phase4_pen_pinch_precision_scroll_legacy_gating_and_human_only_surface(
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -29462,4 +29536,1949 @@ async fn phase4_pen_pinch_precision_scroll_legacy_gating_and_human_only_surface(
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn key_deck_chord_parsing_formatting_and_sanitization() {
+    use versyxdesk_core::desktop::keysyms::{
+        MAX_KEY_DECK_ENTRIES, MAX_KEY_DECK_ID_CHARS, default_global_key_deck,
+        format_key_deck_combo, parse_key_deck_chord, sanitize_key_deck_list_strict,
+        sanitize_loaded_key_deck,
+    };
+    use versyxdesk_core::types::KeyDeckEntry;
+
+    assert_eq!(parse_key_deck_chord("Win+V").unwrap(), vec!["win", "v"]);
+    assert_eq!(
+        parse_key_deck_chord("Ctrl + Shift + P").unwrap(),
+        vec!["ctrl", "shift", "p"]
+    );
+    assert_eq!(
+        parse_key_deck_chord("Ctrl++").unwrap(),
+        vec!["ctrl", "plus"]
+    );
+    assert_eq!(
+        parse_key_deck_chord("Ctrl + +").unwrap(),
+        vec!["ctrl", "plus"]
+    );
+    assert_eq!(
+        parse_key_deck_chord("Ctrl+-").unwrap(),
+        vec!["ctrl", "minus"]
+    );
+    assert_eq!(
+        parse_key_deck_chord("Ctrl+-+minus").unwrap(),
+        vec!["ctrl", "minus"]
+    );
+    assert_eq!(
+        parse_key_deck_chord("Plus+Ctrl").unwrap(),
+        vec!["plus", "ctrl"]
+    );
+    assert_eq!(
+        parse_key_deck_chord("ctrl+ctrl+alt+del").unwrap(),
+        vec!["ctrl", "alt", "delete"]
+    );
+    assert_eq!(format_key_deck_combo(&["win", "v"]), "Win+V");
+    assert_eq!(format_key_deck_combo(&["ctrl", "shift", "p"]), "Ctrl+Shift+P");
+    assert_eq!(format_key_deck_combo(&["ctrl", "plus"]), "Ctrl++");
+    assert_eq!(format_key_deck_combo(&["plus", "ctrl"]), "Plus+Ctrl");
+    assert_eq!(
+        parse_key_deck_chord(&format_key_deck_combo(&["plus", "ctrl"])).unwrap(),
+        vec!["plus", "ctrl"]
+    );
+
+    // Exhaustive edit round-trip test across every canonical key token
+    let all_canonical = [
+        "shift", "shiftr", "ctrl", "ctrlr", "alt", "altr", "altgr", "win", "superr", "capslock",
+        "numlock", "scrolllock", "enter", "tab", "backspace", "escape", "delete", "insert",
+        "home", "end", "pageup", "pagedown", "up", "down", "left", "right", "space", "menu",
+        "printscreen", "pause", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10",
+        "f11", "f12", "plus", "minus", "equal", "comma", "period", "slash", "backslash",
+        "semicolon", "quote", "backtick", "a", "0",
+    ];
+    for tok in all_canonical {
+        let combo = format_key_deck_combo(&[tok]);
+        let parsed = parse_key_deck_chord(&combo)
+            .unwrap_or_else(|e| panic!("round-trip failed for {tok} -> {combo}: {e}"));
+        assert_eq!(parsed, vec![tok.to_string()], "token {tok} -> {combo}");
+
+        if tok != "ctrl" {
+            let chord = format_key_deck_combo(&["ctrl", tok]);
+            let parsed_chord = parse_key_deck_chord(&chord)
+                .unwrap_or_else(|e| panic!("chord round-trip failed for ctrl+{tok} -> {chord}: {e}"));
+            assert_eq!(
+                parsed_chord,
+                vec!["ctrl".to_string(), tok.to_string()],
+                "chord ctrl+{tok} -> {chord}"
+            );
+        }
+    }
+
+    // Reject empty, malformed, unknown, and >6-key chords
+    assert!(parse_key_deck_chord("").is_err());
+    assert!(parse_key_deck_chord("Ctrl+").is_err());
+    assert!(parse_key_deck_chord("Ctrl+NotARealKey").is_err());
+    assert!(parse_key_deck_chord("Ctrl+Alt+Shift+Win+F1+F2+F3").is_err());
+
+    let defaults = default_global_key_deck();
+    assert_eq!(defaults.len(), 12);
+    assert_eq!(defaults[0].id, "win");
+
+    // Duplicate max-length (64-char) IDs MUST terminate and produce distinct <= 64-char IDs
+    let max_id = "a".repeat(MAX_KEY_DECK_ID_CHARS);
+    let max_dup_inputs: Vec<KeyDeckEntry> = (0..12)
+        .map(|i| KeyDeckEntry {
+            id: max_id.clone(),
+            label: format!("Max {i}"),
+            keys: vec!["win".into(), "v".into()],
+            description: None,
+        })
+        .collect();
+    let max_strict = sanitize_key_deck_list_strict(max_dup_inputs.clone()).unwrap();
+    let max_loaded = sanitize_loaded_key_deck(max_dup_inputs);
+    assert_eq!(max_strict.len(), 12);
+    assert_eq!(max_loaded.len(), 12);
+    let unique_ids: std::collections::HashSet<&str> =
+        max_strict.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(unique_ids.len(), 12);
+    assert!(max_strict.iter().all(|e| e.id.len() <= MAX_KEY_DECK_ID_CHARS));
+
+    // BiDi & control chars stripped; duplicate IDs disambiguated
+    let cleaned = sanitize_key_deck_list_strict(vec![
+        KeyDeckEntry {
+            id: "dup".into(),
+            label: "Clip\u{202E}board\nHistory".into(),
+            keys: vec!["WIN".into(), "V".into()],
+            description: Some("  Safe\x07 desc  ".into()),
+        },
+        KeyDeckEntry {
+            id: "dup".into(),
+            label: "Palette".into(),
+            keys: vec!["ctrl".into(), "shift".into(), "p".into()],
+            description: None,
+        },
+    ])
+    .unwrap();
+    assert_eq!(cleaned[0].label, "ClipboardHistory");
+    assert_eq!(cleaned[0].keys, vec!["win", "v"]);
+    assert_eq!(cleaned[0].description.as_deref(), Some("Safe desc"));
+    assert_eq!(cleaned[1].id, "dup-2");
+
+    // Cap enforcement (> MAX_KEY_DECK_ENTRIES rejected in strict mode, truncated in lenient mode)
+    let oversized: Vec<KeyDeckEntry> = (0..(MAX_KEY_DECK_ENTRIES + 5))
+        .map(|i| KeyDeckEntry {
+            id: format!("k-{i}"),
+            label: format!("Key {i}"),
+            keys: vec!["win".into(), "r".into()],
+            description: None,
+        })
+        .collect();
+    assert!(sanitize_key_deck_list_strict(oversized.clone()).is_err());
+    assert_eq!(sanitize_loaded_key_deck(oversized).len(), MAX_KEY_DECK_ENTRIES);
+}
+
+#[test]
+fn key_deck_config_store_persistence_and_backup_roundtrip() {
+    use versyxdesk_core::store::backup::{
+        BackupExportOptions, BackupImportMode, decrypt_and_preview_backup, export_backup_bytes,
+    };
+    use versyxdesk_core::store::config::{ConfigStore, KeyDeckStoreError, UpsertHostInput};
+    use versyxdesk_core::types::{HostProtocol, KeyDeckEntry};
+
+    let tmp_src = std::env::temp_dir().join(format!(
+        "vxd-kd-src-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let tmp_dst = std::env::temp_dir().join(format!(
+        "vxd-kd-dst-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let tmp_default = std::env::temp_dir().join(format!(
+        "vxd-kd-def-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_src);
+    let _ = std::fs::remove_dir_all(&tmp_dst);
+    let _ = std::fs::remove_dir_all(&tmp_default);
+
+    let store = ConfigStore::new_at(tmp_src.clone());
+    assert_eq!(store.get_global_key_deck().len(), 12);
+
+    let host = store.upsert_host(UpsertHostInput {
+        id: Some("host-kd".into()),
+        name: "KeyDeck PC".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "192.0.2.88".into(),
+        port: Some(4685),
+        ..Default::default()
+    });
+
+    // Customize global and per-host key decks
+    let custom_global = vec![KeyDeckEntry {
+        id: "clip-hist".into(),
+        label: "Clipboard History".into(),
+        keys: vec!["win".into(), "v".into()],
+        description: Some("Win+V".into()),
+    }];
+    let custom_host = vec![KeyDeckEntry {
+        id: "vscode-cmd".into(),
+        label: "VS Code Palette".into(),
+        keys: vec!["ctrl".into(), "shift".into(), "p".into()],
+        description: None,
+    }];
+    store.set_global_key_deck(custom_global.clone()).unwrap();
+    store
+        .set_host_key_deck(&host.id, custom_host.clone())
+        .unwrap();
+
+    // Reload from disk and verify both scopes persist
+    let reloaded = ConfigStore::new_at(tmp_src.clone());
+    assert_eq!(reloaded.get_global_key_deck(), custom_global);
+    assert_eq!(reloaded.get_host_key_deck(&host.id).unwrap(), custom_host);
+    assert_eq!(reloaded.get_sanitized_config().key_deck, custom_global);
+    let pub_host = reloaded
+        .list_public_hosts()
+        .into_iter()
+        .find(|h| h.id == host.id)
+        .unwrap();
+    assert_eq!(pub_host.key_deck, custom_host);
+
+    // .vxdbackup export/import preserves both global and host-scoped Key Decks
+    let bytes = export_backup_bytes(&reloaded, &BackupExportOptions::default(), "kd-backup-pass-2026")
+        .unwrap();
+    let dst = ConfigStore::new_at(tmp_dst.clone());
+    let dec = decrypt_and_preview_backup(&dst, &bytes, "kd-backup-pass-2026").unwrap();
+    dst.apply_backup(dec.payload, BackupImportMode::Merge).unwrap();
+    assert_eq!(dst.get_global_key_deck(), custom_global);
+    assert_eq!(dst.get_host_key_deck(&host.id).unwrap(), custom_host);
+
+    // Replace import from a default-deck backup resets custom global Key Deck back to defaults
+    let def_store = ConfigStore::new_at(tmp_default.clone());
+    let def_bytes = export_backup_bytes(
+        &def_store,
+        &BackupExportOptions::default(),
+        "kd-default-pass-2026",
+    )
+    .unwrap();
+    let dec_def = decrypt_and_preview_backup(&dst, &def_bytes, "kd-default-pass-2026").unwrap();
+    dst.apply_backup(dec_def.payload, BackupImportMode::Replace)
+        .unwrap();
+    assert_eq!(dst.get_global_key_deck().len(), 12);
+
+    // Reset restores the 12 built-in shortcuts
+    let reset = reloaded.reset_global_key_deck().unwrap();
+    assert_eq!(reset.len(), 12);
+    assert_eq!(reloaded.get_global_key_deck().len(), 12);
+
+    // Defense-in-depth Vault Lock blocks Key Deck mutations in ConfigStore
+    reloaded
+        .configure_vault_passphrase("vault-kd-pass-2026", false, None, false)
+        .unwrap();
+    reloaded.lock_vault().unwrap();
+    assert!(matches!(
+        reloaded.set_global_key_deck(custom_global),
+        Err(KeyDeckStoreError::VaultLocked(_))
+    ));
+    assert!(matches!(
+        reloaded.reset_global_key_deck(),
+        Err(KeyDeckStoreError::VaultLocked(_))
+    ));
+    assert!(matches!(
+        reloaded.set_host_key_deck(&host.id, custom_host),
+        Err(KeyDeckStoreError::VaultLocked(_))
+    ));
+
+    let _ = std::fs::remove_dir_all(&tmp_src);
+    let _ = std::fs::remove_dir_all(&tmp_dst);
+    let _ = std::fs::remove_dir_all(&tmp_default);
+}
+
+#[tokio::test]
+async fn key_deck_rest_endpoints_are_human_only_and_validate() {
+    use versyxdesk_core::mcp::mcp_tool_definitions;
+    use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput};
+    use versyxdesk_core::types::HostProtocol;
+
+    // Ensure key-deck management is never exposed on MCP
+    for tool in mcp_tool_definitions().as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap_or("");
+        assert!(
+            !name.contains("key_deck") && !name.contains("keydeck"),
+            "Key Deck management must remain human-only, found MCP tool: {name}"
+        );
+    }
+
+    let handle = start_server("127.0.0.1", 0, None)
+        .await
+        .expect("start_server");
+    let base = format!("http://{}", handle.local_addr);
+    let client = reqwest::Client::new();
+
+    struct KeyDeckRestCleanupGuard {
+        prev_raw_global: Option<Vec<versyxdesk_core::types::KeyDeckEntry>>,
+        temp_host_id: String,
+    }
+    impl Drop for KeyDeckRestCleanupGuard {
+        fn drop(&mut self) {
+            match self.prev_raw_global.take() {
+                Some(entries) => {
+                    let _ = CONFIG_STORE.set_global_key_deck(entries);
+                }
+                None => {
+                    let _ = CONFIG_STORE.reset_global_key_deck();
+                }
+            }
+            let _ = CONFIG_STORE.delete_host(&self.temp_host_id);
+        }
+    }
+
+    let prev_raw_global = CONFIG_STORE.get_config().key_deck;
+    let temp_host = CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: Some(format!("host-kd-rest-{}", std::process::id())),
+        name: "REST KeyDeck Host".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "192.0.2.99".into(),
+        port: Some(4685),
+        ..Default::default()
+    });
+    let _cleanup = KeyDeckRestCleanupGuard {
+        prev_raw_global,
+        temp_host_id: temp_host.id.clone(),
+    };
+
+    // GET /api/key-deck returns resolved list
+    let resp = client.get(format!("{base}/api/key-deck")).send().await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let val: serde_json::Value = resp.json().await.unwrap();
+    assert!(val["entries"].as_array().is_some());
+
+    // PUT /api/key-deck accepts entries WITHOUT explicit `id` (auto-generates slug)
+    let put_ok = client
+        .put(format!("{base}/api/key-deck"))
+        .json(&serde_json::json!({
+            "entries": [{ "label": "Clipboard History", "keys": ["Win", "V"] }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_ok.status(), reqwest::StatusCode::OK);
+    let put_val: serde_json::Value = put_ok.json().await.unwrap();
+    assert_eq!(put_val["entries"][0]["id"], "kd-clipboard-history");
+    assert_eq!(put_val["entries"][0]["keys"], serde_json::json!(["win", "v"]));
+
+    // PUT /api/key-deck { reset: true } restores defaults
+    let reset_ok = client
+        .put(format!("{base}/api/key-deck"))
+        .json(&serde_json::json!({ "reset": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_ok.status(), reqwest::StatusCode::OK);
+    let reset_val: serde_json::Value = reset_ok.json().await.unwrap();
+    assert_eq!(reset_val["entries"].as_array().unwrap().len(), 12);
+
+    // PUT /api/key-deck rejects invalid key tokens with 400
+    let bad_resp = client
+        .put(format!("{base}/api/key-deck"))
+        .json(&serde_json::json!({
+            "entries": [{ "label": "Broken", "keys": ["ctrl", "nonexistent_key_xyz"] }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Per-host GET / PUT /api/hosts/{id}/key-deck happy path + 404
+    let host_put = client
+        .put(format!("{base}/api/hosts/{}/key-deck", temp_host.id))
+        .json(&serde_json::json!({
+            "entries": [{ "label": "VS Code Palette", "keys": ["Ctrl", "Shift", "P"] }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(host_put.status(), reqwest::StatusCode::OK);
+    let host_get = client
+        .get(format!("{base}/api/hosts/{}/key-deck", temp_host.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(host_get.status(), reqwest::StatusCode::OK);
+    let host_val: serde_json::Value = host_get.json().await.unwrap();
+    assert_eq!(host_val["entries"][0]["label"], "VS Code Palette");
+
+    let missing_resp = client
+        .get(format!("{base}/api/hosts/does-not-exist/key-deck"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), reqwest::StatusCode::NOT_FOUND);
+    let missing_put = client
+        .put(format!("{base}/api/hosts/does-not-exist/key-deck"))
+        .json(&serde_json::json!({ "entries": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_put.status(), reqwest::StatusCode::NOT_FOUND);
+
+    handle.shutdown();
+}
+
+#[test]
+fn session_recorder_annex_b_avcc_hvcc_and_opus_headers() {
+    use versyxdesk_core::desktop::session_recorder::{
+        build_avcc, build_hvcc, build_opus_dops_mp4, build_opus_head_mkv, split_annex_b_nals,
+        unescape_rbsp,
+    };
+
+    // Mixed 4-byte, 3-byte, and 5-zero-padded Annex-B start codes (trailing 0x00 trimmed per Annex B)
+    let sps = vec![0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9];
+    let pps = vec![0x68, 0xEE, 0x3C, 0xB0];
+    let idr = vec![0x65, 0x88, 0x84, 0x21, 0xA0];
+    let mut annex_b = Vec::new();
+    annex_b.extend_from_slice(&[0, 0, 0, 1]);
+    annex_b.extend_from_slice(&sps);
+    annex_b.extend_from_slice(&[0, 0, 0, 0, 1]); // extra leading zero_byte padding
+    annex_b.extend_from_slice(&pps);
+    annex_b.extend_from_slice(&[0, 0, 1]);
+    annex_b.extend_from_slice(&idr);
+    annex_b.extend_from_slice(&[0, 0]); // trailing zero padding
+
+    let nals = split_annex_b_nals(&annex_b);
+    assert_eq!(nals.len(), 3);
+    assert_eq!(nals[0], sps.as_slice());
+    assert_eq!(nals[1], pps.as_slice());
+    assert_eq!(nals[2], idr.as_slice());
+
+    // RBSP emulation-prevention removal
+    assert_eq!(
+        unescape_rbsp(&[0x00, 0x00, 0x03, 0x01, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00]),
+        vec![0x00, 0x00, 0x01, 0x00, 0x03, 0x00, 0x00, 0x00]
+    );
+
+    // High-profile (0x64 = 100) avcC MUST end with 4-byte ISO/IEC 14496-15 §5.3.3.1.2 extension
+    let avcc =
+        build_avcc(std::slice::from_ref(&sps), std::slice::from_ref(&pps)).expect("build_avcc");
+    assert_eq!(avcc[0], 1); // version
+    assert_eq!(avcc[1], 0x64); // High profile
+    assert_eq!(avcc[2], 0x00);
+    assert_eq!(avcc[3], 0x28); // Level 4.0
+    assert_eq!(avcc[4], 0xFF); // 4-byte NAL length
+    assert_eq!(avcc[5], 0xE1); // 1 SPS
+    assert_eq!(u16::from_be_bytes([avcc[6], avcc[7]]) as usize, sps.len());
+    assert_eq!(&avcc[avcc.len() - 4..], &[0xFD, 0xF8, 0xF8, 0x00]);
+    assert!(build_avcc(&[], std::slice::from_ref(&pps)).is_err());
+    assert!(build_avcc(&[sps], &[]).is_err());
+
+    // hvcC structure with RBSP-escaped SPS; VPS MUST be required
+    let vps = vec![0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF];
+    let hevc_sps = vec![
+        0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+        0x00, 0x03, 0x00, 0x78,
+    ];
+    let hevc_pps = vec![0x44, 0x01, 0xC1, 0x73, 0xD1, 0x89];
+    assert!(
+        build_hvcc(&[], std::slice::from_ref(&hevc_sps), std::slice::from_ref(&hevc_pps)).is_err(),
+        "hvcC must reject missing VPS"
+    );
+    let hvcc = build_hvcc(&[vps], &[hevc_sps], &[hevc_pps]).expect("build_hvcc");
+    assert_eq!(hvcc[0], 1);
+    assert_eq!(hvcc[1] & 0x1F, 1);
+    assert_eq!(hvcc[12], 0x78);
+    assert_eq!(hvcc[22], 3);
+
+    // Opus headers
+    let opus_head = build_opus_head_mkv(48_000, 2);
+    assert_eq!(&opus_head[0..8], b"OpusHead");
+    assert_eq!(opus_head[8], 1);
+    assert_eq!(opus_head[9], 2);
+    assert_eq!(u16::from_le_bytes([opus_head[10], opus_head[11]]), 312);
+    assert_eq!(
+        u32::from_le_bytes([opus_head[12], opus_head[13], opus_head[14], opus_head[15]]),
+        48_000
+    );
+
+    let dops = build_opus_dops_mp4(48_000, 2);
+    assert_eq!(dops[0], 0);
+    assert_eq!(dops[1], 2);
+    assert_eq!(u16::from_be_bytes([dops[2], dops[3]]), 312);
+    assert_eq!(u32::from_be_bytes([dops[4], dops[5], dops[6], dops[7]]), 48_000);
+}
+
+#[test]
+fn session_recorder_mp4_and_mkv_structural_muxing_dtx_and_format_guards() {
+    use std::sync::Arc;
+    use versyxdesk_core::desktop::audio::{
+        AUDIO_CHANNELS, AUDIO_FRAME_INTERLEAVED_SAMPLES, AUDIO_SAMPLE_RATE, NativeAudioEncoder,
+    };
+    use versyxdesk_core::desktop::native_proto::ActiveVideoCodec;
+    use versyxdesk_core::desktop::session_recorder::{
+        ActiveSessionRecorder, Mp4Muxer, RecordingTapSlot, build_avcc, create_recording_file_in_dir,
+    };
+    use versyxdesk_core::types::{SessionRecordingFormat, SessionRecordingOptions};
+
+    // Helper: iterate ISO BMFF boxes within a slice -> Vec<([u8;4], payload_slice)>
+    fn parse_mp4_children(mut buf: &[u8]) -> Vec<([u8; 4], &[u8])> {
+        let mut out = Vec::new();
+        while buf.len() >= 8 {
+            let sz32 = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            let fourcc: [u8; 4] = buf[4..8].try_into().unwrap();
+            let (total, hdr) = if sz32 == 1 {
+                assert!(buf.len() >= 16, "truncated largesize box {fourcc:?}");
+                let sz64 = u64::from_be_bytes(buf[8..16].try_into().unwrap()) as usize;
+                (sz64, 16)
+            } else {
+                (sz32, 8)
+            };
+            assert!(total >= hdr && total <= buf.len(), "invalid box size {total} for {fourcc:?}");
+            out.push((fourcc, &buf[hdr..total]));
+            buf = &buf[total..];
+        }
+        assert!(buf.is_empty(), "trailing unparsed MP4 bytes: {}", buf.len());
+        out
+    }
+
+    fn find_mp4_box<'a>(boxes: &[([u8; 4], &'a [u8])], fourcc: &[u8; 4]) -> &'a [u8] {
+        boxes
+            .iter()
+            .find(|(id, _)| id == fourcc)
+            .unwrap_or_else(|| panic!("missing MP4 box {:?}", std::str::from_utf8(fourcc)))
+            .1
+    }
+
+    // Helper: read EBML ID + VINT size at `pos`, returning `(id, data_start, data_len)`
+    fn read_ebml_elem(buf: &[u8], pos: usize) -> (u32, usize, usize) {
+        let b0 = buf[pos];
+        let id_len = b0.leading_zeros() as usize + 1;
+        let mut id = 0u32;
+        for i in 0..id_len {
+            id = (id << 8) | u32::from(buf[pos + i]);
+        }
+        let s_pos = pos + id_len;
+        let sb0 = buf[s_pos];
+        let sz_len = sb0.leading_zeros() as usize + 1;
+        let mut sz = u64::from(sb0 & ((1u8 << (8 - sz_len)) - 1));
+        for i in 1..sz_len {
+            sz = (sz << 8) | u64::from(buf[s_pos + i]);
+        }
+        (id, s_pos + sz_len, sz as usize)
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "vxd-rec-test-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let sps = vec![0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9];
+    let pps = vec![0x68, 0xEE, 0x3C, 0xB0];
+    let idr_nal = vec![0x65, 0x88, 0x84, 0x21, 0xA0, 0x01, 0x02];
+    let p_nal = vec![0x41, 0x9A, 0x22, 0x33, 0x44];
+    let mut h264_idr = Vec::new();
+    h264_idr.extend_from_slice(&[0, 0, 0, 1]);
+    h264_idr.extend_from_slice(&sps);
+    h264_idr.extend_from_slice(&[0, 0, 0, 1]);
+    h264_idr.extend_from_slice(&pps);
+    h264_idr.extend_from_slice(&[0, 0, 0, 1]);
+    h264_idr.extend_from_slice(&idr_nal);
+    let mut h264_p = Vec::new();
+    h264_p.extend_from_slice(&[0, 0, 0, 1]);
+    h264_p.extend_from_slice(&p_nal);
+
+    let mut opus_enc = NativeAudioEncoder::new().expect("opus encoder");
+    let opus_pkt = opus_enc
+        .encode_frame(&vec![0.15f32; AUDIO_FRAME_INTERLEAVED_SAMPLES])
+        .expect("encode opus");
+
+    // 1. Structural MP4 H.264 + Opus recording (NO sleep needed: stop_and_finalize drains channel)
+    let tap = RecordingTapSlot::new();
+    let (rec_mp4, init_mp4) = ActiveSessionRecorder::start(
+        tap.clone(),
+        &tmp_dir,
+        "Studio PC",
+        SessionRecordingOptions {
+            format: SessionRecordingFormat::Mp4,
+            include_audio: true,
+        },
+        None,
+        Arc::new(|_| {}),
+    )
+    .expect("start mp4");
+    assert!(init_mp4.recording && init_mp4.awaiting_keyframe);
+    tap.try_push_video(0, ActiveVideoCodec::H264, 1920, 1080, false, &h264_p); // pre-IDR skipped
+    tap.try_push_video(0, ActiveVideoCodec::H264, 1920, 1080, true, &h264_idr);
+    tap.try_push_audio(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, &opus_pkt);
+    tap.try_push_video(0, ActiveVideoCodec::H264, 1920, 1080, false, &h264_p);
+    tap.try_push_audio(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, &opus_pkt);
+    let done_mp4 = rec_mp4.stop_and_finalize();
+    assert!(!done_mp4.recording);
+    assert_eq!(done_mp4.video_frames, 2);
+    assert_eq!(done_mp4.audio_frames, 2);
+    assert!(done_mp4.last_error.is_none());
+
+    let mp4_path = done_mp4.last_completed_path.expect("mp4 saved path");
+    let mp4_bytes = std::fs::read(&mp4_path).expect("read mp4");
+    let top_boxes = parse_mp4_children(&mp4_bytes);
+    assert_eq!(top_boxes.len(), 3);
+    assert_eq!(&top_boxes[0].0, b"ftyp");
+    assert_eq!(&top_boxes[1].0, b"mdat");
+    assert_eq!(&top_boxes[2].0, b"moov");
+
+    let moov_children = parse_mp4_children(top_boxes[2].1);
+    let traks: Vec<&[u8]> = moov_children
+        .iter()
+        .filter(|(id, _)| id == b"trak")
+        .map(|(_, p)| *p)
+        .collect();
+    assert_eq!(traks.len(), 2, "expected video + audio trak");
+
+    // Validate Video trak: stts delta sum == mdhd.duration == tkhd.duration, and co64+stsz extract exact NALs
+    let v_children = parse_mp4_children(traks[0]);
+    let v_tkhd = find_mp4_box(&v_children, b"tkhd");
+    let v_tkhd_dur = u64::from_be_bytes(v_tkhd[28..36].try_into().unwrap());
+    let v_mdia = parse_mp4_children(find_mp4_box(&v_children, b"mdia"));
+    let v_mdhd = find_mp4_box(&v_mdia, b"mdhd");
+    let v_mdhd_dur = u64::from_be_bytes(v_mdhd[24..32].try_into().unwrap());
+    let v_minf = parse_mp4_children(find_mp4_box(&v_mdia, b"minf"));
+    let v_stbl = parse_mp4_children(find_mp4_box(&v_minf, b"stbl"));
+    let v_stts = find_mp4_box(&v_stbl, b"stts");
+    let stts_entries = u32::from_be_bytes(v_stts[4..8].try_into().unwrap()) as usize;
+    let mut stts_sum = 0u64;
+    for i in 0..stts_entries {
+        let base = 8 + i * 8;
+        let cnt = u32::from_be_bytes(v_stts[base..base + 4].try_into().unwrap());
+        let delta = u32::from_be_bytes(v_stts[base + 4..base + 8].try_into().unwrap());
+        stts_sum += u64::from(cnt) * u64::from(delta);
+    }
+    assert_eq!(stts_sum, v_mdhd_dur, "stts sum must equal mdhd.duration");
+    assert_eq!(v_tkhd_dur, v_mdhd_dur, "tkhd.duration must equal mdhd.duration");
+
+    let v_stsz = find_mp4_box(&v_stbl, b"stsz");
+    let v_co64 = find_mp4_box(&v_stbl, b"co64");
+    assert_eq!(u32::from_be_bytes(v_stsz[8..12].try_into().unwrap()), 2);
+    let s0_sz = u32::from_be_bytes(v_stsz[12..16].try_into().unwrap()) as usize;
+    let s0_off = u64::from_be_bytes(v_co64[8..16].try_into().unwrap()) as usize;
+    let mut expected_s0 = (idr_nal.len() as u32).to_be_bytes().to_vec();
+    expected_s0.extend_from_slice(&idr_nal);
+    assert_eq!(&mp4_bytes[s0_off..s0_off + s0_sz], expected_s0.as_slice());
+
+    // Validate Audio trak: edts/elst + Opus/dOps + sgpd/sbgp 'roll'
+    let a_children = parse_mp4_children(traks[1]);
+    let a_edts = parse_mp4_children(find_mp4_box(&a_children, b"edts"));
+    let a_elst = find_mp4_box(&a_edts, b"elst");
+    assert_eq!(i64::from_be_bytes(a_elst[16..24].try_into().unwrap()), 312);
+    let a_mdia = parse_mp4_children(find_mp4_box(&a_children, b"mdia"));
+    let a_minf = parse_mp4_children(find_mp4_box(&a_mdia, b"minf"));
+    let a_stbl = parse_mp4_children(find_mp4_box(&a_minf, b"stbl"));
+    let a_sgpd = find_mp4_box(&a_stbl, b"sgpd");
+    assert_eq!(&a_sgpd[4..8], b"roll");
+    assert_eq!(i16::from_be_bytes(a_sgpd[16..18].try_into().unwrap()), -4);
+
+    // 2. MP4 >30s DTX silence gap MUST fill full gap contiguously (zero 30s packet tearing)
+    let dtx_path = tmp_dir.join("dtx-65s.mp4");
+    let avcc = build_avcc(std::slice::from_ref(&sps), std::slice::from_ref(&pps)).unwrap();
+    {
+        let f = std::fs::File::create(&dtx_path).unwrap();
+        let mut m = Mp4Muxer::start(f, ActiveVideoCodec::H264, 1920, 1080, avcc, true).unwrap();
+        assert!(m.write_video(0, true, &expected_s0).unwrap());
+        assert!(m.write_audio(0, &opus_pkt).unwrap());
+        // 65-second silent desktop pause -> resumed audio burst of 2 consecutive 20ms packets + 60ms jitter
+        assert!(m.write_video(65_000, true, &expected_s0).unwrap());
+        assert!(m.write_audio(65_000, &opus_pkt).unwrap());
+        assert!(m.write_audio(65_020, &opus_pkt).unwrap());
+        assert!(m.write_audio(65_080, &opus_pkt).unwrap()); // 60ms jitter (< 120ms threshold) -> NO silence fill
+        m.finish().unwrap();
+    }
+    let dtx_bytes = std::fs::read(&dtx_path).unwrap();
+    let dtx_top = parse_mp4_children(&dtx_bytes);
+    let dtx_moov = parse_mp4_children(dtx_top[2].1);
+    let dtx_traks: Vec<&[u8]> = dtx_moov
+        .iter()
+        .filter(|(id, _)| id == b"trak")
+        .map(|(_, p)| *p)
+        .collect();
+    let dtx_a_stbl = parse_mp4_children(find_mp4_box(
+        &parse_mp4_children(find_mp4_box(
+            &parse_mp4_children(find_mp4_box(&parse_mp4_children(dtx_traks[1]), b"mdia")),
+            b"minf",
+        )),
+        b"stbl",
+    ));
+    let dtx_a_stsz = find_mp4_box(&dtx_a_stbl, b"stsz");
+    let dtx_a_count = u32::from_be_bytes(dtx_a_stsz[8..12].try_into().unwrap()) as usize;
+    // 1 initial + (64980/20 = 3249) silent fill + 3 consecutive resumed packets = 3253 total
+    assert_eq!(dtx_a_count, 1 + 3249 + 3);
+    // Final 3 samples MUST be the real opus_pkt consecutively (never separated by 30s silence)
+    for idx in (dtx_a_count - 3)..dtx_a_count {
+        let off = 12 + idx * 4;
+        let sz = u32::from_be_bytes(dtx_a_stsz[off..off + 4].try_into().unwrap()) as usize;
+        assert_eq!(sz, opus_pkt.len(), "resumed audio packet #{idx} must not be split");
+    }
+
+    // 3. Structural MKV HEVC + Opus recording: verify SeekHead -> Info/Tracks/Cues & CueClusterPosition
+    let mut hevc_idr = Vec::new();
+    hevc_idr.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF]);
+    hevc_idr.extend_from_slice(&[
+        0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00,
+        0x03, 0x00, 0x00, 0x03, 0x00, 0x78,
+    ]);
+    hevc_idr.extend_from_slice(&[0, 0, 0, 1, 0x44, 0x01, 0xC1, 0x73, 0xD1, 0x89]);
+    hevc_idr.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x01, 0x02, 0x03]);
+
+    let (rec_mkv, _) = ActiveSessionRecorder::start(
+        tap.clone(),
+        &tmp_dir,
+        "Studio PC",
+        SessionRecordingOptions {
+            format: SessionRecordingFormat::Mkv,
+            include_audio: true,
+        },
+        None,
+        Arc::new(|_| {}),
+    )
+    .expect("start mkv");
+    tap.try_push_video(0, ActiveVideoCodec::Hevc, 2560, 1440, true, &hevc_idr);
+    tap.try_push_audio(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, &opus_pkt);
+    // Mid-recording resolution change auto-finalizes cleanly
+    tap.try_push_video(0, ActiveVideoCodec::Hevc, 1920, 1080, true, &hevc_idr);
+    let done_mkv = rec_mkv.stop_and_finalize();
+    assert!(!done_mkv.recording);
+    assert_eq!(done_mkv.video_frames, 1);
+    assert!(done_mkv.notice.as_deref().unwrap_or("").contains("remote stream changed"));
+    let mkv_path = done_mkv.last_completed_path.expect("mkv saved path");
+    let mkv_bytes = std::fs::read(&mkv_path).expect("read mkv");
+    let (ebml_id, ebml_data, ebml_len) = read_ebml_elem(&mkv_bytes, 0);
+    assert_eq!(ebml_id, 0x1A45DFA3);
+    let (seg_id, seg_data, seg_len) = read_ebml_elem(&mkv_bytes, ebml_data + ebml_len);
+    assert_eq!(seg_id, 0x18538067);
+    assert_eq!(seg_data + seg_len, mkv_bytes.len(), "Segment size must span cleanly to EOF");
+    // First child of Segment MUST be SeekHead (0x114D9B74)
+    let (sh_id, _, _) = read_ebml_elem(&mkv_bytes, seg_data);
+    assert_eq!(sh_id, 0x114D9B74, "SeekHead must be patched at start of Segment");
+    // Walk top-level Segment children and verify Info, Tracks, Cluster, and Cues
+    let mut cursor = seg_data;
+    let mut seen_ids = Vec::new();
+    while cursor < seg_data + seg_len {
+        let (eid, dstart, dlen) = read_ebml_elem(&mkv_bytes, cursor);
+        seen_ids.push(eid);
+        cursor = dstart + dlen;
+    }
+    assert_eq!(cursor, seg_data + seg_len);
+    assert!(seen_ids.contains(&0x1549A966), "missing Info");
+    assert!(seen_ids.contains(&0x1654AE6B), "missing Tracks");
+    assert!(seen_ids.contains(&0x1F43B675), "missing Cluster");
+    assert!(seen_ids.contains(&0x1C53BB6B), "missing Cues");
+
+    // 4. Mid-stream encoder parameter-set change (H264 HW -> SW at identical 1920x1080) auto-finalizes
+    let (rec_param, _) = ActiveSessionRecorder::start(
+        tap.clone(),
+        &tmp_dir,
+        "Param Swap",
+        SessionRecordingOptions {
+            format: SessionRecordingFormat::Mp4,
+            include_audio: false,
+        },
+        None,
+        Arc::new(|_| {}),
+    )
+    .expect("start param swap");
+    tap.try_push_video(0, ActiveVideoCodec::H264, 1920, 1080, true, &h264_idr);
+    let mut h264_idr_diff_sps = Vec::new();
+    h264_idr_diff_sps.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x28, 0xAC, 0xD9]); // Baseline profile
+    h264_idr_diff_sps.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0xB0]);
+    h264_idr_diff_sps.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xA0]);
+    tap.try_push_video(0, ActiveVideoCodec::H264, 1920, 1080, true, &h264_idr_diff_sps);
+    let done_param = rec_param.stop_and_finalize();
+    assert_eq!(done_param.video_frames, 1);
+    assert!(
+        done_param
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("encoder parameters changed")
+    );
+
+    // 5. Same-resolution monitor switch (monitor 0 -> monitor 1) auto-finalizes cleanly
+    let (rec_mon, _) = ActiveSessionRecorder::start(
+        tap.clone(),
+        &tmp_dir,
+        "Monitor Swap",
+        SessionRecordingOptions {
+            format: SessionRecordingFormat::Mp4,
+            include_audio: false,
+        },
+        None,
+        Arc::new(|_| {}),
+    )
+    .expect("start mon swap");
+    tap.try_push_video(0, ActiveVideoCodec::H264, 1920, 1080, true, &h264_idr);
+    tap.try_push_video(1, ActiveVideoCodec::H264, 1920, 1080, true, &h264_idr);
+    let done_mon = rec_mon.stop_and_finalize();
+    assert_eq!(done_mon.video_frames, 1);
+    assert!(
+        done_mon
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("switched from monitor #1 to monitor #2")
+    );
+
+    // 6. Stopping before any keyframe removes the empty placeholder file
+    let (rec_empty, init_empty) = ActiveSessionRecorder::start(
+        tap.clone(),
+        &tmp_dir,
+        "Empty Test",
+        SessionRecordingOptions {
+            format: SessionRecordingFormat::Mp4,
+            include_audio: false,
+        },
+        None,
+        Arc::new(|_| {}),
+    )
+    .expect("start empty");
+    let placeholder_path = init_empty.file_path.expect("placeholder path");
+    let done_empty = rec_empty.stop_and_finalize();
+    assert!(done_empty.last_completed_path.is_none());
+    assert!(
+        !std::path::Path::new(&placeholder_path).exists(),
+        "0-frame placeholder file must be deleted cleanly"
+    );
+
+    // 7. Windows NTFS junction (including grandparent junction before create_dir_all) MUST be rejected
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let real_dir = tmp_dir.join("real-rec-target");
+        let junc_dir = tmp_dir.join("junc-rec-parent");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let status = std::process::Command::new("cmd.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc_dir)
+            .arg(&real_dir)
+            .status()
+            .expect("mklink /J");
+        assert!(
+            status.success(),
+            "mklink /J must succeed on Windows to validate NTFS junction rejection"
+        );
+        let nested = junc_dir.join("missing-sub1").join("missing-sub2");
+        assert!(
+            create_recording_file_in_dir(&nested, "Junc", SessionRecordingFormat::Mp4).is_err(),
+            "must reject grandparent NTFS junction before create_dir_all"
+        );
+        assert!(
+            !real_dir.join("missing-sub1").exists(),
+            "must never create subdirectories through a junction"
+        );
+        let _ = std::fs::remove_dir(&junc_dir);
+    }
+
+    let wait_for_video_frames = |rec: &ActiveSessionRecorder, expected: u64| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = rec.snapshot();
+            if snap.video_frames >= expected || std::time::Instant::now() >= deadline {
+                return snap;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // 8. Standalone mid-stream SPS/PPS parameter-set change (empty slice bytes) must auto-finalize,
+    //    and transient startup notice must clear once frame #1 is written while explicit stop notices win.
+    {
+        let tap = RecordingTapSlot::new();
+        let (rec, _) = ActiveSessionRecorder::start(
+            tap.clone(),
+            &tmp_dir,
+            "StandaloneSps",
+            SessionRecordingOptions {
+                format: SessionRecordingFormat::Mp4,
+                include_audio: false,
+            },
+            Some("Switched stream to Auto video codec for recording.".into()),
+            Arc::new(|_| {}),
+        )
+        .expect("start standalone sps test");
+
+        // Pre-IDR HEVC fragment followed by H.264 IDR must reset stale pre-IDR caches cleanly
+        tap.try_push_video(
+            0,
+            ActiveVideoCodec::Hevc,
+            640,
+            360,
+            false,
+            &[0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0xAA],
+        );
+        tap.try_push_video(0, ActiveVideoCodec::H264, 640, 360, true, &h264_idr);
+        // Startup notice should be cleared once frame #1 is written
+        let mid_snap = wait_for_video_frames(&rec, 1);
+        assert_eq!(mid_snap.video_frames, 1);
+        assert!(
+            mid_snap.notice.is_none(),
+            "transient startup notice should clear after first keyframe"
+        );
+
+        // Standalone altered SPS-only packet (no slice NAL) must trigger auto-finalize
+        let mut sps_only_changed = Vec::new();
+        sps_only_changed.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x67, 0x4D, 0x00, 0x1F, 0x99]);
+        tap.try_push_video(0, ActiveVideoCodec::H264, 640, 360, false, &sps_only_changed);
+        let final_st = rec.stop_and_finalize();
+        assert!(!final_st.recording);
+        assert!(
+            final_st
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("encoder parameters changed"),
+            "standalone parameter-set change must auto-finalize, got {:?}",
+            final_st.notice
+        );
+    }
+
+    // 9. Explicit `signal_stop_with_notice` overrides startup notice cleanly
+    {
+        let tap = RecordingTapSlot::new();
+        let (rec, _) = ActiveSessionRecorder::start(
+            tap.clone(),
+            &tmp_dir,
+            "TilesStopNotice",
+            SessionRecordingOptions {
+                format: SessionRecordingFormat::Mkv,
+                include_audio: false,
+            },
+            Some("Switched stream to Auto video codec for recording.".into()),
+            Arc::new(|_| {}),
+        )
+        .expect("start tiles notice test");
+        tap.try_push_video(0, ActiveVideoCodec::H264, 640, 360, true, &h264_idr);
+        let mid_snap = wait_for_video_frames(&rec, 1);
+        assert_eq!(mid_snap.video_frames, 1);
+        rec.signal_stop_with_notice(
+            "Recording finalized cleanly: remote stream switched to Tiles mode.".into(),
+        );
+        let final_st = rec.stop_and_finalize();
+        assert!(
+            final_st
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("switched to Tiles mode"),
+            "explicit stop notice must override startup notice, got {:?}",
+            final_st.notice
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn session_recorder_rest_endpoints_are_human_only_and_validate() {
+    use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
+    use versyxdesk_core::mcp::{handle_mcp_json_rpc, mcp_tool_definitions};
+
+    // Ensure session video recording is strictly excluded from MCP (human-only)
+    for tool in mcp_tool_definitions().as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap_or("");
+        assert!(
+            !name.contains("record_session")
+                && !name.contains("video_record")
+                && !name.contains("session_record"),
+            "Session video recording must remain human-only, found MCP tool: {name}"
+        );
+    }
+
+    let handle = start_server("127.0.0.1", 0, None)
+        .await
+        .expect("start_server");
+    let base = format!("http://{}", handle.local_addr);
+    let client = reqwest::Client::new();
+
+    let sess = SESSION_MANAGER
+        .create_session("sandbox-win11", Some(640), Some(360))
+        .expect("sandbox session");
+
+    // GET /api/sessions/{id}/recording returns inactive status
+    let get_resp = client
+        .get(format!("{base}/api/sessions/{}/recording", sess.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), reqwest::StatusCode::OK);
+    let get_val: serde_json::Value = get_resp.json().await.unwrap();
+    assert_eq!(get_val["recording"]["recording"], false);
+
+    // POST /api/sessions/{id}/recording/start rejects Sandbox with 400
+    let start_resp = client
+        .post(format!("{base}/api/sessions/{}/recording/start", sess.id))
+        .json(&serde_json::json!({ "format": "mp4", "includeAudio": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // POST /api/sessions/{id}/recording/stop returns 409 when not recording
+    let stop_resp = client
+        .post(format!("{base}/api/sessions/{}/recording/stop", sess.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // Unknown session returns 404
+    let miss_resp = client
+        .get(format!("{base}/api/sessions/no-such-sess/recording"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(miss_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Verify MCP tools & resources (`desktop_info`, `desktop_list_sessions`, `resources/read`) never leak local paths
+    let info_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "tools/call",
+        "params": { "name": "desktop_info", "arguments": { "sessionId": sess.id } }
+    });
+    let info_res = handle_mcp_json_rpc(&info_req, None, None)
+        .await
+        .expect("mcp desktop_info response");
+    let info_str = info_res.to_string();
+    assert!(!info_str.contains("filePath") && !info_str.contains("lastCompletedPath"));
+
+    let mcp_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "desktop_list_sessions", "arguments": {} }
+    });
+    let mcp_res = handle_mcp_json_rpc(&mcp_req, None, None)
+        .await
+        .expect("mcp response");
+    let mcp_str = mcp_res.to_string();
+    assert!(!mcp_str.contains("filePath") && !mcp_str.contains("lastCompletedPath"));
+
+    let res_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "resources/read",
+        "params": { "uri": format!("versyxdesk://sessions/{}/info", sess.id) }
+    });
+    let res_resp = handle_mcp_json_rpc(&res_req, None, None)
+        .await
+        .expect("mcp resource response");
+    let res_str = res_resp.to_string();
+    assert!(!res_str.contains("filePath") && !res_str.contains("lastCompletedPath"));
+
+    // Verify redact_session_info_for_mcp strips populated local paths while keeping metadata
+    let mut populated_info = SESSION_MANAGER
+        .list_sessions()
+        .into_iter()
+        .find(|s| s.id == sess.id)
+        .expect("session info");
+    populated_info.video_recording = Some(versyxdesk_core::types::SessionRecordingStatus {
+        recording: true,
+        format: versyxdesk_core::types::SessionRecordingFormat::Mp4,
+        include_audio: true,
+        file_path: Some("C:\\Users\\demo\\Videos\\VersyxDesk\\secret.mp4".to_string()),
+        last_completed_path: Some("C:\\Users\\demo\\Videos\\VersyxDesk\\prev.mkv".to_string()),
+        ..Default::default()
+    });
+    let redacted = versyxdesk_core::mcp::redact_session_info_for_mcp(populated_info);
+    let rec = redacted.video_recording.expect("recording metadata kept");
+    assert!(rec.recording);
+    assert!(rec.file_path.is_none());
+    assert!(rec.last_completed_path.is_none());
+
+    SESSION_MANAGER.delete_session(&sess.id);
+    handle.shutdown();
+}
+
+#[test]
+fn session_recorder_tap_slot_generation_and_connection_scope_guards() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use versyxdesk_core::desktop::session_recorder::RecordingTapSlot;
+
+    let slot = RecordingTapSlot::new();
+    let active_conn = Arc::new(AtomicU64::new(1));
+    let scoped_conn1 = slot.scoped(active_conn.clone(), 1);
+    let scoped_conn2 = slot.scoped(active_conn.clone(), 2);
+
+    assert!(!slot.is_active());
+    assert!(!scoped_conn1.is_active());
+
+    let (tx1, _rx1) = std::sync::mpsc::sync_channel(4);
+    let gen1 = slot.attach(tx1, true, Arc::new(AtomicU64::new(0)));
+    assert!(slot.is_active());
+    assert!(slot.wants_audio());
+    assert!(scoped_conn1.is_active());
+    assert!(!scoped_conn2.is_active());
+
+    // Overwriting with a newer recorder generation
+    let (tx2, _rx2) = std::sync::mpsc::sync_channel(4);
+    let gen2 = slot.attach(tx2, false, Arc::new(AtomicU64::new(0)));
+    assert_ne!(gen1, gen2);
+    assert!(slot.is_active());
+    assert!(!slot.wants_audio());
+
+    // Stale gen1 detach must NOT kill active gen2 recorder
+    assert!(!slot.detach_if_gen(gen1));
+    assert!(slot.is_active());
+
+    // Connection ID advancing immediately gates off stale connection 1 without locking
+    active_conn.store(2, Ordering::Release);
+    assert!(!scoped_conn1.is_active());
+    assert!(scoped_conn2.is_active());
+
+    // Current gen2 detach succeeds cleanly
+    assert!(slot.detach_if_gen(gen2));
+    assert!(!slot.is_active());
+}
+
+#[test]
+fn attended_support_wire_protocol_roundtrip_bounds_and_sanitization() {
+    use versyxdesk_core::desktop::native_proto::{
+        AnnotationEventPayload, AnnotationPoint, AnnotationStatusPayload,
+        DEFAULT_ANNOTATION_COLOR_RGB, MAX_ANNOTATION_POINTS_PER_PACKET,
+        MAX_SUPPORT_CHAT_TEXT_BYTES, NativeMessage, SupportChatEventPayload,
+        SupportChatMessagePayload, SupportChatSender, decode_native_payload,
+        encode_native_payload,
+    };
+
+    // 1. 0x39 AnnotationEvent: LaserMove, LaserOff, StrokeSegment (>64 pts capped, thickness clamped, color defaulted), ClearAll
+    let oversized_pts: Vec<AnnotationPoint> = (0..100)
+        .map(|i| AnnotationPoint {
+            x: i * 10 - 50,
+            y: i * 10 + 99_999,
+        })
+        .collect();
+    let stroke_msg = NativeMessage::AnnotationEvent(AnnotationEventPayload::StrokeSegment {
+        stroke_id: 7,
+        monitor_index: 1,
+        color_rgb: 0, // must default to signal red
+        thickness_px: 99,
+        points: oversized_pts,
+        finished: true,
+    });
+    let (tag, body) = encode_native_payload(&stroke_msg).expect("encode StrokeSegment");
+    assert_eq!(tag, 0x39);
+    match decode_native_payload(tag, &body).expect("decode StrokeSegment") {
+        NativeMessage::AnnotationEvent(AnnotationEventPayload::StrokeSegment {
+            stroke_id,
+            monitor_index,
+            color_rgb,
+            thickness_px,
+            points,
+            finished,
+        }) => {
+            assert_eq!(stroke_id, 7);
+            assert_eq!(monitor_index, 1);
+            assert_eq!(color_rgb, DEFAULT_ANNOTATION_COLOR_RGB);
+            assert_eq!(thickness_px, 12);
+            assert_eq!(points.len(), MAX_ANNOTATION_POINTS_PER_PACKET);
+            assert_eq!(points[0].x, 0);
+            assert!(points[0].y <= 8192);
+            assert!(finished);
+        }
+        other => panic!("unexpected decoded message: {other:?}"),
+    }
+
+    for ev in [
+        AnnotationEventPayload::LaserMove {
+            monitor_index: 0,
+            x: 320,
+            y: 240,
+            color_rgb: 0x0038_BDF8,
+        },
+        AnnotationEventPayload::LaserOff,
+        AnnotationEventPayload::ClearAll,
+    ] {
+        let (t, b) = encode_native_payload(&NativeMessage::AnnotationEvent(ev.clone())).unwrap();
+        assert_eq!(t, 0x39);
+        match decode_native_payload(t, &b).unwrap() {
+            NativeMessage::AnnotationEvent(dec) => assert_eq!(dec, ev),
+            other => panic!("unexpected decoded annotation: {other:?}"),
+        }
+    }
+
+    // 2. 0x3A SupportChatMessage: strips BiDi/controls, normalizes CRLF, rejects empty, caps 4-byte emoji under 4 KiB
+    let dirty_msg = NativeMessage::SupportChatMessage(SupportChatMessagePayload {
+        text: "  Hello\u{202E}\u{0007}\r\nWorld!  ".into(),
+        client_msg_id: Some("msg-123!@#".into()),
+        sender_name: Some("Tech\u{202E}Admin".into()),
+    });
+    let (t_chat, b_chat) = encode_native_payload(&dirty_msg).expect("encode SupportChatMessage");
+    assert_eq!(t_chat, 0x3A);
+    match decode_native_payload(t_chat, &b_chat).expect("decode SupportChatMessage") {
+        NativeMessage::SupportChatMessage(clean) => {
+            assert_eq!(clean.text, "Hello\nWorld!");
+            assert_eq!(clean.client_msg_id.as_deref(), Some("msg-123"));
+            assert_eq!(clean.sender_name.as_deref(), Some("TechAdmin"));
+        }
+        other => panic!("unexpected decoded chat: {other:?}"),
+    }
+
+    // Empty/whitespace-only chat rejected
+    assert!(
+        encode_native_payload(&NativeMessage::SupportChatMessage(
+            SupportChatMessagePayload {
+                text: " \r\n\u{202E} ".into(),
+                client_msg_id: None,
+                sender_name: None,
+            }
+        ))
+        .is_err()
+    );
+
+    // 1000 four-byte emojis must cap cleanly to <= MAX_SUPPORT_CHAT_TEXT_BYTES and fit under 4 KiB wire cap
+    let emoji_flood = "🚀".repeat(1_000);
+    let (t_em, b_em) = encode_native_payload(&NativeMessage::SupportChatMessage(
+        SupportChatMessagePayload {
+            text: emoji_flood,
+            client_msg_id: None,
+            sender_name: None,
+        },
+    ))
+    .expect("emoji flood encodes cleanly under 4 KiB cap");
+    assert!(b_em.len() <= 4096);
+    match decode_native_payload(t_em, &b_em).unwrap() {
+        NativeMessage::SupportChatMessage(clean) => {
+            assert!(clean.text.len() <= MAX_SUPPORT_CHAT_TEXT_BYTES);
+            assert!(!clean.text.is_empty());
+        }
+        other => panic!("unexpected decoded emoji chat: {other:?}"),
+    }
+
+    // 3. 0x47 AnnotationStatus & 0x48 SupportChatEvent round-trip + UTF-8/escape cap + oversized rejection
+    let (t_st_em, b_st_em) = encode_native_payload(&NativeMessage::AnnotationStatus(
+        AnnotationStatusPayload {
+            allowed: true,
+            active: true,
+            captured_in_video: false,
+            message: Some("🔥".repeat(200)),
+            error: Some("⚠️".repeat(200)),
+        },
+    ))
+    .expect("4-byte emoji in both message and error must fit under 512 B wire limit");
+    assert_eq!(t_st_em, 0x47);
+    assert!(b_st_em.len() <= 512);
+
+    let (t_st_esc, b_st_esc) = encode_native_payload(&NativeMessage::AnnotationStatus(
+        AnnotationStatusPayload {
+            allowed: true,
+            active: true,
+            captured_in_video: false,
+            message: Some("\"\\".repeat(160)),
+            error: Some("\"\\".repeat(160)),
+        },
+    ))
+    .expect("worst-case JSON-escaped quotes/backslashes must fit under 512 B wire limit");
+    assert_eq!(t_st_esc, 0x47);
+    assert!(b_st_esc.len() <= 512);
+
+    let (t_st, b_st) = encode_native_payload(&NativeMessage::AnnotationStatus(
+        AnnotationStatusPayload {
+            allowed: true,
+            active: true,
+            captured_in_video: false,
+            message: Some("Overlay active".into()),
+            error: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(t_st, 0x47);
+    match decode_native_payload(t_st, &b_st).unwrap() {
+        NativeMessage::AnnotationStatus(st) => {
+            assert!(st.allowed && st.active && !st.captured_in_video);
+            assert_eq!(st.message.as_deref(), Some("Overlay active"));
+        }
+        other => panic!("unexpected status: {other:?}"),
+    }
+
+    let (t_ev, b_ev) = encode_native_payload(&NativeMessage::SupportChatEvent(
+        SupportChatEventPayload {
+            id: 42,
+            sender: SupportChatSender::Host,
+            sender_name: "DESKTOP-DEMO".into(),
+            text: "Please click Settings".into(),
+            timestamp_ms: 1_700_000_000_000,
+            client_msg_id: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(t_ev, 0x48);
+    match decode_native_payload(t_ev, &b_ev).unwrap() {
+        NativeMessage::SupportChatEvent(ev) => {
+            assert_eq!(ev.id, 42);
+            assert_eq!(ev.sender, SupportChatSender::Host);
+            assert_eq!(ev.text, "Please click Settings");
+        }
+        other => panic!("unexpected chat event: {other:?}"),
+    }
+
+    // Oversized wire frames rejected immediately
+    assert!(decode_native_payload(0x39, &vec![b'a'; 4097]).is_err());
+    assert!(decode_native_payload(0x3A, &vec![b'a'; 4097]).is_err());
+    assert!(decode_native_payload(0x47, &vec![b'a'; 513]).is_err());
+    assert!(decode_native_payload(0x48, &vec![b'a'; 4097]).is_err());
+}
+
+#[tokio::test]
+async fn attended_support_rest_endpoints_human_only_and_excluded_from_mcp() {
+    use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
+    use versyxdesk_core::mcp::mcp_tool_definitions;
+
+    // Strictly excluded from MCP
+    for tool in mcp_tool_definitions().as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap_or("");
+        assert!(
+            !name.contains("annotation")
+                && !name.contains("laser")
+                && !name.contains("support_chat"),
+            "Attended support tools must remain strictly human-only, found MCP tool: {name}"
+        );
+    }
+
+    let handle = start_server("127.0.0.1", 0, None)
+        .await
+        .expect("start_server");
+    let base = format!("http://{}", handle.local_addr);
+    let client = reqwest::Client::new();
+
+    let sess = SESSION_MANAGER
+        .create_session("sandbox-win11", Some(640), Some(360))
+        .expect("sandbox session");
+
+    // GET /api/sessions/{id}/chat returns supported=false, empty messages on Sandbox
+    let get_resp = client
+        .get(format!("{base}/api/sessions/{}/chat", sess.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = get_resp.json().await.unwrap();
+    assert_eq!(body["supported"], false);
+    assert_eq!(body["allowed"], false);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 0);
+
+    // POST /api/sessions/{id}/chat rejects empty text & non-Native protocol with 400
+    let empty_resp = client
+        .post(format!("{base}/api/sessions/{}/chat", sess.id))
+        .json(&serde_json::json!({ "text": "   " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let sandbox_resp = client
+        .post(format!("{base}/api/sessions/{}/chat", sess.id))
+        .json(&serde_json::json!({ "text": "Hello host!" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sandbox_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Unknown session returns 404
+    let miss_resp = client
+        .get(format!("{base}/api/sessions/no-such-session/chat"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(miss_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    SESSION_MANAGER.delete_session(&sess.id);
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn attended_support_legacy_negotiation_reconnect_reset_and_vault_clear() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        AnnotationEventPayload, AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeMessage,
+        ServerHelloPayload, SupportChatEventPayload, SupportChatSender, build_server_tls_config,
+        cert_sha256_bytes, compute_server_auth_hmac, load_or_generate_host_cert, read_native_message,
+        read_native_message_or_eof, verify_client_auth_hmac, write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::{SESSION_MANAGER, SupportChatError};
+    use versyxdesk_core::store::config::UpsertHostInput;
+    use versyxdesk_core::types::{HostProtocol, MonitorInfo, SessionStreamEvent};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-m14-attended-e2e-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(cert_der.as_ref());
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let secret = "VXD-DEMO-M14-ATTENDED".to_string();
+
+    let legacy_received_attended = Arc::new(AtomicBool::new(false));
+    let modern_received_clear_all = Arc::new(AtomicBool::new(false));
+    let server_conns = Arc::new(AtomicUsize::new(0));
+    let server_secret = secret.clone();
+    let server_legacy_flag = legacy_received_attended.clone();
+    let server_clear_all_flag = modern_received_clear_all.clone();
+    let server_conns_bg = server_conns.clone();
+
+    let server_task = tokio::spawn(async move {
+        // Conn 0: modern v0.1.27 host (sends chat id=1)
+        // Conn 1: restarted modern v0.1.27 host (restarts chat id=1 after reconnect)
+        // Conn 2: legacy <= v0.1.26 host (annotations/chat unsupported; must receive zero 0x39/0x3A)
+        for conn_idx in 0..3usize {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let Ok(tls) = acceptor.accept(tcp).await else {
+                continue;
+            };
+            server_conns_bg.fetch_add(1, Ordering::SeqCst);
+            let (mut r, mut w) = tokio::io::split(tls);
+            let nonce = [0x44u8; 32];
+            write_native_message(
+                &mut w,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: String::new(),
+                    nonce,
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+            let NativeMessage::ClientAuth(auth) = read_native_message(&mut r).await.unwrap() else {
+                continue;
+            };
+            assert!(
+                auth.attended_support_capable,
+                "v0.1.27 client must advertise attended_support_capable"
+            );
+            assert!(verify_client_auth_hmac(
+                &server_secret,
+                &cert_sha256,
+                &nonce,
+                &auth.client_nonce,
+                &auth.hmac_sha256,
+            ));
+            let server_hmac =
+                compute_server_auth_hmac(&server_secret, &cert_sha256, &nonce, &auth.client_nonce);
+            let is_modern = conn_idx < 2;
+            write_native_message(
+                &mut w,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "OK".into(),
+                    server_hmac,
+                    host_name: "AttendedMockHost".into(),
+                    host_version: if is_modern { "0.1.27" } else { "0.1.26" }.into(),
+                    monitors: vec![MonitorInfo {
+                        index: 0,
+                        name: "Display 1".into(),
+                        width: 640,
+                        height: 360,
+                        x: 0,
+                        y: 0,
+                        primary: true,
+                        hdr: false,
+                    }],
+                    active_monitor: 0,
+                    width: 640,
+                    height: 360,
+                    annotations_supported: is_modern,
+                    annotations_allowed: is_modern,
+                    support_chat_supported: is_modern,
+                    support_chat_allowed: is_modern,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+            if is_modern {
+                let text = if conn_idx == 0 {
+                    "Hello from boot #1"
+                } else {
+                    "Hello from boot #2 after host restart"
+                };
+                write_native_message(
+                    &mut w,
+                    &NativeMessage::SupportChatEvent(SupportChatEventPayload {
+                        id: 1, // Deliberately reuses id=1 across restart to verify reconnect reset!
+                        sender: SupportChatSender::Host,
+                        sender_name: "AttendedMockHost".into(),
+                        text: text.into(),
+                        timestamp_ms: 1_700_000_000_000 + conn_idx as i64,
+                        client_msg_id: None,
+                    }),
+                )
+                .await
+                .unwrap();
+            }
+
+            while let Ok(Some(msg)) = read_native_message_or_eof(&mut r).await {
+                if is_modern
+                    && matches!(
+                        msg,
+                        NativeMessage::AnnotationEvent(AnnotationEventPayload::ClearAll)
+                    )
+                {
+                    server_clear_all_flag.store(true, Ordering::SeqCst);
+                }
+                if !is_modern
+                    && matches!(
+                        msg,
+                        NativeMessage::AnnotationEvent(_) | NativeMessage::SupportChatMessage(_)
+                    )
+                {
+                    server_legacy_flag.store(true, Ordering::SeqCst);
+                }
+            }
+            let _ = w.shutdown().await;
+        }
+    });
+
+    let host_id = format!("m14-attended-mock-{}", uuid::Uuid::new_v4());
+    CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: Some(host_id.clone()),
+        name: "M14 Attended Mock".into(),
+        description: None,
+        protocol: Some(HostProtocol::Native),
+        hostname: "127.0.0.1".into(),
+        port: Some(port),
+        password: Some(secret),
+        ignore_cert: Some(true),
+        width: Some(640),
+        height: Some(360),
+        enable_audio: Some(false),
+        ..Default::default()
+    });
+
+    // Conn 0: modern host registered in SESSION_MANAGER
+    let sess = SESSION_MANAGER
+        .create_session(&host_id, Some(640), Some(360))
+        .expect("create native mock session");
+    let mut ev_rx = sess.subscribe_events();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if sess.get_info().connected && !sess.support_chat_messages().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(sess.get_info().annotations_supported);
+    assert!(sess.get_info().support_chat_supported);
+    assert_eq!(sess.support_chat_messages().len(), 1);
+    assert_eq!(sess.support_chat_messages()[0].text, "Hello from boot #1");
+
+    // Verify Vault Lock cleanup path (`SESSION_MANAGER.clear_all_support_chats()` & `clear_all_annotations()`)
+    SESSION_MANAGER.clear_all_support_chats();
+    SESSION_MANAGER.clear_all_annotations();
+    let clear_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < clear_deadline
+        && !modern_received_clear_all.load(Ordering::SeqCst)
+    {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        modern_received_clear_all.load(Ordering::SeqCst),
+        "clear_all_annotations must send 0x39 ClearAll over the wire to connected modern hosts"
+    );
+    assert!(sess.support_chat_messages().is_empty());
+    assert_eq!(sess.get_info().support_chat_count, 0);
+    let mut saw_cleared_ev = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if matches!(ev, SessionStreamEvent::SupportChatCleared) {
+            saw_cleared_ev = true;
+        }
+    }
+    assert!(saw_cleared_ev, "clear_all_support_chats must emit SupportChatCleared");
+
+    // Conn 1: reconnect to restarted host reusing message id=1 -> must accept fresh id=1 cleanly
+    sess.reconnect();
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline2 {
+        let msgs = sess.support_chat_messages();
+        if msgs.len() == 1 && msgs[0].text.contains("boot #2") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        sess.support_chat_messages()
+            .first()
+            .map(|m| m.text.as_str()),
+        Some("Hello from boot #2 after host restart"),
+        "Reconnect must clear ephemeral chat so restarted host id=1 is never dropped as duplicate"
+    );
+    SESSION_MANAGER.delete_session(&sess.id);
+
+    // Conn 2: legacy <= v0.1.26 host -> client must NEVER send 0x39 or 0x3A over the wire
+    let legacy_sess = SESSION_MANAGER
+        .create_session(&host_id, Some(640), Some(360))
+        .expect("create legacy mock session");
+    let deadline3 = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline3 {
+        if legacy_sess.get_info().connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let linfo = legacy_sess.get_info();
+    assert!(linfo.connected);
+    assert!(!linfo.annotations_supported);
+    assert!(!linfo.support_chat_supported);
+    assert!(
+        legacy_sess
+            .send_annotation_event(AnnotationEventPayload::LaserMove {
+                monitor_index: 0,
+                x: 100,
+                y: 100,
+                color_rgb: 0x00EF_4444,
+            })
+            .is_err()
+    );
+    assert!(matches!(
+        legacy_sess.send_support_chat("Should never cross wire".into(), None),
+        Err(SupportChatError::Unsupported(_))
+    ));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !legacy_received_attended.load(Ordering::SeqCst),
+        "Client MUST NEVER transmit 0x39 or 0x3A to legacy <= v0.1.26 hosts"
+    );
+
+    SESSION_MANAGER.delete_session(&legacy_sess.id);
+    CONFIG_STORE.delete_host(&host_id);
+    let _ = tokio::time::timeout(Duration::from_secs(3), server_task).await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert_eq!(server_conns.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn m14_host_tags_sanitization_csv_parsing_and_persistence() {
+    use versyxdesk_core::store::config::{ConfigStore, UpsertHostInput};
+    use versyxdesk_core::types::{
+        HostProtocol, MAX_HOST_TAG_CHARS, MAX_HOST_TAGS, parse_host_tags_csv, sanitize_host_tags,
+    };
+
+    // BiDi overrides, control chars, case-insensitive dedup, max 8 tags, max 24 chars/tag
+    let raw_csv = "  Prod , \u{202E}gpu\x07-rig , prod , office-desk , aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa , t5 , t6 , t7 , t8 , t9-overflow ,  ";
+    let parsed = parse_host_tags_csv(raw_csv);
+    assert_eq!(parsed.len(), MAX_HOST_TAGS);
+    assert_eq!(parsed[0], "Prod");
+    assert_eq!(parsed[1], "gpu-rig");
+    assert_eq!(parsed[2], "office-desk");
+    assert_eq!(parsed[3].chars().count(), MAX_HOST_TAG_CHARS);
+    assert!(!parsed.iter().any(|t| t == "t9-overflow"));
+
+    // Sanitizer directly rejects empty/control-only entries and preserves first-seen casing
+    let direct = sanitize_host_tags(Some(vec![
+        "\u{200F}\u{202E}".into(),
+        "Lab".into(),
+        "lab".into(),
+        "GPU".into(),
+    ]));
+    assert_eq!(direct, Some(vec!["Lab".to_string(), "GPU".to_string()]));
+    assert_eq!(sanitize_host_tags(Some(vec!["\u{202E}   ".into()])), None);
+
+    // Persistence roundtrip: create with tags -> update with tags: None preserves -> update with Some([]) clears -> reload sanitizes
+    let tmp = std::env::temp_dir().join(format!(
+        "versyxdesk-m14-tags-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let store = ConfigStore::new_at(tmp.clone());
+
+    let created = store.upsert_host(UpsertHostInput {
+        id: Some("tag-test-host".into()),
+        name: "Tagged Workstation".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "192.0.2.77".into(),
+        port: Some(4685),
+        tags: Some(vec!["prod".into(), "PROD".into(), "gpu\u{202E}".into()]),
+        ..Default::default()
+    });
+    assert_eq!(
+        created.tags,
+        Some(vec!["prod".to_string(), "gpu".to_string()])
+    );
+
+    // Updating with tags: None preserves existing tags
+    let kept = store.upsert_host(UpsertHostInput {
+        id: Some("tag-test-host".into()),
+        name: "Tagged Workstation Renamed".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "192.0.2.77".into(),
+        port: Some(4685),
+        tags: None,
+        ..Default::default()
+    });
+    assert_eq!(
+        kept.tags,
+        Some(vec!["prod".to_string(), "gpu".to_string()])
+    );
+
+    // UI preferences persistence for probe_host_reachability & mission_control_group_by_tag
+    let default_ui = store.get_ui_preferences();
+    assert!(default_ui.probe_host_reachability);
+    assert!(!default_ui.mission_control_group_by_tag);
+    store.set_probe_host_reachability(false);
+    store.set_mission_control_group_by_tag(true);
+
+    // Reload from disk verifies tags + UI prefs persisted
+    let reloaded = ConfigStore::new_at(tmp.clone());
+    assert_eq!(
+        reloaded.get_host("tag-test-host").unwrap().tags,
+        Some(vec!["prod".to_string(), "gpu".to_string()])
+    );
+    let ui_after = reloaded.get_ui_preferences();
+    assert!(!ui_after.probe_host_reachability);
+    assert!(ui_after.mission_control_group_by_tag);
+
+    // Backup export -> decrypt_and_preview -> apply_backup preserves & sanitizes tags and UI prefs
+    let backup_bytes = versyxdesk_core::store::backup::export_backup_bytes(
+        &reloaded,
+        &versyxdesk_core::store::backup::BackupExportOptions::default(),
+        "tags-backup-pass-2026",
+    )
+    .expect("export backup");
+    let dst_tmp = std::env::temp_dir().join(format!(
+        "versyxdesk-m14-tags-dst-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::create_dir_all(&dst_tmp);
+    let dst_store = ConfigStore::new_at(dst_tmp.clone());
+    let mut dec = versyxdesk_core::store::backup::decrypt_and_preview_backup(
+        &dst_store,
+        &backup_bytes,
+        "tags-backup-pass-2026",
+    )
+    .expect("preview backup");
+    // Inject unsanitized tags into payload to verify apply_backup sanitizes defensively too
+    if let Some(h) = dec.payload.hosts.iter_mut().find(|h| h.id == "tag-test-host") {
+        assert_eq!(h.tags, Some(vec!["prod".to_string(), "gpu".to_string()]));
+        h.tags = Some(vec!["\u{202E}Prod".into(), "prod".into(), "Lab\x07".into()]);
+    }
+    dst_store
+        .apply_backup(
+            dec.payload,
+            versyxdesk_core::store::backup::BackupImportMode::Merge,
+        )
+        .expect("apply backup");
+    assert_eq!(
+        dst_store.get_host("tag-test-host").unwrap().tags,
+        Some(vec!["Prod".to_string(), "Lab".to_string()])
+    );
+    let _ = std::fs::remove_dir_all(&dst_tmp);
+
+    // Updating with Some(vec![]) clears tags cleanly
+    let cleared = reloaded.upsert_host(UpsertHostInput {
+        id: Some("tag-test-host".into()),
+        name: "Tagged Workstation Renamed".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "192.0.2.77".into(),
+        port: Some(4685),
+        tags: Some(Vec::new()),
+        ..Default::default()
+    });
+    assert_eq!(cleared.tags, None);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn m14_host_reachability_rest_endpoint_human_only_and_excluded_from_mcp() {
+    use tokio::net::TcpListener;
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput};
+    use versyxdesk_core::types::HostProtocol;
+
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_port = api_listener.local_addr().unwrap().port();
+    let api_task = tokio::spawn(async move {
+        let _ = axum::serve(api_listener, build_router(None)).await;
+    });
+    let base = format!("http://127.0.0.1:{api_port}");
+    let client = reqwest::Client::new();
+
+    // 1. Strictly excluded from MCP tool list
+    let mcp_res = client
+        .post(format!("{base}/mcp"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_res.status(), reqwest::StatusCode::OK);
+    let mcp_json: serde_json::Value = mcp_res.json().await.unwrap();
+    let tool_names: Vec<&str> = mcp_json["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        !tool_names
+            .iter()
+            .any(|n| n.contains("reachab") || n.contains("probe") || n.contains("palette")),
+        "Host reachability prober must remain strictly human-only and excluded from MCP"
+    );
+
+    // 2. Live loopback TCP listener (Online) + immediately closed port (Offline) + Sandbox (Online)
+    let open_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let open_port = open_listener.local_addr().unwrap().port();
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let accept_task = tokio::spawn(async move {
+        let _ = open_listener.accept().await;
+    });
+
+    let open_id = format!("m14-reach-open-{}", uuid::Uuid::new_v4());
+    let closed_id = format!("m14-reach-closed-{}", uuid::Uuid::new_v4());
+    CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: Some(open_id.clone()),
+        name: "M14 Reachable Host".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "127.0.0.1".into(),
+        port: Some(open_port),
+        ..Default::default()
+    });
+    CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: Some(closed_id.clone()),
+        name: "M14 Closed Host".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "127.0.0.1".into(),
+        port: Some(closed_port),
+        ..Default::default()
+    });
+
+    // 3. Invalid JSON body -> 400 Bad Request
+    let bad_res = client
+        .post(format!("{base}/api/hosts/reachability"))
+        .header("content-type", "application/json")
+        .body("{not-valid-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_res.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 4. Targeted hostIds request returns Online / Offline cleanly in order
+    let probe_res = client
+        .post(format!("{base}/api/hosts/reachability"))
+        .json(&serde_json::json!({
+            "hostIds": ["sandbox-win11", open_id, closed_id]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe_res.status(), reqwest::StatusCode::OK);
+    let probe_json: serde_json::Value = probe_res.json().await.unwrap();
+    let results = probe_json["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["hostId"], "sandbox-win11");
+    assert_eq!(results[0]["state"], "online");
+    assert_eq!(results[1]["hostId"], open_id);
+    assert_eq!(results[1]["state"], "online");
+    assert!(results[1]["latencyMs"].is_u64());
+    assert_eq!(results[2]["hostId"], closed_id);
+    assert_eq!(results[2]["state"], "offline");
+
+    // 5. Empty body defaults cleanly to probing saved hosts (200 OK)
+    let empty_res = client
+        .post(format!("{base}/api/hosts/reachability"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_res.status(), reqwest::StatusCode::OK);
+
+    // 6. Oversized body (> 4096 bytes) rejected with 413 Payload Too Large
+    let giant_body = format!(r#"{{"hostIds":["{}"]}}"#, "a".repeat(5000));
+    let too_big_res = client
+        .post(format!("{base}/api/hosts/reachability"))
+        .header("content-type", "application/json")
+        .body(giant_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big_res.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 7. REST POST /api/hosts and PUT /api/hosts/{id} sanitize BiDi/control/duplicate tags & clear with []
+    let rest_tag_id = format!("m14-rest-tags-{}", uuid::Uuid::new_v4());
+    let create_res = client
+        .post(format!("{base}/api/hosts"))
+        .json(&serde_json::json!({
+            "id": rest_tag_id,
+            "name": "REST Tagged Host",
+            "protocol": "native",
+            "hostname": "192.0.2.88",
+            "port": 4685,
+            "tags": ["Prod", "prod", "\u{202E}gpu\x07", "   "]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), reqwest::StatusCode::CREATED);
+    let created_json: serde_json::Value = create_res.json().await.unwrap();
+    assert_eq!(
+        created_json["host"]["tags"],
+        serde_json::json!(["Prod", "gpu"])
+    );
+
+    // PUT omitting tags preserves existing tags
+    let keep_res = client
+        .put(format!("{base}/api/hosts/{rest_tag_id}"))
+        .json(&serde_json::json!({
+            "name": "REST Tagged Host 2",
+            "protocol": "native",
+            "hostname": "192.0.2.88",
+            "port": 4685
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(keep_res.status(), reqwest::StatusCode::OK);
+    let kept_json: serde_json::Value = keep_res.json().await.unwrap();
+    assert_eq!(kept_json["host"]["tags"], serde_json::json!(["Prod", "gpu"]));
+
+    // PUT with empty array clears tags
+    let clear_res = client
+        .put(format!("{base}/api/hosts/{rest_tag_id}"))
+        .json(&serde_json::json!({
+            "name": "REST Tagged Host 2",
+            "protocol": "native",
+            "hostname": "192.0.2.88",
+            "port": 4685,
+            "tags": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_res.status(), reqwest::StatusCode::OK);
+    let cleared_json: serde_json::Value = clear_res.json().await.unwrap();
+    assert!(cleared_json["host"]["tags"].is_null());
+
+    CONFIG_STORE.delete_host(&rest_tag_id);
+    CONFIG_STORE.delete_host(&open_id);
+    CONFIG_STORE.delete_host(&closed_id);
+    api_task.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(2), accept_task).await;
 }

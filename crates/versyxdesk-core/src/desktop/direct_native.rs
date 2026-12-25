@@ -1,25 +1,27 @@
 use crate::desktop::audio::SessionAudioPacket;
 use crate::desktop::native_proto::{
-    ActiveVideoCodec, ClientAuthPayload, DisplayModeOp, DisplayModeRequestPayload,
-    DisplayModeResponsePayload, FileChunkPayload, FileListRequestPayload, FileListResponsePayload,
-    FileTransferBeginPayload, FileTransferCancelPayload, FileTransferEventPayload,
-    FrameDecodeScratch, HeadlessDisplayStatus, HostInstallMode, HostTelemetryPayload,
-    HostUpdateRequestPayload, HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES,
-    MAX_CONCURRENT_FILE_TRANSFERS, MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH,
-    MAX_NATIVE_PACKET_BYTES, MAX_PREAUTH_PACKET_BYTES, MAX_SUBSCRIBED_MONITORS,
-    NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeClipboardImage, NativeMessage,
-    NativePenEvent, NativePinchGestureEvent, PenPhase, PinchPhase, PowerActionKind,
+    ActiveVideoCodec, AnnotationEventPayload, AnnotationStatusPayload, AudioCodec,
+    ClientAuthPayload, DisplayModeOp, DisplayModeRequestPayload, DisplayModeResponsePayload,
+    FileChunkPayload, FileListRequestPayload, FileListResponsePayload, FileTransferBeginPayload,
+    FileTransferCancelPayload, FileTransferEventPayload, FrameDecodeScratch,
+    HeadlessDisplayStatus, HostInstallMode, HostTelemetryPayload, HostUpdateRequestPayload,
+    HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS,
+    MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH, MAX_NATIVE_PACKET_BYTES, MAX_PREAUTH_PACKET_BYTES,
+    MAX_SUBSCRIBED_MONITORS, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeClipboardImage,
+    NativeMessage, NativePenEvent, NativePinchGestureEvent, PenPhase, PinchPhase, PowerActionKind,
     PowerActionRequestPayload, PowerActionResultPayload, PrivacyCurtainRequestPayload,
     PrivacyCurtainStatusPayload, RELATIVE_MOUSE_BUTTON_MASK, RELATIVE_MOUSE_DELTA_MAX,
-    RemoteCursorShape, SubscribeMonitorsPayload, TokenRole, VideoCodecConfigPayload,
-    VideoCodecMode, VideoCodecStatusPayload, WindowControlRequestPayload,
-    WindowControlResponsePayload, apply_frame_update_to_rgba_with_scratch, build_client_tls_config,
-    cert_sha256_bytes, coalesce_pinch_scale_ppm, coalesce_relative_mouse_deltas,
-    compute_client_auth_hmac, decode_cursor_shape_update, read_native_message_or_eof_with_size,
+    RemoteCursorShape, SubscribeMonitorsPayload, SupportChatEventPayload,
+    SupportChatMessagePayload, TokenRole, VideoCodecConfigPayload, VideoCodecMode,
+    VideoCodecStatusPayload, WindowControlRequestPayload, WindowControlResponsePayload,
+    apply_frame_update_to_rgba_with_scratch, build_client_tls_config, cert_sha256_bytes,
+    coalesce_pinch_scale_ppm, coalesce_relative_mouse_deltas, compute_client_auth_hmac,
+    decode_cursor_shape_update, read_native_message_or_eof_with_size,
     read_native_message_with_limit, verify_server_auth_hmac, write_clipboard_image_set,
     write_native_message,
 };
 use crate::desktop::power::parse_and_normalize_mac;
+use crate::desktop::session_recorder::RecordingTapSlot;
 use crate::desktop::ssh_tunnel::connect_host_transport;
 use crate::desktop::ui_tree::{UiTreeRequestPayload, UiTreeResponsePayload};
 use crate::desktop::video_codec::{
@@ -245,6 +247,10 @@ pub enum DirectNativeEvent {
         relative_mouse_supported: bool,
         pen_input_supported: bool,
         precision_gesture_supported: bool,
+        annotations_supported: bool,
+        annotations_allowed: bool,
+        support_chat_supported: bool,
+        support_chat_allowed: bool,
     },
     Frame(Arc<RgbaFrame>),
     MonitorFrame {
@@ -277,6 +283,8 @@ pub enum DirectNativeEvent {
         response: DisplayModeResponsePayload,
     },
     PrivacyCurtainStatus(PrivacyCurtainStatusPayload),
+    AnnotationStatus(AnnotationStatusPayload),
+    SupportChatEvent(SupportChatEventPayload),
     PowerActionsPolicy(bool),
     VideoCodecStatus(VideoCodecStatusPayload),
     DecoderDiag(String),
@@ -318,6 +326,8 @@ enum NativeOutbound {
     },
     PenEvent(NativePenEvent),
     PinchGesture(NativePinchGestureEvent),
+    AnnotationEvent(AnnotationEventPayload),
+    SupportChatMessage(SupportChatMessagePayload),
     RequestKeyframe,
     FileUpload {
         filename: String,
@@ -463,6 +473,8 @@ pub struct DirectNativeHandle {
     relative_mouse_supported: Arc<AtomicBool>,
     pen_input_supported: Arc<AtomicBool>,
     precision_gesture_supported: Arc<AtomicBool>,
+    annotations_supported: Arc<AtomicBool>,
+    support_chat_supported: Arc<AtomicBool>,
     next_ui_req_id: Arc<AtomicU64>,
     pending_ui_reqs: PendingUiReqMap,
     next_window_control_req_id: Arc<AtomicU64>,
@@ -581,6 +593,32 @@ impl DirectNativeHandle {
         self.tx
             .send(NativeOutbound::PinchGesture(event.sanitized()))
             .is_ok()
+    }
+
+    /// Sends an attended support laser pointer or freehand annotation event (`0x39 AnnotationEvent`).
+    /// Never transmits `0x39` to legacy `<= v0.1.26` hosts (`!annotations_supported`).
+    pub fn send_annotation_event(&self, event: AnnotationEventPayload) -> bool {
+        if !self.annotations_supported.load(Ordering::Acquire) {
+            return false;
+        }
+        self.tx
+            .send(NativeOutbound::AnnotationEvent(event.sanitized()))
+            .is_ok()
+    }
+
+    /// Sends an attended support chat message (`0x3A SupportChatMessage`) to the remote host.
+    /// Never transmits `0x3A` to legacy `<= v0.1.26` hosts (`!support_chat_supported`).
+    pub fn send_support_chat(&self, msg: SupportChatMessagePayload) -> Result<(), String> {
+        if !self.support_chat_supported.load(Ordering::Acquire) {
+            return Err(
+                "Remote host does not support Host ↔ Client chat (upgrade VersyxDesk Host to v0.1.27+)."
+                    .into(),
+            );
+        }
+        let clean = msg.validated()?;
+        self.tx
+            .send(NativeOutbound::SupportChatMessage(clean))
+            .map_err(|_| "Native transport disconnected.".to_string())
     }
 
     pub fn request_keyframe(&self) {
@@ -979,6 +1017,16 @@ pub fn connect_direct_native_with_sinks(
     audio_sink: Option<AudioSinkSlot>,
     cursor_sink: Option<CursorSinkSlot>,
 ) -> (DirectNativeHandle, mpsc::Receiver<DirectNativeEvent>) {
+    connect_direct_native_with_taps(host, initial_audio_enabled, audio_sink, cursor_sink, None)
+}
+
+pub fn connect_direct_native_with_taps(
+    host: HostConfig,
+    initial_audio_enabled: bool,
+    audio_sink: Option<AudioSinkSlot>,
+    cursor_sink: Option<CursorSinkSlot>,
+    recording_tap: Option<RecordingTapSlot>,
+) -> (DirectNativeHandle, mpsc::Receiver<DirectNativeEvent>) {
     let (ev_tx, ev_rx) = mpsc::channel(NATIVE_EVENT_CHANNEL_CAPACITY);
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (bulk_tx, bulk_rx) = mpsc::channel(CLIENT_BULK_CHUNK_QUEUE_CAPACITY);
@@ -995,6 +1043,8 @@ pub fn connect_direct_native_with_sinks(
     let relative_mouse_supported = Arc::new(AtomicBool::new(false));
     let pen_input_supported = Arc::new(AtomicBool::new(false));
     let precision_gesture_supported = Arc::new(AtomicBool::new(false));
+    let annotations_supported = Arc::new(AtomicBool::new(false));
+    let support_chat_supported = Arc::new(AtomicBool::new(false));
     let next_ui_req_id = Arc::new(AtomicU64::new(1));
     let pending_ui_reqs: PendingUiReqMap = Arc::new(Mutex::new(HashMap::new()));
     let next_window_control_req_id = Arc::new(AtomicU64::new(1));
@@ -1020,6 +1070,8 @@ pub fn connect_direct_native_with_sinks(
     let loop_relative_mouse_supported = relative_mouse_supported.clone();
     let loop_pen_input_supported = pen_input_supported.clone();
     let loop_precision_gesture_supported = precision_gesture_supported.clone();
+    let loop_annotations_supported = annotations_supported.clone();
+    let loop_support_chat_supported = support_chat_supported.clone();
     let loop_out_tx = out_tx.clone();
     let loop_pending_ui = pending_ui_reqs.clone();
     let loop_pending_window_control = pending_window_control_reqs.clone();
@@ -1033,6 +1085,7 @@ pub fn connect_direct_native_with_sinks(
             initial_audio_enabled,
             audio_sink,
             cursor_sink,
+            recording_tap,
             ev_tx.clone(),
             out_rx,
             bulk_rx,
@@ -1049,6 +1102,8 @@ pub fn connect_direct_native_with_sinks(
             loop_relative_mouse_supported.clone(),
             loop_pen_input_supported.clone(),
             loop_precision_gesture_supported.clone(),
+            loop_annotations_supported.clone(),
+            loop_support_chat_supported.clone(),
             loop_out_tx.clone(),
             loop_pending_ui.clone(),
             loop_pending_window_control.clone(),
@@ -1074,6 +1129,8 @@ pub fn connect_direct_native_with_sinks(
         loop_relative_mouse_supported.store(false, Ordering::Release);
         loop_pen_input_supported.store(false, Ordering::Release);
         loop_precision_gesture_supported.store(false, Ordering::Release);
+        loop_annotations_supported.store(false, Ordering::Release);
+        loop_support_chat_supported.store(false, Ordering::Release);
         loop_pending_ui
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1118,6 +1175,8 @@ pub fn connect_direct_native_with_sinks(
             relative_mouse_supported,
             pen_input_supported,
             precision_gesture_supported,
+            annotations_supported,
+            support_chat_supported,
             next_ui_req_id,
             pending_ui_reqs,
             next_window_control_req_id,
@@ -1140,6 +1199,7 @@ async fn run_direct_native_loop(
     initial_audio_enabled: bool,
     audio_sink: Option<AudioSinkSlot>,
     cursor_sink: Option<CursorSinkSlot>,
+    recording_tap: Option<RecordingTapSlot>,
     ev_tx: mpsc::Sender<DirectNativeEvent>,
     mut out_rx: mpsc::UnboundedReceiver<NativeOutbound>,
     mut bulk_rx: mpsc::Receiver<FileChunkPayload>,
@@ -1156,6 +1216,8 @@ async fn run_direct_native_loop(
     relative_mouse_supported_flag: Arc<AtomicBool>,
     pen_input_supported_flag: Arc<AtomicBool>,
     precision_gesture_supported_flag: Arc<AtomicBool>,
+    annotations_supported_flag: Arc<AtomicBool>,
+    support_chat_supported_flag: Arc<AtomicBool>,
     internal_out_tx: mpsc::UnboundedSender<NativeOutbound>,
     pending_ui_reqs: PendingUiReqMap,
     pending_window_control_reqs: PendingWindowControlReqMap,
@@ -1289,6 +1351,7 @@ async fn run_direct_native_loop(
             relative_mouse_capable: true,
             pen_input_capable: true,
             precision_gesture_capable: true,
+            attended_support_capable: true,
         }),
     )
     .await?;
@@ -1459,6 +1522,10 @@ async fn run_direct_native_loop(
     let host_relative_mouse_supported = auth.relative_mouse_supported;
     let host_pen_input_supported = auth.pen_input_supported;
     let host_precision_gesture_supported = auth.precision_gesture_supported;
+    let host_annotations_supported = auth.annotations_supported;
+    let host_annotations_allowed = auth.annotations_supported && auth.annotations_allowed;
+    let host_support_chat_supported = auth.support_chat_supported;
+    let host_support_chat_allowed = auth.support_chat_supported && auth.support_chat_allowed;
     ui_automation_supported_flag.store(host_ui_automation_supported, Ordering::Release);
     remote_update_supported_flag.store(host_remote_update_supported, Ordering::Release);
     file_transfer_v2_supported_flag.store(host_file_transfer_v2_supported, Ordering::Release);
@@ -1471,6 +1538,8 @@ async fn run_direct_native_loop(
     relative_mouse_supported_flag.store(host_relative_mouse_supported, Ordering::Release);
     pen_input_supported_flag.store(host_pen_input_supported, Ordering::Release);
     precision_gesture_supported_flag.store(host_precision_gesture_supported, Ordering::Release);
+    annotations_supported_flag.store(host_annotations_supported, Ordering::Release);
+    support_chat_supported_flag.store(host_support_chat_supported, Ordering::Release);
 
     // Prefer post-auth metadata from AuthResult (falls back to ServerHello for mock servers).
     let (init_w, init_h, init_name, init_monitors, init_active_mon) =
@@ -1559,6 +1628,10 @@ async fn run_direct_native_loop(
             relative_mouse_supported: host_relative_mouse_supported,
             pen_input_supported: host_pen_input_supported,
             precision_gesture_supported: host_precision_gesture_supported,
+            annotations_supported: host_annotations_supported,
+            annotations_allowed: host_annotations_allowed,
+            support_chat_supported: host_support_chat_supported,
+            support_chat_allowed: host_support_chat_allowed,
         })
         .await;
 
@@ -1776,6 +1849,23 @@ async fn run_direct_native_loop(
                                     continue;
                                 }
                                 NativeMessage::PinchGestureEvent(ev.sanitized())
+                            }
+                            NativeOutbound::AnnotationEvent(ev) => {
+                                // Never send 0x39 AnnotationEvent to legacy <= v0.1.26 hosts.
+                                if !host_annotations_supported {
+                                    continue;
+                                }
+                                NativeMessage::AnnotationEvent(ev.sanitized())
+                            }
+                            NativeOutbound::SupportChatMessage(msg) => {
+                                // Never send 0x3A SupportChatMessage to legacy <= v0.1.26 hosts.
+                                if !host_support_chat_supported {
+                                    continue;
+                                }
+                                let Ok(clean) = msg.validated() else {
+                                    continue;
+                                };
+                                NativeMessage::SupportChatMessage(clean)
                             }
                             NativeOutbound::Key { keysym, pressed } => NativeMessage::KeyEvent { keysym, pressed },
                             NativeOutbound::Clipboard(text) => NativeMessage::ClipboardSet(text),
@@ -2198,10 +2288,19 @@ async fn run_direct_native_loop(
                 }
                 NativeMessage::AudioFrame(audio_frame) => {
                     win_audio_bytes = win_audio_bytes.saturating_add(wire_bytes as u64);
-                    if host_audio_supported
-                        && let Some(ref sink) = audio_sink
-                    {
-                        sink.try_push(audio_frame);
+                    if host_audio_supported {
+                        if audio_frame.codec == AudioCodec::Opus
+                            && let Some(ref tap) = recording_tap
+                        {
+                            tap.try_push_audio(
+                                audio_frame.sample_rate,
+                                audio_frame.channels,
+                                &audio_frame.payload,
+                            );
+                        }
+                        if let Some(ref sink) = audio_sink {
+                            sink.try_push(audio_frame);
+                        }
                     }
                 }
                 NativeMessage::AudioStatus(status) => {
@@ -2372,6 +2471,20 @@ async fn run_direct_native_loop(
                     if host_privacy_curtain_supported {
                         let _ = reader_ev_tx
                             .send(DirectNativeEvent::PrivacyCurtainStatus(status.sanitized()))
+                            .await;
+                    }
+                }
+                NativeMessage::AnnotationStatus(status) => {
+                    if host_annotations_supported {
+                        let _ = reader_ev_tx
+                            .send(DirectNativeEvent::AnnotationStatus(status.sanitized()))
+                            .await;
+                    }
+                }
+                NativeMessage::SupportChatEvent(ev) => {
+                    if host_support_chat_supported {
+                        let _ = reader_ev_tx
+                            .send(DirectNativeEvent::SupportChatEvent(ev.sanitized()))
                             .await;
                     }
                 }
@@ -2660,6 +2773,19 @@ async fn run_direct_native_loop(
                             }
                         }
                         continue;
+                    }
+
+                    // Tap primary-monitor raw Annex-B video straight into active zero-re-encode
+                    // session recorder BEFORE decoding (single acquire atomic check when idle).
+                    if let Some(ref tap) = recording_tap {
+                        tap.try_push_video(
+                            vf.monitor_index,
+                            vf.codec,
+                            vf.width,
+                            vf.height,
+                            vf.is_keyframe,
+                            &vf.data,
+                        );
                     }
 
                     // After requesting a recovery keyframe over WAN/Tailscale, skip in-flight

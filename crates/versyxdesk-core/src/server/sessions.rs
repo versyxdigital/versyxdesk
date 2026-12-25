@@ -3,7 +3,8 @@ use crate::desktop::dvr_export::{
 };
 use crate::desktop::native_proto::PowerActionKind;
 use crate::desktop::session_manager::{
-    SESSION_MANAGER, TriggerHostUpdateError, TriggerPowerActionError,
+    SESSION_MANAGER, SessionRecordingError, SupportChatError, TriggerHostUpdateError,
+    TriggerPowerActionError,
 };
 use crate::desktop::watchers::{
     CreateRegionWatcherInput, REGION_WATCHER_MANAGER, RegionWatcherError, WatcherToggleAction,
@@ -11,7 +12,8 @@ use crate::desktop::watchers::{
 use crate::types::{
     ActionSequenceStepInput, ActionSource, ControlMode, CoopBoardKind, DesktopAction,
     DvrExportFormat, DvrExportOptions, McpApprovalMode, MonitorPreset, OcrFallbackMode,
-    RegionWatcherTrigger, ScreenRegion, UiInspectOptions, UiInspectScope, VisualWaitOptions,
+    RegionWatcherTrigger, ScreenRegion, SessionRecordingFormat, SessionRecordingOptions,
+    UiInspectOptions, UiInspectScope, VisualWaitOptions,
 };
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query};
@@ -81,6 +83,23 @@ pub fn router() -> Router<()> {
         .route(
             "/api/sessions/{id}/timeline/export",
             post(export_timeline).layer(DefaultBodyLimit::max(4096)),
+        )
+        // Human-only Zero-Re-Encode Session Video Recording (MP4 / MKV; strictly excluded from MCP)
+        .route("/api/sessions/{id}/recording", get(get_session_recording))
+        .route(
+            "/api/sessions/{id}/recording/start",
+            post(start_session_recording).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/sessions/{id}/recording/stop",
+            post(stop_session_recording),
+        )
+        // Human-only Attended Support Host ↔ Client Chat (strictly excluded from MCP)
+        .route(
+            "/api/sessions/{id}/chat",
+            get(get_session_support_chat)
+                .post(post_session_support_chat)
+                .layer(DefaultBodyLimit::max(4096)),
         )
         .route("/api/sessions/{id}/files", get(list_files))
         .route("/api/sessions/{id}/files/remote", get(list_remote_files))
@@ -1570,6 +1589,173 @@ async fn clear_session_coop_notes(Path(id): Path<String>) -> impl IntoResponse {
         })),
     )
         .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartRecordingBody {
+    #[serde(default)]
+    format: Option<SessionRecordingFormat>,
+    #[serde(default)]
+    include_audio: Option<bool>,
+}
+
+async fn get_session_recording(Path(id): Path<String>) -> Response {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        )
+            .into_response();
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "recording": sess.video_recording_status().unwrap_or_default(),
+        })),
+    )
+        .into_response()
+}
+
+async fn start_session_recording(
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<StartRecordingBody>, JsonRejection>,
+) -> Response {
+    let parsed = match crate::server::parse_optional_json_body(
+        &headers,
+        body,
+        "Invalid recording options",
+    ) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        )
+            .into_response();
+    };
+    let opts = SessionRecordingOptions {
+        format: parsed.format.unwrap_or_default(),
+        include_audio: parsed.include_audio.unwrap_or(true),
+    };
+    match tokio::task::spawn_blocking(move || sess.start_video_recording(opts, None)).await {
+        Ok(Ok(status)) => (StatusCode::OK, Json(json!({ "ok": true, "recording": status })))
+            .into_response(),
+        Ok(Err(SessionRecordingError::Unsupported(msg))) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+        }
+        Ok(Err(SessionRecordingError::Conflict(msg))) => {
+            (StatusCode::CONFLICT, Json(json!({ "error": msg }))).into_response()
+        }
+        Ok(Err(SessionRecordingError::Failed(msg))) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": msg }))).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Recording worker failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn stop_session_recording(Path(id): Path<String>) -> Response {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        )
+            .into_response();
+    };
+    match tokio::task::spawn_blocking(move || sess.stop_video_recording()).await {
+        Ok(Ok(status)) => (StatusCode::OK, Json(json!({ "ok": true, "recording": status })))
+            .into_response(),
+        Ok(Err(SessionRecordingError::Conflict(msg))) => {
+            (StatusCode::CONFLICT, Json(json!({ "error": msg }))).into_response()
+        }
+        Ok(Err(SessionRecordingError::Unsupported(msg))) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+        }
+        Ok(Err(SessionRecordingError::Failed(msg))) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": msg }))).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Recording stop worker failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SupportChatPostBody {
+    text: String,
+    #[serde(default)]
+    client_msg_id: Option<String>,
+}
+
+async fn get_session_support_chat(Path(id): Path<String>) -> Response {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        )
+            .into_response();
+    };
+    let info = sess.get_info();
+    let messages = sess.support_chat_messages();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "supported": info.support_chat_supported,
+            "allowed": info.support_chat_allowed,
+            "messages": messages,
+        })),
+    )
+        .into_response()
+}
+
+async fn post_session_support_chat(
+    Path(id): Path<String>,
+    body: Result<Json<SupportChatPostBody>, JsonRejection>,
+) -> Response {
+    let Json(parsed) = match body {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid JSON body: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        )
+            .into_response();
+    };
+    match sess.send_support_chat(parsed.text, parsed.client_msg_id) {
+        Ok(sent) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "sent": sent })),
+        )
+            .into_response(),
+        Err(SupportChatError::Invalid(msg)) | Err(SupportChatError::Unsupported(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+        }
+        Err(SupportChatError::Forbidden(msg)) => {
+            (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response()
+        }
+        Err(SupportChatError::Conflict(msg)) => {
+            (StatusCode::CONFLICT, Json(json!({ "error": msg }))).into_response()
+        }
+    }
 }
 
 #[cfg(test)]

@@ -57,6 +57,7 @@ use versyxdesk_core::desktop::native_proto::{
 use versyxdesk_core::desktop::power::{
     parse_and_normalize_mac, send_wol_magic_packet, validate_wol_broadcast,
 };
+use versyxdesk_core::desktop::reachability::probe_hosts_reachability;
 use versyxdesk_core::desktop::session_manager::{
     DesktopSession, SESSION_MANAGER, UploadPathOutcome, resolve_default_downloads_dir,
 };
@@ -93,7 +94,8 @@ use versyxdesk_core::types::{
     ActionSequenceStepInput, ActionSource, AgentRunState, AgentRunStatus, AgentWindowTarget,
     AutonomyMode, ControlMode, CoopBoardKind, DesktopAction, DvrExportFormat, DvrExportOptions,
     FileTransferProgressInfo, FileTransferState, FleetDispatchRun, FleetDispatchStatus,
-    HarnessMode, HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig, KeyDeckEntry,
+    HarnessMode, HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig,
+    HostReachabilityInfo, KeyDeckEntry,
     KeyboardGrabEscapeChord, McpActivityRecord, MonitorInfo, MouseButton as CoreMouseButton,
     NewlineMode, OcrFallbackMode, OcrMatchMode, OpenAISubMode, PendingApprovalItem,
     PendingApprovalKind, PinchGestureMode, Playbook, PlaybookKind, PlaybookParam, ProtectedZone,
@@ -103,7 +105,7 @@ use versyxdesk_core::types::{
     SessionCoopSnapshot, SessionInfo, SessionRecordingFormat, SessionRecordingOptions,
     SessionStreamEvent, SshAuthMethod, SshTunnelConfig,
     TimelineFrame, TransferredFileInfo, TypeMethod, UiInspectOptions, UiInspectScope,
-    VaultLockMode, VaultPublicStatus, WindowsHelloAvailability,
+    VaultLockMode, VaultPublicStatus, WindowsHelloAvailability, parse_host_tags_csv,
 };
 use versyxdesk_core::updater::{
     self, DownloadProgress, DownloadStage, InstallEligibility, SemVer, StagedUpdate,
@@ -1202,6 +1204,7 @@ pub struct HostModalInputs {
     pub pairing_uri: Entity<InputState>,
     pub name: Entity<InputState>,
     pub description: Entity<InputState>,
+    pub tags: Entity<InputState>,
     pub hostname: Entity<InputState>,
     pub port: Entity<InputState>,
     pub username: Entity<InputState>,
@@ -1646,6 +1649,23 @@ pub struct VersyxDeskWorkbench {
     pub host_switcher_open: bool,
     pub help_popover_open: bool,
     pub audio_popover_open: bool,
+
+    // Mission Control Scale (instant search, tag filtering/grouping, optional reachability probes)
+    pub mc_search_input: Entity<InputState>,
+    pub mc_selected_tag: Option<String>,
+    pub mc_group_by_tag: bool,
+    pub probe_host_reachability: bool,
+    pub host_reachability: HashMap<String, HostReachabilityInfo>,
+    pub reachability_probing: bool,
+    reachability_probe_gen: u64,
+    last_reachability_probe_at: Option<Instant>,
+
+    // Global Ctrl+K Command Palette
+    pub command_palette_open: bool,
+    pub command_palette_input: Entity<InputState>,
+    pub command_palette_selected: usize,
+    pub command_palette_scroll: ScrollHandle,
+    pending_clear_command_palette_input: bool,
     pub audio_volume_dragging: bool,
     pub audio_slider_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub audio_muted: bool,
@@ -2007,6 +2027,7 @@ impl VersyxDeskWorkbench {
             ),
             name: single_input("e.g. Lab Windows 11 Workstation", "", false, window, cx),
             description: single_input("Optional notes", "", false, window, cx),
+            tags: single_input("e.g. prod, gpu, office", "", false, window, cx),
             hostname: single_input("192.168.1.50", "", false, window, cx),
             port: single_input("3389", "3389", false, window, cx),
             username: single_input("Administrator", "", false, window, cx),
@@ -2308,7 +2329,12 @@ impl VersyxDeskWorkbench {
         let audio_player = ClientAudioPlayer::new(initial_audio_muted, initial_audio_volume);
         let initial_clipboard_auto_sync = cfg.ui.clipboard_auto_sync;
         let initial_show_overlays = cfg.ui.show_overlays;
+        let initial_probe_reachability = cfg.ui.probe_host_reachability;
+        let initial_mc_group_by_tag = cfg.ui.mission_control_group_by_tag;
         let initial_remote_cursor_sync = cfg.ui.remote_cursor_sync;
+        let mc_search_input = single_input("Search targets or tags…", "", false, window, cx);
+        let command_palette_input =
+            single_input("Jump to session, target, playbook, or action…", "", false, window, cx);
         let initial_escape_chord = cfg.ui.keyboard_grab_escape_chord;
         let initial_auto_grab = cfg.ui.auto_grab_in_fullscreen;
         let initial_pill_pinned = cfg.ui.fullscreen_pill_pinned;
@@ -2518,6 +2544,19 @@ impl VersyxDeskWorkbench {
             host_switcher_open: false,
             help_popover_open: false,
             audio_popover_open: false,
+            mc_search_input,
+            mc_selected_tag: None,
+            mc_group_by_tag: initial_mc_group_by_tag,
+            probe_host_reachability: initial_probe_reachability,
+            host_reachability: HashMap::new(),
+            reachability_probing: false,
+            reachability_probe_gen: 0,
+            last_reachability_probe_at: None,
+            command_palette_open: false,
+            command_palette_input,
+            command_palette_selected: 0,
+            command_palette_scroll: ScrollHandle::new(),
+            pending_clear_command_palette_input: false,
             audio_volume_dragging: false,
             audio_slider_bounds: Rc::new(Cell::new(None)),
             audio_muted: initial_audio_muted,
@@ -2861,6 +2900,69 @@ impl VersyxDeskWorkbench {
                 && handled
             {
                 cx.stop_propagation();
+            } else if key.eq_ignore_ascii_case("k")
+                && evt.keystroke.modifiers.control
+                && !evt.keystroke.modifiers.alt
+                && !evt.keystroke.modifiers.shift
+                && !evt.keystroke.modifiers.platform
+                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
+                    if this.command_palette_open {
+                        this.close_command_palette(window, cx);
+                        this.suppressed_keyups.insert("k".to_string());
+                        return true;
+                    }
+                    if this.has_blocking_modal_or_popover()
+                        || this.is_keyboard_grab_armed(window)
+                    {
+                        return false;
+                    }
+                    this.open_command_palette(window, cx);
+                    this.suppressed_keyups.insert("k".to_string());
+                    true
+                })
+                && handled
+            {
+                cx.stop_propagation();
+            } else if wb_weak_keys
+                .update(cx, |this, _| this.command_palette_open)
+                .unwrap_or(false)
+            {
+                let is_up = key.eq_ignore_ascii_case("up")
+                    || key.eq_ignore_ascii_case("arrowup")
+                    || (key.eq_ignore_ascii_case("p")
+                        && evt.keystroke.modifiers.control
+                        && !evt.keystroke.modifiers.alt
+                        && !evt.keystroke.modifiers.shift
+                        && !evt.keystroke.modifiers.platform);
+                let is_down = key.eq_ignore_ascii_case("down")
+                    || key.eq_ignore_ascii_case("arrowdown")
+                    || (key.eq_ignore_ascii_case("n")
+                        && evt.keystroke.modifiers.control
+                        && !evt.keystroke.modifiers.alt
+                        && !evt.keystroke.modifiers.shift
+                        && !evt.keystroke.modifiers.platform);
+                let is_enter = (key.eq_ignore_ascii_case("enter")
+                    || key.eq_ignore_ascii_case("return"))
+                    && !evt.keystroke.modifiers.control
+                    && !evt.keystroke.modifiers.alt
+                    && !evt.keystroke.modifiers.platform;
+                if is_up {
+                    let _ = wb_weak_keys
+                        .update(cx, |this, cx| this.move_command_palette_selection(-1, cx));
+                    cx.stop_propagation();
+                } else if is_down {
+                    let _ = wb_weak_keys
+                        .update(cx, |this, cx| this.move_command_palette_selection(1, cx));
+                    cx.stop_propagation();
+                } else if is_enter {
+                    let _ = wb_weak_keys.update(cx, |this, cx| {
+                        this.execute_selected_palette_command(window, cx);
+                        // Suppress orphan Enter key-UP *after* executing the command because
+                        // AttachSession / ConnectHost / ReconnectSession clear `suppressed_keyups`.
+                        this.suppress_enter_keyup();
+                    });
+                    cx.stop_propagation();
+                }
             } else if key.eq_ignore_ascii_case("f11")
                 && !evt.keystroke.modifiers.control
                 && !evt.keystroke.modifiers.alt
@@ -3095,6 +3197,40 @@ impl VersyxDeskWorkbench {
         )
         .detach();
 
+        // Live Mission Control instant search filtering
+        cx.subscribe_in(
+            &wb.mc_search_input,
+            window,
+            |_this, _, evt: &InputEvent, _window, cx| {
+                if matches!(evt, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+
+        // Live Command Palette fuzzy filter reset & Enter execution
+        cx.subscribe_in(
+            &wb.command_palette_input,
+            window,
+            |this, _, evt: &InputEvent, window, cx| match evt {
+                InputEvent::Change if this.command_palette_open => {
+                    this.command_palette_selected = 0;
+                    this.command_palette_scroll
+                        .set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                }
+                InputEvent::PressEnter {
+                    secondary: false, ..
+                } if this.command_palette_open => {
+                    this.execute_selected_palette_command(window, cx);
+                    this.suppress_enter_keyup();
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
         // Live color picker input subscriptions — update the remote grid overlay immediately as values are typed
         cx.subscribe_in(
             &wb.grid_hex_input,
@@ -3177,6 +3313,9 @@ impl VersyxDeskWorkbench {
         // performs synchronous filesystem probes on the foreground thread.
         wb.refresh_install_eligibility_async(cx);
         wb.refresh_ffmpeg_availability_async(cx);
+        if wb.probe_host_reachability && !wb.vault_status.locked && wb.active_session.is_none() {
+            wb.refresh_host_reachability_async(false, cx);
+        }
 
         // Quiet background update check ~1.5s after launch (never pops modals, error toasts, or downloads).
         if check_updates_on_launch {
@@ -5732,6 +5871,7 @@ impl VersyxDeskWorkbench {
                     self.sanitized_config.agent.max_agents_per_session = store_max_agents;
                     self.sanitized_config.key_deck = CONFIG_STORE.get_global_key_deck();
                     self.hosts = CONFIG_STORE.list_public_hosts();
+                    self.prune_mission_control_state();
                     if self.key_deck_scope == KeyDeckScope::ThisHost
                         && self.active_host().is_none()
                     {
@@ -6909,10 +7049,28 @@ impl VersyxDeskWorkbench {
         .detach();
     }
 
+    fn prune_mission_control_state(&mut self) {
+        self.host_reachability
+            .retain(|hid, _| self.hosts.iter().any(|h| h.id == *hid));
+        if let Some(ref sel_tag) = self.mc_selected_tag {
+            let sel_lower = sel_tag.to_lowercase();
+            let tag_still_exists = self.hosts.iter().any(|h| {
+                h.protocol != HostProtocol::Sandbox
+                    && h.tags
+                        .as_deref()
+                        .is_some_and(|tags| tags.iter().any(|t| t.to_lowercase() == sel_lower))
+            });
+            if !tag_still_exists {
+                self.mc_selected_tag = None;
+            }
+        }
+    }
+
     pub fn refresh_all_snapshots(&mut self, cx: &mut Context<Self>) {
         self.hosts = CONFIG_STORE.list_public_hosts();
         self.sessions = SESSION_MANAGER.list_sessions();
         self.sanitized_config = CONFIG_STORE.get_sanitized_config();
+        self.prune_mission_control_state();
         self.agent_ui_automation = self.sanitized_config.agent.ui_automation_for_agent;
         self.last_seen_agent_rev = AGENT_RUNNER.revision();
         self.active_runs = AGENT_RUNNER.list_active_runs();
@@ -7507,6 +7665,14 @@ impl VersyxDeskWorkbench {
             self.sync_multi_monitor_subscriptions_for_session(prev);
         }
         self.last_thumbnail_refresh = None;
+        if self.probe_host_reachability
+            && !self.vault_status.locked
+            && self
+                .last_reachability_probe_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            self.refresh_host_reachability_async(false, cx);
+        }
         self.active_host_regions.clear();
         self.active_host_guardrails = HostGuardrails::default();
         self.event_rx = None;
@@ -8633,7 +8799,8 @@ impl VersyxDeskWorkbench {
 
     /// True when a modal dialog or TopBar popover is open (excluding interactive Draw Mode).
     pub fn has_blocking_modal_or_popover(&self) -> bool {
-        self.host_modal_open
+        self.command_palette_open
+            || self.host_modal_open
             || self.update_modal_open
             || self.help_drawer_open
             || self.vault_modal_open
@@ -8648,6 +8815,183 @@ impl VersyxDeskWorkbench {
             || self.zones_popover_open
             || self.audio_popover_open
             || self.help_popover_open
+    }
+
+    // ==================== Mission Control Scale & Global Command Palette ====================
+
+    pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_status.locked {
+            return;
+        }
+        self.unlock_relative_mouse(true, cx);
+        self.cancel_active_pinch();
+        self.pen_input.clear_window(self.window_hwnd);
+        self.release_held_modifiers(cx);
+        self.close_topbar_popovers();
+        self.command_palette_open = true;
+        self.command_palette_selected = 0;
+        self.command_palette_scroll
+            .set_offset(point(px(0.), px(0.)));
+        self.pending_clear_command_palette_input = false;
+        self.command_palette_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.command_palette_input
+            .update(cx, |inp, cx| inp.focus(window, cx));
+        self.sync_keyboard_grab_arming(window);
+        cx.notify();
+    }
+
+    pub fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.command_palette_open {
+            return;
+        }
+        self.command_palette_open = false;
+        self.command_palette_selected = 0;
+        self.restore_viewport_focus_if_unblocked(window, cx);
+        self.sync_keyboard_grab_arming(window);
+        cx.notify();
+    }
+
+    pub fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.command_palette_open {
+            self.close_command_palette(window, cx);
+        } else {
+            self.open_command_palette(window, cx);
+        }
+    }
+
+    pub fn move_command_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.command_palette_open {
+            return;
+        }
+        let active_info = self.active_session.as_ref().map(|s| s.get_info());
+        let query = self.command_palette_input.read(cx).value().to_string();
+        let filtered = crate::command_palette::filter_palette_items(
+            crate::command_palette::build_palette_items(self, active_info.as_ref()),
+            &query,
+        );
+        let len = filtered.len();
+        if len == 0 {
+            self.command_palette_selected = 0;
+            return;
+        }
+        let cur = self.command_palette_selected.min(len - 1) as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        self.command_palette_selected = next;
+        crate::command_palette::scroll_palette_selection_into_view(
+            &self.command_palette_scroll,
+            next,
+            len,
+        );
+        cx.notify();
+    }
+
+    pub fn execute_selected_palette_command(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.command_palette_open {
+            return;
+        }
+        let active_info = self.active_session.as_ref().map(|s| s.get_info());
+        let query = self.command_palette_input.read(cx).value().to_string();
+        let filtered = crate::command_palette::filter_palette_items(
+            crate::command_palette::build_palette_items(self, active_info.as_ref()),
+            &query,
+        );
+        if filtered.is_empty() {
+            return;
+        }
+        let idx = self.command_palette_selected.min(filtered.len() - 1);
+        let action = filtered[idx].action.clone();
+        crate::command_palette::execute_palette_action(self, action, window, cx);
+    }
+
+    pub fn toggle_mc_group_by_tag(&mut self, cx: &mut Context<Self>) {
+        let next = !self.mc_group_by_tag;
+        self.mc_group_by_tag = next;
+        self.sanitized_config.ui = CONFIG_STORE.set_mission_control_group_by_tag(next);
+        cx.notify();
+    }
+
+    pub fn toggle_probe_host_reachability(&mut self, cx: &mut Context<Self>) {
+        let next = !self.probe_host_reachability;
+        self.probe_host_reachability = next;
+        self.sanitized_config.ui = CONFIG_STORE.set_probe_host_reachability(next);
+        if next {
+            self.refresh_host_reachability_async(true, cx);
+        } else {
+            self.reachability_probe_gen = self.reachability_probe_gen.wrapping_add(1);
+            self.reachability_probing = false;
+            self.host_reachability.clear();
+        }
+        cx.notify();
+    }
+
+    pub fn set_mc_tag_filter(&mut self, tag: Option<String>, cx: &mut Context<Self>) {
+        self.mc_selected_tag = tag;
+        cx.notify();
+    }
+
+    pub fn clear_mc_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mc_selected_tag = None;
+        self.mc_search_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub fn refresh_host_reachability_async(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.vault_status.locked || (!self.probe_host_reachability && !manual) {
+            return;
+        }
+        if manual && !self.probe_host_reachability {
+            self.probe_host_reachability = true;
+            self.sanitized_config.ui = CONFIG_STORE.set_probe_host_reachability(true);
+        }
+        let hosts: Vec<_> = CONFIG_STORE
+            .get_config()
+            .hosts
+            .into_iter()
+            .filter(|h| h.protocol != HostProtocol::Sandbox)
+            .collect();
+        if hosts.is_empty() {
+            self.host_reachability.clear();
+            self.reachability_probing = false;
+            self.last_reachability_probe_at = Some(Instant::now());
+            cx.notify();
+            return;
+        }
+
+        self.reachability_probe_gen = self.reachability_probe_gen.wrapping_add(1);
+        let my_gen = self.reachability_probe_gen;
+        self.reachability_probing = true;
+        cx.notify();
+
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move { rt.block_on(probe_hosts_reachability(hosts)) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.reachability_probe_gen != my_gen || this.vault_status.locked {
+                    return;
+                }
+                this.reachability_probing = false;
+                this.last_reachability_probe_at = Some(Instant::now());
+                let mut map = HashMap::with_capacity(results.len());
+                for info in results {
+                    if this.hosts.iter().any(|h| h.id == info.host_id) {
+                        map.insert(info.host_id.clone(), info);
+                    }
+                }
+                this.host_reachability = map;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn has_active_overlay(&self) -> bool {
@@ -8841,7 +9185,10 @@ impl VersyxDeskWorkbench {
     /// Restores keyboard focus to the live desktop viewport when the last overlay closes.
     pub fn dismiss_active_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut dismissed = false;
-        if self.update_modal_open {
+        if self.command_palette_open {
+            self.close_command_palette(window, cx);
+            return true;
+        } else if self.update_modal_open {
             if !matches!(self.update_state, UpdateUiState::Installing { .. }) {
                 self.update_modal_open = false;
                 dismissed = true;
@@ -9846,6 +10193,7 @@ impl VersyxDeskWorkbench {
         set(&self.host_modal_inputs.pairing_uri, "", window, cx);
         set(&self.host_modal_inputs.name, "", window, cx);
         set(&self.host_modal_inputs.description, "", window, cx);
+        set(&self.host_modal_inputs.tags, "", window, cx);
         set(&self.host_modal_inputs.hostname, "", window, cx);
         set(&self.host_modal_inputs.port, "4685", window, cx);
         set(&self.host_modal_inputs.username, "", window, cx);
@@ -9918,6 +10266,12 @@ impl VersyxDeskWorkbench {
         set(
             &self.host_modal_inputs.description,
             h.description.unwrap_or_default(),
+            window,
+            cx,
+        );
+        set(
+            &self.host_modal_inputs.tags,
+            h.tags.map(|t| t.join(", ")).unwrap_or_default(),
             window,
             cx,
         );
@@ -10336,6 +10690,12 @@ impl VersyxDeskWorkbench {
             }
         };
 
+        let tags = if self.host_modal_protocol == HostProtocol::Sandbox {
+            None
+        } else {
+            Some(parse_host_tags_csv(&get(&self.host_modal_inputs.tags, cx)))
+        };
+
         let saved = CONFIG_STORE.upsert_host(UpsertHostInput {
             id: self.host_modal_edit_id.clone(),
             name,
@@ -10359,11 +10719,14 @@ impl VersyxDeskWorkbench {
             enable_desktop_composition: Some(true),
             enable_audio: Some(self.host_modal_audio),
             color_depth: Some(24),
-            tags: None,
+            tags,
             mac_address,
             wol_broadcast,
             ssh_tunnel,
         });
+        if self.probe_host_reachability && self.active_session.is_none() {
+            self.refresh_host_reachability_async(false, cx);
+        }
 
         // Dispose any stale or protocol/port/TLS-pin/SSH-tunnel-changed sessions for the edited host cleanly via end_session
         // (stops active agent runs, releases held keys, frees GPU textures, and deletes session).
@@ -16220,10 +16583,12 @@ impl VersyxDeskWorkbench {
         .detach();
     }
 
-    pub fn open_update_modal_from_menu(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_update_modal_from_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.disarm_keyboard_grab_and_release(cx);
         self.close_topbar_popovers();
         self.release_held_modifiers(cx);
         self.update_modal_open = true;
+        self.sync_keyboard_grab_arming(window);
         self.refresh_install_eligibility_async(cx);
 
         let should_check = match &self.update_state {
@@ -16627,6 +16992,8 @@ impl VersyxDeskWorkbench {
     ) {
         self.disarm_keyboard_grab_and_release(cx);
         self.close_topbar_popovers();
+        self.command_palette_open = false;
+        self.command_palette_selected = 0;
         self.help_drawer_open = false;
         self.vault_status = CONFIG_STORE.get_vault_status();
         self.vault_draft_mode = self.vault_status.mode;
@@ -16699,6 +17066,10 @@ impl VersyxDeskWorkbench {
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.backup_import_passphrase_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.command_palette_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.mc_search_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.clear_session_coop_inputs(window, cx);
         self.backup_import_preview = None;
         self.backup_import_path = None;
@@ -16706,6 +17077,7 @@ impl VersyxDeskWorkbench {
         self.backup_import_error = None;
         self.backup_action_gen = self.backup_action_gen.wrapping_add(1);
         self.lock_vault_headless(cx);
+        self.pending_clear_command_palette_input = false;
         if self.vault_status.locked && self.vault_status.mode == VaultLockMode::Passphrase {
             let focus_h = self.vault_unlock_passphrase_input.focus_handle(cx);
             window.focus(&focus_h, cx);
@@ -16725,6 +17097,13 @@ impl VersyxDeskWorkbench {
         // remains exposed while the workbench is locked (re-opening is 1 click after unlock).
         self.close_all_popout_windows(cx);
         self.close_topbar_popovers();
+        self.command_palette_open = false;
+        self.command_palette_selected = 0;
+        self.mc_selected_tag = None;
+        self.pending_clear_command_palette_input = true;
+        self.reachability_probe_gen = self.reachability_probe_gen.wrapping_add(1);
+        self.reachability_probing = false;
+        self.host_reachability.clear();
         self.help_drawer_open = false;
         self.vault_modal_open = false;
         self.host_modal_open = false;
@@ -16809,10 +17188,20 @@ impl VersyxDeskWorkbench {
             self.pending_clear_key_deck_inputs = false;
             self.cancel_edit_key_deck_entry(window, cx);
         }
+        if self.pending_clear_command_palette_input {
+            self.pending_clear_command_palette_input = false;
+            self.command_palette_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.mc_search_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+        }
         self.hosts = CONFIG_STORE.list_public_hosts();
         self.sync_provider_inputs_from_config(window, cx);
         self.playbooks = CONFIG_STORE.list_playbooks(None);
         self.refresh_all_snapshots(cx);
+        if self.probe_host_reachability && self.active_session.is_none() {
+            self.refresh_host_reachability_async(false, cx);
+        }
         self.trigger_discovery(cx);
         self.show_toast("Security vault unlocked", "success", cx);
         cx.notify();
@@ -17311,6 +17700,8 @@ impl VersyxDeskWorkbench {
                             if applied.preferences_imported {
                                 let ui_prefs = CONFIG_STORE.get_ui_preferences();
                                 this.show_overlays = ui_prefs.show_overlays;
+                                this.probe_host_reachability = ui_prefs.probe_host_reachability;
+                                this.mc_group_by_tag = ui_prefs.mission_control_group_by_tag;
                                 this.clipboard_auto_sync = ui_prefs.clipboard_auto_sync;
                                 this.clipboard_watcher
                                     .set_auto_sync(ui_prefs.clipboard_auto_sync);
@@ -17321,6 +17712,14 @@ impl VersyxDeskWorkbench {
                                 this.audio_player.set_muted(ui_prefs.audio_muted);
                             }
                             this.refresh_all_snapshots(cx);
+                            if !this.probe_host_reachability {
+                                this.reachability_probe_gen =
+                                    this.reachability_probe_gen.wrapping_add(1);
+                                this.reachability_probing = false;
+                                this.host_reachability.clear();
+                            } else if this.active_session.is_none() {
+                                this.refresh_host_reachability_async(false, cx);
+                            }
                             this.show_toast(
                                 format!(
                                     "Restored {} host{} & {} playbook{} (re-sealed to Vault)",

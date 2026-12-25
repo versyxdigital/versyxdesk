@@ -1318,6 +1318,7 @@ mod vault_gate_tests {
             "/api/backup/preview",
             "/api/backup/import",
             "/api/hosts",
+            "/api/hosts/reachability",
             "/api/key-deck",
             "/api/hosts/host-1/key-deck",
             "/api/sessions",

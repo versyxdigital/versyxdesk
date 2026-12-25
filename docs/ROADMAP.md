@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.24**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.26**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -198,18 +198,18 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 14. Mission Control Scale, Command Palette & Live Recording *(Planned)*
+## 14. Mission Control Scale, Command Palette & Live Recording *(In Progress — v0.1.27)*
 
-- `[ ]` **Mission Control Organization (Search, Tag Groups, Reachability) & `Ctrl+K` Command Palette**
+- `[~]` **Mission Control Organization (Search, Tag Groups, Reachability) & `Ctrl+K` Command Palette** *(v0.1.27)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Surface `HostConfig.tags` as filterable groups and instant search in Mission Control with optional lightweight online/sleeping reachability dots (paired with 1-click Wake-on-LAN), plus a global `Ctrl+K` Command Palette to jump between hosts, switch session tabs, launch Playbooks, or toggle Curtain/Grid/Grab/Key Deck actions.
-- `[~]` **Zero-Re-Encode Session Video Recording (MP4 / MKV)**
+- `[~]` **Zero-Re-Encode Session Video Recording (MP4 / MKV)** *(v0.1.27)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Add a 1-click **Record Session** toggle that directly muxes incoming H.264/HEVC Annex-B frames and Opus audio into local MP4/MKV files at near-zero CPU overhead, complementing the 120-frame action DVR with smooth full-session 60 FPS video capture.
-- `[~]` **Attended Support Tools (On-Screen Laser Pointer, Annotations & Host ↔ Client Chat)**
+- `[~]` **Attended Support Tools (On-Screen Laser Pointer, Annotations & Host ↔ Client Chat)** *(v0.1.27)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
   - **Scope:** Build on Attended Knock-to-Connect with click-through fading on-screen laser pointer and drawing annotations (highlight items on the remote monitor without clicking) plus a compact Host Card ↔ Client text chat channel.
-- `[~]` **Customizable Windows Key Deck**
+- `[~]` **Customizable Windows Key Deck** *(v0.1.27)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Allow operators to add, edit, reorder, and persist custom shortcut buttons (`Win+V`, `Ctrl+Shift+P`, app chords) globally or per host inside the Controls sidebar Key Deck.
 

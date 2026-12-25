@@ -616,6 +616,10 @@ fn render_shortcuts_tab(wb: &VersyxDeskWorkbench) -> AnyElement {
             div()
                 .flex()
                 .flex_col()
+                .child(shortcut_row(
+                    "Ctrl+K",
+                    "Open Global Command Palette (sessions, targets, controls, Key Deck & Playbooks)",
+                ))
                 .child(shortcut_row("Ctrl+Tab", "Switch to next open session tab"))
                 .child(shortcut_row(
                     "Ctrl+Shift+Tab",

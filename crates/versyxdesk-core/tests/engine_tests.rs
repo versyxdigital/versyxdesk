@@ -4111,6 +4111,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
     assert_eq!(
@@ -4127,6 +4129,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
 
@@ -4146,6 +4150,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
 
@@ -4164,6 +4170,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
     assert_eq!(
@@ -4180,6 +4188,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
     assert!(
@@ -4206,6 +4216,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
     let reloaded2 = ConfigStore::new_at(tmp_dir.clone());
@@ -4223,6 +4235,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
 
@@ -4249,6 +4263,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
 
@@ -4274,6 +4290,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
 
@@ -4304,6 +4322,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
     assert!(!malformed_ui_store.get_update_preferences().check_on_launch);
@@ -4333,6 +4353,8 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             fullscreen_pill_pinned: false,
             relative_mouse_sensitivity_pct: 100,
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
+            probe_host_reachability: true,
+            mission_control_group_by_tag: false,
         }
     );
     let sandbox_count = restore_store
@@ -31123,4 +31145,319 @@ async fn attended_support_legacy_negotiation_reconnect_reset_and_vault_clear() {
     let _ = tokio::time::timeout(Duration::from_secs(3), server_task).await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
     assert_eq!(server_conns.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn m14_host_tags_sanitization_csv_parsing_and_persistence() {
+    use versyxdesk_core::store::config::{ConfigStore, UpsertHostInput};
+    use versyxdesk_core::types::{
+        HostProtocol, MAX_HOST_TAG_CHARS, MAX_HOST_TAGS, parse_host_tags_csv, sanitize_host_tags,
+    };
+
+    // BiDi overrides, control chars, case-insensitive dedup, max 8 tags, max 24 chars/tag
+    let raw_csv = "  Prod , \u{202E}gpu\x07-rig , prod , office-desk , aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa , t5 , t6 , t7 , t8 , t9-overflow ,  ";
+    let parsed = parse_host_tags_csv(raw_csv);
+    assert_eq!(parsed.len(), MAX_HOST_TAGS);
+    assert_eq!(parsed[0], "Prod");
+    assert_eq!(parsed[1], "gpu-rig");
+    assert_eq!(parsed[2], "office-desk");
+    assert_eq!(parsed[3].chars().count(), MAX_HOST_TAG_CHARS);
+    assert!(!parsed.iter().any(|t| t == "t9-overflow"));
+
+    // Sanitizer directly rejects empty/control-only entries and preserves first-seen casing
+    let direct = sanitize_host_tags(Some(vec![
+        "\u{200F}\u{202E}".into(),
+        "Lab".into(),
+        "lab".into(),
+        "GPU".into(),
+    ]));
+    assert_eq!(direct, Some(vec!["Lab".to_string(), "GPU".to_string()]));
+    assert_eq!(sanitize_host_tags(Some(vec!["\u{202E}   ".into()])), None);
+
+    // Persistence roundtrip: create with tags -> update with tags: None preserves -> update with Some([]) clears -> reload sanitizes
+    let tmp = std::env::temp_dir().join(format!(
+        "versyxdesk-m14-tags-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let store = ConfigStore::new_at(tmp.clone());
+
+    let created = store.upsert_host(UpsertHostInput {
+        id: Some("tag-test-host".into()),
+        name: "Tagged Workstation".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "192.0.2.77".into(),
+        port: Some(4685),
+        tags: Some(vec!["prod".into(), "PROD".into(), "gpu\u{202E}".into()]),
+        ..Default::default()
+    });
+    assert_eq!(
+        created.tags,
+        Some(vec!["prod".to_string(), "gpu".to_string()])
+    );
+
+    // Updating with tags: None preserves existing tags
+    let kept = store.upsert_host(UpsertHostInput {
+        id: Some("tag-test-host".into()),
+        name: "Tagged Workstation Renamed".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "192.0.2.77".into(),
+        port: Some(4685),
+        tags: None,
+        ..Default::default()
+    });
+    assert_eq!(
+        kept.tags,
+        Some(vec!["prod".to_string(), "gpu".to_string()])
+    );
+
+    // UI preferences persistence for probe_host_reachability & mission_control_group_by_tag
+    let default_ui = store.get_ui_preferences();
+    assert!(default_ui.probe_host_reachability);
+    assert!(!default_ui.mission_control_group_by_tag);
+    store.set_probe_host_reachability(false);
+    store.set_mission_control_group_by_tag(true);
+
+    // Reload from disk verifies tags + UI prefs persisted
+    let reloaded = ConfigStore::new_at(tmp.clone());
+    assert_eq!(
+        reloaded.get_host("tag-test-host").unwrap().tags,
+        Some(vec!["prod".to_string(), "gpu".to_string()])
+    );
+    let ui_after = reloaded.get_ui_preferences();
+    assert!(!ui_after.probe_host_reachability);
+    assert!(ui_after.mission_control_group_by_tag);
+
+    // Backup export -> decrypt_and_preview -> apply_backup preserves & sanitizes tags and UI prefs
+    let backup_bytes = versyxdesk_core::store::backup::export_backup_bytes(
+        &reloaded,
+        &versyxdesk_core::store::backup::BackupExportOptions::default(),
+        "tags-backup-pass-2026",
+    )
+    .expect("export backup");
+    let dst_tmp = std::env::temp_dir().join(format!(
+        "versyxdesk-m14-tags-dst-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::create_dir_all(&dst_tmp);
+    let dst_store = ConfigStore::new_at(dst_tmp.clone());
+    let mut dec = versyxdesk_core::store::backup::decrypt_and_preview_backup(
+        &dst_store,
+        &backup_bytes,
+        "tags-backup-pass-2026",
+    )
+    .expect("preview backup");
+    // Inject unsanitized tags into payload to verify apply_backup sanitizes defensively too
+    if let Some(h) = dec.payload.hosts.iter_mut().find(|h| h.id == "tag-test-host") {
+        assert_eq!(h.tags, Some(vec!["prod".to_string(), "gpu".to_string()]));
+        h.tags = Some(vec!["\u{202E}Prod".into(), "prod".into(), "Lab\x07".into()]);
+    }
+    dst_store
+        .apply_backup(
+            dec.payload,
+            versyxdesk_core::store::backup::BackupImportMode::Merge,
+        )
+        .expect("apply backup");
+    assert_eq!(
+        dst_store.get_host("tag-test-host").unwrap().tags,
+        Some(vec!["Prod".to_string(), "Lab".to_string()])
+    );
+    let _ = std::fs::remove_dir_all(&dst_tmp);
+
+    // Updating with Some(vec![]) clears tags cleanly
+    let cleared = reloaded.upsert_host(UpsertHostInput {
+        id: Some("tag-test-host".into()),
+        name: "Tagged Workstation Renamed".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "192.0.2.77".into(),
+        port: Some(4685),
+        tags: Some(Vec::new()),
+        ..Default::default()
+    });
+    assert_eq!(cleared.tags, None);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn m14_host_reachability_rest_endpoint_human_only_and_excluded_from_mcp() {
+    use tokio::net::TcpListener;
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput};
+    use versyxdesk_core::types::HostProtocol;
+
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_port = api_listener.local_addr().unwrap().port();
+    let api_task = tokio::spawn(async move {
+        let _ = axum::serve(api_listener, build_router(None)).await;
+    });
+    let base = format!("http://127.0.0.1:{api_port}");
+    let client = reqwest::Client::new();
+
+    // 1. Strictly excluded from MCP tool list
+    let mcp_res = client
+        .post(format!("{base}/mcp"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_res.status(), reqwest::StatusCode::OK);
+    let mcp_json: serde_json::Value = mcp_res.json().await.unwrap();
+    let tool_names: Vec<&str> = mcp_json["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        !tool_names
+            .iter()
+            .any(|n| n.contains("reachab") || n.contains("probe") || n.contains("palette")),
+        "Host reachability prober must remain strictly human-only and excluded from MCP"
+    );
+
+    // 2. Live loopback TCP listener (Online) + immediately closed port (Offline) + Sandbox (Online)
+    let open_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let open_port = open_listener.local_addr().unwrap().port();
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let accept_task = tokio::spawn(async move {
+        let _ = open_listener.accept().await;
+    });
+
+    let open_id = format!("m14-reach-open-{}", uuid::Uuid::new_v4());
+    let closed_id = format!("m14-reach-closed-{}", uuid::Uuid::new_v4());
+    CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: Some(open_id.clone()),
+        name: "M14 Reachable Host".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "127.0.0.1".into(),
+        port: Some(open_port),
+        ..Default::default()
+    });
+    CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: Some(closed_id.clone()),
+        name: "M14 Closed Host".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "127.0.0.1".into(),
+        port: Some(closed_port),
+        ..Default::default()
+    });
+
+    // 3. Invalid JSON body -> 400 Bad Request
+    let bad_res = client
+        .post(format!("{base}/api/hosts/reachability"))
+        .header("content-type", "application/json")
+        .body("{not-valid-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_res.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 4. Targeted hostIds request returns Online / Offline cleanly in order
+    let probe_res = client
+        .post(format!("{base}/api/hosts/reachability"))
+        .json(&serde_json::json!({
+            "hostIds": ["sandbox-win11", open_id, closed_id]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe_res.status(), reqwest::StatusCode::OK);
+    let probe_json: serde_json::Value = probe_res.json().await.unwrap();
+    let results = probe_json["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["hostId"], "sandbox-win11");
+    assert_eq!(results[0]["state"], "online");
+    assert_eq!(results[1]["hostId"], open_id);
+    assert_eq!(results[1]["state"], "online");
+    assert!(results[1]["latencyMs"].is_u64());
+    assert_eq!(results[2]["hostId"], closed_id);
+    assert_eq!(results[2]["state"], "offline");
+
+    // 5. Empty body defaults cleanly to probing saved hosts (200 OK)
+    let empty_res = client
+        .post(format!("{base}/api/hosts/reachability"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_res.status(), reqwest::StatusCode::OK);
+
+    // 6. Oversized body (> 4096 bytes) rejected with 413 Payload Too Large
+    let giant_body = format!(r#"{{"hostIds":["{}"]}}"#, "a".repeat(5000));
+    let too_big_res = client
+        .post(format!("{base}/api/hosts/reachability"))
+        .header("content-type", "application/json")
+        .body(giant_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big_res.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 7. REST POST /api/hosts and PUT /api/hosts/{id} sanitize BiDi/control/duplicate tags & clear with []
+    let rest_tag_id = format!("m14-rest-tags-{}", uuid::Uuid::new_v4());
+    let create_res = client
+        .post(format!("{base}/api/hosts"))
+        .json(&serde_json::json!({
+            "id": rest_tag_id,
+            "name": "REST Tagged Host",
+            "protocol": "native",
+            "hostname": "192.0.2.88",
+            "port": 4685,
+            "tags": ["Prod", "prod", "\u{202E}gpu\x07", "   "]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), reqwest::StatusCode::CREATED);
+    let created_json: serde_json::Value = create_res.json().await.unwrap();
+    assert_eq!(
+        created_json["host"]["tags"],
+        serde_json::json!(["Prod", "gpu"])
+    );
+
+    // PUT omitting tags preserves existing tags
+    let keep_res = client
+        .put(format!("{base}/api/hosts/{rest_tag_id}"))
+        .json(&serde_json::json!({
+            "name": "REST Tagged Host 2",
+            "protocol": "native",
+            "hostname": "192.0.2.88",
+            "port": 4685
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(keep_res.status(), reqwest::StatusCode::OK);
+    let kept_json: serde_json::Value = keep_res.json().await.unwrap();
+    assert_eq!(kept_json["host"]["tags"], serde_json::json!(["Prod", "gpu"]));
+
+    // PUT with empty array clears tags
+    let clear_res = client
+        .put(format!("{base}/api/hosts/{rest_tag_id}"))
+        .json(&serde_json::json!({
+            "name": "REST Tagged Host 2",
+            "protocol": "native",
+            "hostname": "192.0.2.88",
+            "port": 4685,
+            "tags": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_res.status(), reqwest::StatusCode::OK);
+    let cleared_json: serde_json::Value = clear_res.json().await.unwrap();
+    assert!(cleared_json["host"]["tags"].is_null());
+
+    CONFIG_STORE.delete_host(&rest_tag_id);
+    CONFIG_STORE.delete_host(&open_id);
+    CONFIG_STORE.delete_host(&closed_id);
+    api_task.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(2), accept_task).await;
 }

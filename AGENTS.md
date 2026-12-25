@@ -37,8 +37,8 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/SHA-256), coop (multi-agent FIFO lease,
     │   │   │                          # freshness barrier & Shared Board), discovery (mDNS/Tailscale/URI),
     │   │   │                          # hdr (scRGB FP16 / PQ10 ACES & Reinhard HDR→SDR),
-    │   │   │                          # native_proto, power (Wake-on-LAN MAC/Magic Packet), ssh_tunnel (russh/ring),
-    │   │   │                          # ui_tree (UIA/redaction), ocr (WinRT Windows.Media.Ocr),
+    │   │   │                          # native_proto, power (Wake-on-LAN MAC/Magic Packet), reachability (bounded TCP liveness),
+    │   │   │                          # ssh_tunnel (russh/ring), ui_tree (UIA/redaction), ocr (WinRT Windows.Media.Ocr),
     │   │   │                          # video_codec (Win MF H.264/HEVC + BT.709 NV12),
     │   │   │                          # direct_native, direct_rdp (ironrdp + RDPSND audio), direct_vnc, sandbox,
     │   │   │                          # framebuffer, canvas, dvr_cache (two-tier 1920px cache),
@@ -67,7 +67,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │                                  # video_encode (Win MF H.264/HW-HEVC zero-copy + multi-monitor + ABR),
     │                                  # clipboard (text+PNG), telemetry (CPU/RAM), desktop_switch, service, ipc, tray, ui, update_ui
     └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
-        └── src/                       # main, assets, audio (cpal), clipboard (auto-sync watcher),
+        └── src/                       # main, assets, audio (cpal), clipboard (auto-sync watcher), command_palette (Ctrl+K),
                                        # keyboard_grab (WH_KEYBOARD_LL), relative_mouse (WM_INPUT + ClipCursor),
                                        # pen_input (WM_POINTER PT_PEN Windows Ink), monitor_window (pop-out GPUI windows),
                                        # notifications (Win32 STA Shell_NotifyIconW toasts),

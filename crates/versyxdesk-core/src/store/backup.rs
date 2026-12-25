@@ -605,6 +605,7 @@ pub fn decrypt_and_preview_envelope(
             let clean = sanitize_loaded_key_deck(kd);
             h.key_deck = (!clean.is_empty()).then_some(clean);
         }
+        h.tags = crate::types::sanitize_host_tags(h.tags.take());
         if let Some(ref pw) = h.password
             && (pw.is_empty() || is_any_sealed(pw))
         {
@@ -916,6 +917,74 @@ mod tests {
             assert!(write_backup_file_safe(&junc_dir.join("out.vxdbackup"), b"{}").is_err());
             let _ = std::fs::remove_dir(&junc_dir);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_preview_sanitizes_dirty_host_tags_before_apply() {
+        let dir = temp_dir("preview-tags");
+        let store = ConfigStore::new_at(dir.join("store"));
+        let passphrase = "preview-dirty-tags-2026";
+        let mut dirty_host = store.get_host("win-workstation-sample").unwrap();
+        dirty_host.id = "dirty-tag-host".into();
+        dirty_host.hostname = "192.0.2.99".into();
+        dirty_host.tags = Some(vec![
+            "\u{202E}Prod\x07".into(),
+            "prod".into(),
+            "   ".into(),
+            "Lab".into(),
+        ]);
+
+        let payload = BackupPayloadV1 {
+            include_host_secrets: false,
+            include_ai_providers: false,
+            include_playbooks: false,
+            include_preferences: false,
+            hosts: vec![dirty_host],
+            providers: None,
+            playbooks: Vec::new(),
+            agent_defaults: None,
+            ui: None,
+            updates: None,
+            key_deck: None,
+        };
+        let plaintext = serde_json::to_vec(&payload).unwrap();
+        let kdf = VaultKdfParams::generate_default();
+        let salt = kdf.validate_and_decode_salt().unwrap();
+        let kek = derive_kek_argon2id(passphrase, &kdf).unwrap();
+        let created_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let app_version = crate::core_version().to_string();
+        let aad = build_backup_aad(BACKUP_VERSION, &kdf, &salt, &created_at, &app_version);
+        let nonce_bytes: [u8; 24] = rand::rng().random();
+        let cipher = XChaCha20Poly1305::new((&*kek).into());
+        let ct = cipher
+            .encrypt(
+                XNonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: plaintext.as_slice(),
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let env = EncryptedBackupEnvelope {
+            format: BACKUP_FORMAT.into(),
+            version: BACKUP_VERSION,
+            created_at,
+            app_version,
+            kdf,
+            cipher: BACKUP_CIPHER.into(),
+            nonce_b64: STANDARD.encode(nonce_bytes),
+            ciphertext_b64: STANDARD.encode(ct),
+        };
+        let raw = serde_json::to_vec(&env).unwrap();
+
+        let dec = decrypt_and_preview_backup(&store, &raw, passphrase).expect("preview dirty tags");
+        assert_eq!(dec.payload.hosts.len(), 1);
+        assert_eq!(
+            dec.payload.hosts[0].tags,
+            Some(vec!["Prod".to_string(), "Lab".to_string()])
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -8326,6 +8326,20 @@ impl DesktopSession {
         Ok(initial_status)
     }
 
+    /// Requests an immediate IDR keyframe / full refresh on a connected Versyx Native session.
+    pub fn request_keyframe(&self) -> bool {
+        let th = self
+            .transport_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, TransportHandle::Native(h))) = th.as_ref() {
+            h.request_keyframe();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Stops an active zero-re-encode session recording and blocks until the container
     /// (`moov` / `Cues`) is fully flushed and finalized on disk. Always call off Tokio workers.
     pub fn stop_video_recording(&self) -> Result<SessionRecordingStatus, SessionRecordingError> {

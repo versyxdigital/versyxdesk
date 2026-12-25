@@ -2344,6 +2344,52 @@ pub fn render_topbar(
                         )
                         .child(toolbar_sep(ultra_tight_bar))
                 })
+                // Group 4b: Command Palette (Ctrl+K) shortcut pill
+                .child(
+                    div()
+                        .id("tb-command-palette")
+                        .h(px(CTRL_HEIGHT))
+                        .px(px(if tight_bar { 6. } else { 7. }))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(if wb.command_palette_open {
+                            theme::bg_selected()
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .border_1()
+                        .border_color(if wb.command_palette_open {
+                            theme::border_strong()
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.))
+                        .text_color(if wb.command_palette_open {
+                            theme::text_white()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Command Palette (Ctrl+K)").build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_command_palette(window, cx);
+                        }))
+                        .child(Icon::new(IconName::Search).size(px(12.5)))
+                        .when(!tight_bar, |btn| {
+                            btn.child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(theme::text_dim())
+                                    .child("Ctrl+K"),
+                            )
+                        }),
+                )
                 // Group 5: AI Sidebar Toggle (icon-only, flat, transparent at rest)
                 .child({
                     let show_sidebar = wb.show_sidebar;

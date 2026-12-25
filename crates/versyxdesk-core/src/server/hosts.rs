@@ -4,6 +4,7 @@ use crate::desktop::discovery::{
 use crate::desktop::power::{
     parse_and_normalize_mac, send_wol_magic_packet, validate_wol_broadcast,
 };
+use crate::desktop::reachability::{MAX_REACHABILITY_HOSTS, probe_hosts_reachability};
 use crate::desktop::ssh_tunnel::{
     parse_and_normalize_ssh_host_key_pin, probe_host_transport, probe_ssh_host_key,
 };
@@ -12,6 +13,7 @@ use crate::types::{
     HostProtocol, KeyDeckEntry, MonitorPreset, ProtectedZone, RdpSecurity, ResizeMethod,
     SavedRegion, SshAuthMethod, SshTunnelConfig,
 };
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -27,6 +29,7 @@ use tokio::sync::Semaphore;
 
 static DISCOVER_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static SSH_PROBE_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static REACHABILITY_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 fn discover_semaphore() -> &'static Arc<Semaphore> {
     DISCOVER_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(2)))
@@ -34,6 +37,10 @@ fn discover_semaphore() -> &'static Arc<Semaphore> {
 
 fn ssh_probe_semaphore() -> &'static Arc<Semaphore> {
     SSH_PROBE_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(4)))
+}
+
+fn reachability_semaphore() -> &'static Arc<Semaphore> {
+    REACHABILITY_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(2)))
 }
 
 #[derive(Default)]
@@ -74,6 +81,10 @@ pub fn router() -> Router<()> {
     Router::new()
         .route("/api/hosts", get(list_hosts).post(create_host))
         .route("/api/hosts/discover", get(discover_hosts))
+        .route(
+            "/api/hosts/reachability",
+            post(probe_hosts_reachability_handler).layer(DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/api/hosts/parse-pairing-uri",
             post(parse_pairing_uri_handler).layer(DefaultBodyLimit::max(4096)),
@@ -717,6 +728,54 @@ async fn update_host_key_deck(
         Ok(saved) => (StatusCode::OK, Json(json!({ "entries": saved }))).into_response(),
         Err(err) => key_deck_error_response(err),
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReachabilityProbeBody {
+    #[serde(default)]
+    host_ids: Option<Vec<String>>,
+}
+
+async fn probe_hosts_reachability_handler(body: Bytes) -> Response {
+    let req = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ReachabilityProbeBody::default()
+    } else {
+        match serde_json::from_slice::<ReachabilityProbeBody>(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("Invalid JSON body: {err}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let Ok(_permit) = reachability_semaphore().clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "Host reachability probe already in flight; try again shortly." })),
+        )
+            .into_response();
+    };
+    let all_hosts = CONFIG_STORE.get_config().hosts;
+    let selected = match req.host_ids {
+        Some(ids) if !ids.is_empty() => {
+            let mut filtered = Vec::new();
+            for id in ids.into_iter().take(MAX_REACHABILITY_HOSTS) {
+                if let Some(h) = all_hosts.iter().find(|h| h.id == id)
+                    && !filtered.iter().any(|existing: &crate::types::HostConfig| existing.id == h.id)
+                {
+                    filtered.push(h.clone());
+                }
+            }
+            filtered
+        }
+        _ => all_hosts.into_iter().take(MAX_REACHABILITY_HOSTS).collect(),
+    };
+    let results = probe_hosts_reachability(selected).await;
+    (StatusCode::OK, Json(json!({ "results": results }))).into_response()
 }
 
 // Keep State import alive cleanly if future hooks need it

@@ -1680,6 +1680,7 @@ impl ConfigStore {
                             let clean = sanitize_loaded_key_deck(kd);
                             h.key_deck = (!clean.is_empty()).then_some(clean);
                         }
+                        h.tags = crate::types::sanitize_host_tags(h.tags.take());
                         vstate
                             .preserved_unreadable
                             .remove(&format!("host:{}:password", h.id));
@@ -1715,6 +1716,7 @@ impl ConfigStore {
                         let clean = sanitize_loaded_key_deck(kd);
                         incoming.key_deck = (!clean.is_empty()).then_some(clean);
                     }
+                    incoming.tags = crate::types::sanitize_host_tags(incoming.tags.take());
                     if incoming.password.is_some() {
                         vstate
                             .preserved_unreadable
@@ -1998,6 +2000,7 @@ impl ConfigStore {
                 let clean = sanitize_loaded_key_deck(kd);
                 h.key_deck = (!clean.is_empty()).then_some(clean);
             }
+            h.tags = crate::types::sanitize_host_tags(h.tags.take());
         }
         if let Some(kd) = parsed.key_deck.take() {
             parsed.key_deck = Some(sanitize_loaded_key_deck(kd));
@@ -2035,6 +2038,7 @@ impl ConfigStore {
                         let clean = sanitize_loaded_key_deck(kd);
                         h.key_deck = (!clean.is_empty()).then_some(clean);
                     }
+                    h.tags = crate::types::sanitize_host_tags(h.tags.take());
                     hydrated.push(h);
                 }
             }
@@ -2443,7 +2447,10 @@ impl ConfigStore {
                 guardrails: existing.guardrails.or_else(|| Some(default_host_guardrails())),
                 key_deck: existing.key_deck,
                 ssh_tunnel: next_ssh_tunnel,
-                tags: input.tags.or(existing.tags),
+                tags: match input.tags {
+                    None => existing.tags,
+                    Some(raw) => crate::types::sanitize_host_tags(Some(raw)),
+                },
                 created_at: existing.created_at,
                 updated_at: now,
             };
@@ -2592,12 +2599,15 @@ impl ConfigStore {
             guardrails: Some(default_host_guardrails()),
             key_deck: None,
             ssh_tunnel: initial_ssh_tunnel,
-            tags: Some(input.tags.unwrap_or_else(|| match proto {
-                HostProtocol::Native => vec!["windows".into(), "native".into()],
-                HostProtocol::Rdp => vec!["windows".into(), "rdp".into()],
-                HostProtocol::Vnc => vec!["windows".into(), "vnc".into()],
-                HostProtocol::Sandbox => vec!["sandbox".into()],
-            })),
+            tags: match input.tags {
+                Some(raw) => crate::types::sanitize_host_tags(Some(raw)),
+                None => Some(match proto {
+                    HostProtocol::Native => vec!["windows".into(), "native".into()],
+                    HostProtocol::Rdp => vec!["windows".into(), "rdp".into()],
+                    HostProtocol::Vnc => vec!["windows".into(), "vnc".into()],
+                    HostProtocol::Sandbox => vec!["sandbox".into()],
+                }),
+            },
             created_at: now.clone(),
             updated_at: now,
         };
@@ -3438,6 +3448,22 @@ impl ConfigStore {
     pub fn set_pinch_gesture_mode(&self, mode: crate::types::PinchGestureMode) -> UiPreferences {
         let mut cfg = self.inner.write().expect("config rwlock");
         cfg.ui.pinch_gesture_mode = mode;
+        let out = cfg.ui.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
+    pub fn set_probe_host_reachability(&self, enabled: bool) -> UiPreferences {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.ui.probe_host_reachability = enabled;
+        let out = cfg.ui.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
+    pub fn set_mission_control_group_by_tag(&self, enabled: bool) -> UiPreferences {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.ui.mission_control_group_by_tag = enabled;
         let out = cfg.ui.clone();
         self.save_locked(&cfg);
         out

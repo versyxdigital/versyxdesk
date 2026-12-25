@@ -1015,6 +1015,7 @@ mod tests {
             },
             updates: UpdatePreferences::default(),
             ui: UiPreferences::default(),
+            key_deck: Vec::new(),
         }
     }
 
@@ -1047,6 +1048,7 @@ mod tests {
                 color_depth: None,
                 saved_regions: Vec::new(),
                 guardrails: HostGuardrails::default(),
+                key_deck: Vec::new(),
                 ssh_tunnel: None,
                 tags: None,
                 created_at: String::new(),
@@ -1095,6 +1097,7 @@ mod tests {
                         height: 40,
                     }],
                 },
+                key_deck: Vec::new(),
                 ssh_tunnel: None,
                 tags: None,
                 created_at: String::new(),

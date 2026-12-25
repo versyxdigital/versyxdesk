@@ -7,6 +7,7 @@
 //! Strictly human-only: NEVER exposed as an MCP tool so autonomous agents cannot export or
 //! exfiltrate stored host tokens, RDP/VNC passwords, or AI provider credentials.
 
+use crate::desktop::keysyms::sanitize_loaded_key_deck;
 use crate::desktop::native_proto::{
     NATIVE_DEFAULT_PORT, is_disallowed_reparse_path, validate_dir_chain_no_disallowed_reparse,
 };
@@ -16,8 +17,8 @@ use crate::store::vault::{
     VaultKdfParams, derive_kek_argon2id, is_any_sealed, validate_new_passphrase,
 };
 use crate::types::{
-    AgentDefaultsConfig, AppConfig, HostConfig, HostProtocol, Playbook, ProvidersConfig,
-    UiPreferences, UpdatePreferences,
+    AgentDefaultsConfig, AppConfig, HostConfig, HostProtocol, KeyDeckEntry, Playbook,
+    ProvidersConfig, UiPreferences, UpdatePreferences,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -118,6 +119,8 @@ pub struct BackupPayloadV1 {
     pub ui: Option<UiPreferences>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updates: Option<UpdatePreferences>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_deck: Option<Vec<KeyDeckEntry>>,
 }
 
 /// Non-secret dry-run summary returned by `decrypt_and_preview_backup`.
@@ -311,6 +314,11 @@ fn build_backup_payload(cfg: AppConfig, options: &BackupExportOptions) -> Backup
         agent_defaults: options.include_preferences.then_some(cfg.agent),
         ui: options.include_preferences.then_some(cfg.ui),
         updates: options.include_preferences.then_some(cfg.updates),
+        key_deck: if options.include_preferences {
+            cfg.key_deck.map(sanitize_loaded_key_deck)
+        } else {
+            None
+        },
     }
 }
 
@@ -593,6 +601,10 @@ pub fn decrypt_and_preview_envelope(
         if let Some(ref mut regions) = h.saved_regions {
             regions.truncate(MAX_BACKUP_REGIONS_PER_HOST);
         }
+        if let Some(kd) = h.key_deck.take() {
+            let clean = sanitize_loaded_key_deck(kd);
+            h.key_deck = (!clean.is_empty()).then_some(clean);
+        }
         if let Some(ref pw) = h.password
             && (pw.is_empty() || is_any_sealed(pw))
         {
@@ -638,6 +650,9 @@ pub fn decrypt_and_preview_envelope(
 
     if let Some(providers) = payload.providers.take() {
         payload.providers = Some(sanitize_providers_for_backup(providers));
+    }
+    if let Some(kd) = payload.key_deck.take() {
+        payload.key_deck = Some(sanitize_loaded_key_deck(kd));
     }
     payload.playbooks = sanitize_playbooks_for_backup(payload.playbooks);
 

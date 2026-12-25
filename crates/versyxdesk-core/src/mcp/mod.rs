@@ -3880,6 +3880,7 @@ mod tests {
             color_depth: None,
             saved_regions: None,
             guardrails: None,
+            key_deck: None,
             ssh_tunnel: None,
             tags: None,
             created_at: String::new(),

@@ -130,7 +130,7 @@ When multiple external MCP subagents or built-in agents collaborate on the same 
 - **`workspaceRegion` (`{ x, y, width, height }`):** Optional bounding box in native desktop pixels. Spatial targets (clicks, drags, scrolls, and resolved UIA/OCR elements — re-verified after Co-Pilot approval) outside `workspaceRegion` fail closed with an error before any wire input is sent.
 
 > **Strictly Human-Only Operations (Intentionally Excluded from MCP):**
-> Built-in paid agent spawning (`POST /api/agent/run`), Security Vault lock/configuration, `.vxdbackup` encrypted config export/import, SSH jump-host probing (`POST /api/hosts/ssh/probe`) and ad-hoc bastion configuration, Remote Host Self-Updates, Wake-on-LAN, Remote Power Actions (`Lock` / `Sleep` / `Restart`), DVR Replay Export, Dynamic Display Resolution/DPI Resize, Privacy Curtain Mode, Fleet Playbook Dispatch, Visual Region Watchers, and Knock-to-Connect approval are **never exposed as MCP tools** so autonomous AI agents cannot trigger paid model fan-out, exfiltrate credentials/backups, probe networks, resize monitors, blank physical screens, lock/reboot machines, trigger binary upgrades, or bypass attended host approval.
+> Built-in paid agent spawning (`POST /api/agent/run`), Security Vault lock/configuration, `.vxdbackup` encrypted config export/import, SSH jump-host probing (`POST /api/hosts/ssh/probe`) and ad-hoc bastion configuration, Remote Host Self-Updates, Wake-on-LAN, Remote Power Actions (`Lock` / `Sleep` / `Restart`), DVR Replay Export, Dynamic Display Resolution/DPI Resize, Privacy Curtain Mode, Customizable Windows Key Deck management (`/api/key-deck`, `/api/hosts/{id}/key-deck`), Fleet Playbook Dispatch, Visual Region Watchers, and Knock-to-Connect approval are **never exposed as MCP tools** so autonomous AI agents cannot trigger paid model fan-out, exfiltrate credentials/backups, probe networks, resize monitors, blank physical screens, lock/reboot machines, trigger binary upgrades, or bypass attended host approval.
 
 ### MCP Prompts (`prompts/list`, `prompts/get`)
 
@@ -217,6 +217,8 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `GET` / `PUT` | `/api/hosts/{id}/regions` | List or upsert named screen regions |
 | `DELETE` | `/api/hosts/{id}/regions/{name}` | Remove a named region |
 | `GET` / `PUT` | `/api/hosts/{id}/guardrails` | Read or update blocked hotkeys and protected click zones |
+| `GET` / `PUT` | `/api/key-deck` | Read, update (`{ entries }`, max 32), or reset (`{ reset: true }`) global Windows Key Deck shortcuts (human-only, Vault-gated `423 Locked`, excluded from MCP) |
+| `GET` / `PUT` | `/api/hosts/{id}/key-deck` | Read or update (`{ entries }`, max 32) per-host custom Windows Key Deck shortcuts (human-only, Vault-gated `423 Locked`, excluded from MCP) |
 
 ### Sessions, DVR & Files
 

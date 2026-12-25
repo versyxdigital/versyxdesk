@@ -14753,6 +14753,7 @@ mod tests {
             color_depth: None,
             saved_regions: None,
             guardrails: None,
+            key_deck: None,
             tags: None,
             mac_address: None,
             wol_broadcast: None,

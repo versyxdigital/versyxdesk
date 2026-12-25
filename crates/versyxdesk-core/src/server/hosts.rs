@@ -7,10 +7,10 @@ use crate::desktop::power::{
 use crate::desktop::ssh_tunnel::{
     parse_and_normalize_ssh_host_key_pin, probe_host_transport, probe_ssh_host_key,
 };
-use crate::store::config::{CONFIG_STORE, ConfigStore, UpsertHostInput};
+use crate::store::config::{CONFIG_STORE, ConfigStore, KeyDeckStoreError, UpsertHostInput};
 use crate::types::{
-    HostProtocol, MonitorPreset, ProtectedZone, RdpSecurity, ResizeMethod, SavedRegion,
-    SshAuthMethod, SshTunnelConfig,
+    HostProtocol, KeyDeckEntry, MonitorPreset, ProtectedZone, RdpSecurity, ResizeMethod,
+    SavedRegion, SshAuthMethod, SshTunnelConfig,
 };
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -100,8 +100,20 @@ pub fn router() -> Router<()> {
             axum::routing::delete(delete_region),
         )
         .route(
+            "/api/key-deck",
+            get(get_global_key_deck)
+                .put(update_global_key_deck)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
             "/api/hosts/{id}/guardrails",
             get(get_guardrails).put(update_guardrails),
+        )
+        .route(
+            "/api/hosts/{id}/key-deck",
+            get(get_host_key_deck)
+                .put(update_host_key_deck)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
         )
 }
 
@@ -636,6 +648,74 @@ async fn update_guardrails(
     match CONFIG_STORE.update_host_guardrails(&id, patch.blocked_hotkeys, patch.protected_zones) {
         Ok(guardrails) => (StatusCode::OK, Json(json!({ "guardrails": guardrails }))),
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalKeyDeckUpdateBody {
+    #[serde(default)]
+    entries: Option<Vec<KeyDeckEntry>>,
+    #[serde(default)]
+    reset: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostKeyDeckUpdateBody {
+    entries: Vec<KeyDeckEntry>,
+}
+
+fn key_deck_error_response(err: KeyDeckStoreError) -> Response {
+    let status = match err {
+        KeyDeckStoreError::VaultLocked(_) => StatusCode::LOCKED,
+        KeyDeckStoreError::NotFound(_) => StatusCode::NOT_FOUND,
+        KeyDeckStoreError::Invalid(_) => StatusCode::BAD_REQUEST,
+    };
+    (status, Json(json!({ "error": err.to_string() }))).into_response()
+}
+
+async fn get_global_key_deck() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(json!({ "entries": CONFIG_STORE.get_global_key_deck() })),
+    )
+}
+
+async fn update_global_key_deck(Json(body): Json<GlobalKeyDeckUpdateBody>) -> Response {
+    if body.reset {
+        return match CONFIG_STORE.reset_global_key_deck() {
+            Ok(entries) => (StatusCode::OK, Json(json!({ "entries": entries }))).into_response(),
+            Err(err) => key_deck_error_response(err),
+        };
+    }
+    let Some(entries) = body.entries else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Provide 'entries' array or 'reset': true." })),
+        )
+            .into_response();
+    };
+    match CONFIG_STORE.set_global_key_deck(entries) {
+        Ok(saved) => (StatusCode::OK, Json(json!({ "entries": saved }))).into_response(),
+        Err(err) => key_deck_error_response(err),
+    }
+}
+
+async fn get_host_key_deck(Path(id): Path<String>) -> Response {
+    match CONFIG_STORE.get_host_key_deck(&id) {
+        Ok(entries) => (StatusCode::OK, Json(json!({ "entries": entries }))).into_response(),
+        Err(err) => key_deck_error_response(err),
+    }
+}
+
+async fn update_host_key_deck(
+    Path(id): Path<String>,
+    Json(body): Json<HostKeyDeckUpdateBody>,
+) -> Response {
+    match CONFIG_STORE.set_host_key_deck(&id, body.entries) {
+        Ok(saved) => (StatusCode::OK, Json(json!({ "entries": saved }))).into_response(),
+        Err(err) => key_deck_error_response(err),
     }
 }
 

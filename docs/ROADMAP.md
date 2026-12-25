@@ -209,7 +209,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 - `[ ]` **Attended Support Tools (On-Screen Laser Pointer, Annotations & Host ↔ Client Chat)**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
   - **Scope:** Build on Attended Knock-to-Connect with click-through fading on-screen laser pointer and drawing annotations (highlight items on the remote monitor without clicking) plus a compact Host Card ↔ Client text chat channel.
-- `[ ]` **Customizable Windows Key Deck**
+- `[~]` **Customizable Windows Key Deck**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Allow operators to add, edit, reorder, and persist custom shortcut buttons (`Win+V`, `Ctrl+Shift+P`, app chords) globally or per host inside the Controls sidebar Key Deck.
 

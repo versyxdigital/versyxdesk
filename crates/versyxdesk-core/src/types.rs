@@ -71,6 +71,17 @@ pub enum ResizeMethod {
     Reconnect,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyDeckEntry {
+    #[serde(default)]
+    pub id: String,
+    pub label: String,
+    pub keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedRegion {
@@ -238,6 +249,9 @@ pub struct HostConfig {
     pub saved_regions: Option<Vec<SavedRegion>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guardrails: Option<HostGuardrails>,
+    /// Optional per-host custom Windows Key Deck shortcuts (displayed alongside the global Key Deck).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_deck: Option<Vec<KeyDeckEntry>>,
     /// Optional pure-Rust SSH jump-host / bastion tunnel (`direct-tcpip`) wrapping this host's transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_tunnel: Option<SshTunnelConfig>,
@@ -295,6 +309,9 @@ pub struct HostPublicConfig {
     pub color_depth: Option<u8>,
     pub saved_regions: Vec<SavedRegion>,
     pub guardrails: HostGuardrails,
+    /// Per-host custom Windows Key Deck shortcuts.
+    #[serde(default)]
+    pub key_deck: Vec<KeyDeckEntry>,
     /// Optional sanitized SSH jump-host / bastion tunnel configuration (secrets masked).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_tunnel: Option<SshTunnelPublicConfig>,
@@ -838,6 +855,9 @@ pub struct AppConfig {
     pub vault: VaultConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub playbooks: Vec<Playbook>,
+    /// Optional customized global Windows Key Deck shortcuts (`None` uses built-in `WINDOWS_SHORTCUTS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_deck: Option<Vec<KeyDeckEntry>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -930,6 +950,8 @@ pub struct SanitizedConfig {
     pub updates: UpdatePreferences,
     #[serde(default)]
     pub ui: UiPreferences,
+    #[serde(default)]
+    pub key_deck: Vec<KeyDeckEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

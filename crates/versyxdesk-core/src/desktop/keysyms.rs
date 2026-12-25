@@ -1,4 +1,11 @@
-use crate::types::NewlineMode;
+use crate::types::{KeyDeckEntry, NewlineMode};
+use std::collections::HashSet;
+
+pub const MAX_KEY_DECK_ENTRIES: usize = 32;
+pub const MAX_KEY_DECK_KEYS_PER_CHORD: usize = 6;
+pub const MAX_KEY_DECK_LABEL_CHARS: usize = 40;
+pub const MAX_KEY_DECK_DESC_CHARS: usize = 120;
+pub const MAX_KEY_DECK_ID_CHARS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyEventStep {
@@ -79,22 +86,22 @@ pub fn resolve_keysym(key: &str) -> Option<u32> {
 
     let named = match normalized.as_str() {
         "shift" | "shiftl" | "shiftleft" => Some(keysym::SHIFT),
-        "shiftr" | "shiftright" => Some(keysym::SHIFT_RIGHT),
+        "shiftr" | "shiftright" | "rshift" => Some(keysym::SHIFT_RIGHT),
         "ctrl" | "control" | "ctrll" | "controll" | "controlleft" => Some(keysym::CTRL),
-        "ctrlr" | "controlr" | "controlright" => Some(keysym::CTRL_RIGHT),
+        "ctrlr" | "controlr" | "controlright" | "rctrl" => Some(keysym::CTRL_RIGHT),
         "alt" | "altl" | "altleft" => Some(keysym::ALT),
-        "altr" | "altright" => Some(keysym::ALT_RIGHT),
+        "altr" | "altright" | "ralt" => Some(keysym::ALT_RIGHT),
         "altgr" => Some(keysym::ALT_GR),
         "win" | "windows" | "meta" | "metal" | "metaleft" | "super" | "cmd" | "command"
         | "superl" | "superleft" => Some(keysym::WIN),
-        "superr" | "superright" | "metar" | "metaright" => Some(keysym::SUPER_RIGHT),
-        "capslock" => Some(keysym::CAPS_LOCK),
-        "numlock" => Some(keysym::NUM_LOCK),
-        "scrolllock" => Some(keysym::SCROLL_LOCK),
+        "superr" | "superright" | "metar" | "metaright" | "rwin" => Some(keysym::SUPER_RIGHT),
+        "capslock" | "caps" => Some(keysym::CAPS_LOCK),
+        "numlock" | "numlk" => Some(keysym::NUM_LOCK),
+        "scrolllock" | "scrlk" => Some(keysym::SCROLL_LOCK),
 
         "enter" | "return" => Some(keysym::ENTER),
         "tab" => Some(keysym::TAB),
-        "backspace" | "bs" => Some(keysym::BACKSPACE),
+        "backspace" | "bs" | "bksp" => Some(keysym::BACKSPACE),
         "escape" | "esc" => Some(keysym::ESCAPE),
         "delete" | "del" => Some(keysym::DELETE),
         "insert" | "ins" => Some(keysym::INSERT),
@@ -355,3 +362,405 @@ pub const WINDOWS_SHORTCUTS: &[WindowsPresetShortcut] = &[
         description: "Lock Windows session",
     },
 ];
+
+/// Returns the default global Windows Key Deck populated from `WINDOWS_SHORTCUTS`.
+pub fn default_global_key_deck() -> Vec<KeyDeckEntry> {
+    WINDOWS_SHORTCUTS
+        .iter()
+        .map(|sc| KeyDeckEntry {
+            id: sc.id.to_string(),
+            label: sc.label.to_string(),
+            keys: sc.keys.iter().map(|k| (*k).to_string()).collect(),
+            description: Some(sc.description.to_string()),
+        })
+        .collect()
+}
+
+fn is_bidi_or_control(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{061C}'
+        )
+}
+
+fn sanitize_key_deck_text(raw: &str, max_chars: usize) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !is_bidi_or_control(*c))
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+pub fn is_valid_key_deck_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_KEY_DECK_ID_CHARS
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn slugify_key_deck_id(label: &str, fallback_idx: usize) -> String {
+    let mut slug = String::with_capacity(32);
+    let mut prev_dash = false;
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 32 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        format!("kd-{}", fallback_idx + 1)
+    } else {
+        format!("kd-{trimmed}")
+    }
+}
+
+/// Validates and canonicalizes a single key token into a form accepted by `resolve_keysym`.
+pub fn canonicalize_key_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        if raw == " " {
+            return Some("space".to_string());
+        }
+        return None;
+    }
+    resolve_keysym(trimmed)?;
+
+    // Check literal punctuation BEFORE stripping `-` and `_` so `"-"` reliably canonicalizes
+    // to `"minus"` instead of falling through as raw `"-"`.
+    match trimmed {
+        "+" => return Some("plus".to_string()),
+        "-" => return Some("minus".to_string()),
+        "=" => return Some("equal".to_string()),
+        "," => return Some("comma".to_string()),
+        "." => return Some("period".to_string()),
+        "/" => return Some("slash".to_string()),
+        "\\" => return Some("backslash".to_string()),
+        ";" => return Some("semicolon".to_string()),
+        "'" => return Some("quote".to_string()),
+        "`" => return Some("backtick".to_string()),
+        _ => {}
+    }
+
+    let normalized: String = trimmed
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
+        .collect();
+
+    let canonical = match normalized.as_str() {
+        "shift" | "shiftl" | "shiftleft" => "shift",
+        "shiftr" | "shiftright" | "rshift" => "shiftr",
+        "ctrl" | "control" | "ctrll" | "controll" | "controlleft" => "ctrl",
+        "ctrlr" | "controlr" | "controlright" | "rctrl" => "ctrlr",
+        "alt" | "altl" | "altleft" => "alt",
+        "altr" | "altright" | "ralt" => "altr",
+        "altgr" => "altgr",
+        "win" | "windows" | "meta" | "metal" | "metaleft" | "super" | "cmd" | "command"
+        | "superl" | "superleft" => "win",
+        "superr" | "superright" | "metar" | "metaright" | "rwin" => "superr",
+        "capslock" | "caps" => "capslock",
+        "numlock" | "numlk" => "numlock",
+        "scrolllock" | "scrlk" => "scrolllock",
+        "enter" | "return" => "enter",
+        "tab" => "tab",
+        "backspace" | "bs" | "bksp" => "backspace",
+        "escape" | "esc" => "escape",
+        "delete" | "del" => "delete",
+        "insert" | "ins" => "insert",
+        "home" => "home",
+        "end" => "end",
+        "pageup" | "pgup" => "pageup",
+        "pagedown" | "pgdn" => "pagedown",
+        "up" | "arrowup" => "up",
+        "down" | "arrowdown" => "down",
+        "left" | "arrowleft" => "left",
+        "right" | "arrowright" => "right",
+        "space" | "spacebar" => "space",
+        "menu" | "contextmenu" => "menu",
+        "printscreen" | "prtsc" => "printscreen",
+        "pause" => "pause",
+        "f1" => "f1",
+        "f2" => "f2",
+        "f3" => "f3",
+        "f4" => "f4",
+        "f5" => "f5",
+        "f6" => "f6",
+        "f7" => "f7",
+        "f8" => "f8",
+        "f9" => "f9",
+        "f10" => "f10",
+        "f11" => "f11",
+        "f12" => "f12",
+        "plus" => "plus",
+        "minus" => "minus",
+        "equal" | "equals" => "equal",
+        "comma" => "comma",
+        "period" | "dot" => "period",
+        "slash" => "slash",
+        "backslash" => "backslash",
+        "semicolon" => "semicolon",
+        "quote" => "quote",
+        "backtick" => "backtick",
+        _ => {
+            let mut chars = trimmed.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                if ch.is_ascii_alphabetic() {
+                    return Some(ch.to_ascii_lowercase().to_string());
+                }
+                if !is_bidi_or_control(ch) {
+                    return Some(ch.to_string());
+                }
+            }
+            return None;
+        }
+    };
+    Some(canonical.to_string())
+}
+
+/// Parses a human-entered key chord string (e.g. `"Win+V"`, `"Ctrl+Shift+P"`, `"Ctrl++"`,
+/// `"Ctrl + +"`, `"Plus+Ctrl"`, `"Ctrl+-"`) into canonical key tokens accepted by `hotkey_to_key_events`.
+pub fn parse_key_deck_chord(input: &str) -> Result<Vec<String>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a key chord (for example: Win+V or Ctrl+Shift+P).".into());
+    }
+    if trimmed == "+" {
+        return Ok(vec!["plus".to_string()]);
+    }
+
+    // Handle trailing literal "+" even with intervening whitespace (e.g. `"Ctrl++"` or `"Ctrl + +"`).
+    let (body, trailing_plus) = if let Some(before_last) = trimmed.strip_suffix('+') {
+        let before_last_trimmed = before_last.trim_end();
+        if let Some(prefix) = before_last_trimmed.strip_suffix('+') {
+            (prefix, true)
+        } else {
+            (trimmed, false)
+        }
+    } else {
+        (trimmed, false)
+    };
+
+    let mut raw_tokens: Vec<&str> = body.split('+').map(str::trim).collect();
+    if trailing_plus {
+        raw_tokens.push("plus");
+    }
+
+    let mut keys = Vec::with_capacity(raw_tokens.len());
+    let mut seen = HashSet::new();
+    for tok in raw_tokens {
+        if tok.is_empty() {
+            return Err(format!(
+                "Invalid key chord \"{trimmed}\" (unexpected empty segment around '+')."
+            ));
+        }
+        let canon = canonicalize_key_token(tok)
+            .ok_or_else(|| format!("Unrecognized key \"{tok}\" in chord \"{trimmed}\"."))?;
+        if seen.insert(canon.clone()) {
+            keys.push(canon);
+        }
+        if keys.len() > MAX_KEY_DECK_KEYS_PER_CHORD {
+            return Err(format!(
+                "Key chord can contain at most {MAX_KEY_DECK_KEYS_PER_CHORD} keys."
+            ));
+        }
+    }
+
+    if keys.is_empty() {
+        return Err("Enter at least one valid key.".into());
+    }
+    Ok(keys)
+}
+
+/// Formats a single canonical key token for UI display (`"win"` -> `"Win"`, `"v"` -> `"V"`).
+pub fn format_key_token_display(token: &str) -> String {
+    let lower = token.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "ctrl" | "control" => "Ctrl".into(),
+        "ctrlr" => "RCtrl".into(),
+        "alt" => "Alt".into(),
+        "altr" => "RAlt".into(),
+        "altgr" => "AltGr".into(),
+        "shift" => "Shift".into(),
+        "shiftr" => "RShift".into(),
+        "win" | "super" | "meta" => "Win".into(),
+        "superr" => "RWin".into(),
+        "enter" | "return" => "Enter".into(),
+        "tab" => "Tab".into(),
+        "backspace" | "bs" | "bksp" => "Bksp".into(),
+        "escape" | "esc" => "Esc".into(),
+        "delete" | "del" => "Del".into(),
+        "insert" | "ins" => "Ins".into(),
+        "home" => "Home".into(),
+        "end" => "End".into(),
+        "pageup" | "pgup" => "PgUp".into(),
+        "pagedown" | "pgdn" => "PgDn".into(),
+        "up" | "arrowup" => "Up".into(),
+        "down" | "arrowdown" => "Down".into(),
+        "left" | "arrowleft" => "Left".into(),
+        "right" | "arrowright" => "Right".into(),
+        "space" => "Space".into(),
+        "menu" => "Menu".into(),
+        "printscreen" | "prtsc" => "PrtSc".into(),
+        "pause" => "Pause".into(),
+        "capslock" | "caps" => "Caps".into(),
+        "numlock" | "numlk" => "NumLk".into(),
+        "scrolllock" | "scrlk" => "ScrLk".into(),
+        "plus" => "+".into(),
+        "minus" => "-".into(),
+        "equal" => "=".into(),
+        "comma" => ",".into(),
+        "period" => ".".into(),
+        "slash" => "/".into(),
+        "backslash" => "\\".into(),
+        "semicolon" => ";".into(),
+        "quote" => "'".into(),
+        "backtick" => "`".into(),
+        s if s.starts_with('f') && s.len() <= 3 && s[1..].bytes().all(|b| b.is_ascii_digit()) => {
+            s.to_ascii_uppercase()
+        }
+        s if s.chars().count() == 1 => s.to_ascii_uppercase(),
+        _ => token.trim().to_string(),
+    }
+}
+
+/// Formats a key sequence (`["ctrl", "shift", "p"]`) into a display combo (`"Ctrl+Shift+P"`).
+/// Uses `"Plus"` when `"plus"` is non-final in a multi-key chord so every formatted combo
+/// round-trips unambiguously through `parse_key_deck_chord`.
+pub fn format_key_deck_combo<S: AsRef<str>>(keys: &[S]) -> String {
+    let last_idx = keys.len().saturating_sub(1);
+    keys.iter()
+        .enumerate()
+        .map(|(idx, k)| {
+            let raw = k.as_ref().trim();
+            if idx < last_idx && (raw.eq_ignore_ascii_case("plus") || raw == "+") {
+                "Plus".to_string()
+            } else {
+                format_key_token_display(raw)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// Generates a unique bounded Key Deck ID (`<= MAX_KEY_DECK_ID_CHARS`) by truncating the base
+/// *before* appending `"-{n}"` so max-length colliding IDs always terminate in O(1) retries.
+fn dedup_key_deck_id(base: String, seen_ids: &mut HashSet<String>) -> String {
+    if seen_ids.insert(base.clone()) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let suffix = format!("-{n}");
+        let max_base = MAX_KEY_DECK_ID_CHARS.saturating_sub(suffix.len());
+        let prefix: String = base.chars().take(max_base).collect();
+        let candidate = format!("{prefix}{suffix}");
+        if seen_ids.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Validates and normalizes a single `KeyDeckEntry`.
+pub fn sanitize_key_deck_entry(
+    entry: KeyDeckEntry,
+    fallback_idx: usize,
+) -> Result<KeyDeckEntry, String> {
+    let label = sanitize_key_deck_text(&entry.label, MAX_KEY_DECK_LABEL_CHARS);
+    if label.is_empty() {
+        return Err("Shortcut label is required.".into());
+    }
+    if entry.keys.is_empty() {
+        return Err(format!("Shortcut \"{label}\" must specify at least one key."));
+    }
+    if entry.keys.len() > MAX_KEY_DECK_KEYS_PER_CHORD {
+        return Err(format!(
+            "Shortcut \"{label}\" can have at most {MAX_KEY_DECK_KEYS_PER_CHORD} keys."
+        ));
+    }
+
+    let mut clean_keys = Vec::with_capacity(entry.keys.len());
+    let mut seen_keys = HashSet::new();
+    for raw_k in &entry.keys {
+        let canon = canonicalize_key_token(raw_k).ok_or_else(|| {
+            format!("Shortcut \"{label}\" contains unrecognized key \"{raw_k}\".")
+        })?;
+        if seen_keys.insert(canon.clone()) {
+            clean_keys.push(canon);
+        }
+    }
+    if clean_keys.is_empty() {
+        return Err(format!("Shortcut \"{label}\" must specify at least one valid key."));
+    }
+
+    let clean_id = {
+        let trimmed = entry.id.trim();
+        if is_valid_key_deck_id(trimmed) {
+            trimmed.to_string()
+        } else {
+            slugify_key_deck_id(&label, fallback_idx)
+        }
+    };
+
+    let description = entry
+        .description
+        .as_deref()
+        .map(|d| sanitize_key_deck_text(d, MAX_KEY_DECK_DESC_CHARS))
+        .filter(|d| !d.is_empty());
+
+    Ok(KeyDeckEntry {
+        id: clean_id,
+        label,
+        keys: clean_keys,
+        description,
+    })
+}
+
+/// Strictly validates a full Key Deck list (used for UI saves and REST `PUT`).
+pub fn sanitize_key_deck_list_strict(entries: Vec<KeyDeckEntry>) -> Result<Vec<KeyDeckEntry>, String> {
+    if entries.len() > MAX_KEY_DECK_ENTRIES {
+        return Err(format!(
+            "Key Deck supports at most {MAX_KEY_DECK_ENTRIES} shortcuts per scope."
+        ));
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    let mut seen_ids = HashSet::new();
+    for (idx, entry) in entries.into_iter().enumerate() {
+        let mut clean = sanitize_key_deck_entry(entry, idx)?;
+        clean.id = dedup_key_deck_id(clean.id, &mut seen_ids);
+        out.push(clean);
+    }
+    Ok(out)
+}
+
+/// Leniently sanitizes a persisted Key Deck loaded from `config.json` or `.vxdbackup`.
+pub fn sanitize_loaded_key_deck(entries: Vec<KeyDeckEntry>) -> Vec<KeyDeckEntry> {
+    let mut out = Vec::with_capacity(entries.len().min(MAX_KEY_DECK_ENTRIES));
+    let mut seen_ids = HashSet::new();
+    for (idx, entry) in entries.into_iter().enumerate() {
+        let Ok(mut clean) = sanitize_key_deck_entry(entry, idx) else {
+            continue;
+        };
+        clean.id = dedup_key_deck_id(clean.id, &mut seen_ids);
+        out.push(clean);
+        if out.len() >= MAX_KEY_DECK_ENTRIES {
+            break;
+        }
+    }
+    out
+}

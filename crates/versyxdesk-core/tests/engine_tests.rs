@@ -2249,6 +2249,7 @@ async fn direct_native_tls_end_to_end_live_session() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -2578,6 +2579,7 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -4881,6 +4883,7 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -5434,6 +5437,7 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -5746,6 +5750,7 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -6387,6 +6392,7 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -6563,6 +6569,7 @@ async fn auto_reconnect_skips_initial_failure_halts_on_disconnect_notice_and_exh
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -7445,6 +7452,7 @@ async fn milestone3_direct_native_ui_tree_roundtrip_and_legacy_gating() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -7956,6 +7964,7 @@ async fn milestone3_reconnect_resets_uia_and_handle_inflight_limits_and_disconne
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -8476,6 +8485,7 @@ async fn m4_pinned_tls_cert_enforced_pre_auth_and_blocks_mitm() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -8739,6 +8749,7 @@ async fn m4_remote_host_update_end_to_end_with_restart_and_auto_reconnect() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -10204,6 +10215,7 @@ async fn direct_native_cursor_shape_sync_negotiates_and_gates_legacy_hosts() {
             color_depth: None,
             saved_regions: None,
             guardrails: None,
+            key_deck: None,
             tags: None,
             mac_address: None,
             wol_broadcast: None,
@@ -10563,6 +10575,7 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -11062,6 +11075,7 @@ async fn desktop_session_multi_monitor_subscribe_frames_mouse_and_legacy_gating(
             color_depth: None,
             saved_regions: None,
             guardrails: None,
+            key_deck: None,
             tags: None,
             mac_address: None,
             wol_broadcast: None,
@@ -11350,6 +11364,7 @@ async fn desktop_session_multi_monitor_auto_resubscribe_and_disconnect_unsubscri
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -11452,6 +11467,7 @@ async fn set_subscribed_monitors_preserves_live_receivers_and_drops_unreferenced
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -11679,6 +11695,7 @@ async fn single_monitor_non_zero_primary_sends_no_subscribe_and_exit_sends_empty
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -11872,6 +11889,7 @@ async fn test_mcp_approval_gate_populates_ghost_action_preview_for_single_and_se
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -16791,6 +16809,7 @@ async fn desktop_session_display_mode_roundtrip_auto_revert_and_legacy_gating() 
         color_depth: None,
         saved_regions: Some(Vec::new()),
         guardrails: Default::default(),
+        key_deck: None,
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
@@ -17090,6 +17109,7 @@ async fn knock_to_connect_approve_deny_cancel_and_privacy_curtain_e2e() {
         color_depth: None,
         saved_regions: Some(Vec::new()),
         guardrails: Default::default(),
+        key_deck: None,
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
@@ -17834,6 +17854,7 @@ async fn desktop_session_video_codec_config_status_and_legacy_gating_e2e() {
         color_depth: None,
         saved_regions: Some(Vec::new()),
         guardrails: Default::default(),
+        key_deck: None,
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
@@ -18375,6 +18396,7 @@ async fn live_power_policy_broadcast_updates_session_info_and_hevc_stepdown_reac
         color_depth: None,
         saved_regions: Some(Vec::new()),
         guardrails: Default::default(),
+        key_deck: None,
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
@@ -18775,6 +18797,7 @@ async fn m10_p2_scoped_token_ready_forces_watch_mode_and_expiry_halts_reconnect(
         color_depth: None,
         saved_regions: Some(Vec::new()),
         guardrails: Default::default(),
+        key_deck: None,
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
@@ -19203,6 +19226,7 @@ async fn m10_p4_ssh_bastion_end_to_end_native_tls_pin_and_secret_sealing() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
@@ -23206,6 +23230,7 @@ async fn milestone12_phase1_review_hardening_and_edge_cases() {
             agent_defaults: Some(bad_defaults),
             ui: None,
             updates: None,
+            key_deck: None,
         };
         hydrated
             .apply_backup(payload, BackupImportMode::Merge)
@@ -24566,6 +24591,7 @@ async fn milestone12_phase2_review_hardening_and_stale_races() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -25188,6 +25214,7 @@ async fn milestone12_phase3_windows_coop_board_and_25_mcp_tools() {
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -28390,6 +28417,7 @@ async fn direct_native_multi_monitor_video_frames_route_only_when_negotiated_and
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -28677,6 +28705,7 @@ async fn phase3_relative_mouse_protocol_coalescing_legacy_gating_and_human_only_
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -28783,6 +28812,7 @@ async fn phase3_relative_mouse_protocol_coalescing_legacy_gating_and_human_only_
             color_depth: None,
             saved_regions: None,
             guardrails: None,
+            key_deck: None,
             tags: None,
             mac_address: None,
             wol_broadcast: None,
@@ -28925,6 +28955,7 @@ async fn phase3_relative_mouse_protocol_coalescing_legacy_gating_and_human_only_
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -29296,6 +29327,7 @@ async fn phase4_pen_pinch_precision_scroll_legacy_gating_and_human_only_surface(
         color_depth: None,
         saved_regions: None,
         guardrails: None,
+        key_deck: None,
         tags: None,
         mac_address: None,
         wol_broadcast: None,
@@ -29462,4 +29494,391 @@ async fn phase4_pen_pinch_precision_scroll_legacy_gating_and_human_only_surface(
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn key_deck_chord_parsing_formatting_and_sanitization() {
+    use versyxdesk_core::desktop::keysyms::{
+        MAX_KEY_DECK_ENTRIES, MAX_KEY_DECK_ID_CHARS, default_global_key_deck,
+        format_key_deck_combo, parse_key_deck_chord, sanitize_key_deck_list_strict,
+        sanitize_loaded_key_deck,
+    };
+    use versyxdesk_core::types::KeyDeckEntry;
+
+    assert_eq!(parse_key_deck_chord("Win+V").unwrap(), vec!["win", "v"]);
+    assert_eq!(
+        parse_key_deck_chord("Ctrl + Shift + P").unwrap(),
+        vec!["ctrl", "shift", "p"]
+    );
+    assert_eq!(
+        parse_key_deck_chord("Ctrl++").unwrap(),
+        vec!["ctrl", "plus"]
+    );
+    assert_eq!(
+        parse_key_deck_chord("Ctrl + +").unwrap(),
+        vec!["ctrl", "plus"]
+    );
+    assert_eq!(
+        parse_key_deck_chord("Ctrl+-").unwrap(),
+        vec!["ctrl", "minus"]
+    );
+    assert_eq!(
+        parse_key_deck_chord("Ctrl+-+minus").unwrap(),
+        vec!["ctrl", "minus"]
+    );
+    assert_eq!(
+        parse_key_deck_chord("Plus+Ctrl").unwrap(),
+        vec!["plus", "ctrl"]
+    );
+    assert_eq!(
+        parse_key_deck_chord("ctrl+ctrl+alt+del").unwrap(),
+        vec!["ctrl", "alt", "delete"]
+    );
+    assert_eq!(format_key_deck_combo(&["win", "v"]), "Win+V");
+    assert_eq!(format_key_deck_combo(&["ctrl", "shift", "p"]), "Ctrl+Shift+P");
+    assert_eq!(format_key_deck_combo(&["ctrl", "plus"]), "Ctrl++");
+    assert_eq!(format_key_deck_combo(&["plus", "ctrl"]), "Plus+Ctrl");
+    assert_eq!(
+        parse_key_deck_chord(&format_key_deck_combo(&["plus", "ctrl"])).unwrap(),
+        vec!["plus", "ctrl"]
+    );
+
+    // Exhaustive edit round-trip test across every canonical key token
+    let all_canonical = [
+        "shift", "shiftr", "ctrl", "ctrlr", "alt", "altr", "altgr", "win", "superr", "capslock",
+        "numlock", "scrolllock", "enter", "tab", "backspace", "escape", "delete", "insert",
+        "home", "end", "pageup", "pagedown", "up", "down", "left", "right", "space", "menu",
+        "printscreen", "pause", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10",
+        "f11", "f12", "plus", "minus", "equal", "comma", "period", "slash", "backslash",
+        "semicolon", "quote", "backtick", "a", "0",
+    ];
+    for tok in all_canonical {
+        let combo = format_key_deck_combo(&[tok]);
+        let parsed = parse_key_deck_chord(&combo)
+            .unwrap_or_else(|e| panic!("round-trip failed for {tok} -> {combo}: {e}"));
+        assert_eq!(parsed, vec![tok.to_string()], "token {tok} -> {combo}");
+
+        if tok != "ctrl" {
+            let chord = format_key_deck_combo(&["ctrl", tok]);
+            let parsed_chord = parse_key_deck_chord(&chord)
+                .unwrap_or_else(|e| panic!("chord round-trip failed for ctrl+{tok} -> {chord}: {e}"));
+            assert_eq!(
+                parsed_chord,
+                vec!["ctrl".to_string(), tok.to_string()],
+                "chord ctrl+{tok} -> {chord}"
+            );
+        }
+    }
+
+    // Reject empty, malformed, unknown, and >6-key chords
+    assert!(parse_key_deck_chord("").is_err());
+    assert!(parse_key_deck_chord("Ctrl+").is_err());
+    assert!(parse_key_deck_chord("Ctrl+NotARealKey").is_err());
+    assert!(parse_key_deck_chord("Ctrl+Alt+Shift+Win+F1+F2+F3").is_err());
+
+    let defaults = default_global_key_deck();
+    assert_eq!(defaults.len(), 12);
+    assert_eq!(defaults[0].id, "win");
+
+    // Duplicate max-length (64-char) IDs MUST terminate and produce distinct <= 64-char IDs
+    let max_id = "a".repeat(MAX_KEY_DECK_ID_CHARS);
+    let max_dup_inputs: Vec<KeyDeckEntry> = (0..12)
+        .map(|i| KeyDeckEntry {
+            id: max_id.clone(),
+            label: format!("Max {i}"),
+            keys: vec!["win".into(), "v".into()],
+            description: None,
+        })
+        .collect();
+    let max_strict = sanitize_key_deck_list_strict(max_dup_inputs.clone()).unwrap();
+    let max_loaded = sanitize_loaded_key_deck(max_dup_inputs);
+    assert_eq!(max_strict.len(), 12);
+    assert_eq!(max_loaded.len(), 12);
+    let unique_ids: std::collections::HashSet<&str> =
+        max_strict.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(unique_ids.len(), 12);
+    assert!(max_strict.iter().all(|e| e.id.len() <= MAX_KEY_DECK_ID_CHARS));
+
+    // BiDi & control chars stripped; duplicate IDs disambiguated
+    let cleaned = sanitize_key_deck_list_strict(vec![
+        KeyDeckEntry {
+            id: "dup".into(),
+            label: "Clip\u{202E}board\nHistory".into(),
+            keys: vec!["WIN".into(), "V".into()],
+            description: Some("  Safe\x07 desc  ".into()),
+        },
+        KeyDeckEntry {
+            id: "dup".into(),
+            label: "Palette".into(),
+            keys: vec!["ctrl".into(), "shift".into(), "p".into()],
+            description: None,
+        },
+    ])
+    .unwrap();
+    assert_eq!(cleaned[0].label, "ClipboardHistory");
+    assert_eq!(cleaned[0].keys, vec!["win", "v"]);
+    assert_eq!(cleaned[0].description.as_deref(), Some("Safe desc"));
+    assert_eq!(cleaned[1].id, "dup-2");
+
+    // Cap enforcement (> MAX_KEY_DECK_ENTRIES rejected in strict mode, truncated in lenient mode)
+    let oversized: Vec<KeyDeckEntry> = (0..(MAX_KEY_DECK_ENTRIES + 5))
+        .map(|i| KeyDeckEntry {
+            id: format!("k-{i}"),
+            label: format!("Key {i}"),
+            keys: vec!["win".into(), "r".into()],
+            description: None,
+        })
+        .collect();
+    assert!(sanitize_key_deck_list_strict(oversized.clone()).is_err());
+    assert_eq!(sanitize_loaded_key_deck(oversized).len(), MAX_KEY_DECK_ENTRIES);
+}
+
+#[test]
+fn key_deck_config_store_persistence_and_backup_roundtrip() {
+    use versyxdesk_core::store::backup::{
+        BackupExportOptions, BackupImportMode, decrypt_and_preview_backup, export_backup_bytes,
+    };
+    use versyxdesk_core::store::config::{ConfigStore, KeyDeckStoreError, UpsertHostInput};
+    use versyxdesk_core::types::{HostProtocol, KeyDeckEntry};
+
+    let tmp_src = std::env::temp_dir().join(format!(
+        "vxd-kd-src-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let tmp_dst = std::env::temp_dir().join(format!(
+        "vxd-kd-dst-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let tmp_default = std::env::temp_dir().join(format!(
+        "vxd-kd-def-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_src);
+    let _ = std::fs::remove_dir_all(&tmp_dst);
+    let _ = std::fs::remove_dir_all(&tmp_default);
+
+    let store = ConfigStore::new_at(tmp_src.clone());
+    assert_eq!(store.get_global_key_deck().len(), 12);
+
+    let host = store.upsert_host(UpsertHostInput {
+        id: Some("host-kd".into()),
+        name: "KeyDeck PC".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "192.0.2.88".into(),
+        port: Some(4685),
+        ..Default::default()
+    });
+
+    // Customize global and per-host key decks
+    let custom_global = vec![KeyDeckEntry {
+        id: "clip-hist".into(),
+        label: "Clipboard History".into(),
+        keys: vec!["win".into(), "v".into()],
+        description: Some("Win+V".into()),
+    }];
+    let custom_host = vec![KeyDeckEntry {
+        id: "vscode-cmd".into(),
+        label: "VS Code Palette".into(),
+        keys: vec!["ctrl".into(), "shift".into(), "p".into()],
+        description: None,
+    }];
+    store.set_global_key_deck(custom_global.clone()).unwrap();
+    store
+        .set_host_key_deck(&host.id, custom_host.clone())
+        .unwrap();
+
+    // Reload from disk and verify both scopes persist
+    let reloaded = ConfigStore::new_at(tmp_src.clone());
+    assert_eq!(reloaded.get_global_key_deck(), custom_global);
+    assert_eq!(reloaded.get_host_key_deck(&host.id).unwrap(), custom_host);
+    assert_eq!(reloaded.get_sanitized_config().key_deck, custom_global);
+    let pub_host = reloaded
+        .list_public_hosts()
+        .into_iter()
+        .find(|h| h.id == host.id)
+        .unwrap();
+    assert_eq!(pub_host.key_deck, custom_host);
+
+    // .vxdbackup export/import preserves both global and host-scoped Key Decks
+    let bytes = export_backup_bytes(&reloaded, &BackupExportOptions::default(), "kd-backup-pass-2026")
+        .unwrap();
+    let dst = ConfigStore::new_at(tmp_dst.clone());
+    let dec = decrypt_and_preview_backup(&dst, &bytes, "kd-backup-pass-2026").unwrap();
+    dst.apply_backup(dec.payload, BackupImportMode::Merge).unwrap();
+    assert_eq!(dst.get_global_key_deck(), custom_global);
+    assert_eq!(dst.get_host_key_deck(&host.id).unwrap(), custom_host);
+
+    // Replace import from a default-deck backup resets custom global Key Deck back to defaults
+    let def_store = ConfigStore::new_at(tmp_default.clone());
+    let def_bytes = export_backup_bytes(
+        &def_store,
+        &BackupExportOptions::default(),
+        "kd-default-pass-2026",
+    )
+    .unwrap();
+    let dec_def = decrypt_and_preview_backup(&dst, &def_bytes, "kd-default-pass-2026").unwrap();
+    dst.apply_backup(dec_def.payload, BackupImportMode::Replace)
+        .unwrap();
+    assert_eq!(dst.get_global_key_deck().len(), 12);
+
+    // Reset restores the 12 built-in shortcuts
+    let reset = reloaded.reset_global_key_deck().unwrap();
+    assert_eq!(reset.len(), 12);
+    assert_eq!(reloaded.get_global_key_deck().len(), 12);
+
+    // Defense-in-depth Vault Lock blocks Key Deck mutations in ConfigStore
+    reloaded
+        .configure_vault_passphrase("vault-kd-pass-2026", false, None, false)
+        .unwrap();
+    reloaded.lock_vault().unwrap();
+    assert!(matches!(
+        reloaded.set_global_key_deck(custom_global),
+        Err(KeyDeckStoreError::VaultLocked(_))
+    ));
+    assert!(matches!(
+        reloaded.reset_global_key_deck(),
+        Err(KeyDeckStoreError::VaultLocked(_))
+    ));
+    assert!(matches!(
+        reloaded.set_host_key_deck(&host.id, custom_host),
+        Err(KeyDeckStoreError::VaultLocked(_))
+    ));
+
+    let _ = std::fs::remove_dir_all(&tmp_src);
+    let _ = std::fs::remove_dir_all(&tmp_dst);
+    let _ = std::fs::remove_dir_all(&tmp_default);
+}
+
+#[tokio::test]
+async fn key_deck_rest_endpoints_are_human_only_and_validate() {
+    use versyxdesk_core::mcp::mcp_tool_definitions;
+    use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput};
+    use versyxdesk_core::types::HostProtocol;
+
+    // Ensure key-deck management is never exposed on MCP
+    for tool in mcp_tool_definitions().as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap_or("");
+        assert!(
+            !name.contains("key_deck") && !name.contains("keydeck"),
+            "Key Deck management must remain human-only, found MCP tool: {name}"
+        );
+    }
+
+    let handle = start_server("127.0.0.1", 0, None)
+        .await
+        .expect("start_server");
+    let base = format!("http://{}", handle.local_addr);
+    let client = reqwest::Client::new();
+
+    struct KeyDeckRestCleanupGuard {
+        prev_raw_global: Option<Vec<versyxdesk_core::types::KeyDeckEntry>>,
+        temp_host_id: String,
+    }
+    impl Drop for KeyDeckRestCleanupGuard {
+        fn drop(&mut self) {
+            match self.prev_raw_global.take() {
+                Some(entries) => {
+                    let _ = CONFIG_STORE.set_global_key_deck(entries);
+                }
+                None => {
+                    let _ = CONFIG_STORE.reset_global_key_deck();
+                }
+            }
+            let _ = CONFIG_STORE.delete_host(&self.temp_host_id);
+        }
+    }
+
+    let prev_raw_global = CONFIG_STORE.get_config().key_deck;
+    let temp_host = CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: Some(format!("host-kd-rest-{}", std::process::id())),
+        name: "REST KeyDeck Host".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "192.0.2.99".into(),
+        port: Some(4685),
+        ..Default::default()
+    });
+    let _cleanup = KeyDeckRestCleanupGuard {
+        prev_raw_global,
+        temp_host_id: temp_host.id.clone(),
+    };
+
+    // GET /api/key-deck returns resolved list
+    let resp = client.get(format!("{base}/api/key-deck")).send().await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let val: serde_json::Value = resp.json().await.unwrap();
+    assert!(val["entries"].as_array().is_some());
+
+    // PUT /api/key-deck accepts entries WITHOUT explicit `id` (auto-generates slug)
+    let put_ok = client
+        .put(format!("{base}/api/key-deck"))
+        .json(&serde_json::json!({
+            "entries": [{ "label": "Clipboard History", "keys": ["Win", "V"] }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_ok.status(), reqwest::StatusCode::OK);
+    let put_val: serde_json::Value = put_ok.json().await.unwrap();
+    assert_eq!(put_val["entries"][0]["id"], "kd-clipboard-history");
+    assert_eq!(put_val["entries"][0]["keys"], serde_json::json!(["win", "v"]));
+
+    // PUT /api/key-deck { reset: true } restores defaults
+    let reset_ok = client
+        .put(format!("{base}/api/key-deck"))
+        .json(&serde_json::json!({ "reset": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_ok.status(), reqwest::StatusCode::OK);
+    let reset_val: serde_json::Value = reset_ok.json().await.unwrap();
+    assert_eq!(reset_val["entries"].as_array().unwrap().len(), 12);
+
+    // PUT /api/key-deck rejects invalid key tokens with 400
+    let bad_resp = client
+        .put(format!("{base}/api/key-deck"))
+        .json(&serde_json::json!({
+            "entries": [{ "label": "Broken", "keys": ["ctrl", "nonexistent_key_xyz"] }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Per-host GET / PUT /api/hosts/{id}/key-deck happy path + 404
+    let host_put = client
+        .put(format!("{base}/api/hosts/{}/key-deck", temp_host.id))
+        .json(&serde_json::json!({
+            "entries": [{ "label": "VS Code Palette", "keys": ["Ctrl", "Shift", "P"] }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(host_put.status(), reqwest::StatusCode::OK);
+    let host_get = client
+        .get(format!("{base}/api/hosts/{}/key-deck", temp_host.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(host_get.status(), reqwest::StatusCode::OK);
+    let host_val: serde_json::Value = host_get.json().await.unwrap();
+    assert_eq!(host_val["entries"][0]["label"], "VS Code Palette");
+
+    let missing_resp = client
+        .get(format!("{base}/api/hosts/does-not-exist/key-deck"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), reqwest::StatusCode::NOT_FOUND);
+    let missing_put = client
+        .put(format!("{base}/api/hosts/does-not-exist/key-deck"))
+        .json(&serde_json::json!({ "entries": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_put.status(), reqwest::StatusCode::NOT_FOUND);
+
+    handle.shutdown();
 }

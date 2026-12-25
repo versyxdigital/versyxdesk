@@ -41,7 +41,10 @@ use versyxdesk_core::desktop::dvr_export::{
     paired_markdown_path, render_dvr_markdown_audit, write_export_bytes_atomic,
 };
 use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
-use versyxdesk_core::desktop::keysyms::{hotkey_to_key_events, keysym};
+use versyxdesk_core::desktop::keysyms::{
+    MAX_KEY_DECK_ENTRIES, format_key_deck_combo, hotkey_to_key_events, keysym,
+    parse_key_deck_chord,
+};
 use versyxdesk_core::desktop::native_proto::{
     DisplayModeEntry, DisplayModeResponsePayload, FileTransferDirection, HostUpdatePhase,
     HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES, MAX_SUBSCRIBED_MONITORS,
@@ -88,7 +91,7 @@ use versyxdesk_core::types::{
     ActionSequenceStepInput, ActionSource, AgentRunState, AgentRunStatus, AgentWindowTarget,
     AutonomyMode, ControlMode, CoopBoardKind, DesktopAction, DvrExportFormat, DvrExportOptions,
     FileTransferProgressInfo, FileTransferState, FleetDispatchRun, FleetDispatchStatus,
-    HarnessMode, HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig,
+    HarnessMode, HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig, KeyDeckEntry,
     KeyboardGrabEscapeChord, McpActivityRecord, MonitorInfo, MouseButton as CoreMouseButton,
     NewlineMode, OcrFallbackMode, OcrMatchMode, OpenAISubMode, PendingApprovalItem,
     PendingApprovalKind, PinchGestureMode, Playbook, PlaybookKind, PlaybookParam, ProtectedZone,
@@ -960,6 +963,15 @@ pub struct ControlInputs {
     pub blocked_hotkey: Entity<InputState>,
     pub watcher_name: Entity<InputState>,
     pub watcher_ocr_pattern: Entity<InputState>,
+    pub key_deck_label: Entity<InputState>,
+    pub key_deck_chord: Entity<InputState>,
+    pub key_deck_desc: Entity<InputState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyDeckScope {
+    Global,
+    ThisHost,
 }
 
 pub struct ProviderInputs {
@@ -1584,6 +1596,11 @@ pub struct VersyxDeskWorkbench {
     pub control_restore_clipboard: bool,
     pub show_video_decoder_diag: bool,
     pub replaying_actions: bool,
+    pub key_deck_edit_open: bool,
+    pub key_deck_scope: KeyDeckScope,
+    pub key_deck_editing_id: Option<String>,
+    pub key_deck_error: Option<String>,
+    pending_clear_key_deck_inputs: bool,
     pub control_inputs: ControlInputs,
 
     // Providers tab & telemetry state
@@ -1731,6 +1748,9 @@ impl VersyxDeskWorkbench {
                 window,
                 cx,
             ),
+            key_deck_label: single_input("Label (e.g. Clipboard History)", "", false, window, cx),
+            key_deck_chord: single_input("Chord (e.g. Win+V, Ctrl+Shift+P)", "", false, window, cx),
+            key_deck_desc: single_input("Optional description", "", false, window, cx),
         };
 
         let p = &cfg.providers;
@@ -2367,6 +2387,11 @@ impl VersyxDeskWorkbench {
             control_restore_clipboard: true,
             show_video_decoder_diag: false,
             replaying_actions: false,
+            key_deck_edit_open: false,
+            key_deck_scope: KeyDeckScope::Global,
+            key_deck_editing_id: None,
+            key_deck_error: None,
+            pending_clear_key_deck_inputs: false,
             control_inputs,
             provider_inputs,
             provider_banner: None,
@@ -2745,6 +2770,44 @@ impl VersyxDeskWorkbench {
                     if matches!(evt, InputEvent::Change) {
                         this.on_grid_channels_changed(window, cx);
                     }
+                },
+            )
+            .detach();
+        }
+
+        // Live Key Deck chord preview & Enter-to-save inside the Key Deck editor
+        cx.subscribe_in(
+            &wb.control_inputs.key_deck_chord,
+            window,
+            |this, _, evt: &InputEvent, window, cx| match evt {
+                InputEvent::Change => {
+                    this.key_deck_error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } if this.key_deck_edit_open => {
+                    this.save_key_deck_entry(window, cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        for kd_inp in [
+            &wb.control_inputs.key_deck_label,
+            &wb.control_inputs.key_deck_desc,
+        ] {
+            cx.subscribe_in(
+                kd_inp,
+                window,
+                |this, _, evt: &InputEvent, window, cx| match evt {
+                    InputEvent::Change => {
+                        if this.key_deck_error.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } if this.key_deck_edit_open => {
+                        this.save_key_deck_entry(window, cx);
+                    }
+                    _ => {}
                 },
             )
             .detach();
@@ -5201,10 +5264,17 @@ impl VersyxDeskWorkbench {
                         .agent
                         .max_agents_per_session
                         .clamp(1, MAX_AGENTS_PER_SESSION_HARD_CAP);
-                    if store_max_agents != self.sanitized_config.agent.max_agents_per_session {
-                        self.sanitized_config.agent.max_agents_per_session = store_max_agents;
-                        changed = true;
+                    self.sanitized_config.agent.max_agents_per_session = store_max_agents;
+                    self.sanitized_config.key_deck = CONFIG_STORE.get_global_key_deck();
+                    self.hosts = CONFIG_STORE.list_public_hosts();
+                    if self.key_deck_scope == KeyDeckScope::ThisHost
+                        && self.active_host().is_none()
+                    {
+                        self.key_deck_scope = KeyDeckScope::Global;
+                        self.key_deck_editing_id = None;
+                        self.key_deck_error = None;
                     }
+                    changed = true;
                 }
                 if self.refresh_playbooks_cache() {
                     changed = true;
@@ -6361,6 +6431,11 @@ impl VersyxDeskWorkbench {
         self.watcher_draft_region_name = None;
         self.watcher_draft_playbook_id = None;
         self.watcher_form_error = None;
+        if self.key_deck_scope == KeyDeckScope::ThisHost
+            && self.active_host_cache_id.as_deref() != Some(sess.host.id.as_str())
+        {
+            self.cancel_edit_key_deck_entry(window, cx);
+        }
         self.close_topbar_popovers();
         self.close_provider_dropdowns();
         self.pending_delete_host = None;
@@ -6790,6 +6865,10 @@ impl VersyxDeskWorkbench {
         self.watcher_draft_region_name = None;
         self.watcher_draft_playbook_id = None;
         self.watcher_form_error = None;
+        if self.key_deck_scope == KeyDeckScope::ThisHost {
+            self.key_deck_scope = KeyDeckScope::Global;
+            self.cancel_edit_key_deck_entry(window, cx);
+        }
         if let Some(ref mut rec) = self.playbook_recording {
             rec.recorder.cancel_pending_mouse_press();
         }
@@ -6949,9 +7028,21 @@ impl VersyxDeskWorkbench {
             return;
         }
         let is_cad = keys.len() == 3
-            && keys[0].eq_ignore_ascii_case("ctrl")
-            && keys[1].eq_ignore_ascii_case("alt")
-            && (keys[2].eq_ignore_ascii_case("delete") || keys[2].eq_ignore_ascii_case("del"));
+            && keys.iter().any(|k| {
+                matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "ctrl" | "control" | "ctrlr" | "rctrl"
+                )
+            })
+            && keys.iter().any(|k| {
+                matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "alt" | "altr" | "ralt"
+                )
+            })
+            && keys.iter().any(|k| {
+                matches!(k.trim().to_ascii_lowercase().as_str(), "delete" | "del")
+            });
         if is_cad && info.protocol == HostProtocol::Native {
             self.show_toast(
                 "Ctrl+Alt+Del requires Direct RDP (Versyx Native runs in user mode)",
@@ -6964,7 +7055,328 @@ impl VersyxDeskWorkbench {
             s.send_human_key(step.pressed == 1, step.keysym);
         }
         self.record_human_hotkey(keys, cx);
-        self.show_toast(format!("Sent {}", keys.join("+")), "key", cx);
+        self.show_toast(format!("Sent {}", format_key_deck_combo(keys)), "key", cx);
+    }
+
+    pub fn send_human_hotkey_strings(&mut self, keys: &[String], cx: &mut Context<Self>) {
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        self.send_human_hotkey(&refs, cx);
+    }
+
+    pub fn active_host(&self) -> Option<&HostPublicConfig> {
+        let host_id = self.active_session.as_ref()?.host.id.as_str();
+        self.hosts.iter().find(|h| h.id == host_id)
+    }
+
+    pub fn active_host_key_deck(&self) -> Vec<KeyDeckEntry> {
+        self.active_host()
+            .map(|h| h.key_deck.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the active Key Deck entries in display order: host-specific shortcuts pinned first
+    /// (`is_host = true`), followed by global shortcuts (`is_host = false`).
+    pub fn effective_key_deck_entries(&self) -> Vec<(KeyDeckEntry, bool)> {
+        let mut out = Vec::new();
+        for entry in self.active_host_key_deck() {
+            out.push((entry, true));
+        }
+        for entry in &self.sanitized_config.key_deck {
+            out.push((entry.clone(), false));
+        }
+        out
+    }
+
+    fn sync_key_deck_caches(&mut self) {
+        self.hosts = CONFIG_STORE.list_public_hosts();
+        self.sanitized_config.key_deck = CONFIG_STORE.get_global_key_deck();
+    }
+
+    pub fn set_key_deck_scope(
+        &mut self,
+        scope: KeyDeckScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = if scope == KeyDeckScope::ThisHost && self.active_host().is_none() {
+            KeyDeckScope::Global
+        } else {
+            scope
+        };
+        if self.key_deck_scope != next {
+            self.key_deck_scope = next;
+            self.cancel_edit_key_deck_entry(window, cx);
+        }
+    }
+
+    pub fn start_edit_key_deck_entry(
+        &mut self,
+        scope: KeyDeckScope,
+        entry: &KeyDeckEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.key_deck_scope = scope;
+        self.key_deck_edit_open = true;
+        self.key_deck_editing_id = Some(entry.id.clone());
+        self.key_deck_error = None;
+        let label = entry.label.clone();
+        let chord = format_key_deck_combo(&entry.keys);
+        let desc = entry.description.clone().unwrap_or_default();
+        self.control_inputs
+            .key_deck_label
+            .update(cx, |s, cx| s.set_value(label, window, cx));
+        self.control_inputs
+            .key_deck_chord
+            .update(cx, |s, cx| s.set_value(chord, window, cx));
+        self.control_inputs
+            .key_deck_desc
+            .update(cx, |s, cx| s.set_value(desc, window, cx));
+        cx.notify();
+    }
+
+    pub fn cancel_edit_key_deck_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.key_deck_editing_id = None;
+        self.key_deck_error = None;
+        self.control_inputs
+            .key_deck_label
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.control_inputs
+            .key_deck_chord
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.control_inputs
+            .key_deck_desc
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        cx.notify();
+    }
+
+    pub fn apply_key_deck_chord_preset(
+        &mut self,
+        label: &str,
+        chord: &str,
+        desc: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.key_deck_editing_id = None;
+        self.key_deck_error = None;
+        let lbl = label.to_string();
+        let ch = chord.to_string();
+        let d = desc.to_string();
+        self.control_inputs
+            .key_deck_label
+            .update(cx, |s, cx| s.set_value(lbl, window, cx));
+        self.control_inputs
+            .key_deck_chord
+            .update(cx, |s, cx| s.set_value(ch, window, cx));
+        self.control_inputs
+            .key_deck_desc
+            .update(cx, |s, cx| s.set_value(d, window, cx));
+        cx.notify();
+    }
+
+    pub fn save_key_deck_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let label = self.control_inputs.key_deck_label.read(cx).value().trim().to_string();
+        let chord_raw = self.control_inputs.key_deck_chord.read(cx).value().trim().to_string();
+        let desc = self.control_inputs.key_deck_desc.read(cx).value().trim().to_string();
+
+        if label.is_empty() {
+            self.key_deck_error = Some("Enter a shortcut label.".into());
+            cx.notify();
+            return;
+        }
+        let keys = match parse_key_deck_chord(&chord_raw) {
+            Ok(k) => k,
+            Err(err) => {
+                self.key_deck_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+
+        let effective_scope = self.key_deck_scope;
+
+        let mut list = match effective_scope {
+            KeyDeckScope::Global => CONFIG_STORE.get_global_key_deck(),
+            KeyDeckScope::ThisHost => {
+                let Some(host_id) = self.active_host().map(|h| h.id.clone()) else {
+                    self.key_deck_error = Some(
+                        "Connect to a saved host to save per-host shortcuts (or switch to Global)."
+                            .into(),
+                    );
+                    cx.notify();
+                    return;
+                };
+                match CONFIG_STORE.get_host_key_deck(&host_id) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.key_deck_error = Some(err.to_string());
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        };
+
+        let entry = KeyDeckEntry {
+            id: self.key_deck_editing_id.clone().unwrap_or_default(),
+            label: label.clone(),
+            keys,
+            description: (!desc.is_empty()).then_some(desc),
+        };
+
+        if let Some(ref edit_id) = self.key_deck_editing_id {
+            if let Some(slot) = list.iter_mut().find(|e| &e.id == edit_id) {
+                *slot = entry;
+            } else {
+                if list.len() >= MAX_KEY_DECK_ENTRIES {
+                    self.key_deck_error = Some(format!(
+                        "Key Deck supports at most {MAX_KEY_DECK_ENTRIES} shortcuts per scope."
+                    ));
+                    cx.notify();
+                    return;
+                }
+                list.push(entry);
+            }
+        } else {
+            if list.len() >= MAX_KEY_DECK_ENTRIES {
+                self.key_deck_error = Some(format!(
+                    "Key Deck supports at most {MAX_KEY_DECK_ENTRIES} shortcuts per scope."
+                ));
+                cx.notify();
+                return;
+            }
+            list.push(entry);
+        }
+
+        let res = match effective_scope {
+            KeyDeckScope::Global => CONFIG_STORE.set_global_key_deck(list),
+            KeyDeckScope::ThisHost => {
+                let host_id = self.active_host().map(|h| h.id.clone()).unwrap_or_default();
+                CONFIG_STORE.set_host_key_deck(&host_id, list)
+            }
+        };
+
+        match res {
+            Ok(_) => {
+                let was_edit = self.key_deck_editing_id.is_some();
+                self.sync_key_deck_caches();
+                self.cancel_edit_key_deck_entry(window, cx);
+                self.show_toast(
+                    if was_edit {
+                        format!("Updated shortcut \"{label}\"")
+                    } else {
+                        format!("Added shortcut \"{label}\"")
+                    },
+                    "success",
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.key_deck_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn move_key_deck_entry(
+        &mut self,
+        scope: KeyDeckScope,
+        id: &str,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        let mut list = match scope {
+            KeyDeckScope::Global => CONFIG_STORE.get_global_key_deck(),
+            KeyDeckScope::ThisHost => {
+                let Some(host_id) = self.active_host().map(|h| h.id.clone()) else {
+                    return;
+                };
+                match CONFIG_STORE.get_host_key_deck(&host_id) {
+                    Ok(v) => v,
+                    Err(_) => return,
+                }
+            }
+        };
+        let Some(pos) = list.iter().position(|e| e.id == id) else {
+            return;
+        };
+        let target = pos as isize + delta;
+        if target < 0 || (target as usize) >= list.len() {
+            return;
+        }
+        list.swap(pos, target as usize);
+        let save_res = match scope {
+            KeyDeckScope::Global => CONFIG_STORE.set_global_key_deck(list),
+            KeyDeckScope::ThisHost => {
+                let host_id = self.active_host().map(|h| h.id.clone()).unwrap_or_default();
+                CONFIG_STORE.set_host_key_deck(&host_id, list)
+            }
+        };
+        if let Err(err) = save_res {
+            self.show_toast(err.to_string(), "error", cx);
+            return;
+        }
+        self.sync_key_deck_caches();
+        cx.notify();
+    }
+
+    pub fn delete_key_deck_entry(
+        &mut self,
+        scope: KeyDeckScope,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut list = match scope {
+            KeyDeckScope::Global => CONFIG_STORE.get_global_key_deck(),
+            KeyDeckScope::ThisHost => {
+                let Some(host_id) = self.active_host().map(|h| h.id.clone()) else {
+                    return;
+                };
+                match CONFIG_STORE.get_host_key_deck(&host_id) {
+                    Ok(v) => v,
+                    Err(_) => return,
+                }
+            }
+        };
+        let before = list.len();
+        list.retain(|e| e.id != id);
+        if list.len() == before {
+            return;
+        }
+        let save_res = match scope {
+            KeyDeckScope::Global => CONFIG_STORE.set_global_key_deck(list),
+            KeyDeckScope::ThisHost => {
+                let host_id = self.active_host().map(|h| h.id.clone()).unwrap_or_default();
+                CONFIG_STORE.set_host_key_deck(&host_id, list)
+            }
+        };
+        match save_res {
+            Ok(_) => {
+                if self.key_deck_editing_id.as_deref() == Some(id) {
+                    self.cancel_edit_key_deck_entry(window, cx);
+                }
+                self.sync_key_deck_caches();
+                self.show_toast("Shortcut removed from Key Deck", "info", cx);
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), "error", cx);
+            }
+        }
+    }
+
+    pub fn reset_global_key_deck(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match CONFIG_STORE.reset_global_key_deck() {
+            Ok(_) => {
+                self.sync_key_deck_caches();
+                self.cancel_edit_key_deck_entry(window, cx);
+                self.show_toast("Restored default Windows Key Deck", "success", cx);
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), "error", cx);
+            }
+        }
     }
 
     /// True when a modal dialog or TopBar popover is open (excluding interactive Draw Mode).
@@ -7111,6 +7523,19 @@ impl VersyxDeskWorkbench {
                 }
                 return true;
             }
+        }
+        if self.show_sidebar
+            && self.sidebar_tab == SidebarTab::Controls
+            && self.key_deck_edit_open
+            && !self.viewport_focus.is_focused(window)
+        {
+            self.key_deck_edit_open = false;
+            self.cancel_edit_key_deck_entry(window, cx);
+            self.suppressed_keyups.insert("escape".to_string());
+            if self.active_session.is_some() {
+                self.focus_viewport(window, cx);
+            }
+            return true;
         }
         if self.show_sidebar
             && self.sidebar_tab == SidebarTab::Controls
@@ -15024,6 +15449,11 @@ impl VersyxDeskWorkbench {
         self.watcher_draft_region_name = None;
         self.watcher_draft_playbook_id = None;
         self.watcher_form_error = None;
+        self.key_deck_edit_open = false;
+        self.key_deck_scope = KeyDeckScope::Global;
+        self.key_deck_editing_id = None;
+        self.key_deck_error = None;
+        self.pending_clear_key_deck_inputs = true;
         self.desktop_notifier.clear_last_session();
 
         // Lock the vault FIRST so `is_vault_locked()` flips fail-closed and cancels in-flight
@@ -15035,6 +15465,7 @@ impl VersyxDeskWorkbench {
                     SESSION_MANAGER.dispose_all();
                     self.active_session = None;
                     self.active_session_id = None;
+                    self.active_host_cache_id = None;
                     self.sessions.clear();
                 }
                 self.vault_status = status;
@@ -15075,6 +15506,10 @@ impl VersyxDeskWorkbench {
         self.last_user_activity = Instant::now();
         if self.pending_clear_coop_inputs {
             self.clear_session_coop_inputs(window, cx);
+        }
+        if self.pending_clear_key_deck_inputs {
+            self.pending_clear_key_deck_inputs = false;
+            self.cancel_edit_key_deck_entry(window, cx);
         }
         self.hosts = CONFIG_STORE.list_public_hosts();
         self.sync_provider_inputs_from_config(window, cx);

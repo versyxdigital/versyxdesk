@@ -32,6 +32,7 @@ use versyxdesk_core::agent::runner::{
 use versyxdesk_core::desktop::coop::{
     MAX_AGENTS_PER_SESSION_HARD_CAP, sanitize_agent_label,
 };
+use versyxdesk_core::desktop::direct_native::RemoteShellUpdate;
 use versyxdesk_core::desktop::direct_rdp::keysym_to_rdp_scancode;
 use versyxdesk_core::desktop::discovery::{
     DiscoveredHost, discover_nearby_hosts, parse_pairing_uri,
@@ -49,11 +50,13 @@ use versyxdesk_core::desktop::native_proto::{
     AnnotationEventPayload, AnnotationPoint, DEFAULT_ANNOTATION_COLOR_RGB,
     DEFAULT_ANNOTATION_THICKNESS_PX, DisplayModeEntry, DisplayModeResponsePayload,
     FileTransferDirection, HostUpdatePhase, HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES,
-    MAX_SUBSCRIBED_MONITORS, MAX_SUPPORT_CHAT_HISTORY, NativePinchGestureEvent,
-    PINCH_FLAG_PREFER_TOUCH, PINCH_SCALE_DELTA_PPM_MAX, PinchPhase, PinchWheelAccumulator,
-    PowerActionKind, PrecisionScrollAccumulator, RemoteFileEntry, StandardCursorKind,
-    SupportChatEventPayload, SupportChatSender, pick_closest_display_mode,
+    MAX_CONCURRENT_SHELLS_PER_CLIENT, MAX_SUBSCRIBED_MONITORS, MAX_SUPPORT_CHAT_HISTORY,
+    NativePinchGestureEvent, PINCH_FLAG_PREFER_TOUCH, PINCH_SCALE_DELTA_PPM_MAX, PinchPhase,
+    PinchWheelAccumulator, PowerActionKind, PrecisionScrollAccumulator, RemoteBrowseEntry,
+    RemoteBrowseRoot, RemoteFileEntry, RemoteShellKind, StandardCursorKind,
+    SupportChatEventPayload, SupportChatSender, TokenRole, pick_closest_display_mode,
 };
+use versyxdesk_core::desktop::terminal_emu::{TerminalEmulator, encode_keystroke_to_vt};
 use versyxdesk_core::desktop::power::{
     parse_and_normalize_mac, send_wol_magic_packet, validate_wol_broadcast,
 };
@@ -1480,6 +1483,108 @@ pub fn compute_desired_monitor_subscriptions(
     desired
 }
 
+/// Pure-Rust geometry helper returning the 5 Windows Ink stylus exclusion rects for the main
+/// viewport (`[top_hud, bottom_hud, chat_drawer, annot_toolbar, shell_drawer]`), sharing the exact
+/// stacked Support Chat + Remote Shell layout math used by `viewport.rs` so stylus taps on overlay
+/// chrome never bleed through onto the remote desktop.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_viewport_pen_exclusion_rects(
+    vb: Bounds<Pixels>,
+    show_pill: bool,
+    has_rec_hud: bool,
+    has_watcher_alert: bool,
+    has_sbs_bar: bool,
+    has_hud_toast: bool,
+    chat_visible: bool,
+    annot_visible: bool,
+    shell_visible: bool,
+    shell_expanded: bool,
+) -> [Option<(f32, f32, f32, f32)>; 5] {
+    let ox: f32 = vb.origin.x.into();
+    let oy: f32 = vb.origin.y.into();
+    let w: f32 = vb.size.width.into();
+    let h: f32 = vb.size.height.into();
+    let cx = ox + w * 0.5;
+    let top_hud = if show_pill || has_rec_hud || has_watcher_alert {
+        let mut bottom_off = if show_pill {
+            52.0
+        } else if has_sbs_bar {
+            36.0
+        } else {
+            12.0
+        };
+        if has_rec_hud {
+            bottom_off += 46.0;
+        }
+        if has_watcher_alert {
+            bottom_off += 46.0;
+        }
+        let top_off = if show_pill {
+            0.0
+        } else if has_sbs_bar {
+            32.0
+        } else {
+            8.0
+        };
+        let half_w = (w * 0.45).min(360.0);
+        Some((
+            cx - half_w,
+            oy + top_off,
+            cx + half_w,
+            (oy + bottom_off).min(oy + h),
+        ))
+    } else {
+        None
+    };
+    let bottom_hud = if has_hud_toast {
+        let half_w = (w * 0.45).min(320.0);
+        Some((cx - half_w, (oy + h - 64.0).max(oy), cx + half_w, oy + h))
+    } else {
+        None
+    };
+    let chat_drawer = if chat_visible {
+        let (dw, dh, chat_bottom) = crate::shell_drawer::support_chat_drawer_layout(
+            w,
+            h,
+            shell_visible,
+            shell_expanded,
+        );
+        let right = ox + w - 14.0;
+        let bottom = (oy + h - chat_bottom).max(oy);
+        Some((
+            (right - dw).max(ox),
+            (bottom - dh).max(oy),
+            right,
+            bottom,
+        ))
+    } else {
+        None
+    };
+    let annot_toolbar = if annot_visible {
+        let half_w = (w * 0.45).min(280.0);
+        let top_off = if show_pill { 52.0 } else { 10.0 };
+        Some((
+            cx - half_w,
+            oy + top_off,
+            cx + half_w,
+            (oy + top_off + 46.0).min(oy + h),
+        ))
+    } else {
+        None
+    };
+    let shell_drawer = if shell_visible {
+        let sh = crate::shell_drawer::shell_drawer_height(shell_expanded, h);
+        let left = (ox + 12.0).min(ox + w);
+        let right = (ox + w - 12.0).max(left);
+        let bottom = (oy + h - 12.0).max(oy);
+        let top = (bottom - sh).max(oy);
+        Some((left, top, right, bottom))
+    } else {
+        None
+    };
+    [top_hud, bottom_hud, chat_drawer, annot_toolbar, shell_drawer]
+}
+
 pub struct VersyxDeskWorkbench {
     pub tokio_rt: Arc<tokio::runtime::Runtime>,
     pub server_bind_host: String,
@@ -1823,6 +1928,36 @@ pub struct VersyxDeskWorkbench {
     pub support_chat_scroll: ScrollHandle,
     pub support_chat_input: Entity<InputState>,
     pending_clear_support_chat_input: bool,
+
+    // Opt-in ConPTY Integrated Remote Shell drawer & per-session terminal tabs
+    pub shell_drawer_open: bool,
+    pub shell_drawer_expanded: bool,
+    pub shell_focus: FocusHandle,
+    pub shell_surface_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub remote_shells: HashMap<String, crate::shell_drawer::RemoteShellSessionState>,
+    shell_watcher_tasks: HashMap<String, Task<()>>,
+
+    // Opt-in Remote File Browser modal state
+    pub file_browser_open: bool,
+    pub file_browser_session_id: Option<String>,
+    pub file_browser_roots: Vec<RemoteBrowseRoot>,
+    pub file_browser_current_path: Option<String>,
+    pub file_browser_parent_path: Option<String>,
+    pub file_browser_entries: Vec<RemoteBrowseEntry>,
+    pub file_browser_truncated: bool,
+    pub file_browser_loading: bool,
+    pub file_browser_busy_op: Option<String>,
+    pub file_browser_error: Option<String>,
+    pub file_browser_filter_input: Entity<InputState>,
+    pub file_browser_new_folder_open: bool,
+    pub file_browser_new_folder_input: Entity<InputState>,
+    pub file_browser_renaming_entry: Option<String>,
+    pub file_browser_rename_input: Entity<InputState>,
+    pub file_browser_pending_delete: Option<(String, Instant)>,
+    pub file_browser_roots_scroll: ScrollHandle,
+    pub file_browser_scroll: ScrollHandle,
+    file_browser_req_gen: u64,
+    pending_clear_file_browser_inputs: bool,
 
     // Multi-agent collaboration & Shared Coordination Board UI state
     pub selected_agent_run_id: Option<String>,
@@ -2230,6 +2365,13 @@ impl VersyxDeskWorkbench {
 
         let clipboard_input = multi_input("Clipboard text to push to PC…", 4, window, cx);
         let support_chat_input = single_input("Message remote host user…", "", false, window, cx);
+        let file_browser_filter_input =
+            single_input("Filter files & folders…", "", false, window, cx);
+        let file_browser_new_folder_input =
+            single_input("New folder name (Enter to create)", "", false, window, cx);
+        let file_browser_rename_input =
+            single_input("New name (Enter to save)", "", false, window, cx);
+        let shell_focus = cx.focus_handle();
         let resize_w_input = single_input("Width", "1280", false, window, cx);
         let resize_h_input = single_input("Height", "720", false, window, cx);
         let agent_goal_input = multi_input("Describe a task for the agent…", 2, window, cx);
@@ -2686,6 +2828,32 @@ impl VersyxDeskWorkbench {
             support_chat_scroll: ScrollHandle::new(),
             support_chat_input,
             pending_clear_support_chat_input: false,
+            shell_drawer_open: false,
+            shell_drawer_expanded: false,
+            shell_focus,
+            shell_surface_bounds: Rc::new(Cell::new(None)),
+            remote_shells: HashMap::new(),
+            shell_watcher_tasks: HashMap::new(),
+            file_browser_open: false,
+            file_browser_session_id: None,
+            file_browser_roots: Vec::new(),
+            file_browser_current_path: None,
+            file_browser_parent_path: None,
+            file_browser_entries: Vec::new(),
+            file_browser_truncated: false,
+            file_browser_loading: false,
+            file_browser_busy_op: None,
+            file_browser_error: None,
+            file_browser_filter_input,
+            file_browser_new_folder_open: false,
+            file_browser_new_folder_input,
+            file_browser_renaming_entry: None,
+            file_browser_rename_input,
+            file_browser_pending_delete: None,
+            file_browser_roots_scroll: ScrollHandle::new(),
+            file_browser_scroll: ScrollHandle::new(),
+            file_browser_req_gen: 0,
+            pending_clear_file_browser_inputs: false,
             selected_agent_run_id: None,
             session_coop_snapshot: None,
             session_windows_cache: Vec::new(),
@@ -2869,6 +3037,20 @@ impl VersyxDeskWorkbench {
         })
         .detach();
 
+        cx.on_focus(&wb.shell_focus, window, |this, window, cx| {
+            this.unlock_relative_mouse(true, cx);
+            this.cancel_active_pinch();
+            this.sync_keyboard_grab_arming(window);
+            this.release_held_modifiers(cx);
+            cx.notify();
+        })
+        .detach();
+
+        cx.on_blur(&wb.shell_focus, window, |_, _, cx| {
+            cx.notify();
+        })
+        .detach();
+
         // Global keystroke interceptor:
         // 1. Escape dismisses any active modal/popover OR stops an active autonomous agent run.
         // 2. F11 toggles Fullscreen locally whenever Keyboard Grab is NOT armed (when Grab IS armed,
@@ -2896,12 +3078,58 @@ impl VersyxDeskWorkbench {
                 return;
             }
             let key = evt.keystroke.key.as_str();
+            let shell_focused = wb_weak_keys
+                .update(cx, |this, _| {
+                    this.shell_drawer_open
+                        && this.shell_focus.is_focused(window)
+                        && !this.has_blocking_modal_or_popover()
+                        && this
+                            .active_session_id
+                            .as_deref()
+                            .and_then(|sid| this.remote_shells.get(sid))
+                            .and_then(|st| st.active_tab())
+                            .is_some_and(|t| t.status.is_live())
+                })
+                .unwrap_or(false);
             if key.eq_ignore_ascii_case("escape")
                 && let Ok(handled) =
                     wb_weak_keys.update(cx, |this, cx| this.handle_global_escape(window, cx))
                 && handled
             {
                 cx.stop_propagation();
+            } else if (key == "`"
+                || key.eq_ignore_ascii_case("grave")
+                || key.eq_ignore_ascii_case("backquote"))
+                && evt.keystroke.modifiers.control
+                && !evt.keystroke.modifiers.alt
+                && !evt.keystroke.modifiers.shift
+                && !evt.keystroke.modifiers.platform
+                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
+                    if this.has_blocking_modal_or_popover()
+                        || this.is_keyboard_grab_armed(window)
+                    {
+                        return false;
+                    }
+                    let can_toggle = this.active_session.as_ref().is_some_and(|s| {
+                        let info = s.get_info();
+                        info.protocol == HostProtocol::Native
+                            && info.connected
+                            && info.remote_shell_supported
+                            && !matches!(info.token_role, Some(role) if role != TokenRole::Owner)
+                    });
+                    if !can_toggle && !this.shell_drawer_open {
+                        return false;
+                    }
+                    this.toggle_remote_shell_drawer(window, cx);
+                    this.suppressed_keyups.insert(key.to_ascii_lowercase());
+                    true
+                })
+                && handled
+            {
+                cx.stop_propagation();
+            } else if shell_focused {
+                // Keep terminal chords (`Ctrl+K`, `Ctrl+Tab`, `Ctrl+1..9`, `F11`) flowing straight
+                // into the focused ConPTY Remote Shell instead of workbench-global shortcuts.
             } else if key.eq_ignore_ascii_case("k")
                 && evt.keystroke.modifiers.control
                 && !evt.keystroke.modifiers.alt
@@ -3206,6 +3434,46 @@ impl VersyxDeskWorkbench {
             |_this, _, evt: &InputEvent, _window, cx| {
                 if matches!(evt, InputEvent::Change) {
                     cx.notify();
+                }
+            },
+        )
+        .detach();
+
+        // Remote File Browser live filter & Enter-to-commit inline folder creation / rename
+        cx.subscribe_in(
+            &wb.file_browser_filter_input,
+            window,
+            |this, _, evt: &InputEvent, _window, cx| {
+                if matches!(evt, InputEvent::Change) && this.file_browser_open {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &wb.file_browser_new_folder_input,
+            window,
+            |this, _, evt: &InputEvent, window, cx| {
+                if matches!(evt, InputEvent::PressEnter { secondary: false, .. })
+                    && this.file_browser_open
+                    && this.file_browser_new_folder_open
+                {
+                    this.suppress_enter_keyup();
+                    this.submit_remote_create_dir(window, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &wb.file_browser_rename_input,
+            window,
+            |this, _, evt: &InputEvent, window, cx| {
+                if matches!(evt, InputEvent::PressEnter { secondary: false, .. })
+                    && this.file_browser_open
+                    && this.file_browser_renaming_entry.is_some()
+                {
+                    this.suppress_enter_keyup();
+                    this.submit_remote_rename_entry(window, cx);
                 }
             },
         )
@@ -4012,92 +4280,37 @@ impl VersyxDeskWorkbench {
 
     /// Returns logical-pixel exclusion rects covering interactive floating viewport chrome
     /// (pinned or auto-shown fullscreen pill, top-stacked Record-to-Playbook Stop/Cancel pill and
-    /// Region Watcher alert banner, bottom HUD toast, bottom-right Support Chat drawer, or
-    /// top-center Annotation Toolbar) so Windows Ink stylus taps on those controls fall through
-    /// to GPUI natively.
-    pub fn viewport_pen_exclusion_rects(&self) -> [Option<(f32, f32, f32, f32)>; 4] {
+    /// Region Watcher alert banner, bottom HUD toast, bottom-right Support Chat drawer,
+    /// top-center Annotation Toolbar, and docked bottom Remote Shell drawer) so Windows Ink stylus
+    /// taps on those controls fall through to GPUI natively.
+    pub fn viewport_pen_exclusion_rects(&self) -> [Option<(f32, f32, f32, f32)>; 5] {
         let Some(vb) = self.viewport_bounds.get() else {
-            return [None; 4];
+            return [None; 5];
         };
-        let ox: f32 = vb.origin.x.into();
-        let oy: f32 = vb.origin.y.into();
-        let w: f32 = vb.size.width.into();
-        let h: f32 = vb.size.height.into();
-        let cx = ox + w * 0.5;
-        let show_pill = self.is_fullscreen_pill_shown();
-        let has_rec_hud = self.is_recording_active_session();
-        let has_watcher_alert = !self.watcher_alerts.is_empty();
-        let has_sbs_bar = !self.side_by_side_monitors.is_empty();
-        let top_hud = if show_pill || has_rec_hud || has_watcher_alert {
-            let mut bottom_off = if show_pill {
-                52.0
-            } else if has_sbs_bar {
-                36.0
-            } else {
-                12.0
-            };
-            if has_rec_hud {
-                bottom_off += 46.0;
-            }
-            if has_watcher_alert {
-                bottom_off += 46.0;
-            }
-            let top_off = if show_pill {
-                0.0
-            } else if has_sbs_bar {
-                32.0
-            } else {
-                8.0
-            };
-            let half_w = (w * 0.45).min(360.0);
-            Some((
-                cx - half_w,
-                oy + top_off,
-                cx + half_w,
-                (oy + bottom_off).min(oy + h),
-            ))
-        } else {
-            None
-        };
-        let bottom_hud = if self.hud_toast.is_some() {
-            let half_w = (w * 0.45).min(320.0);
-            Some((cx - half_w, (oy + h - 64.0).max(oy), cx + half_w, oy + h))
-        } else {
-            None
-        };
-        let chat_drawer = if self.support_chat_open
+        let is_native = self
+            .active_session
+            .as_ref()
+            .is_some_and(|s| s.host.protocol == HostProtocol::Native);
+        let chat_visible = self.support_chat_open
             && self.active_session.as_ref().is_some_and(|s| {
                 let info = s.get_info();
                 info.protocol == HostProtocol::Native
                     && info.connected
                     && info.support_chat_supported
-            }) {
-            let dw = (w - 28.0).clamp(240.0, 320.0);
-            let dh = (h - 92.0).clamp(180.0, 360.0);
-            let right = ox + w - 14.0;
-            let bottom = oy + h - 14.0;
-            Some((
-                (right - dw).max(ox),
-                (bottom - dh).max(oy),
-                right,
-                bottom,
-            ))
-        } else {
-            None
-        };
-        let annot_toolbar = if self.annotation_mode.is_some() {
-            let half_w = (w * 0.45).min(280.0);
-            let top_off = if show_pill { 52.0 } else { 10.0 };
-            Some((
-                cx - half_w,
-                oy + top_off,
-                cx + half_w,
-                (oy + top_off + 46.0).min(oy + h),
-            ))
-        } else {
-            None
-        };
-        [top_hud, bottom_hud, chat_drawer, annot_toolbar]
+            });
+        let shell_visible = self.shell_drawer_open && is_native;
+        compute_viewport_pen_exclusion_rects(
+            vb,
+            self.is_fullscreen_pill_shown(),
+            self.is_recording_active_session(),
+            !self.watcher_alerts.is_empty(),
+            !self.side_by_side_monitors.is_empty(),
+            self.hud_toast.is_some(),
+            chat_visible,
+            self.annotation_mode.is_some(),
+            shell_visible,
+            self.shell_drawer_expanded,
+        )
     }
 
     /// Processes a GPUI `ScrollEvent` over the primary (`monitor_index == None`) or a specific
@@ -4595,6 +4808,7 @@ impl VersyxDeskWorkbench {
             }
         }
         self.sync_pen_input_targets(window);
+        self.sync_shell_drawer_resize(window, cx);
         if window.is_fullscreen() != self.is_fullscreen {
             let weak = cx.entity().downgrade();
             window.defer(cx, move |window, cx| {
@@ -5651,6 +5865,8 @@ impl VersyxDeskWorkbench {
             || self.pending_power_action.is_some()
             || self.pending_display_confirm.is_some()
             || self.pending_delete_playbook.is_some()
+            || self.file_browser_pending_delete.is_some()
+            || self.has_pending_shell_resize()
             || self.fullscreen_pill_hide_at.is_some()
             || self.dvr_playing
             || self.oauth_status.state == "pending";
@@ -5746,6 +5962,10 @@ impl VersyxDeskWorkbench {
                             || a.support_chat_allowed != b.support_chat_allowed
                             || a.support_chat_count != b.support_chat_count
                             || a.support_chat_last_id != b.support_chat_last_id
+                            || a.remote_shell_supported != b.remote_shell_supported
+                            || a.remote_shell_allowed != b.remote_shell_allowed
+                            || a.file_browser_supported != b.file_browser_supported
+                            || a.file_browser_allowed != b.file_browser_allowed
                     })
             {
                 let prev_active_rec = self.active_session_id.as_ref().is_some_and(|sid| {
@@ -5797,7 +6017,7 @@ impl VersyxDeskWorkbench {
                         recording_stop_toasted_this_tick = true;
                     }
                 }
-                // Close any pop-out windows & prune ephemeral chat buffers for sessions ended externally
+                // Close any pop-out windows & prune ephemeral chat/shell/file-browser state for sessions ended externally
                 let live_sids: HashSet<&str> = self.sessions.iter().map(|s| s.id.as_str()).collect();
                 self.support_chat_messages
                     .retain(|sid, _| live_sids.contains(sid.as_str()));
@@ -5805,6 +6025,14 @@ impl VersyxDeskWorkbench {
                     .retain(|sid, _| live_sids.contains(sid.as_str()));
                 self.support_chat_seen_ids
                     .retain(|sid, _| live_sids.contains(sid.as_str()));
+                self.remote_shells
+                    .retain(|sid, _| live_sids.contains(sid.as_str()));
+                self.shell_watcher_tasks
+                    .retain(|sid, _| live_sids.contains(sid.as_str()));
+                let fb_orphaned = self
+                    .file_browser_session_id
+                    .as_deref()
+                    .is_some_and(|fb_sid| !live_sids.contains(fb_sid));
                 // Track unread support chat counts on background (non-active) session tabs using
                 // monotonic message IDs so unread tracking still advances past the 100-message cap.
                 for sess_info in &self.sessions {
@@ -5838,6 +6066,9 @@ impl VersyxDeskWorkbench {
                     .collect();
                 for orphan in orphan_sids {
                     self.close_popout_windows_for_session(&orphan, cx);
+                }
+                if fb_orphaned {
+                    self.reset_file_browser_state();
                 }
                 if let Some(ref active) = self.active_session {
                     let active_info = active.get_info();
@@ -6071,12 +6302,31 @@ impl VersyxDeskWorkbench {
                         *existing = *transfer;
                     } else {
                         self.active_transfers.insert(0, *transfer);
-                        if self.active_transfers.len() > 24 {
-                            self.active_transfers.truncate(24);
+                        // Evict ONLY the oldest terminal entries so active/paused transfers during
+                        // large recursive folder batches never vanish from UI controls.
+                        while self.active_transfers.len() > 32 {
+                            if let Some(pos) = self
+                                .active_transfers
+                                .iter()
+                                .rposition(|t| t.status.is_terminal())
+                            {
+                                self.active_transfers.remove(pos);
+                            } else {
+                                break;
+                            }
                         }
                     }
                     if completed_upload {
                         need_remote_files_refresh = true;
+                        if self.file_browser_open
+                            && !self.file_browser_loading
+                            && self.file_browser_busy_op.is_none()
+                            && self.file_browser_current_path.is_some()
+                            && self.file_browser_session_id.as_deref()
+                                == self.active_session_id.as_deref()
+                        {
+                            self.refresh_remote_file_browser_headless(cx);
+                        }
                     }
                 }
                 SessionStreamEvent::SessionUpdate { session } => {
@@ -6087,6 +6337,10 @@ impl VersyxDeskWorkbench {
                     let is_active = self.active_session_id.as_deref() == Some(session.id.as_str());
                     let is_connected = session.connected;
                     let file_transfer_v2_supported = session.file_transfer_v2_supported;
+                    let file_browser_supported = session.file_browser_supported;
+                    let file_browser_allowed = session.file_browser_allowed;
+                    let is_owner_token =
+                        !matches!(session.token_role, Some(r) if r != TokenRole::Owner);
                     let control_mode = session.control_mode;
                     let has_reconnect = session.reconnect.is_some();
                     let host_name = session.host_name.clone();
@@ -6100,6 +6354,14 @@ impl VersyxDeskWorkbench {
                         *existing = *session;
                     }
                     if is_active {
+                        self.reconcile_file_browser_policy_change(
+                            &session_id,
+                            is_connected,
+                            is_owner_token,
+                            file_browser_supported,
+                            file_browser_allowed,
+                            cx,
+                        );
                         self.clipboard_watcher.set_connected(is_connected);
                         if !is_connected || !Self::is_human_input_mode(control_mode) {
                             self.disarm_keyboard_grab_and_release(cx);
@@ -6614,6 +6876,28 @@ impl VersyxDeskWorkbench {
         {
             self.pending_delete_host = None;
             changed = true;
+        }
+        if let Some((_, exp)) = self.file_browser_pending_delete
+            && now >= exp
+        {
+            self.file_browser_pending_delete = None;
+            changed = true;
+        }
+        self.flush_pending_shell_resizes(now);
+        if self.file_browser_open
+            && let Some(active_sid) = self.active_session_id.clone()
+            && self.file_browser_session_id.as_deref() == Some(active_sid.as_str())
+            && let Some(info) = self.sessions.iter().find(|s| s.id == active_sid).cloned()
+        {
+            let is_owner_token = !matches!(info.token_role, Some(r) if r != TokenRole::Owner);
+            self.reconcile_file_browser_policy_change(
+                &active_sid,
+                info.connected,
+                is_owner_token,
+                info.file_browser_supported,
+                info.file_browser_allowed,
+                cx,
+            );
         }
         if let Some((_, _, exp)) = self.pending_power_action
             && now >= exp
@@ -7249,6 +7533,17 @@ impl VersyxDeskWorkbench {
         if !initial_chat_supported {
             self.support_chat_open = false;
         }
+        if self.file_browser_open
+            && self.file_browser_session_id.as_deref() != Some(sess.id.as_str())
+        {
+            self.reset_file_browser_state();
+        }
+        let initial_shell_supported =
+            sess.host.protocol == HostProtocol::Native && sess.get_info().remote_shell_supported;
+        if !initial_shell_supported {
+            self.shell_drawer_open = false;
+            self.shell_surface_bounds.set(None);
+        }
         let existing_chat = sess.support_chat_messages();
         let existing_last_id = existing_chat
             .iter()
@@ -7392,6 +7687,18 @@ impl VersyxDeskWorkbench {
             }
             self.exit_annotation_mode_silent(cx);
             self.support_chat_open = false;
+            if self.file_browser_session_id.as_deref() == Some(sid) {
+                self.reset_file_browser_state();
+            }
+        }
+        if let Some(st) = self.remote_shells.get_mut(sid) {
+            for tab in &mut st.tabs {
+                if tab.status.is_live() {
+                    tab.status = crate::shell_drawer::ShellTabStatus::Disconnected(
+                        "Remote session disconnected.".into(),
+                    );
+                }
+            }
         }
         self.support_chat_messages.remove(sid);
         self.support_chat_unread.remove(sid);
@@ -7706,6 +8013,9 @@ impl VersyxDeskWorkbench {
         self.viewport_draw = None;
         self.hovered_overlay = None;
         self.support_chat_open = false;
+        self.shell_drawer_open = false;
+        self.shell_surface_bounds.set(None);
+        self.reset_file_browser_state();
         self.suppressed_keyups.clear();
         self.viewport_canvas_bounds.set(None);
         self.timeline_frames.clear();
@@ -7770,8 +8080,14 @@ impl VersyxDeskWorkbench {
         self.support_chat_messages.remove(session_id);
         self.support_chat_unread.remove(session_id);
         self.support_chat_seen_ids.remove(session_id);
+        self.remote_shells.remove(session_id);
+        self.shell_watcher_tasks.remove(session_id);
+        if self.file_browser_session_id.as_deref() == Some(session_id) {
+            self.reset_file_browser_state();
+        }
         if is_active {
             self.support_chat_open = false;
+            self.shell_drawer_open = false;
         }
         self.display_modes_cache
             .retain(|(sid, _), _| sid != session_id);
@@ -7858,6 +8174,7 @@ impl VersyxDeskWorkbench {
 
     pub fn focus_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.command_palette_open
+            || self.file_browser_open
             || self.update_modal_open
             || self.help_drawer_open
             || self.vault_modal_open
@@ -8823,6 +9140,7 @@ impl VersyxDeskWorkbench {
     /// True when a modal dialog or TopBar popover is open (excluding interactive Draw Mode).
     pub fn has_blocking_modal_or_popover(&self) -> bool {
         self.command_palette_open
+            || self.file_browser_open
             || self.host_modal_open
             || self.update_modal_open
             || self.help_drawer_open
@@ -9112,6 +9430,24 @@ impl VersyxDeskWorkbench {
             self.suppressed_keyups.insert("escape".to_string());
             return true;
         }
+        if self.shell_drawer_open && self.shell_focus.is_focused(window) {
+            let active_live = self
+                .active_session_id
+                .as_deref()
+                .and_then(|sid| self.remote_shells.get(sid))
+                .and_then(|s| s.active_tab())
+                .is_some_and(|t| t.status.is_live());
+            if active_live {
+                // Allow Escape to flow directly to ConPTY (PSReadLine / Vim / Less).
+                return false;
+            }
+            self.suppressed_keyups.insert("escape".to_string());
+            if self.active_session.is_some() {
+                self.focus_viewport(window, cx);
+            }
+            cx.notify();
+            return true;
+        }
         if self.support_chat_open {
             let chat_visible = self.active_session.as_ref().is_some_and(|s| {
                 let info = s.get_info();
@@ -9220,6 +9556,21 @@ impl VersyxDeskWorkbench {
         let mut dismissed = false;
         if self.command_palette_open {
             self.close_command_palette(window, cx);
+            return true;
+        } else if self.file_browser_open {
+            if self.file_browser_renaming_entry.is_some() {
+                self.file_browser_renaming_entry = None;
+                cx.notify();
+                return true;
+            }
+            if self.file_browser_new_folder_open {
+                self.file_browser_new_folder_open = false;
+                self.file_browser_new_folder_input
+                    .update(cx, |inp, cx| inp.set_value("", window, cx));
+                cx.notify();
+                return true;
+            }
+            self.close_remote_file_browser(window, cx);
             return true;
         } else if self.update_modal_open {
             if !matches!(self.update_state, UpdateUiState::Installing { .. }) {
@@ -14478,6 +14829,17 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn pick_and_upload_file(&mut self, cx: &mut Context<Self>) {
+        self.pick_and_upload_files_to_dir(None, cx);
+    }
+
+    pub fn pick_and_upload_files_to_dir(
+        &mut self,
+        remote_dir: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vault_status.locked {
+            return;
+        }
         let Some(sess) = self.active_session.clone() else {
             self.show_toast("Connect to a Windows target first", "warning", cx);
             return;
@@ -14490,6 +14852,7 @@ impl VersyxDeskWorkbench {
             );
             return;
         }
+        let expected_sid = sess.id.clone();
         let is_native = sess.host.protocol == HostProtocol::Native;
         // Use GPUI's built-in native Windows STA IFileOpenDialog (running rfd on MTA
         // background_executor silently failed with COM RPC_E_CHANGED_MODE on Windows!).
@@ -14508,24 +14871,93 @@ impl VersyxDeskWorkbench {
                 return;
             }
             let _ = weak.update(cx, |this, cx| {
-                this.upload_paths_to_active_session(paths, cx);
+                if this.vault_status.locked
+                    || this.active_session_id.as_deref() != Some(expected_sid.as_str())
+                {
+                    return;
+                }
+                this.upload_paths_to_active_session(paths, remote_dir, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn pick_and_upload_folder_to_dir(
+        &mut self,
+        remote_dir: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vault_status.locked {
+            return;
+        }
+        let Some(sess) = self.active_session.clone() else {
+            self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        };
+        let info = sess.get_info();
+        if info.protocol != HostProtocol::Native
+            || !info.connected
+            || !info.file_transfer_v2_supported
+            || !info.file_browser_supported
+        {
+            self.show_toast(
+                "Recursive folder uploads require a connected Versyx Native v0.1.28+ host",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        if !info.files_allowed {
+            self.show_toast(
+                "File transfers are disabled for this access token",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        let expected_sid = sess.id.clone();
+        let prompt_rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Send Folder to PC".into()),
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(paths))) = prompt_rx.await else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let _ = weak.update(cx, |this, cx| {
+                if this.vault_status.locked
+                    || this.active_session_id.as_deref() != Some(expected_sid.as_str())
+                {
+                    return;
+                }
+                this.upload_paths_to_active_session(paths, remote_dir, cx);
             });
         })
         .detach();
     }
 
     pub fn stage_dropped_files(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
-        if paths.is_empty() {
+        if paths.is_empty() || self.vault_status.locked {
             return;
         }
-        self.upload_paths_to_active_session(paths.to_vec(), cx);
+        self.upload_paths_to_active_session(paths.to_vec(), None, cx);
     }
 
     fn upload_paths_to_active_session(
         &mut self,
         paths: Vec<std::path::PathBuf>,
+        remote_dir: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.vault_status.locked {
+            return;
+        }
         let Some(sess) = self.active_session.clone() else {
             self.show_toast("Connect to a Windows target first", "warning", cx);
             return;
@@ -14542,6 +14974,7 @@ impl VersyxDeskWorkbench {
             return;
         }
         let v2_supported = info.file_transfer_v2_supported;
+        let folder_sync_supported = is_native && v2_supported && info.file_browser_supported;
         let max_label = if v2_supported {
             let max_bytes = if info.max_chunked_file_bytes > 0 {
                 info.max_chunked_file_bytes
@@ -14555,9 +14988,10 @@ impl VersyxDeskWorkbench {
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let Ok((chunked_started, legacy_uploaded, first_err, failed)) = rt
+            let Ok((chunked_started, folders_started, legacy_uploaded, first_err, failed)) = rt
                 .spawn(async move {
                     let mut chunked_n = 0usize;
+                    let mut folder_n = 0usize;
                     let mut legacy_n = 0usize;
                     let mut errs = 0usize;
                     let mut first_error: Option<String> = None;
@@ -14565,6 +14999,81 @@ impl VersyxDeskWorkbench {
                         versyxdesk_core::desktop::native_proto::MAX_CONCURRENT_FILE_TRANSFERS;
                     let total_paths = paths.len();
                     'paths: for (idx, path) in paths.into_iter().enumerate() {
+                        // Inspect local path kind off Tokio worker threads so dropped folders route
+                        // to recursive folder sync while symlinks/junctions/disallowed reparse points
+                        // (including WSL symlinks & appexec links) are skipped safely (preserving OneDrive).
+                        let meta_path = path.clone();
+                        let meta_res = tokio::task::spawn_blocking(move || {
+                            if versyxdesk_core::desktop::native_proto::is_disallowed_reparse_path(
+                                &meta_path,
+                            )
+                            .map_err(std::io::Error::other)?
+                            {
+                                return Ok((true, false));
+                            }
+                            let meta = std::fs::symlink_metadata(&meta_path)?;
+                            Ok::<(bool, bool), std::io::Error>((
+                                meta.file_type().is_symlink(),
+                                meta.is_dir(),
+                            ))
+                        })
+                        .await;
+                        let is_dir = match meta_res {
+                            Ok(Ok((true, _))) => {
+                                errs += 1;
+                                if first_error.is_none() {
+                                    first_error = Some(
+                                        "Symlinks and NTFS junctions are skipped for safety."
+                                            .into(),
+                                    );
+                                }
+                                continue;
+                            }
+                            Ok(Ok((false, dir))) => dir,
+                            Ok(Err(err)) => {
+                                errs += 1;
+                                if first_error.is_none() {
+                                    first_error = Some(format!("Cannot inspect path: {err}"));
+                                }
+                                continue;
+                            }
+                            Err(err) => {
+                                errs += 1;
+                                if first_error.is_none() {
+                                    first_error = Some(format!("Path check failed: {err}"));
+                                }
+                                continue;
+                            }
+                        };
+
+                        if is_dir {
+                            if !folder_sync_supported {
+                                errs += 1;
+                                if first_error.is_none() {
+                                    first_error = Some(
+                                        "Upgrade VersyxDesk-Host to v0.1.28+ for recursive folder uploads."
+                                            .into(),
+                                    );
+                                }
+                                continue;
+                            }
+                            match sess
+                                .upload_folder_from_path(path.clone(), remote_dir.clone())
+                                .await
+                            {
+                                Ok(_) => {
+                                    folder_n += 1;
+                                }
+                                Err(err) => {
+                                    errs += 1;
+                                    if first_error.is_none() {
+                                        first_error = Some(err);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+
                         // Queue multi-file drops cleanly behind active chunked transfer slots so
                         // dropping 3+ files never fails files 3..N with a concurrency-cap error,
                         // and abort the remaining batch cleanly if the session disconnects.
@@ -14604,7 +15113,10 @@ impl VersyxDeskWorkbench {
                                 }
                                 break 'paths;
                             }
-                            match sess.upload_file_from_path(path.clone()).await {
+                            match sess
+                                .upload_file_from_path_to_dir(path.clone(), remote_dir.clone())
+                                .await
+                            {
                                 Ok(UploadPathOutcome::Chunked(_)) => {
                                     chunked_n += 1;
                                     break;
@@ -14633,14 +15145,16 @@ impl VersyxDeskWorkbench {
                             }
                         }
                     }
-                    (chunked_n, legacy_n, first_error, errs)
+                    (chunked_n, folder_n, legacy_n, first_error, errs)
                 })
                 .await
             else {
                 return;
             };
             let _ = weak.update(cx, |this, cx| {
-                if this.active_session_id.as_deref() != Some(expected_sid.as_str()) {
+                if this.vault_status.locked
+                    || this.active_session_id.as_deref() != Some(expected_sid.as_str())
+                {
                     return;
                 }
                 if let Some(ref active) = this.active_session {
@@ -14649,9 +15163,15 @@ impl VersyxDeskWorkbench {
                 if legacy_uploaded > 0 {
                     this.refresh_transferred_files_async(cx);
                 }
-                let total_ok = chunked_started + legacy_uploaded;
+                let total_ok = chunked_started + folders_started + legacy_uploaded;
                 if total_ok > 0 && failed == 0 {
-                    if !is_native && legacy_uploaded > 0 {
+                    if folders_started > 0 {
+                        this.show_toast(
+                            format!("Started recursive upload for {folders_started} folder(s)"),
+                            "info",
+                            cx,
+                        );
+                    } else if !is_native && legacy_uploaded > 0 {
                         this.show_toast(
                             format!("Staged {legacy_uploaded} file(s) in local transfer folder"),
                             "info",
@@ -14661,7 +15181,7 @@ impl VersyxDeskWorkbench {
                 } else if total_ok > 0 {
                     let detail = first_err
                         .map(|e| format!(": {e}"))
-                        .unwrap_or_else(|| format!(" (folders or >{max_label})"));
+                        .unwrap_or_else(|| format!(" (>{max_label})"));
                     this.show_toast(
                         format!("Started {total_ok} transfer(s); {failed} skipped{detail}"),
                         "warning",
@@ -14669,7 +15189,7 @@ impl VersyxDeskWorkbench {
                     );
                 } else if failed > 0 {
                     let msg = first_err.unwrap_or_else(|| {
-                        format!("Transfer failed (folders or files >{max_label} are not supported)")
+                        format!("Transfer failed (files >{max_label} are not supported)")
                     });
                     this.show_toast(msg, "warning", cx);
                 }
@@ -14743,6 +15263,18 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn pull_remote_file(&mut self, filename: String, cx: &mut Context<Self>) {
+        self.pull_remote_file_from_dir(filename, None, cx);
+    }
+
+    pub fn pull_remote_file_from_dir(
+        &mut self,
+        filename: String,
+        remote_dir: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vault_status.locked {
+            return;
+        }
         let Some(sess) = self.active_session.clone() else {
             self.show_toast("Connect to a Windows target first", "warning", cx);
             return;
@@ -14752,11 +15284,110 @@ impl VersyxDeskWorkbench {
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let res = rt
-                .spawn(async move { sess.start_remote_file_pull(&filename, None).await })
+                .spawn(async move {
+                    sess.start_remote_file_pull_from_dir(&filename, remote_dir, None)
+                        .await
+                })
                 .await
                 .unwrap_or_else(|e| Err(format!("Failed starting file pull: {e}")));
             let _ = weak.update(cx, |this, cx| {
-                if this.active_session_id.as_deref() != Some(expected_sid.as_str()) {
+                if this.vault_status.locked
+                    || this.active_session_id.as_deref() != Some(expected_sid.as_str())
+                {
+                    return;
+                }
+                if let Some(ref active) = this.active_session {
+                    this.active_transfers = active.list_transfers();
+                }
+                if let Err(err) = res {
+                    this.show_toast(err, "warning", cx);
+                } else {
+                    this.show_toast("Started file download to Downloads\\VersyxDesk", "info", cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn pull_remote_folder(
+        &mut self,
+        remote_dir: Option<String>,
+        folder_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vault_status.locked {
+            return;
+        }
+        let Some(sess) = self.active_session.clone() else {
+            self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        };
+        let expected_sid = sess.id.clone();
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move {
+                    sess.start_remote_folder_pull(remote_dir, &folder_name, None)
+                        .await
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Failed starting folder pull: {e}")));
+            let _ = weak.update(cx, |this, cx| {
+                if this.vault_status.locked
+                    || this.active_session_id.as_deref() != Some(expected_sid.as_str())
+                {
+                    return;
+                }
+                if let Some(ref active) = this.active_session {
+                    this.active_transfers = active.list_transfers();
+                }
+                match res {
+                    Ok(batch) => {
+                        let trunc = if batch.truncated {
+                            " (truncated at host cap)"
+                        } else {
+                            ""
+                        };
+                        this.show_toast(
+                            format!(
+                                "Pulling folder \"{}\" ({} file(s)){trunc}",
+                                batch.label, batch.files_total
+                            ),
+                            "info",
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        this.show_toast(err, "warning", cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn resume_file_transfer(&mut self, transfer_id: u64, cx: &mut Context<Self>) {
+        if self.vault_status.locked {
+            return;
+        }
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        let expected_sid = sess.id.clone();
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move { sess.resume_file_transfer(transfer_id).await })
+                .await
+                .unwrap_or_else(|e| Err(format!("Failed resuming transfer: {e}")));
+            let _ = weak.update(cx, |this, cx| {
+                if this.vault_status.locked
+                    || this.active_session_id.as_deref() != Some(expected_sid.as_str())
+                {
                     return;
                 }
                 if let Some(ref active) = this.active_session {
@@ -14778,6 +15409,1270 @@ impl VersyxDeskWorkbench {
         let _ = sess.cancel_transfer(transfer_id);
         self.active_transfers = sess.list_transfers();
         cx.notify();
+    }
+
+    pub fn cancel_transfer_batch(&mut self, batch_id: String, cx: &mut Context<Self>) {
+        let Some(ref sess) = self.active_session else {
+            return;
+        };
+        let cancelled = sess.cancel_transfer_batch(&batch_id);
+        self.active_transfers = sess.list_transfers();
+        if cancelled {
+            self.show_toast("Cancelled folder transfer batch", "info", cx);
+        }
+        cx.notify();
+    }
+
+    // ==================== Opt-In ConPTY Integrated Remote Shell ====================
+
+    pub fn toggle_remote_shell_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell_drawer_open {
+            self.close_remote_shell_drawer(window, cx);
+            return;
+        }
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        let info = sess.get_info();
+        if info.protocol != HostProtocol::Native {
+            self.show_toast(
+                "Integrated Remote Shell is only available on Versyx Native sessions",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        self.close_topbar_popovers();
+        self.shell_drawer_open = true;
+        let is_owner = !matches!(info.token_role, Some(role) if role != TokenRole::Owner);
+        let has_tabs = self
+            .remote_shells
+            .get(&info.id)
+            .is_some_and(|st| !st.tabs.is_empty());
+        if !has_tabs && info.connected && info.remote_shell_supported && is_owner && info.remote_shell_allowed
+        {
+            self.open_remote_shell_tab(RemoteShellKind::PowerShell, None, window, cx);
+            return;
+        }
+        if has_tabs {
+            self.focus_remote_shell(window, cx);
+        } else {
+            self.unlock_relative_mouse(true, cx);
+            self.cancel_active_pinch();
+            self.release_held_modifiers(cx);
+            self.sync_keyboard_grab_arming(window);
+            cx.notify();
+        }
+    }
+
+    pub fn close_remote_shell_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shell_drawer_open {
+            return;
+        }
+        self.shell_drawer_open = false;
+        self.shell_surface_bounds.set(None);
+        self.restore_viewport_focus_if_unblocked(window, cx);
+        self.sync_keyboard_grab_arming(window);
+        cx.notify();
+    }
+
+    pub fn focus_remote_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.unlock_relative_mouse(true, cx);
+        self.cancel_active_pinch();
+        self.release_held_modifiers(cx);
+        window.focus(&self.shell_focus, cx);
+        self.sync_keyboard_grab_arming(window);
+        cx.notify();
+    }
+
+    fn ensure_shell_watcher(&mut self, sess: Arc<DesktopSession>, cx: &mut Context<Self>) {
+        let sid = sess.id.clone();
+        if self.shell_watcher_tasks.contains_key(&sid) {
+            return;
+        }
+        let mut rx = sess.subscribe_shell_events();
+        let sid_task = sid.clone();
+        let task = cx.spawn(async move |weak, cx| {
+            loop {
+                let mut batch: Vec<RemoteShellUpdate> = Vec::new();
+                let mut lagged_total = 0u64;
+                let mut closed = false;
+                match rx.recv().await {
+                    Ok(first) => {
+                        batch.push(first);
+                        // Drain up to 63 additional queued updates per wake so high-throughput
+                        // ConPTY output batches into a single Workbench repaint without starving 60 FPS video.
+                        for _ in 0..63 {
+                            match rx.try_recv() {
+                                Ok(next) => batch.push(next),
+                                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                                    lagged_total = lagged_total.saturating_add(skipped);
+                                }
+                                Err(broadcast::error::TryRecvError::Empty) => break,
+                                Err(broadcast::error::TryRecvError::Closed) => {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        lagged_total = lagged_total.saturating_add(skipped);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+                let alive = weak
+                    .update(cx, |this, cx| {
+                        let mut need_notify = false;
+                        for update in batch {
+                            if this.apply_shell_update(&sid_task, update, cx) {
+                                need_notify = true;
+                            }
+                        }
+                        if lagged_total > 0
+                            && let Some(st) = this.remote_shells.get_mut(&sid_task)
+                            && let Some(tab) = st.active_tab_mut()
+                        {
+                            tab.lagged_events = tab.lagged_events.saturating_add(lagged_total);
+                            if this.active_session_id.as_deref() == Some(sid_task.as_str())
+                                && this.shell_drawer_open
+                            {
+                                need_notify = true;
+                            }
+                        }
+                        if need_notify {
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive || closed {
+                    break;
+                }
+            }
+        });
+        self.shell_watcher_tasks.insert(sid, task);
+    }
+
+    /// Applies one `RemoteShellUpdate` and returns `true` when the visible UI needs repainting.
+    /// Suppresses full Workbench repaints for background sessions, closed drawers, or inactive tabs.
+    fn apply_shell_update(
+        &mut self,
+        sid: &str,
+        update: RemoteShellUpdate,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let is_active_sess = self.active_session_id.as_deref() == Some(sid);
+        match update {
+            RemoteShellUpdate::Opened {
+                shell_id,
+                shell_kind,
+                shell_label,
+                cwd,
+            } => {
+                let (cols, rows) = self.current_shell_grid_size();
+                let st = self.remote_shells.entry(sid.to_string()).or_default();
+                st.banner_error = None;
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.shell_id == shell_id) {
+                    tab.kind = shell_kind;
+                    tab.label = shell_label;
+                    tab.cwd = cwd;
+                    tab.status = crate::shell_drawer::ShellTabStatus::Running;
+                } else {
+                    st.tabs.push(crate::shell_drawer::RemoteShellTab {
+                        shell_id,
+                        kind: shell_kind,
+                        label: shell_label,
+                        cwd: cwd.clone(),
+                        initial_cwd: cwd,
+                        emu: TerminalEmulator::new(cols, rows),
+                        status: crate::shell_drawer::ShellTabStatus::Running,
+                        scroll_offset: 0,
+                        last_sent_cols: cols,
+                        last_sent_rows: rows,
+                        last_resize_sent_at: None,
+                        lagged_events: 0,
+                    });
+                    if st.active_tab_id.is_none() {
+                        st.active_tab_id = Some(shell_id);
+                    }
+                }
+                is_active_sess
+            }
+            RemoteShellUpdate::Output { shell_id, data } => {
+                let mut touched_active_tab = false;
+                if let Some(st) = self.remote_shells.get_mut(sid) {
+                    touched_active_tab = st.active_tab_id == Some(shell_id);
+                    if let Some(tab) = st.tabs.iter_mut().find(|t| t.shell_id == shell_id) {
+                        let prev_sb = tab.emu.scrollback_len();
+                        tab.emu.feed_bytes(&data);
+                        let next_sb = tab.emu.scrollback_len();
+                        if tab.scroll_offset > 0 {
+                            let added = next_sb.saturating_sub(prev_sb);
+                            tab.scroll_offset = tab.scroll_offset.saturating_add(added).min(next_sb);
+                        }
+                    }
+                }
+                is_active_sess && self.shell_drawer_open && touched_active_tab
+            }
+            RemoteShellUpdate::Exited {
+                shell_id,
+                exit_code,
+                reason,
+            } => {
+                if let Some(st) = self.remote_shells.get_mut(sid)
+                    && let Some(tab) = st.tabs.iter_mut().find(|t| t.shell_id == shell_id)
+                {
+                    tab.status = crate::shell_drawer::ShellTabStatus::Exited { exit_code, reason };
+                }
+                is_active_sess
+            }
+            RemoteShellUpdate::Error { shell_id, message } => {
+                let st = self.remote_shells.entry(sid.to_string()).or_default();
+                if shell_id == 0 {
+                    st.banner_error = Some(message.clone());
+                } else if let Some(tab) = st.tabs.iter_mut().find(|t| t.shell_id == shell_id) {
+                    tab.status = crate::shell_drawer::ShellTabStatus::Error(message.clone());
+                } else {
+                    st.banner_error = Some(message.clone());
+                }
+                if is_active_sess {
+                    self.show_toast(message, "warning", cx);
+                }
+                is_active_sess
+            }
+            RemoteShellUpdate::PolicyChanged { allowed, message } => {
+                let st = self.remote_shells.entry(sid.to_string()).or_default();
+                if !allowed {
+                    let msg = message
+                        .clone()
+                        .unwrap_or_else(|| "Remote shell disabled on host.".into());
+                    for tab in &mut st.tabs {
+                        if tab.status.is_live() {
+                            tab.status = crate::shell_drawer::ShellTabStatus::Exited {
+                                exit_code: None,
+                                reason: Some(msg.clone()),
+                            };
+                        }
+                    }
+                    if is_active_sess {
+                        self.show_toast(msg, "warning", cx);
+                    }
+                } else {
+                    st.banner_error = None;
+                }
+                is_active_sess
+            }
+            RemoteShellUpdate::SessionDisconnected { reason } => {
+                if let Some(st) = self.remote_shells.get_mut(sid) {
+                    for tab in &mut st.tabs {
+                        if tab.status.is_live() {
+                            tab.status =
+                                crate::shell_drawer::ShellTabStatus::Disconnected(reason.clone());
+                        }
+                    }
+                }
+                is_active_sess
+            }
+        }
+    }
+
+    fn current_shell_grid_size(&self) -> (u16, u16) {
+        if let Some(b) = self.shell_surface_bounds.get() {
+            let w: f32 = b.size.width.into();
+            let h: f32 = b.size.height.into();
+            if w > 10.0 && h > 10.0 {
+                return crate::shell_drawer::compute_terminal_grid_size(w, h);
+            }
+        }
+        let stage_w: f32 = self
+            .viewport_bounds
+            .get()
+            .map(|b| f32::from(b.size.width) - 24.0)
+            .unwrap_or(920.0);
+        let drawer_h = if self.shell_drawer_expanded {
+            crate::shell_drawer::SHELL_DRAWER_EXPANDED_HEIGHT - 36.0
+        } else {
+            crate::shell_drawer::SHELL_DRAWER_COMPACT_HEIGHT - 36.0
+        };
+        crate::shell_drawer::compute_terminal_grid_size(stage_w, drawer_h)
+    }
+
+    pub fn open_remote_shell_tab(
+        &mut self,
+        kind: RemoteShellKind,
+        initial_cwd: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.active_session.clone() else {
+            self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        };
+        let sid = sess.id.clone();
+        let live_now = self
+            .remote_shells
+            .get(&sid)
+            .map(|s| s.live_tab_count())
+            .unwrap_or(0);
+        if live_now >= MAX_CONCURRENT_SHELLS_PER_CLIENT {
+            self.show_toast(
+                format!(
+                    "Maximum {MAX_CONCURRENT_SHELLS_PER_CLIENT} simultaneous shell tabs reached"
+                ),
+                "warning",
+                cx,
+            );
+            return;
+        }
+        // Subscribe BEFORE opening so the immediate `Opened` & initial prompt bytes are never missed.
+        self.ensure_shell_watcher(sess.clone(), cx);
+        let (cols, rows) = self.current_shell_grid_size();
+        self.shell_drawer_open = true;
+        match sess.open_remote_shell(kind, cols, rows, initial_cwd.clone()) {
+            Ok(shell_id) => {
+                let st = self.remote_shells.entry(sid).or_default();
+                st.banner_error = None;
+                st.tabs.push(crate::shell_drawer::RemoteShellTab {
+                    shell_id,
+                    kind,
+                    label: kind.short_label().to_string(),
+                    cwd: initial_cwd.clone(),
+                    initial_cwd,
+                    emu: TerminalEmulator::new(cols, rows),
+                    status: crate::shell_drawer::ShellTabStatus::Opening,
+                    scroll_offset: 0,
+                    last_sent_cols: cols,
+                    last_sent_rows: rows,
+                    last_resize_sent_at: None,
+                    lagged_events: 0,
+                });
+                st.active_tab_id = Some(shell_id);
+                self.focus_remote_shell(window, cx);
+            }
+            Err(err) => {
+                let st = self.remote_shells.entry(sid).or_default();
+                st.banner_error = Some(err.clone());
+                self.show_toast(err, "warning", cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn select_remote_shell_tab(
+        &mut self,
+        shell_id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sid) = self.active_session_id.clone() else {
+            return;
+        };
+        if let Some(st) = self.remote_shells.get_mut(&sid)
+            && st.tabs.iter().any(|t| t.shell_id == shell_id)
+        {
+            st.active_tab_id = Some(shell_id);
+            self.focus_remote_shell(window, cx);
+        }
+    }
+
+    pub fn close_remote_shell_tab(
+        &mut self,
+        shell_id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sid) = self.active_session_id.clone() else {
+            return;
+        };
+        if let Some(ref sess) = self.active_session {
+            let _ = sess.close_remote_shell(shell_id);
+        }
+        if let Some(st) = self.remote_shells.get_mut(&sid) {
+            st.tabs.retain(|t| t.shell_id != shell_id);
+            if st.active_tab_id == Some(shell_id) {
+                st.active_tab_id = st.tabs.last().map(|t| t.shell_id);
+            }
+            if st.tabs.is_empty() {
+                self.shell_surface_bounds.set(None);
+                self.restore_viewport_focus_if_unblocked(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn restart_remote_shell_tab(
+        &mut self,
+        old_shell_id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sid) = self.active_session_id.clone() else {
+            return;
+        };
+        let live_now = self
+            .remote_shells
+            .get(&sid)
+            .map(|s| s.live_tab_count())
+            .unwrap_or(0);
+        if live_now >= MAX_CONCURRENT_SHELLS_PER_CLIENT {
+            self.show_toast(
+                format!(
+                    "Close a live shell tab first (max {MAX_CONCURRENT_SHELLS_PER_CLIENT} simultaneous tabs)"
+                ),
+                "warning",
+                cx,
+            );
+            return;
+        }
+        let (kind, initial_cwd) = self
+            .remote_shells
+            .get(&sid)
+            .and_then(|st| st.tabs.iter().find(|t| t.shell_id == old_shell_id))
+            .map(|t| (t.kind, t.initial_cwd.clone()))
+            .unwrap_or((RemoteShellKind::PowerShell, None));
+        let prev_count = self
+            .remote_shells
+            .get(&sid)
+            .map(|s| s.tabs.len())
+            .unwrap_or(0);
+        self.open_remote_shell_tab(kind, initial_cwd, window, cx);
+        let opened_new = self
+            .remote_shells
+            .get(&sid)
+            .is_some_and(|s| s.tabs.len() > prev_count);
+        if opened_new && let Some(st) = self.remote_shells.get_mut(&sid) {
+            st.tabs.retain(|t| t.shell_id != old_shell_id);
+            if st.active_tab_id == Some(old_shell_id) {
+                st.active_tab_id = st.tabs.last().map(|t| t.shell_id);
+            }
+        }
+    }
+
+    pub fn send_active_shell_tab(
+        &mut self,
+        shift: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.shell_drawer_open
+            || self.has_active_overlay()
+            || !self.shell_focus.is_focused(window)
+        {
+            return;
+        }
+        let bytes = if shift {
+            b"\x1b[Z".to_vec()
+        } else {
+            vec![b'\t']
+        };
+        self.send_bytes_to_active_shell(bytes, cx);
+    }
+
+    fn send_bytes_to_active_shell(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if bytes.is_empty() || self.vault_status.locked || self.has_active_overlay() {
+            return;
+        }
+        let (Some(sess), Some(sid)) = (self.active_session.clone(), self.active_session_id.clone())
+        else {
+            return;
+        };
+        let Some(st) = self.remote_shells.get_mut(&sid) else {
+            return;
+        };
+        let Some(tab) = st.active_tab_mut() else {
+            return;
+        };
+        if !tab.status.is_live() {
+            return;
+        }
+        tab.scroll_offset = 0;
+        let shell_id = tab.shell_id;
+        if let Err(err) = sess.send_shell_input(shell_id, bytes) {
+            self.show_toast(err, "warning", cx);
+        }
+        cx.notify();
+    }
+
+    pub fn handle_shell_key_down(
+        &mut self,
+        evt: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.shell_drawer_open
+            || self.has_active_overlay()
+            || !self.shell_focus.is_focused(window)
+        {
+            return;
+        }
+        let mods = evt.keystroke.modifiers;
+        let key = evt.keystroke.key.as_str();
+
+        // Ctrl+Shift+C: Copy terminal text
+        if mods.control && mods.shift && !mods.alt && !mods.platform && key.eq_ignore_ascii_case("c")
+        {
+            self.copy_active_shell_output(cx);
+            cx.stop_propagation();
+            return;
+        }
+        // Ctrl+Shift+V: Paste local clipboard into active ConPTY shell
+        if mods.control && mods.shift && !mods.alt && !mods.platform && key.eq_ignore_ascii_case("v")
+        {
+            self.paste_into_active_shell(cx);
+            cx.stop_propagation();
+            return;
+        }
+        // Shift+PageUp / Shift+PageDown: local scrollback browsing
+        if mods.shift && !mods.control && !mods.alt && !mods.platform {
+            if key.eq_ignore_ascii_case("pageup") {
+                let page = self
+                    .active_session_id
+                    .as_deref()
+                    .and_then(|sid| self.remote_shells.get(sid))
+                    .and_then(|s| s.active_tab())
+                    .map(|t| (t.emu.rows() as isize / 2).max(4))
+                    .unwrap_or(8);
+                self.scroll_active_shell_lines(page, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key.eq_ignore_ascii_case("pagedown") {
+                let page = self
+                    .active_session_id
+                    .as_deref()
+                    .and_then(|sid| self.remote_shells.get(sid))
+                    .and_then(|s| s.active_tab())
+                    .map(|t| (t.emu.rows() as isize / 2).max(4))
+                    .unwrap_or(8);
+                self.scroll_active_shell_lines(-page, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        if mods.platform {
+            cx.stop_propagation();
+            return;
+        }
+
+        if let Some(vt_bytes) = encode_keystroke_to_vt(
+            key,
+            evt.keystroke.key_char.as_deref(),
+            mods.control,
+            mods.alt,
+            mods.shift,
+        ) {
+            self.send_bytes_to_active_shell(vt_bytes, cx);
+        }
+        cx.stop_propagation();
+    }
+
+    pub fn scroll_active_shell_lines(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(sid) = self.active_session_id.clone() else {
+            return;
+        };
+        if let Some(st) = self.remote_shells.get_mut(&sid)
+            && let Some(tab) = st.active_tab_mut()
+        {
+            let max_sb = tab.emu.scrollback_len();
+            let next = if delta >= 0 {
+                tab.scroll_offset.saturating_add(delta as usize).min(max_sb)
+            } else {
+                tab.scroll_offset.saturating_sub(delta.unsigned_abs())
+            };
+            if next != tab.scroll_offset {
+                tab.scroll_offset = next;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn jump_active_shell_to_bottom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sid) = self.active_session_id.clone() else {
+            return;
+        };
+        if let Some(st) = self.remote_shells.get_mut(&sid)
+            && let Some(tab) = st.active_tab_mut()
+        {
+            tab.scroll_offset = 0;
+        }
+        self.focus_remote_shell(window, cx);
+    }
+
+    pub fn copy_active_shell_output(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self.active_session_id.clone() else {
+            return;
+        };
+        let Some(text) = self
+            .remote_shells
+            .get(&sid)
+            .and_then(|st| st.active_tab())
+            .map(|t| t.emu.extract_plain_text(500))
+        else {
+            return;
+        };
+        if text.is_empty() {
+            self.show_toast("Shell screen is empty", "info", cx);
+            return;
+        }
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.show_toast("Copied shell output to clipboard", "info", cx);
+        cx.notify();
+    }
+
+    pub fn paste_into_active_shell(&mut self, cx: &mut Context<Self>) {
+        if self.vault_status.locked || self.has_active_overlay() {
+            return;
+        }
+        let (Some(sess), Some(sid)) = (self.active_session.clone(), self.active_session_id.clone())
+        else {
+            return;
+        };
+        let Some(shell_id) = self
+            .remote_shells
+            .get_mut(&sid)
+            .and_then(|st| st.active_tab_mut())
+            .and_then(|t| {
+                if t.status.is_live() {
+                    t.scroll_offset = 0;
+                    Some(t.shell_id)
+                } else {
+                    None
+                }
+            })
+        else {
+            return;
+        };
+        let Some(raw) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text().map(|s| s.to_string()))
+        else {
+            return;
+        };
+        let bytes = crate::shell_drawer::normalize_shell_paste(&raw);
+        if bytes.is_empty() {
+            return;
+        }
+        let expected_sid = sid.clone();
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move { sess.send_shell_input_async(shell_id, bytes).await })
+                .await
+                .unwrap_or_else(|e| Err(format!("Shell paste failed: {e}")));
+            if let Err(err) = res {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.vault_status.locked
+                        || this.active_session_id.as_deref() != Some(expected_sid.as_str())
+                    {
+                        return;
+                    }
+                    this.show_toast(err, "warning", cx);
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn clear_active_shell_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sid) = self.active_session_id.clone() else {
+            return;
+        };
+        if let Some(st) = self.remote_shells.get_mut(&sid) {
+            st.banner_error = None;
+            if let Some(tab) = st.active_tab_mut() {
+                tab.emu.clear_all();
+                tab.scroll_offset = 0;
+                tab.lagged_events = 0;
+            }
+        }
+        self.focus_remote_shell(window, cx);
+    }
+
+    /// Synchronizes local `TerminalEmulator` dimensions and debounced `0x3B Resize` control frames
+    /// against the measured GPUI shell surface bounds without triggering synchronous render notifies.
+    pub fn sync_shell_drawer_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shell_drawer_open {
+            return;
+        }
+        let Some(bounds) = self.shell_surface_bounds.get() else {
+            return;
+        };
+        let w: f32 = bounds.size.width.into();
+        let h: f32 = bounds.size.height.into();
+        if w <= 10.0 || h <= 10.0 {
+            return;
+        }
+        let (target_cols, target_rows) = crate::shell_drawer::compute_terminal_grid_size(w, h);
+        let (Some(sess), Some(sid)) = (self.active_session.clone(), self.active_session_id.clone())
+        else {
+            return;
+        };
+        let Some(st) = self.remote_shells.get_mut(&sid) else {
+            return;
+        };
+        let now = Instant::now();
+        let mut any_resized = false;
+        for tab in &mut st.tabs {
+            if tab.emu.cols() != target_cols || tab.emu.rows() != target_rows {
+                tab.emu.resize(target_cols, target_rows);
+                tab.scroll_offset = tab.scroll_offset.min(tab.emu.scrollback_len());
+                any_resized = true;
+            }
+            if tab.status.is_live()
+                && (tab.last_sent_cols != target_cols || tab.last_sent_rows != target_rows)
+                && tab
+                    .last_resize_sent_at
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(80))
+                && sess
+                    .resize_remote_shell(tab.shell_id, target_cols, target_rows)
+                    .is_ok()
+            {
+                tab.last_sent_cols = target_cols;
+                tab.last_sent_rows = target_rows;
+                tab.last_resize_sent_at = Some(now);
+            }
+        }
+        if any_resized {
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |_, cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            });
+        }
+    }
+
+    fn has_pending_shell_resize(&self) -> bool {
+        let Some(sid) = self.active_session_id.as_deref() else {
+            return false;
+        };
+        self.remote_shells.get(sid).is_some_and(|st| {
+            st.tabs.iter().any(|t| {
+                t.status.is_live()
+                    && (t.last_sent_cols != t.emu.cols() || t.last_sent_rows != t.emu.rows())
+            })
+        })
+    }
+
+    /// Trailing debounce flush called from `background_tick` so rapid window/sidebar drags never
+    /// leave remote ConPTY dimensions out of sync with the local `TerminalEmulator`.
+    fn flush_pending_shell_resizes(&mut self, now: Instant) {
+        let (Some(sess), Some(sid)) = (self.active_session.clone(), self.active_session_id.clone())
+        else {
+            return;
+        };
+        let Some(st) = self.remote_shells.get_mut(&sid) else {
+            return;
+        };
+        for tab in &mut st.tabs {
+            let cols = tab.emu.cols();
+            let rows = tab.emu.rows();
+            if tab.status.is_live()
+                && (tab.last_sent_cols != cols || tab.last_sent_rows != rows)
+                && tab
+                    .last_resize_sent_at
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(80))
+                && sess.resize_remote_shell(tab.shell_id, cols, rows).is_ok()
+            {
+                tab.last_sent_cols = cols;
+                tab.last_sent_rows = rows;
+                tab.last_resize_sent_at = Some(now);
+            }
+        }
+    }
+
+    // ==================== Opt-In Remote File Browser ====================
+
+    fn clear_file_browser_listing_cache(&mut self) {
+        self.file_browser_req_gen = self.file_browser_req_gen.wrapping_add(1);
+        self.file_browser_roots.clear();
+        self.file_browser_current_path = None;
+        self.file_browser_parent_path = None;
+        self.file_browser_entries.clear();
+        self.file_browser_truncated = false;
+        self.file_browser_loading = false;
+        self.file_browser_busy_op = None;
+        self.file_browser_error = None;
+        self.file_browser_new_folder_open = false;
+        self.file_browser_renaming_entry = None;
+        self.file_browser_pending_delete = None;
+    }
+
+    fn reset_file_browser_state(&mut self) {
+        self.clear_file_browser_listing_cache();
+        self.file_browser_open = false;
+        self.file_browser_session_id = None;
+    }
+
+    fn reconcile_file_browser_policy_change(
+        &mut self,
+        session_id: &str,
+        connected: bool,
+        is_owner: bool,
+        file_browser_supported: bool,
+        file_browser_allowed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.file_browser_open
+            || self.vault_status.locked
+            || self.file_browser_session_id.as_deref() != Some(session_id)
+        {
+            return;
+        }
+        if !file_browser_allowed || !is_owner {
+            if !self.file_browser_roots.is_empty()
+                || self.file_browser_current_path.is_some()
+                || !self.file_browser_entries.is_empty()
+                || self.file_browser_loading
+                || self.file_browser_busy_op.is_some()
+                || self.file_browser_error.is_some()
+            {
+                self.clear_file_browser_listing_cache();
+            }
+        } else if connected
+            && file_browser_supported
+            && self.file_browser_roots.is_empty()
+            && !self.file_browser_loading
+            && self.file_browser_error.is_none()
+        {
+            self.refresh_remote_file_browser_headless(cx);
+        }
+    }
+
+    pub fn open_remote_file_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_status.locked {
+            return;
+        }
+        let Some(sess) = self.active_session.clone() else {
+            self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        };
+        let info = sess.get_info();
+        if info.protocol != HostProtocol::Native {
+            self.show_toast(
+                "Remote File Browser is only available on Versyx Native sessions",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        self.unlock_relative_mouse(true, cx);
+        self.cancel_active_pinch();
+        self.pen_input.clear_window(self.window_hwnd);
+        self.release_held_modifiers(cx);
+        self.close_topbar_popovers();
+
+        let switching = self.file_browser_session_id.as_deref() != Some(sess.id.as_str());
+        if switching || self.pending_clear_file_browser_inputs {
+            self.reset_file_browser_state();
+            self.pending_clear_file_browser_inputs = false;
+            self.file_browser_filter_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.file_browser_new_folder_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.file_browser_rename_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+        }
+        self.file_browser_open = true;
+        self.file_browser_session_id = Some(sess.id.clone());
+        self.sync_keyboard_grab_arming(window);
+
+        let is_owner = !matches!(info.token_role, Some(role) if role != TokenRole::Owner);
+        if info.connected && info.file_browser_supported && is_owner && info.file_browser_allowed {
+            self.file_browser_filter_input
+                .update(cx, |inp, cx| inp.focus(window, cx));
+            self.refresh_remote_file_browser(window, cx);
+        } else {
+            self.clear_file_browser_listing_cache();
+            cx.notify();
+        }
+    }
+
+    pub fn close_remote_file_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.file_browser_open {
+            return;
+        }
+        self.file_browser_open = false;
+        self.file_browser_busy_op = None;
+        self.file_browser_new_folder_open = false;
+        self.file_browser_renaming_entry = None;
+        self.file_browser_pending_delete = None;
+        self.restore_viewport_focus_if_unblocked(window, cx);
+        self.sync_keyboard_grab_arming(window);
+        cx.notify();
+    }
+
+    pub fn refresh_remote_file_browser(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_remote_file_browser_headless(cx);
+    }
+
+    fn refresh_remote_file_browser_headless(&mut self, cx: &mut Context<Self>) {
+        if self.vault_status.locked {
+            return;
+        }
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        let expected_sid = sess.id.clone();
+        let target_dir = self.file_browser_current_path.clone();
+        let need_roots = self.file_browser_roots.is_empty() || target_dir.is_none();
+        self.file_browser_req_gen = self.file_browser_req_gen.wrapping_add(1);
+        let req_gen = self.file_browser_req_gen;
+        self.file_browser_loading = true;
+        self.file_browser_busy_op = None;
+        self.file_browser_error = None;
+        self.file_browser_pending_delete = None;
+        cx.notify();
+
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let outcome = rt
+                .spawn(async move {
+                    let roots = if need_roots {
+                        let r = sess.browse_remote_roots().await?;
+                        Some(r.roots)
+                    } else {
+                        None
+                    };
+                    let dir_to_open = target_dir.or_else(|| {
+                        roots
+                            .as_ref()
+                            .and_then(|list| list.first().map(|r| r.path.clone()))
+                    });
+                    let listing = if let Some(path) = dir_to_open {
+                        Some(sess.browse_remote_dir(&path).await?)
+                    } else {
+                        None
+                    };
+                    Ok::<_, String>((roots, listing))
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Remote browse failed: {e}")));
+
+            let _ = weak.update(cx, |this, cx| {
+                if !this.file_browser_open
+                    || this.vault_status.locked
+                    || this.file_browser_session_id.as_deref() != Some(expected_sid.as_str())
+                    || this.file_browser_req_gen != req_gen
+                {
+                    return;
+                }
+                this.file_browser_loading = false;
+                match outcome {
+                    Ok((roots_opt, listing_opt)) => {
+                        if let Some(roots) = roots_opt {
+                            this.file_browser_roots = roots;
+                        }
+                        if let Some(resp) = listing_opt {
+                            this.file_browser_current_path = resp.current_path;
+                            this.file_browser_parent_path = resp.parent_path;
+                            this.file_browser_entries = resp.entries;
+                            this.file_browser_truncated = resp.truncated;
+                        }
+                        this.file_browser_error = None;
+                    }
+                    Err(err) => {
+                        this.file_browser_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn browse_remote_dir_async(
+        &mut self,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vault_status.locked {
+            return;
+        }
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        let expected_sid = sess.id.clone();
+        self.file_browser_req_gen = self.file_browser_req_gen.wrapping_add(1);
+        let req_gen = self.file_browser_req_gen;
+        self.file_browser_loading = true;
+        self.file_browser_busy_op = None;
+        self.file_browser_error = None;
+        self.file_browser_new_folder_open = false;
+        self.file_browser_renaming_entry = None;
+        self.file_browser_pending_delete = None;
+        self.file_browser_filter_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.file_browser_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move { sess.browse_remote_dir(&path).await })
+                .await
+                .unwrap_or_else(|e| Err(format!("Remote directory listing failed: {e}")));
+            let _ = weak.update(cx, |this, cx| {
+                if !this.file_browser_open
+                    || this.vault_status.locked
+                    || this.file_browser_session_id.as_deref() != Some(expected_sid.as_str())
+                    || this.file_browser_req_gen != req_gen
+                {
+                    return;
+                }
+                this.file_browser_loading = false;
+                match res {
+                    Ok(resp) => {
+                        this.file_browser_current_path = resp.current_path;
+                        this.file_browser_parent_path = resp.parent_path;
+                        this.file_browser_entries = resp.entries;
+                        this.file_browser_truncated = resp.truncated;
+                        this.file_browser_error = None;
+                    }
+                    Err(err) => {
+                        this.file_browser_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_remote_new_folder_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_browser_new_folder_open = !self.file_browser_new_folder_open;
+        self.file_browser_renaming_entry = None;
+        self.file_browser_pending_delete = None;
+        if self.file_browser_new_folder_open {
+            self.file_browser_new_folder_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.file_browser_new_folder_input
+                .update(cx, |inp, cx| inp.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn submit_remote_create_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_status.locked || self.file_browser_busy_op.is_some() {
+            return;
+        }
+        let (Some(sess), Some(parent)) = (
+            self.active_session.clone(),
+            self.file_browser_current_path.clone(),
+        ) else {
+            return;
+        };
+        let name = self
+            .file_browser_new_folder_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            self.file_browser_error = Some("Enter a folder name first.".into());
+            cx.notify();
+            return;
+        }
+        let expected_sid = sess.id.clone();
+        self.file_browser_req_gen = self.file_browser_req_gen.wrapping_add(1);
+        let req_gen = self.file_browser_req_gen;
+        self.file_browser_busy_op = Some(format!("Creating folder \"{name}\"…"));
+        self.file_browser_error = None;
+        cx.notify();
+
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        let win_handle = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move { sess.create_remote_dir(&parent, &name).await })
+                .await
+                .unwrap_or_else(|e| Err(format!("Create folder failed: {e}")));
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if !this.file_browser_open
+                        || this.vault_status.locked
+                        || this.file_browser_session_id.as_deref() != Some(expected_sid.as_str())
+                        || this.file_browser_req_gen != req_gen
+                    {
+                        return;
+                    }
+                    this.file_browser_busy_op = None;
+                    match res {
+                        Ok(_) => {
+                            this.file_browser_new_folder_open = false;
+                            this.file_browser_new_folder_input
+                                .update(cx, |inp, cx| inp.set_value("", window, cx));
+                            this.refresh_remote_file_browser(window, cx);
+                        }
+                        Err(err) => {
+                            this.file_browser_error = Some(err);
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub fn start_remote_rename_entry(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_browser_busy_op.is_some() {
+            return;
+        }
+        self.file_browser_new_folder_open = false;
+        self.file_browser_pending_delete = None;
+        self.file_browser_renaming_entry = Some(name.clone());
+        self.file_browser_rename_input
+            .update(cx, |inp, cx| inp.set_value(name, window, cx));
+        self.file_browser_rename_input
+            .update(cx, |inp, cx| inp.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn submit_remote_rename_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_status.locked || self.file_browser_busy_op.is_some() {
+            return;
+        }
+        let (Some(sess), Some(parent), Some(old_name)) = (
+            self.active_session.clone(),
+            self.file_browser_current_path.clone(),
+            self.file_browser_renaming_entry.clone(),
+        ) else {
+            return;
+        };
+        let new_name = self
+            .file_browser_rename_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if new_name.is_empty() || new_name == old_name {
+            self.file_browser_renaming_entry = None;
+            cx.notify();
+            return;
+        }
+        let full_path = crate::file_browser::join_windows_child_path(&parent, &old_name);
+        let expected_sid = sess.id.clone();
+        self.file_browser_req_gen = self.file_browser_req_gen.wrapping_add(1);
+        let req_gen = self.file_browser_req_gen;
+        self.file_browser_busy_op = Some(format!("Renaming \"{old_name}\"…"));
+        self.file_browser_error = None;
+        cx.notify();
+
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        let win_handle = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move { sess.rename_remote_entry(&full_path, &new_name).await })
+                .await
+                .unwrap_or_else(|e| Err(format!("Rename failed: {e}")));
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if !this.file_browser_open
+                        || this.vault_status.locked
+                        || this.file_browser_session_id.as_deref() != Some(expected_sid.as_str())
+                        || this.file_browser_req_gen != req_gen
+                    {
+                        return;
+                    }
+                    this.file_browser_busy_op = None;
+                    match res {
+                        Ok(_) => {
+                            this.file_browser_renaming_entry = None;
+                            this.refresh_remote_file_browser(window, cx);
+                        }
+                        Err(err) => {
+                            this.file_browser_error = Some(err);
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub fn arm_or_delete_remote_entry(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vault_status.locked || self.file_browser_busy_op.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let confirmed = self
+            .file_browser_pending_delete
+            .as_ref()
+            .is_some_and(|(armed, exp)| armed == &name && now < *exp);
+        if !confirmed {
+            self.file_browser_pending_delete = Some((name, now + Duration::from_secs(4)));
+            cx.notify();
+            return;
+        }
+        self.file_browser_pending_delete = None;
+        let (Some(sess), Some(parent)) = (
+            self.active_session.clone(),
+            self.file_browser_current_path.clone(),
+        ) else {
+            return;
+        };
+        let full_path = crate::file_browser::join_windows_child_path(&parent, &name);
+        let expected_sid = sess.id.clone();
+        self.file_browser_req_gen = self.file_browser_req_gen.wrapping_add(1);
+        let req_gen = self.file_browser_req_gen;
+        self.file_browser_busy_op = Some(format!("Deleting \"{name}\"…"));
+        self.file_browser_error = None;
+        cx.notify();
+
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        let win_handle = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move { sess.delete_remote_entry(&full_path).await })
+                .await
+                .unwrap_or_else(|e| Err(format!("Delete failed: {e}")));
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if !this.file_browser_open
+                        || this.vault_status.locked
+                        || this.file_browser_session_id.as_deref() != Some(expected_sid.as_str())
+                        || this.file_browser_req_gen != req_gen
+                    {
+                        return;
+                    }
+                    this.file_browser_busy_op = None;
+                    match res {
+                        Ok(_) => {
+                            this.refresh_remote_file_browser(window, cx);
+                        }
+                        Err(err) => {
+                            this.file_browser_error = Some(err);
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     pub fn active_privacy_curtain_lock_local_input(&self) -> bool {
@@ -17105,6 +19000,12 @@ impl VersyxDeskWorkbench {
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.support_chat_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.file_browser_filter_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.file_browser_new_folder_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.file_browser_rename_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.cancel_edit_key_deck_entry(window, cx);
         self.clear_session_coop_inputs(window, cx);
         self.backup_import_preview = None;
@@ -17115,6 +19016,7 @@ impl VersyxDeskWorkbench {
         self.lock_vault_headless(cx);
         self.pending_clear_command_palette_input = false;
         self.pending_clear_support_chat_input = false;
+        self.pending_clear_file_browser_inputs = false;
         self.pending_clear_key_deck_inputs = false;
         if self.vault_status.locked && self.vault_status.mode == VaultLockMode::Passphrase {
             let focus_h = self.vault_unlock_passphrase_input.focus_handle(cx);
@@ -17171,6 +19073,23 @@ impl VersyxDeskWorkbench {
         self.own_support_chat_msg_ids.clear();
         self.own_support_chat_msg_order.clear();
         self.pending_clear_support_chat_input = true;
+        // Close live remote ConPTY shells on the host BEFORE clearing local shell maps so locking
+        // the vault with `disconnect_sessions_on_lock == false` never orphans remote shells.
+        for (sid, st) in &self.remote_shells {
+            if let Some(sess) = SESSION_MANAGER.get_session(sid) {
+                for tab in &st.tabs {
+                    if tab.status.is_live() {
+                        let _ = sess.close_remote_shell(tab.shell_id);
+                    }
+                }
+            }
+        }
+        self.shell_drawer_open = false;
+        self.shell_surface_bounds.set(None);
+        self.remote_shells.clear();
+        self.shell_watcher_tasks.clear();
+        self.reset_file_browser_state();
+        self.pending_clear_file_browser_inputs = true;
         self.desktop_notifier.clear_last_session();
 
         // Lock the vault FIRST so `is_vault_locked()` flips fail-closed and cancels in-flight
@@ -18484,5 +20403,28 @@ mod cursor_tests {
             pick_active_run_for_session(&runs, "sess-a", None).map(|r| r.run_id.as_str()),
             Some("r-2")
         );
+    }
+
+    #[test]
+    fn viewport_pen_exclusion_rects_cover_shell_drawer_and_stacked_support_chat() {
+        use super::compute_viewport_pen_exclusion_rects;
+        use gpui::{Bounds, point, px, size};
+
+        let vb = Bounds::new(point(px(0.0), px(40.0)), size(px(1000.0), px(800.0)));
+        let rects = compute_viewport_pen_exclusion_rects(
+            vb, false, false, false, false, false, true, false, true, false,
+        );
+        let chat = rects[2].expect("stacked support chat rect");
+        let shell = rects[4].expect("remote shell drawer rect");
+
+        // Shell drawer sits at bottom 12px margin spanning [12..988], height 264px -> [564..828]
+        assert_eq!(shell.0, 12.0);
+        assert_eq!(shell.2, 988.0);
+        assert_eq!(shell.3, 828.0);
+        assert!((shell.3 - shell.1 - 264.0).abs() < 0.5);
+
+        // Support Chat sits cleanly above the shell drawer without overlapping it or top edge
+        assert!(chat.3 <= shell.1, "chat bottom {} must sit above shell top {}", chat.3, shell.1);
+        assert!(chat.1 >= 40.0, "chat top {} must stay inside stage", chat.1);
     }
 }

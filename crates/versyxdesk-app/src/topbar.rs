@@ -2323,6 +2323,196 @@ pub fn render_topbar(
                                 )
                             },
                         )
+                        // Opt-In ConPTY Integrated Remote Shell toggle (Native v0.1.28+ Owner)
+                        .when_some(
+                            active_info.filter(|i| {
+                                i.protocol == HostProtocol::Native
+                                    && i.connected
+                                    && i.remote_shell_supported
+                                    && !matches!(
+                                        i.token_role,
+                                        Some(role)
+                                            if role
+                                                != versyxdesk_core::desktop::native_proto::TokenRole::Owner
+                                    )
+                            }),
+                            |row, info| {
+                                let shell_open = wb.shell_drawer_open;
+                                let live_tabs = wb
+                                    .remote_shells
+                                    .get(&info.id)
+                                    .map(|s| s.live_tab_count())
+                                    .unwrap_or(0);
+                                let allowed = info.remote_shell_allowed;
+                                let tip: gpui::SharedString = if shell_open {
+                                    "Hide Remote Shell Drawer (Ctrl+`)".into()
+                                } else if !allowed {
+                                    "Remote Shell (opt-in — enable in Host Card Settings)".into()
+                                } else if live_tabs > 0 {
+                                    format!("Show Remote Shell ({live_tabs} live tab(s)) (Ctrl+`)")
+                                        .into()
+                                } else {
+                                    "Open Integrated Remote Shell (Ctrl+`)".into()
+                                };
+                                row.child(
+                                    div()
+                                        .id("tb-remote-shell-toggle")
+                                        .flex_none()
+                                        .h(px(CTRL_HEIGHT))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(if tight_bar { 3. } else { 5. }))
+                                        .px(px(if ultra_tight_bar {
+                                            5.
+                                        } else if tight_bar {
+                                            6.
+                                        } else {
+                                            7.
+                                        }))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if shell_open {
+                                            theme::bg_selected()
+                                        } else if live_tabs > 0 {
+                                            theme::signal_live_bg()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .border_1()
+                                        .border_color(if shell_open {
+                                            theme::border_strong()
+                                        } else if live_tabs > 0 {
+                                            theme::signal_live_border()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if shell_open {
+                                            theme::text_white()
+                                        } else if live_tabs > 0 {
+                                            theme::signal_live_text()
+                                        } else if allowed {
+                                            theme::text_secondary()
+                                        } else {
+                                            theme::text_dim()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            if shell_open {
+                                                s
+                                            } else {
+                                                s.bg(theme::bg_hover())
+                                                    .text_color(theme::text_white())
+                                            }
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_remote_shell_drawer(window, cx);
+                                        }))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                        .child(
+                                            Icon::new(IconName::SquareTerminal).size(px(12.5)),
+                                        )
+                                        .when(!tight_bar || shell_open || live_tabs > 0, |btn| {
+                                            btn.child("Shell")
+                                        })
+                                        .when(live_tabs > 0, |btn| {
+                                            btn.child(
+                                                div()
+                                                    .px(px(4.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::signal_live())
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(9.5))
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(rgba(0x0b0b0bff))
+                                                    .child(live_tabs.to_string()),
+                                            )
+                                        }),
+                                )
+                            },
+                        )
+                        // Opt-In Remote File Browser button (Native v0.1.28+ Owner)
+                        .when_some(
+                            active_info.filter(|i| {
+                                i.protocol == HostProtocol::Native
+                                    && i.connected
+                                    && i.file_browser_supported
+                                    && !matches!(
+                                        i.token_role,
+                                        Some(role)
+                                            if role
+                                                != versyxdesk_core::desktop::native_proto::TokenRole::Owner
+                                    )
+                            }),
+                            |row, info| {
+                                let fb_open = wb.file_browser_open;
+                                let allowed = info.file_browser_allowed;
+                                let tip: gpui::SharedString = if allowed {
+                                    "Open Remote File Browser".into()
+                                } else {
+                                    "Remote File Browser (opt-in — enable in Host Card Settings)"
+                                        .into()
+                                };
+                                row.child(
+                                    div()
+                                        .id("tb-file-browser-toggle")
+                                        .flex_none()
+                                        .h(px(CTRL_HEIGHT))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(if tight_bar { 3. } else { 5. }))
+                                        .px(px(if ultra_tight_bar {
+                                            5.
+                                        } else if tight_bar {
+                                            6.
+                                        } else {
+                                            7.
+                                        }))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if fb_open {
+                                            theme::bg_selected()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .border_1()
+                                        .border_color(if fb_open {
+                                            theme::border_strong()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if fb_open {
+                                            theme::text_white()
+                                        } else if allowed {
+                                            theme::text_secondary()
+                                        } else {
+                                            theme::text_dim()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            if fb_open {
+                                                s
+                                            } else {
+                                                s.bg(theme::bg_hover())
+                                                    .text_color(theme::text_white())
+                                            }
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_remote_file_browser(window, cx);
+                                        }))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                        .child(Icon::new(VersyxIcon::Folder).size(px(12.5)))
+                                        .when(!tight_bar || fb_open, |btn| btn.child("Files")),
+                                )
+                            },
+                        )
                         .child(
                             div()
                                 .id("tb-fullscreen")

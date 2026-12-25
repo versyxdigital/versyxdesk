@@ -21,18 +21,72 @@ use std::path::{Path, PathBuf};
 use versyxdesk_core::desktop::native_proto::{
     FileBrowserOp, FileBrowserRequestPayload, FileBrowserResponsePayload, MAX_BROWSE_ENTRIES,
     MAX_CHUNKED_FILE_BYTES, MAX_RELATIVE_PATH_DEPTH, MAX_WALK_FOLDER_FILES,
-    MAX_WALK_FOLDER_PAGE_ENTRIES, MAX_WALK_FOLDER_TOTAL_BYTES, RESUME_PART_FILE_PREFIX,
-    RemoteBrowseEntry, RemoteBrowseRoot, RemoteBrowseRootKind, RemoteWalkFileEntry,
-    is_disallowed_reparse_path, sanitize_remote_browse_path,
+    MAX_WALK_FOLDER_PAGE_ENTRIES, MAX_WALK_FOLDER_TOTAL_BYTES, RemoteBrowseEntry,
+    RemoteBrowseRoot, RemoteBrowseRootKind, RemoteWalkFileEntry, is_disallowed_reparse_path,
+    is_reserved_transfer_temp_name, sanitize_remote_browse_path,
     validate_dir_chain_no_disallowed_reparse, validate_strict_windows_segment,
 };
 
-const HOST_PART_FILE_PREFIX: &str = ".vxd-part-";
 const MAX_BROWSE_SCAN_ENTRIES: usize = 8_192;
 const MAX_WALK_DIRS: usize = 4_096;
 
 fn is_reserved_temp_name(name: &str) -> bool {
-    name.starts_with(HOST_PART_FILE_PREFIX) || name.starts_with(RESUME_PART_FILE_PREFIX)
+    is_reserved_transfer_temp_name(name)
+}
+
+/// Renames `src` to `dst` within the same parent folder without overwriting an existing target.
+/// Uses Win32 `MoveFileExW(..., MOVE_FILE_FLAGS(0))` (without `MOVEFILE_REPLACE_EXISTING`) on
+/// Windows so concurrent destination creation fails atomically with `AlreadyExists` for both files
+/// and directories.
+fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+        use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+        use windows::core::PCWSTR;
+
+        let src_wide: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_wide: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            match MoveFileExW(
+                PCWSTR(src_wide.as_ptr()),
+                PCWSTR(dst_wide.as_ptr()),
+                MOVE_FILE_FLAGS(0),
+            ) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let code = e.code().0 as u32 & 0xFFFF;
+                    if code == ERROR_ALREADY_EXISTS.0 || code == ERROR_FILE_EXISTS.0 {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            "Destination already exists",
+                        ))
+                    } else {
+                        Err(std::io::Error::other(format!("MoveFileExW failed: {e}")))
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if fs::symlink_metadata(dst).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Destination already exists",
+            ));
+        }
+        fs::rename(src, dst)
+    }
 }
 
 /// Preflights that an interactive Windows user is signed in without holding thread impersonation
@@ -109,7 +163,8 @@ fn is_protected_system_path_with_profile(normalized: &str, profile_lower: Option
                 | "users"
                 | "users\\public"
                 | "programdata\\versyxdesk-host"
-        ) {
+        ) || tail.starts_with("programdata\\versyxdesk-host\\")
+        {
             return true;
         }
     }
@@ -439,6 +494,12 @@ pub fn execute_file_browser_request(
             let Some(src_leaf) = src.file_name() else {
                 return err_resp(allow_file_browser, "Invalid source path.".into());
             };
+            if is_reserved_temp_name(&src_leaf.to_string_lossy()) {
+                return err_resp(
+                    allow_file_browser,
+                    "Reserved temporary transfer file cannot be renamed.".into(),
+                );
+            }
             let canon_src = canon_parent.join(src_leaf);
             if is_disallowed_reparse_path(&canon_src).unwrap_or(true) {
                 return err_resp(
@@ -473,7 +534,13 @@ pub fn execute_file_browser_request(
                     format!("Target '{new_name}' already exists."),
                 );
             }
-            if let Err(e) = fs::rename(&canon_src, &dst) {
+            if let Err(e) = rename_no_replace(&canon_src, &dst) {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    return err_resp(
+                        allow_file_browser,
+                        format!("Target '{new_name}' already exists."),
+                    );
+                }
                 return err_resp(allow_file_browser, format!("Rename failed: {e}"));
             }
             FileBrowserResponsePayload {
@@ -513,6 +580,12 @@ pub fn execute_file_browser_request(
             let Some(target_leaf) = target.file_name() else {
                 return err_resp(allow_file_browser, "Invalid target path.".into());
             };
+            if is_reserved_temp_name(&target_leaf.to_string_lossy()) {
+                return err_resp(
+                    allow_file_browser,
+                    "Reserved temporary transfer file cannot be deleted via file browser.".into(),
+                );
+            }
             let canon_target = canon_parent.join(target_leaf);
             if is_disallowed_reparse_path(&canon_target).unwrap_or(true) {
                 return err_resp(
@@ -592,6 +665,9 @@ fn walk_host_folder(
     max_entries: u16,
 ) -> Result<WalkFolderPage, String> {
     let clean_folder = validate_strict_windows_segment(folder_name)?;
+    if is_reserved_temp_name(&clean_folder) {
+        return Err("Reserved temporary transfer folder prefix is not permitted.".into());
+    }
     validate_dir_chain_no_disallowed_reparse(base_dir)?;
     let canon_base = fs::canonicalize(base_dir)
         .map_err(|e| format!("Base directory does not exist on host: {e}"))?;
@@ -727,6 +803,7 @@ fn walk_host_folder(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use versyxdesk_core::desktop::native_proto::RESUME_PART_FILE_PREFIX;
 
     #[test]
     fn protected_paths_and_parent_navigation_work_cleanly() {
@@ -735,6 +812,12 @@ mod tests {
         assert!(is_protected_system_path(r"c:\windows\system32"));
         assert!(is_protected_system_path(r"C:\Program Files"));
         assert!(is_protected_system_path(r"C:\ProgramData\VersyxDesk-Host"));
+        assert!(is_protected_system_path(
+            r"C:\ProgramData\VersyxDesk-Host\host.json"
+        ));
+        assert!(is_protected_system_path(
+            r"c:\programdata\versyxdesk-host\host-key.der"
+        ));
         assert!(!is_protected_system_path(r"C:\Users\Demo\Desktop\Report.pdf"));
 
         assert_eq!(parent_browse_path(r"C:\"), None);
@@ -893,7 +976,8 @@ mod tests {
         assert!(del_empty.ok, "err={:?}", del_empty.error);
         assert!(!xfer_dir.join("RenamedDir").exists());
 
-        // Reserved `.vxd-part-` and `.vxd-resume-` prefixes are rejected on CreateDir & Rename
+        // Reserved `.vxd-part-` and `.vxd-resume-` prefixes are rejected case-insensitively on
+        // CreateDir, Rename (both source & destination), and Delete, and hidden in ListDir.
         let bad_dir = execute_file_browser_request(
             FileBrowserRequestPayload {
                 request_id: 9,
@@ -908,12 +992,26 @@ mod tests {
         );
         assert!(!bad_dir.ok);
 
+        let bad_dir_upper = execute_file_browser_request(
+            FileBrowserRequestPayload {
+                request_id: 90,
+                op: FileBrowserOp::CreateDir {
+                    parent_path: norm_xfer.clone(),
+                    name: ".VXD-RESUME-FAKE".into(),
+                },
+            },
+            &xfer_dir,
+            true,
+            true,
+        );
+        assert!(!bad_dir_upper.ok);
+
         let bad_rename = execute_file_browser_request(
             FileBrowserRequestPayload {
                 request_id: 10,
                 op: FileBrowserOp::Rename {
                     path: format!("{norm_xfer}\\ProjectA"),
-                    new_name: format!("{HOST_PART_FILE_PREFIX}evil"),
+                    new_name: ".vxd-part-evil".into(),
                 },
             },
             &xfer_dir,
@@ -921,6 +1019,83 @@ mod tests {
             true,
         );
         assert!(!bad_rename.ok);
+
+        let bad_rename_upper = execute_file_browser_request(
+            FileBrowserRequestPayload {
+                request_id: 100,
+                op: FileBrowserOp::Rename {
+                    path: format!("{norm_xfer}\\ProjectA"),
+                    new_name: ".VXD-PART-EVIL".into(),
+                },
+            },
+            &xfer_dir,
+            true,
+            true,
+        );
+        assert!(!bad_rename_upper.ok);
+
+        let bad_rename_src = execute_file_browser_request(
+            FileBrowserRequestPayload {
+                request_id: 101,
+                op: FileBrowserOp::Rename {
+                    path: format!(
+                        "{norm_xfer}\\.VXD-RESUME-0123456789ABCDEF0123456789ABCDEF.PART"
+                    ),
+                    new_name: "stolen.bin".into(),
+                },
+            },
+            &xfer_dir,
+            true,
+            true,
+        );
+        assert!(!bad_rename_src.ok);
+
+        let bad_delete_temp = execute_file_browser_request(
+            FileBrowserRequestPayload {
+                request_id: 102,
+                op: FileBrowserOp::Delete {
+                    path: format!(
+                        "{norm_xfer}\\.VXD-RESUME-0123456789ABCDEF0123456789ABCDEF.PART"
+                    ),
+                },
+            },
+            &xfer_dir,
+            true,
+            true,
+        );
+        assert!(!bad_delete_temp.ok);
+
+        // Non-replacing Rename works on files and refuses overwriting an existing file.
+        fs::write(xfer_dir.join("alpha.txt"), b"alpha").unwrap();
+        fs::write(xfer_dir.join("beta.txt"), b"beta").unwrap();
+        let rename_collision = execute_file_browser_request(
+            FileBrowserRequestPayload {
+                request_id: 103,
+                op: FileBrowserOp::Rename {
+                    path: format!("{norm_xfer}\\alpha.txt"),
+                    new_name: "beta.txt".into(),
+                },
+            },
+            &xfer_dir,
+            true,
+            true,
+        );
+        assert!(!rename_collision.ok);
+        assert_eq!(fs::read(xfer_dir.join("beta.txt")).unwrap(), b"beta");
+        let rename_ok = execute_file_browser_request(
+            FileBrowserRequestPayload {
+                request_id: 104,
+                op: FileBrowserOp::Rename {
+                    path: format!("{norm_xfer}\\alpha.txt"),
+                    new_name: "gamma.txt".into(),
+                },
+            },
+            &xfer_dir,
+            true,
+            true,
+        );
+        assert!(rename_ok.ok, "err={:?}", rename_ok.error);
+        assert_eq!(fs::read(xfer_dir.join("gamma.txt")).unwrap(), b"alpha");
 
         // NTFS 8.3 short-name / canonical protected system path blocking on Delete & Rename
         let del_short = execute_file_browser_request(

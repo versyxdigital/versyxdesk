@@ -77,7 +77,8 @@ use versyxdesk_core::desktop::native_proto::{
     build_server_tls_config, build_standard_cursor_update, cert_sha256_bytes,
     cleanup_stale_files_with_affix, cleanup_stale_part_files, compute_server_auth_hmac,
     constant_time_hex_eq, encode_dirty_tile_from_bgra_with_scratch, encode_dirty_tile_from_rgba,
-    is_disallowed_reparse_path, load_or_generate_host_cert, read_native_message_or_eof,
+    is_disallowed_reparse_path, is_reserved_transfer_temp_name, load_or_generate_host_cert,
+    read_native_message_or_eof,
     read_native_message_with_limit, resume_part_filename, sanitize_native_filename,
     sanitize_native_relative_path, sanitize_support_chat_text,
     validate_dir_chain_no_disallowed_reparse, validate_opened_regular_file_in_dir,
@@ -3907,6 +3908,20 @@ fn main() -> anyhow::Result<()> {
         } else {
             cfg.require_approval_to_connect
         };
+        let banner_remote_shell = if cli.no_remote_shell {
+            false
+        } else if cli.allow_remote_shell {
+            true
+        } else {
+            cfg.allow_remote_shell
+        };
+        let banner_file_browser = if cli.no_file_browser {
+            false
+        } else if cli.allow_file_browser {
+            true
+        } else {
+            cfg.allow_file_browser
+        };
         println!(
             "  Remote Updates : {}",
             if banner_remote_update {
@@ -3945,6 +3960,22 @@ fn main() -> anyhow::Result<()> {
                 "Required (post-HMAC interactive Approve/Deny, 30s timeout)"
             } else {
                 "Off (unattended Access Token access; opt-in via --require-approval)"
+            }
+        );
+        println!(
+            "  Remote Shell   : {}",
+            if banner_remote_shell {
+                "Allowed (Owner-only ConPTY PowerShell/CMD — zero MCP exposure)"
+            } else {
+                "Disabled (opt-in via Settings or --allow-remote-shell)"
+            }
+        );
+        println!(
+            "  File Browser   : {}",
+            if banner_file_browser {
+                "Allowed (Owner-only impersonated browse/folder sync — zero MCP exposure)"
+            } else {
+                "Disabled (opt-in via Settings or --allow-file-browser)"
             }
         );
         println!(
@@ -6740,6 +6771,7 @@ async fn handle_client(
             ctrl_tx.clone(),
             shutdown_rx.clone(),
             s_rx,
+            shared.allow_remote_shell.clone(),
         ))
     });
 
@@ -6750,6 +6782,7 @@ async fn handle_client(
             ctrl_tx.clone(),
             shutdown_rx.clone(),
             fb_rx,
+            shared.allow_file_browser.clone(),
         ))
     });
 
@@ -8182,9 +8215,7 @@ fn list_host_transfer_files(dir: &Path) -> Result<Vec<RemoteFileEntry>, String> 
             continue;
         }
         let raw_name = entry.file_name().to_string_lossy().to_string();
-        if raw_name.starts_with(HOST_PART_FILE_PREFIX)
-            || raw_name.starts_with(RESUME_PART_FILE_PREFIX)
-        {
+        if is_reserved_transfer_temp_name(&raw_name) {
             continue;
         }
         let Ok(clean_name) = sanitize_native_filename(&raw_name) else {
@@ -8361,7 +8392,7 @@ fn open_host_transfer_file_for_download_v2(
         let mut cur_canon = canon_base.clone();
         let mut cur_raw = base_dir.to_path_buf();
         for (idx, seg) in segs.iter().enumerate() {
-            if seg.starts_with(HOST_PART_FILE_PREFIX) || seg.starts_with(RESUME_PART_FILE_PREFIX) {
+            if is_reserved_transfer_temp_name(seg) {
                 return Err("Cannot download an in-progress temporary transfer file.".into());
             }
             cur_canon.push(seg);
@@ -8374,9 +8405,7 @@ fn open_host_transfer_file_for_download_v2(
         }
         (cur_canon, cur_raw)
     } else {
-        if clean_name.starts_with(HOST_PART_FILE_PREFIX)
-            || clean_name.starts_with(RESUME_PART_FILE_PREFIX)
-        {
+        if is_reserved_transfer_temp_name(clean_name) {
             return Err("Cannot download an in-progress temporary transfer file.".into());
         }
         (canon_base.join(clean_name), base_dir.join(clean_name))
@@ -8540,7 +8569,7 @@ fn prepare_host_upload_staging_v2(
             .split_last()
             .ok_or_else(|| "Relative upload path cannot be empty.".to_string())?;
         for seg in &segs {
-            if seg.starts_with(HOST_PART_FILE_PREFIX) || seg.starts_with(RESUME_PART_FILE_PREFIX) {
+            if is_reserved_transfer_temp_name(seg) {
                 return Err("Reserved temporary filename prefix is not permitted.".into());
             }
         }
@@ -8581,9 +8610,7 @@ fn prepare_host_upload_staging_v2(
         }
         (cur_raw, c_parent, leaf.clone())
     } else {
-        if clean_name.starts_with(HOST_PART_FILE_PREFIX)
-            || clean_name.starts_with(RESUME_PART_FILE_PREFIX)
-        {
+        if is_reserved_transfer_temp_name(clean_name) {
             return Err("Reserved temporary filename prefix is not permitted.".into());
         }
         (
@@ -8628,7 +8655,26 @@ fn prepare_host_upload_staging_v2(
                 return Err("Refusing to resume over symlink, junction, or directory.".into());
             }
             let mut std_file = open_regular_file_reparse_safe_rw_exclusive(&part_path)?;
-            let _ = validate_opened_regular_file_in_dir(&std_file, &canon_parent)?;
+            let final_path = validate_opened_regular_file_in_dir(&std_file, &canon_parent)?;
+            #[cfg(target_os = "windows")]
+            {
+                let expected_name = part_path
+                    .file_name()
+                    .ok_or_else(|| "Invalid partial filename.".to_string())?;
+                let actual_name = final_path
+                    .file_name()
+                    .ok_or_else(|| "Failed resolving opened partial filename.".to_string())?;
+                if !actual_name
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&expected_name.to_string_lossy())
+                {
+                    return Err(
+                        "Opened partial file path does not match expected staging file.".into(),
+                    );
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = final_path;
             let raw_len = std_file
                 .metadata()
                 .map_err(|e| format!("Failed reading partial file length: {e}"))?
@@ -10033,6 +10079,7 @@ fn start_host_chunked_download(
             source_path.display()
         );
         let audit_filename = relative_path.clone().unwrap_or_else(|| filename.clone());
+        let event_filename = filename.clone();
         let completed_msg = NativeMessage::FileTransferEvent(FileTransferEventPayload {
             transfer_id,
             direction: FileTransferDirection::Download,
@@ -10104,7 +10151,7 @@ fn start_host_chunked_download(
                         transfer_id,
                         direction: FileTransferDirection::Download,
                         phase: FileTransferPhase::Failed,
-                        filename: audit_filename,
+                        filename: event_filename,
                         bytes_transferred: total_bytes,
                         total_bytes,
                         sha256: None,
@@ -10932,6 +10979,7 @@ async fn run_client_shell_policy_event_task(
     ctrl_tx: mpsc::Sender<NativeMessage>,
     mut shutdown_rx: watch::Receiver<bool>,
     mut policy_rx: broadcast::Receiver<ShellEventPayload>,
+    allow_remote_shell: Arc<AtomicBool>,
 ) {
     loop {
         tokio::select! {
@@ -10947,7 +10995,19 @@ async fn run_client_shell_policy_event_task(
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let allowed = allow_remote_shell.load(Ordering::Acquire);
+                        if ctrl_tx
+                            .send(NativeMessage::ShellEvent(ShellEventPayload::PolicyChanged {
+                                allowed,
+                                message: None,
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -10959,6 +11019,7 @@ async fn run_client_file_browser_policy_event_task(
     ctrl_tx: mpsc::Sender<NativeMessage>,
     mut shutdown_rx: watch::Receiver<bool>,
     mut policy_rx: broadcast::Receiver<bool>,
+    allow_file_browser: Arc<AtomicBool>,
 ) {
     loop {
         tokio::select! {
@@ -10984,7 +11045,21 @@ async fn run_client_file_browser_policy_event_task(
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let resp = FileBrowserResponsePayload {
+                            request_id: 0,
+                            ok: true,
+                            allowed: allow_file_browser.load(Ordering::Acquire),
+                            ..Default::default()
+                        };
+                        if ctrl_tx
+                            .send(NativeMessage::FileBrowserResponse(resp))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -18621,6 +18696,83 @@ mod tests {
             std::fs::read(xfer_dir.join("ConcurrentDir/nested/b.bin")).unwrap(),
             b"hello"
         );
+
+        // 4. Case-insensitive NTFS bypass defense: uppercase `.VXD-RESUME-*` and `.VXD-PART-*`
+        //    names must be hidden from `list_host_transfer_files` and rejected for both Upload and
+        //    Download (including nested relative paths).
+        let secret_part = format!(
+            "{}0123456789abcdef0123456789abcdef.part",
+            versyxdesk_core::desktop::native_proto::RESUME_PART_FILE_PREFIX
+        );
+        std::fs::write(xfer_dir.join(&secret_part), b"paused-secret").unwrap();
+        let listed = super::list_host_transfer_files(&xfer_dir).unwrap();
+        assert!(
+            listed.iter().all(|f| !f.name.eq_ignore_ascii_case(&secret_part)),
+            "reserved staging files must be hidden from file listing"
+        );
+
+        for (tid, dir, fname, rel) in [
+            (
+                30u64,
+                FileTransferDirection::Download,
+                secret_part.to_ascii_uppercase(),
+                None,
+            ),
+            (
+                31u64,
+                FileTransferDirection::Download,
+                secret_part.to_ascii_uppercase(),
+                Some(secret_part.to_ascii_uppercase()),
+            ),
+            (
+                32u64,
+                FileTransferDirection::Upload,
+                ".VXD-PART-UPPER.TMP".to_string(),
+                None,
+            ),
+            (
+                33u64,
+                FileTransferDirection::Upload,
+                "a.bin".to_string(),
+                Some(".VXD-RESUME-DIR/a.bin".to_string()),
+            ),
+        ] {
+            dispatch_client_file_transfer_begin_scoped(
+                FileTransferBeginPayload {
+                    transfer_id: tid,
+                    direction: dir,
+                    filename: fname,
+                    total_bytes: 13,
+                    sha256: None,
+                    relative_path: rel,
+                    remote_dir: None,
+                    resume_key: None,
+                    resume_offset: None,
+                    resume_prefix_sha256: None,
+                },
+                true,
+                true,
+                &shared,
+                None,
+                &active,
+                &ctrl_tx,
+                &bulk_tx,
+                &sh_rx,
+            );
+            let ev = tokio::time::timeout(Duration::from_secs(3), ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let NativeMessage::FileTransferEvent(e) = ev else {
+                panic!("expected FileTransferEvent for tid={tid}");
+            };
+            assert_eq!(
+                e.phase,
+                FileTransferPhase::Failed,
+                "expected uppercase reserved prefix rejection for tid={tid}, got {:?}",
+                e
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

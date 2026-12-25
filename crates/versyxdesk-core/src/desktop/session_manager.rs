@@ -26,7 +26,8 @@ use crate::desktop::native_proto::{
     SupportChatEventPayload, SupportChatMessagePayload, TokenRole, WindowControlAction,
     WindowControlRequestPayload, align_resume_offset, cleanup_stale_files_with_affix,
     cleanup_stale_part_files, compute_download_resume_key, compute_upload_resume_key,
-    constant_time_hex_eq, is_disallowed_reparse_path, move_file_no_replace, resume_part_filename,
+    constant_time_hex_eq, is_disallowed_reparse_path, is_reserved_transfer_temp_name,
+    move_file_no_replace, resume_part_filename,
     sanitize_native_filename, sanitize_native_relative_path, sanitize_remote_browse_path,
     validate_dir_chain_no_disallowed_reparse, validate_opened_regular_file_under_base_dir,
     validate_strict_windows_segment,
@@ -13960,8 +13961,7 @@ pub fn commit_part_file_collision_safe(
 }
 
 fn is_reserved_transfer_temp_segment(seg: &str) -> bool {
-    let lower = seg.to_ascii_lowercase();
-    lower.starts_with(".vxd-part-") || lower.starts_with(RESUME_PART_FILE_PREFIX)
+    is_reserved_transfer_temp_name(seg)
 }
 
 fn remove_part_file_async(part_path: PathBuf) {

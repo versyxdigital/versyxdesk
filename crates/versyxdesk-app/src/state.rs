@@ -1936,6 +1936,7 @@ pub struct VersyxDeskWorkbench {
     pub shell_surface_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub remote_shells: HashMap<String, crate::shell_drawer::RemoteShellSessionState>,
     shell_watcher_tasks: HashMap<String, Task<()>>,
+    shell_paste_lock: Arc<tokio::sync::Mutex<()>>,
 
     // Opt-in Remote File Browser modal state
     pub file_browser_open: bool,
@@ -2834,6 +2835,7 @@ impl VersyxDeskWorkbench {
             shell_surface_bounds: Rc::new(Cell::new(None)),
             remote_shells: HashMap::new(),
             shell_watcher_tasks: HashMap::new(),
+            shell_paste_lock: Arc::new(tokio::sync::Mutex::new(())),
             file_browser_open: false,
             file_browser_session_id: None,
             file_browser_roots: Vec::new(),
@@ -16056,10 +16058,14 @@ impl VersyxDeskWorkbench {
         }
         let expected_sid = sid.clone();
         let rt = self.tokio_rt.clone();
+        let paste_lock = self.shell_paste_lock.clone();
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let res = rt
-                .spawn(async move { sess.send_shell_input_async(shell_id, bytes).await })
+                .spawn(async move {
+                    let _paste_guard = paste_lock.lock().await;
+                    sess.send_shell_input_async(shell_id, bytes).await
+                })
                 .await
                 .unwrap_or_else(|e| Err(format!("Shell paste failed: {e}")));
             if let Err(err) = res {

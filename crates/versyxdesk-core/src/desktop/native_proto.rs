@@ -6650,6 +6650,14 @@ pub fn resume_part_filename(resume_key: &str) -> Result<String, String> {
     ))
 }
 
+/// Returns `true` if `name` starts with a reserved VersyxDesk transfer staging prefix
+/// (`.vxd-part-` or `.vxd-resume-`), matched ASCII case-insensitively to prevent Windows NTFS
+/// case-variant bypasses.
+pub fn is_reserved_transfer_temp_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with(".vxd-part-") || lower.starts_with(RESUME_PART_FILE_PREFIX)
+}
+
 /// Validates an **already-opened** regular file handle residing at or below `canon_base_dir`
 /// (supporting recursive folder subdirectories) without any stat-then-open TOCTOU window.
 pub fn validate_opened_regular_file_under_base_dir(
@@ -6861,6 +6869,11 @@ mod m15_proto_tests {
         let part_name = resume_part_filename(&up_k1).unwrap();
         assert!(part_name.starts_with(RESUME_PART_FILE_PREFIX));
         assert!(part_name.ends_with(RESUME_PART_FILE_SUFFIX));
+        assert!(is_reserved_transfer_temp_name(&part_name));
+        assert!(is_reserved_transfer_temp_name(&part_name.to_ascii_uppercase()));
+        assert!(is_reserved_transfer_temp_name(".vxd-part-123.tmp"));
+        assert!(is_reserved_transfer_temp_name(".VXD-PART-123.TMP"));
+        assert!(!is_reserved_transfer_temp_name("report.pdf"));
 
         let dn_k = compute_download_resume_key("C:\\Users\\Demo", "Sub/B.bin", 2048, 1_700_000_000);
         assert_eq!(dn_k.len(), 64);

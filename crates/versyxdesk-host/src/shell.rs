@@ -1043,6 +1043,7 @@ mod win_conpty {
         let out_state = exit_state.clone();
         let out_reg = registry.clone();
         let out_handle = handle.clone();
+        let out_ctrl_tx = ctrl_tx.clone();
         if let Err(e) = std::thread::Builder::new()
             .name(format!("versyxdesk-pty-out-{client_id}-{shell_id}"))
             .spawn(move || {
@@ -1131,20 +1132,28 @@ mod win_conpty {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
-                let mut exit_msg = NativeMessage::ShellEvent(ShellEventPayload::Exited {
+                let mut pending_exit = Some(NativeMessage::ShellEvent(ShellEventPayload::Exited {
                     shell_id,
                     exit_code,
                     reason,
-                });
+                }));
                 // Queue Exited FIFO behind final output (bounded retry so frozen peer never leaks thread).
                 for _ in 0..40 {
-                    match shell_out_tx.try_send(exit_msg) {
+                    let Some(msg) = pending_exit.take() else {
+                        break;
+                    };
+                    match shell_out_tx.try_send(msg) {
                         Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => break,
-                        Err(mpsc::error::TrySendError::Full(msg)) => {
-                            exit_msg = msg;
+                        Err(mpsc::error::TrySendError::Full(returned)) => {
+                            pending_exit = Some(returned);
                             std::thread::sleep(std::time::Duration::from_millis(15));
                         }
                     }
+                }
+                if let Some(msg) = pending_exit {
+                    // Fallback to high-priority control channel if `shell_out_tx` stayed saturated
+                    // so the client shell tab never hangs in "running" state after child exit.
+                    let _ = out_ctrl_tx.try_send(msg);
                 }
                 on_exit_notify();
             })

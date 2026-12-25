@@ -11,10 +11,12 @@ mod d3d11_video;
 mod desktop_switch;
 mod discovery;
 mod display;
+mod file_browser;
 mod hdr_gpu;
 mod input;
 mod ipc;
 mod service;
+mod shell;
 mod telemetry;
 mod tray;
 mod ui;
@@ -55,7 +57,8 @@ use versyxdesk_core::desktop::canvas::{RgbaCanvas, TextAlign};
 use versyxdesk_core::desktop::native_proto::{
     AnnotationStatusPayload, AudioStatusPayload, AuthPendingPayload, AuthResultPayload, ClientAuthPayload, DISPLAY_MODE_CONFIRM_TIMEOUT_SECS,
     DisconnectNoticePayload, DisplayModeErrorCode, DisplayModeOp, DisplayModeRequestPayload,
-    DisplayModeResponsePayload, FILE_CHUNK_SIZE, FileChunkPayload, FileListRequestPayload,
+    DisplayModeResponsePayload, FILE_CHUNK_SIZE, FileBrowserOp, FileBrowserRequestPayload,
+    FileBrowserResponsePayload, FileChunkPayload, FileListRequestPayload,
     FileListResponsePayload, FileTransferAckPayload, FileTransferBeginPayload,
     FileTransferCancelPayload, FileTransferDirection, FileTransferEventPayload, FileTransferPhase,
     HeadlessDisplayStatus, HostTelemetryPayload, HostUpdatePhase, HostUpdateRequestPayload,
@@ -66,16 +69,19 @@ use versyxdesk_core::desktop::native_proto::{
     NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeClipboardImage, NativeFrameUpdate,
     NativeMessage, NativeVideoFrame, PowerActionKind, PowerActionRequestPayload,
     PowerActionResultPayload, PrivacyCurtainRequestPayload, PrivacyCurtainStatusPayload,
-    RemoteFileEntry, ServerHelloPayload, StandardCursorKind, SupportChatEventPayload,
-    SupportChatMessagePayload, SupportChatSender, TileEncodeScratch, TokenPermissions, TokenRole,
-    VideoCodecConfigPayload, WindowControlAction, WindowControlRequestPayload,
-    WindowControlResponsePayload, build_server_tls_config, build_standard_cursor_update,
-    cert_sha256_bytes, cleanup_stale_part_files, compute_server_auth_hmac, constant_time_hex_eq,
-    encode_dirty_tile_from_bgra_with_scratch, encode_dirty_tile_from_rgba,
+    RESUME_PART_FILE_PREFIX, RESUME_PART_FILE_SUFFIX, RemoteFileEntry, ServerHelloPayload,
+    ShellControlPayload, ShellEventPayload, StandardCursorKind,
+    SupportChatEventPayload, SupportChatMessagePayload, SupportChatSender, TileEncodeScratch,
+    TokenPermissions, TokenRole, VideoCodecConfigPayload, WindowControlAction,
+    WindowControlRequestPayload, WindowControlResponsePayload, align_resume_offset,
+    build_server_tls_config, build_standard_cursor_update, cert_sha256_bytes,
+    cleanup_stale_files_with_affix, cleanup_stale_part_files, compute_server_auth_hmac,
+    constant_time_hex_eq, encode_dirty_tile_from_bgra_with_scratch, encode_dirty_tile_from_rgba,
     is_disallowed_reparse_path, load_or_generate_host_cert, read_native_message_or_eof,
-    read_native_message_with_limit, sanitize_native_filename, sanitize_support_chat_text,
+    read_native_message_with_limit, resume_part_filename, sanitize_native_filename,
+    sanitize_native_relative_path, sanitize_support_chat_text,
     validate_dir_chain_no_disallowed_reparse, validate_opened_regular_file_in_dir,
-    verify_client_auth_hmac, write_native_message,
+    validate_opened_regular_file_under_base_dir, verify_client_auth_hmac, write_native_message,
 };
 use versyxdesk_core::desktop::ui_tree::{UiTreeRequestPayload, UiTreeResponsePayload};
 use versyxdesk_core::store::config::restrict_path_to_owner;
@@ -223,6 +229,15 @@ struct HostAgentConfig {
     /// and ephemeral Host ↔ Client chat). Defaults to `true` (always disabled for `AiAgent` tokens).
     #[serde(default = "default_true")]
     allow_attended_support: bool,
+    /// Opt-in policy permitting Owner-authenticated human operators to open interactive ConPTY
+    /// PowerShell/CMD terminals over the TLS 1.3 tunnel (`0x3B..0x3C`). Defaults to `false`.
+    #[serde(default)]
+    allow_remote_shell: bool,
+    /// Opt-in policy permitting Owner-authenticated human operators to browse, create folders,
+    /// rename, delete, and transfer files anywhere readable/writable by the interactive user
+    /// (`0x3D FileBrowserRequest` + `remote_dir`). Defaults to `false`.
+    #[serde(default)]
+    allow_file_browser: bool,
     /// Additional scoped & expiring guest access tokens (DPAPI-sealed on disk).
     #[serde(default)]
     scoped_tokens: Vec<ScopedAccessToken>,
@@ -264,6 +279,10 @@ struct CliArgs {
     no_require_approval: bool,
     allow_attended_support: bool,
     no_attended_support: bool,
+    allow_remote_shell: bool,
+    no_remote_shell: bool,
+    allow_file_browser: bool,
+    no_file_browser: bool,
     run_service: bool,
     session_worker: bool,
     install_service: bool,
@@ -314,6 +333,10 @@ where
         no_require_approval: false,
         allow_attended_support: false,
         no_attended_support: false,
+        allow_remote_shell: false,
+        no_remote_shell: false,
+        allow_file_browser: false,
+        no_file_browser: false,
         run_service: false,
         session_worker: false,
         install_service: false,
@@ -424,6 +447,22 @@ where
             "--no-attended-support" => {
                 out.no_attended_support = true;
                 out.allow_attended_support = false;
+            }
+            "--allow-remote-shell" => {
+                out.allow_remote_shell = true;
+                out.no_remote_shell = false;
+            }
+            "--no-remote-shell" => {
+                out.no_remote_shell = true;
+                out.allow_remote_shell = false;
+            }
+            "--allow-file-browser" => {
+                out.allow_file_browser = true;
+                out.no_file_browser = false;
+            }
+            "--no-file-browser" => {
+                out.no_file_browser = true;
+                out.allow_file_browser = false;
             }
             "--service" => out.run_service = true,
             "--session-worker" => out.session_worker = true,
@@ -574,6 +613,10 @@ OPTIONS:
   --no-privacy-curtain    Block Privacy Curtain blackout mode (default)
   --allow-attended-support Allow authenticated human operators to use laser pointer, annotations & chat (default)
   --no-attended-support   Block on-screen laser pointer, annotations & host chat
+  --allow-remote-shell    Allow Owner-authenticated operators to open interactive ConPTY PowerShell/CMD shells
+  --no-remote-shell       Block interactive remote ConPTY shells (default)
+  --allow-file-browser    Allow Owner-authenticated operators to browse & manage user folders remotely
+  --no-file-browser       Block remote file browser outside VersyxDesk Transfers (default)
   --require-approval      Require local Host Card Approve/Deny (Knock to Connect) after HMAC auth
   --no-require-approval   Allow unattended connections with valid Access Token (default)
   --allow-discovery       Enable zero-idle-CPU LAN mDNS discovery (_versyxdesk._tcp.local.)
@@ -738,6 +781,8 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
                 allow_privacy_curtain: false,
                 require_approval_to_connect: false,
                 allow_attended_support: true,
+                allow_remote_shell: false,
+                allow_file_browser: false,
                 scoped_tokens: Vec::new(),
             })
     } else {
@@ -757,6 +802,8 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
             allow_privacy_curtain: false,
             require_approval_to_connect: false,
             allow_attended_support: true,
+            allow_remote_shell: false,
+            allow_file_browser: false,
             scoped_tokens: Vec::new(),
         }
     };
@@ -792,9 +839,20 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
     let now_utc = chrono::Utc::now();
     let mut clean_scoped: Vec<ScopedAccessToken> = Vec::new();
     for mut st in cfg.scoped_tokens.drain(..) {
-        if st.revoked || st.is_expired_at(now_utc) || st.is_exhausted() {
+        if st.revoked
+            || st.is_expired_at(now_utc)
+            || st.is_exhausted()
+            || st.role == TokenRole::Owner
+            || st.id == OWNER_TOKEN_ID
+        {
             dirty = true;
             continue;
+        }
+        if st.permissions.allow_remote_shell || st.permissions.allow_file_browser {
+            // Defense-in-depth: never honor hand-edited non-Owner shell/browser privileges.
+            st.permissions.allow_remote_shell = false;
+            st.permissions.allow_file_browser = false;
+            dirty = true;
         }
         if !st.token.is_empty() {
             if is_dpapi_sealed(&st.token) {
@@ -922,6 +980,24 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
         }
     } else if cli.allow_attended_support && !cfg.allow_attended_support {
         cfg.allow_attended_support = true;
+        dirty = true;
+    }
+    if cli.no_remote_shell {
+        if cfg.allow_remote_shell {
+            cfg.allow_remote_shell = false;
+            dirty = true;
+        }
+    } else if cli.allow_remote_shell && !cfg.allow_remote_shell {
+        cfg.allow_remote_shell = true;
+        dirty = true;
+    }
+    if cli.no_file_browser {
+        if cfg.allow_file_browser {
+            cfg.allow_file_browser = false;
+            dirty = true;
+        }
+    } else if cli.allow_file_browser && !cfg.allow_file_browser {
+        cfg.allow_file_browser = true;
         dirty = true;
     }
 
@@ -1494,6 +1570,10 @@ pub struct SharedHostState {
     support_chat: Mutex<SupportChatState>,
     pub support_chat_tx: broadcast::Sender<SupportChatEventPayload>,
     pub power_action_policy_tx: broadcast::Sender<PowerActionResultPayload>,
+    pub shell_registry: Arc<shell::HostShellRegistry>,
+    pub shell_policy_tx: broadcast::Sender<ShellEventPayload>,
+    pub file_browser_policy_tx: broadcast::Sender<bool>,
+    m15_policy_lock: Mutex<()>,
     pending_knocks: Mutex<PendingKnockManager>,
 
     access_token: RwLock<String>,
@@ -1547,6 +1627,8 @@ pub struct SharedHostState {
     pub allow_privacy_curtain: Arc<AtomicBool>,
     pub require_approval_to_connect: Arc<AtomicBool>,
     pub allow_attended_support: Arc<AtomicBool>,
+    pub allow_remote_shell: Arc<AtomicBool>,
+    pub allow_file_browser: Arc<AtomicBool>,
     pub pause_screen: Arc<AtomicBool>,
 
     disconnect_tx: broadcast::Sender<DisconnectSignal>,
@@ -1916,6 +1998,18 @@ impl SharedHostState {
         }
     }
 
+    pub fn record_audit_shell_started(self: &Arc<Self>, session_id: u64, shell_label: &str) {
+        let updated = self
+            .audit_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_shell_started(session_id, shell_label);
+        if updated {
+            self.ui_notify.notify_waiters();
+            self.schedule_audit_persist();
+        }
+    }
+
     pub async fn record_audit_power_action_and_flush(
         self: &Arc<Self>,
         session_id: u64,
@@ -2115,6 +2209,8 @@ impl SharedHostState {
     pub fn set_allow_files(&self, allow: bool) {
         self.allow_files.store(allow, Ordering::SeqCst);
         let _ = self.allow_files_tx.send(allow);
+        let effective_browser = allow && self.allow_file_browser.load(Ordering::Acquire);
+        let _ = self.file_browser_policy_tx.send(effective_browser);
     }
 
     pub fn wake_clipboard_watcher(&self) {
@@ -2223,6 +2319,8 @@ impl SharedHostState {
         let allow_privacy_curtain = self.allow_privacy_curtain.load(Ordering::Acquire);
         let require_approval_to_connect = self.require_approval_to_connect.load(Ordering::Acquire);
         let allow_attended_support = self.allow_attended_support.load(Ordering::Acquire);
+        let allow_remote_shell = self.allow_remote_shell.load(Ordering::Acquire);
+        let allow_file_browser = self.allow_file_browser.load(Ordering::Acquire);
         let mut cfg = self
             .config_snapshot
             .lock()
@@ -2234,6 +2332,8 @@ impl SharedHostState {
         cfg.allow_privacy_curtain = allow_privacy_curtain;
         cfg.require_approval_to_connect = require_approval_to_connect;
         cfg.allow_attended_support = allow_attended_support;
+        cfg.allow_remote_shell = allow_remote_shell;
+        cfg.allow_file_browser = allow_file_browser;
         let json = serialize_host_config_for_disk(&cfg)?;
         self.persist_config_json(json.as_bytes())
     }
@@ -2354,6 +2454,72 @@ impl SharedHostState {
             self.ui_notify.notify_waiters();
         }
         tracing::info!("Attended Support (annotations & chat) policy set to {allow}");
+    }
+
+    /// Serializes Remote Shell policy persistence, instant kill-all teardown, and live client
+    /// policy broadcast from the latest `allow_remote_shell` atomic so rapid Host Card toggles
+    /// never apply out of order.
+    pub fn sync_remote_shell_policy_from_atomic(&self) -> Result<(), String> {
+        let _guard = self
+            .m15_policy_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let allow = self.allow_remote_shell.load(Ordering::Acquire);
+        let persist_res = self.persist_policy_from_atomics();
+        let killed = if !allow {
+            self.shell_registry
+                .terminate_all("Remote shell disabled by host policy.")
+        } else {
+            0
+        };
+        let msg = if allow {
+            Some("Remote shell enabled by host owner.".to_string())
+        } else if killed > 0 {
+            Some(format!(
+                "Remote shell disabled by host owner ({killed} active shell(s) terminated)."
+            ))
+        } else {
+            Some("Remote shell disabled by host owner.".to_string())
+        };
+        let _ = self
+            .shell_policy_tx
+            .send(ShellEventPayload::PolicyChanged {
+                allowed: allow,
+                message: msg,
+            });
+        self.ui_notify.notify_waiters();
+        tracing::info!("Remote shell (ConPTY) policy set to {allow} (terminated={killed})");
+        persist_res
+    }
+
+    pub fn set_allow_remote_shell(&self, allow: bool) {
+        self.allow_remote_shell.store(allow, Ordering::SeqCst);
+        if let Err(err) = self.sync_remote_shell_policy_from_atomic() {
+            tracing::warn!("Failed persisting allowRemoteShell={allow}: {err}");
+        }
+    }
+
+    /// Serializes Remote File Browser policy persistence and live client policy broadcast from
+    /// the latest `allow_file_browser` atomic so rapid Host Card toggles never apply out of order.
+    pub fn sync_file_browser_policy_from_atomic(&self) -> Result<(), String> {
+        let _guard = self
+            .m15_policy_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let allow = self.allow_file_browser.load(Ordering::Acquire);
+        let persist_res = self.persist_policy_from_atomics();
+        let effective = allow && self.allow_files.load(Ordering::Acquire);
+        let _ = self.file_browser_policy_tx.send(effective);
+        self.ui_notify.notify_waiters();
+        tracing::info!("Remote file browser policy set to {allow}");
+        persist_res
+    }
+
+    pub fn set_allow_file_browser(&self, allow: bool) {
+        self.allow_file_browser.store(allow, Ordering::SeqCst);
+        if let Err(err) = self.sync_file_browser_policy_from_atomic() {
+            tracing::warn!("Failed persisting allowFileBrowser={allow}: {err}");
+        }
     }
 
     pub fn clear_annotations_now(&self, reason: Option<String>) -> bool {
@@ -2500,6 +2666,8 @@ impl SharedHostState {
         let (annotation_status_tx, _) = broadcast::channel::<AnnotationStatusPayload>(16);
         let (support_chat_tx, _) = broadcast::channel::<SupportChatEventPayload>(64);
         let (power_action_policy_tx, _) = broadcast::channel::<PowerActionResultPayload>(16);
+        let (shell_policy_tx, _) = broadcast::channel::<ShellEventPayload>(16);
+        let (file_browser_policy_tx, _) = broadcast::channel::<bool>(16);
         let (disconnect_tx, _) = broadcast::channel::<DisconnectSignal>(32);
         let (shutdown_tx, _) = watch::channel(false);
         let (allow_files_tx, _) = watch::channel(true);
@@ -2534,6 +2702,10 @@ impl SharedHostState {
             support_chat: Mutex::new(SupportChatState::default()),
             support_chat_tx,
             power_action_policy_tx,
+            shell_registry: Arc::new(shell::HostShellRegistry::new()),
+            shell_policy_tx,
+            file_browser_policy_tx,
+            m15_policy_lock: Mutex::new(()),
             pending_knocks: Mutex::new(PendingKnockManager::default()),
             access_token: RwLock::new("VXD-DEMO-1111-2222-3333".into()),
             scoped_tokens: RwLock::new(Vec::new()),
@@ -2554,6 +2726,8 @@ impl SharedHostState {
                 allow_privacy_curtain: false,
                 require_approval_to_connect: false,
                 allow_attended_support: true,
+                allow_remote_shell: false,
+                allow_file_browser: false,
                 scoped_tokens: Vec::new(),
             }),
             persist_config: false,
@@ -2601,6 +2775,8 @@ impl SharedHostState {
             allow_privacy_curtain: Arc::new(AtomicBool::new(false)),
             require_approval_to_connect: Arc::new(AtomicBool::new(false)),
             allow_attended_support: Arc::new(AtomicBool::new(true)),
+            allow_remote_shell: Arc::new(AtomicBool::new(false)),
+            allow_file_browser: Arc::new(AtomicBool::new(false)),
             pause_screen: Arc::new(AtomicBool::new(false)),
             disconnect_tx,
             shutdown_tx,
@@ -2678,13 +2854,18 @@ impl SharedHostState {
         &self,
         label: String,
         role: TokenRole,
-        permissions: TokenPermissions,
+        mut permissions: TokenPermissions,
         ttl_minutes: Option<u64>,
         max_uses: Option<u32>,
     ) -> Result<(ScopedAccessToken, String), String> {
         if role == TokenRole::Owner {
             return Err("Primary Owner token cannot be created as a scoped token.".into());
         }
+        // Fail-closed invariant: Remote ConPTY Shell and Remote File Browser are strictly
+        // Owner-only and human-only — never grant them to any scoped/guest/AI token regardless of
+        // IPC payload.
+        permissions.allow_remote_shell = false;
+        permissions.allow_file_browser = false;
         let now = chrono::Utc::now();
         let clean_label = sanitize_token_label(&label, role.label());
         let expires_at = match ttl_minutes {
@@ -2954,6 +3135,9 @@ impl SharedHostState {
                 .as_deref()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.with_timezone(&chrono::Utc));
+            let mut clamped_perms = st.permissions;
+            clamped_perms.allow_remote_shell = false;
+            clamped_perms.allow_file_browser = false;
             return Ok(MatchedAuthToken {
                 matched_secret: st.token.clone(),
                 owner_epoch,
@@ -2961,7 +3145,7 @@ impl SharedHostState {
                     token_id: st.id.clone(),
                     token_label: Some(st.label.clone()),
                     token_role: st.role,
-                    permissions: st.permissions,
+                    permissions: clamped_perms,
                     expires_at,
                     expires_at_iso: st.expires_at.clone(),
                 },
@@ -3060,6 +3244,9 @@ impl SharedHostState {
         let _ = self.disable_privacy_curtain_now("Privacy Curtain disabled on Disconnect All.");
         let _ = self.clear_annotations_now(Some("Annotations cleared on Disconnect All.".into()));
         self.clear_support_chat();
+        let _ = self
+            .shell_registry
+            .terminate_all("Disconnected by host owner.");
         self.input.release_all();
     }
 
@@ -3073,6 +3260,7 @@ impl SharedHostState {
         // final shutdown in `main()` awaits blocking `curtain_manager.disable()` inside `spawn_blocking`.
         self.curtain_manager.signal_stop();
         self.annotation_manager.clear(None);
+        let _ = self.shell_registry.terminate_all("Host shutting down.");
         let _ = self
             .disconnect_tx
             .send(DisconnectSignal::all(HostDisconnectKind::HostShutdown));
@@ -3849,6 +4037,20 @@ fn main() -> anyhow::Result<()> {
     } else {
         cfg.allow_attended_support
     };
+    let initial_allow_remote_shell = if cli.no_remote_shell {
+        false
+    } else if cli.allow_remote_shell {
+        true
+    } else {
+        cfg.allow_remote_shell
+    };
+    let initial_allow_file_browser = if cli.no_file_browser {
+        false
+    } else if cli.allow_file_browser {
+        true
+    } else {
+        cfg.allow_file_browser
+    };
     let initial_headless_display = display::detect_headless_display_status();
     let remote_update_eligible = compute_remote_update_eligible(running_as_service);
     let (clipboard_tx, _) = broadcast::channel::<String>(16);
@@ -3870,6 +4072,8 @@ fn main() -> anyhow::Result<()> {
     let (annotation_status_tx, _) = broadcast::channel::<AnnotationStatusPayload>(16);
     let (support_chat_tx, _) = broadcast::channel::<SupportChatEventPayload>(64);
     let (power_action_policy_tx, _) = broadcast::channel::<PowerActionResultPayload>(16);
+    let (shell_policy_tx, _) = broadcast::channel::<ShellEventPayload>(16);
+    let (file_browser_policy_tx, _) = broadcast::channel::<bool>(16);
     let (disconnect_tx, _) = broadcast::channel::<DisconnectSignal>(32);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (allow_files_tx, _) = watch::channel(true);
@@ -3909,6 +4113,10 @@ fn main() -> anyhow::Result<()> {
         support_chat: Mutex::new(SupportChatState::default()),
         support_chat_tx,
         power_action_policy_tx,
+        shell_registry: Arc::new(shell::HostShellRegistry::new()),
+        shell_policy_tx,
+        file_browser_policy_tx,
+        m15_policy_lock: Mutex::new(()),
         pending_knocks: Mutex::new(PendingKnockManager::default()),
         access_token: RwLock::new(cfg.token.clone()),
         scoped_tokens: RwLock::new(cfg.scoped_tokens.clone()),
@@ -3959,6 +4167,8 @@ fn main() -> anyhow::Result<()> {
         allow_privacy_curtain: Arc::new(AtomicBool::new(initial_allow_privacy_curtain)),
         require_approval_to_connect: Arc::new(AtomicBool::new(initial_require_approval)),
         allow_attended_support: Arc::new(AtomicBool::new(initial_allow_attended_support)),
+        allow_remote_shell: Arc::new(AtomicBool::new(initial_allow_remote_shell)),
+        allow_file_browser: Arc::new(AtomicBool::new(initial_allow_file_browser)),
         pause_screen: Arc::new(AtomicBool::new(false)),
         disconnect_tx,
         shutdown_tx,
@@ -3987,7 +4197,8 @@ fn main() -> anyhow::Result<()> {
         ));
     }
 
-    // Sweep orphaned `.vxd-part-*.tmp` staging files older than 24h off the startup thread.
+    // Sweep orphaned `.vxd-part-*.tmp` and `.vxd-resume-*.part` staging files older than 24h
+    // recursively across `VersyxDesk Transfers` subfolders off the startup thread.
     {
         let sweep_shared = shared.clone();
         rt.spawn_blocking(move || {
@@ -3998,9 +4209,8 @@ fn main() -> anyhow::Result<()> {
             }
             let dir = sweep_shared.current_transfers_dir();
             if let Ok(_imp) = ActiveUserImpersonationGuard::enter_for_transfers_dir(&dir) {
-                let removed = cleanup_stale_part_files(
+                let removed = cleanup_stale_transfer_files_recursive(
                     &dir,
-                    HOST_PART_FILE_PREFIX,
                     Duration::from_secs(24 * 60 * 60),
                 );
                 if removed > 0 {
@@ -6023,6 +6233,8 @@ async fn handle_client(
     let host_relative_mouse_supported = cfg!(target_os = "windows");
     let host_pen_input_supported = cfg!(target_os = "windows");
     let host_precision_gesture_supported = cfg!(target_os = "windows");
+    let host_remote_shell_supported = cfg!(target_os = "windows");
+    let host_file_browser_supported = cfg!(target_os = "windows");
     let curtain_snap = shared.curtain_manager.snapshot();
     let host_video_h264_supported = host_video_caps.h264_supported();
     let host_video_hevc_supported = host_video_caps.hevc_supported();
@@ -6031,6 +6243,14 @@ async fn handle_client(
     let host_video_encoder_name = host_video_caps.preferred_encoder_name();
     shared.update_headless_display_status(live_headless_display.clone());
     let scope_perms = client_scope.permissions;
+    let is_primary_owner =
+        client_scope.token_id == OWNER_TOKEN_ID && client_scope.token_role == TokenRole::Owner;
+    let scope_allow_remote_shell = is_primary_owner && scope_perms.allow_remote_shell;
+    let scope_allow_file_browser = is_primary_owner && scope_perms.allow_file_browser;
+    let client_remote_shell_capable =
+        client_auth.remote_shell_capable && host_remote_shell_supported;
+    let client_file_browser_capable =
+        client_auth.file_browser_capable && host_file_browser_supported;
     write_native_message(
         &mut writer,
         &NativeMessage::AuthResult(AuthResultPayload {
@@ -6118,10 +6338,16 @@ async fn handle_client(
             support_chat_allowed: client_auth.attended_support_capable
                 && client_scope.token_role != TokenRole::AiAgent
                 && shared.allow_attended_support.load(Ordering::Acquire),
-            remote_shell_supported: false,
-            remote_shell_allowed: false,
-            file_browser_supported: false,
-            file_browser_allowed: false,
+            remote_shell_supported: client_remote_shell_capable && scope_allow_remote_shell,
+            remote_shell_allowed: client_remote_shell_capable
+                && scope_allow_remote_shell
+                && shared.allow_remote_shell.load(Ordering::Acquire),
+            file_browser_supported: client_file_browser_capable && scope_perms.allow_files,
+            file_browser_allowed: client_file_browser_capable
+                && scope_perms.allow_files
+                && scope_allow_file_browser
+                && shared.allow_files.load(Ordering::Acquire)
+                && shared.allow_file_browser.load(Ordering::Acquire),
         }),
     )
     .await?;
@@ -6169,6 +6395,12 @@ async fn handle_client(
             .then(|| shared.annotation_status_tx.subscribe());
     let client_support_chat_rx = (client_attended_support_capable && scope_allow_attended_support)
         .then(|| shared.support_chat_tx.subscribe());
+    let client_shell_policy_rx = (client_remote_shell_capable && scope_allow_remote_shell)
+        .then(|| shared.shell_policy_tx.subscribe());
+    let client_file_browser_policy_rx = (client_file_browser_capable
+        && scope_perms.allow_files
+        && scope_allow_file_browser)
+        .then(|| shared.file_browser_policy_tx.subscribe());
 
     let audio_listener_guard = Arc::new(AudioListenerGuard::new(
         shared.audio_listeners.clone(),
@@ -6250,13 +6482,15 @@ async fn handle_client(
         "Client {peer} ({safe_client_name}) authenticated [active clients: {client_num}]"
     );
 
-    // 5-tier priority outbound queues: disconnect notice > control > audio > clipboard image >
-    // video > bulk file transfer so 4K video, multi-MB screenshots, and multi-GB file pulls never
-    // stall keepalives, 48 kHz Opus audio, or interactive desktop frames!
+    // 6-tier priority outbound queues: disconnect notice > control > audio > clipboard image >
+    // video > shell output > bulk file transfer so runaway shell output or 2 GiB file pulls never
+    // stall keepalives, 48 kHz Opus audio, or 60 FPS interactive desktop frames, while shell I/O
+    // stays snappy during concurrent bulk transfers!
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(32);
     let (audio_out_tx, mut audio_out_rx) = mpsc::channel::<NativeMessage>(4);
     let (clip_img_tx, mut clip_img_rx) = mpsc::channel::<NativeMessage>(1);
     let (frame_tx, mut frame_rx) = mpsc::channel::<NativeMessage>(4);
+    let (shell_out_tx, mut shell_out_rx) = mpsc::channel::<NativeMessage>(16);
     let (bulk_tx, mut bulk_rx) = mpsc::channel::<NativeMessage>(2);
     let (disconnect_notice_tx, mut disconnect_notice_rx) =
         oneshot::channel::<Option<NativeMessage>>();
@@ -6289,11 +6523,12 @@ async fn handle_client(
         active_secondary_video_monitors: active_secondary_video_monitors.clone(),
     };
 
-    // Task A: Outbound TLS writer (disconnect notice > control > audio > clipboard image > video > bulk)
+    // Task A: Outbound TLS writer (disconnect notice > control > audio > clipboard image > video > shell > bulk)
     let writer_shutdown = shutdown_tx.clone();
     let writer_flush_slot = writer_flush_metric.clone();
     let writer_epoch = session_started_at;
     let writer_task = tokio::spawn(async move {
+        let mut shell_out_closed = false;
         let mut bulk_closed = false;
         loop {
             let msg = tokio::select! {
@@ -6323,6 +6558,13 @@ async fn handle_client(
                 opt = frame_rx.recv() => match opt {
                     Some(m) => m,
                     None => break,
+                },
+                opt = shell_out_rx.recv(), if !shell_out_closed => match opt {
+                    Some(m) => m,
+                    None => {
+                        shell_out_closed = true;
+                        continue;
+                    }
                 },
                 opt = bulk_rx.recv(), if !bulk_closed => match opt {
                     Some(m) => m,
@@ -6491,6 +6733,26 @@ async fn handle_client(
         ))
     });
 
+    // Task C4g: Per-client subscriber to live `allow_remote_shell` policy broadcasts (`0x4A`).
+    // Strictly excluded for non-Owner tokens and legacy `<= v0.1.27` clients.
+    let shell_policy_event_task = client_shell_policy_rx.map(|s_rx| {
+        tokio::spawn(run_client_shell_policy_event_task(
+            ctrl_tx.clone(),
+            shutdown_rx.clone(),
+            s_rx,
+        ))
+    });
+
+    // Task C4h: Per-client subscriber to live `allow_file_browser` policy broadcasts (`0x4B`, `request_id: 0`).
+    // Strictly excluded for non-Owner tokens and legacy `<= v0.1.27` clients.
+    let file_browser_policy_event_task = client_file_browser_policy_rx.map(|fb_rx| {
+        tokio::spawn(run_client_file_browser_policy_event_task(
+            ctrl_tx.clone(),
+            shutdown_rx.clone(),
+            fb_rx,
+        ))
+    });
+
     // Task C5: Autonomous secondary-capture topology reconciler (wakes when `run_capture_thread`
     // detects monitor hot-unplug/replug or primary fallback without placing the inbound TCP reader
     // inside `tokio::select!`). Serialized with `reader_task` via `reconcile_lock`.
@@ -6570,6 +6832,7 @@ async fn handle_client(
     let reader_reconcile_lock = reconcile_lock.clone();
     let reader_last_reconciled_gen = last_reconciled_gen.clone();
     let reader_frame_tx = frame_tx.clone();
+    let reader_shell_out_tx = shell_out_tx.clone();
     let reader_bulk_tx = bulk_tx.clone();
     let reader_keyframe = keyframe_flag.clone();
     let reader_ctrl_tx = ctrl_tx.clone();
@@ -6589,6 +6852,9 @@ async fn handle_client(
     let client_curtain_sem = Arc::new(Semaphore::new(1));
     let client_curtain_fast_err_sem = Arc::new(Semaphore::new(4));
     let client_file_list_sem = Arc::new(Semaphore::new(2));
+    let client_shell_open_sem = Arc::new(Semaphore::new(2));
+    let client_shell_ctrl_sem = Arc::new(Semaphore::new(2));
+    let client_file_browser_sem = Arc::new(Semaphore::new(2));
     let reader_client_name = safe_client_name.clone();
     let reader_task = tokio::spawn(async move {
         let last_err: Option<String> = loop {
@@ -7069,9 +7335,10 @@ async fn handle_client(
                             );
                         }
                     } else {
-                        dispatch_client_file_transfer_begin(
+                        dispatch_client_file_transfer_begin_scoped(
                             req,
                             client_file_transfer_v2_capable,
+                            scope_allow_file_browser,
                             &reader_shared,
                             Some(audit_session_id),
                             &reader_transfers,
@@ -7234,6 +7501,45 @@ async fn handle_client(
                         let _ = reader_ctrl_tx.try_send(NativeMessage::SupportChatEvent(notice));
                     }
                 }
+                Ok(Some(NativeMessage::ShellControl(ctrl))) => {
+                    dispatch_client_shell_control(
+                        ctrl,
+                        client_remote_shell_capable,
+                        scope_allow_remote_shell,
+                        client_id,
+                        audit_session_id,
+                        &reader_shared,
+                        &reader_ctrl_tx,
+                        &reader_shell_out_tx,
+                        &client_shell_open_sem,
+                        &client_shell_ctrl_sem,
+                        &reader_shutdown_rx,
+                    );
+                }
+                Ok(Some(NativeMessage::ShellInput(io))) => {
+                    if client_remote_shell_capable
+                        && scope_allow_remote_shell
+                        && reader_shared.allow_remote_shell.load(Ordering::Acquire)
+                        && !io.data.is_empty()
+                        && let Some(handle) = reader_shared
+                            .shell_registry
+                            .get(client_id, io.shell_id)
+                    {
+                        let _ = handle.try_send_input(io.data);
+                    }
+                }
+                Ok(Some(NativeMessage::FileBrowserRequest(req))) => {
+                    dispatch_client_file_browser_request(
+                        req,
+                        client_file_browser_capable,
+                        scope_perms.allow_files,
+                        scope_allow_file_browser,
+                        &reader_shared,
+                        &reader_ctrl_tx,
+                        &client_file_browser_sem,
+                        &reader_shutdown_rx,
+                    );
+                }
                 Ok(Some(_)) => {}
                 Err(err) => break Some(err),
             }
@@ -7254,27 +7560,42 @@ async fn handle_client(
             Box::pin(tokio::time::sleep(rem))
         });
 
-    let (read_err, host_disconnected_kind) = tokio::select! {
+    let (read_err, host_disconnected_kind, writer_finished) = tokio::select! {
         res = &mut reader_task => {
             let _ = shutdown_tx.send(true);
             writer_task.abort();
-            (res.ok().flatten(), None)
+            (res.ok().flatten(), None, false)
         }
         _ = &mut writer_task => {
             let _ = shutdown_tx.send(true);
             reader_task.abort();
-            (None, None)
+            (None, None, true)
         }
         kind = wait_matching_disconnect(&mut host_disconnect_rx, client_id, &client_scope.token_id) => {
+            if matches!(
+                kind,
+                HostDisconnectKind::OwnerKicked
+                    | HostDisconnectKind::TokenRevoked
+                    | HostDisconnectKind::TokenExpired
+            ) && let Ok(map) = active_file_transfers.lock()
+            {
+                for slot in map.values() {
+                    slot.cancel();
+                }
+            }
             let _ = shutdown_tx.send(true);
             audio_listener_guard.close();
             reader_task.abort();
             let notice = client_supports_disconnect_notice
                 .then(|| NativeMessage::DisconnectNotice(disconnect_notice_for_kind(kind)));
             let _ = disconnect_notice_tx.send(notice);
-            let _ = tokio::time::timeout(Duration::from_millis(600), &mut writer_task).await;
-            writer_task.abort();
-            (None, Some(kind))
+            let done = tokio::time::timeout(Duration::from_millis(600), &mut writer_task)
+                .await
+                .is_ok();
+            if !done {
+                writer_task.abort();
+            }
+            (None, Some(kind), done)
         }
         _ = async {
             if let Some(ref mut s) = expiry_sleep {
@@ -7284,20 +7605,42 @@ async fn handle_client(
             }
         }, if expiry_sleep.is_some() => {
             let kind = HostDisconnectKind::TokenExpired;
+            if let Ok(map) = active_file_transfers.lock() {
+                for slot in map.values() {
+                    slot.cancel();
+                }
+            }
             let _ = shutdown_tx.send(true);
             audio_listener_guard.close();
             reader_task.abort();
             let notice = client_supports_disconnect_notice
                 .then(|| NativeMessage::DisconnectNotice(disconnect_notice_for_kind(kind)));
             let _ = disconnect_notice_tx.send(notice);
-            let _ = tokio::time::timeout(Duration::from_millis(600), &mut writer_task).await;
-            writer_task.abort();
-            (None, Some(kind))
+            let done = tokio::time::timeout(Duration::from_millis(600), &mut writer_task)
+                .await
+                .is_ok();
+            if !done {
+                writer_task.abort();
+            }
+            (None, Some(kind), done)
         }
     };
 
-    // Unified clean teardown: stop capture/clipboard/audio/telemetry/writer, release all listener
-    // guards so idle CPU returns to 0%, and release any held keys or mouse buttons!
+    // Unified clean teardown: stop capture/clipboard/audio/telemetry/shells/writer, release all
+    // listener guards so idle CPU returns to 0%, and release any held keys or mouse buttons!
+    let explicit_kick_or_revoke = matches!(
+        host_disconnected_kind,
+        Some(
+            HostDisconnectKind::OwnerKicked
+                | HostDisconnectKind::TokenRevoked
+                | HostDisconnectKind::TokenExpired
+        )
+    );
+    if explicit_kick_or_revoke && let Ok(map) = active_file_transfers.lock() {
+        for slot in map.values() {
+            slot.cancel();
+        }
+    }
     let _ = shutdown_tx.send(true);
     audio_listener_guard.close();
     drop(clipboard_image_guard);
@@ -7306,14 +7649,29 @@ async fn handle_client(
     drop(audio_out_tx);
     drop(clip_img_tx);
     drop(frame_tx);
+    drop(shell_out_tx);
     drop(bulk_tx);
-    // Cancel & drain all in-flight chunked file transfers so RAII `HostPartFileGuard` always
-    // deletes partial `.vxd-part-*.tmp` files cleanly on disconnect or host kick!
+    // Deterministically await the aborted `writer_task` BEFORE terminating shells so `ctrl_rx`
+    // and `shell_out_rx` are guaranteed dropped (preventing any racing `ShellControl::Open` from
+    // queuing `Opened` into a still-live channel or leaking an orphaned shell).
+    if !writer_finished {
+        let _ = writer_task.await;
+    }
+    let _ = shared
+        .shell_registry
+        .terminate_client_shells(client_id, "Session closed.");
+    // Drain all in-flight chunked file transfers:
+    // - Non-resumable `.vxd-part-*.tmp` uploads are ALWAYS deleted by `HostPartFileGuard`.
+    // - Resumable `.vxd-resume-<32hex>.part` uploads are preserved cleanly on network drop or
+    //   host shutdown so reconnecting clients resume from the last verified 256 KiB chunk, while
+    //   explicit host kicks, token revocations, and token expiry cancel & delete them immediately!
     let remaining_transfers: Vec<tokio::task::JoinHandle<()>> = {
         let mut map = active_file_transfers.lock().unwrap();
         map.drain()
             .map(|(_, slot)| {
-                slot.cancel();
+                if explicit_kick_or_revoke {
+                    slot.cancel();
+                }
                 slot.into_task()
             })
             .collect()
@@ -7370,6 +7728,12 @@ async fn handle_client(
         t.abort();
     }
     if let Some(t) = support_chat_event_task {
+        t.abort();
+    }
+    if let Some(t) = shell_policy_event_task {
+        t.abort();
+    }
+    if let Some(t) = file_browser_policy_event_task {
         t.abort();
     }
     if let Ok(mut chat) = shared.support_chat.lock() {
@@ -7591,19 +7955,64 @@ fn replace_file_atomically(part_path: &Path, target: &Path) -> std::io::Result<(
     }
 }
 
-/// RAII cleanup guard ensuring partial `.vxd-part-*.tmp` staging files on the host are ALWAYS
-/// deleted off the async worker thread on cancel, error, timeout, or abrupt client disconnect
-/// unless explicitly committed.
+/// Recursively sweeps stale `.vxd-part-*.tmp` and `.vxd-resume-*.part` files older than `max_age`
+/// under `root` (bounded by `MAX_RELATIVE_PATH_DEPTH` and 256 directories, strictly skipping
+/// symlinks and NTFS junctions).
+fn cleanup_stale_transfer_files_recursive(root: &Path, max_age: Duration) -> usize {
+    use versyxdesk_core::desktop::native_proto::MAX_RELATIVE_PATH_DEPTH;
+
+    if validate_dir_chain_no_disallowed_reparse(root).is_err() || !root.is_dir() {
+        return 0;
+    }
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut visited: usize = 0;
+    let mut removed: usize = 0;
+    while let Some((dir, depth)) = stack.pop() {
+        if visited >= 256 {
+            break;
+        }
+        visited += 1;
+        removed += cleanup_stale_part_files(&dir, HOST_PART_FILE_PREFIX, max_age);
+        removed += cleanup_stale_files_with_affix(
+            &dir,
+            RESUME_PART_FILE_PREFIX,
+            RESUME_PART_FILE_SUFFIX,
+            max_age,
+        );
+        if depth >= MAX_RELATIVE_PATH_DEPTH {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if is_disallowed_reparse_path(&p).unwrap_or(true) {
+                continue;
+            }
+            if fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+                stack.push((p, depth + 1));
+            }
+        }
+    }
+    removed
+}
+
+/// RAII cleanup guard ensuring partial `.vxd-part-*.tmp` and cancelled/errored `.vxd-resume-*.part`
+/// staging files on the host are ALWAYS deleted off the async worker thread unless explicitly
+/// disarmed (committed or preserved for network-drop resume).
 struct HostPartFileGuard {
     path: Option<PathBuf>,
     transfers_dir: PathBuf,
+    use_interactive_impersonation: bool,
 }
 
 impl HostPartFileGuard {
-    fn new(path: PathBuf, transfers_dir: PathBuf) -> Self {
+    fn new(path: PathBuf, transfers_dir: PathBuf, use_interactive_impersonation: bool) -> Self {
         Self {
             path: Some(path),
             transfers_dir,
+            use_interactive_impersonation,
         }
     }
 
@@ -7616,14 +8025,25 @@ impl Drop for HostPartFileGuard {
     fn drop(&mut self) {
         if let Some(p) = self.path.take() {
             let dir = self.transfers_dir.clone();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn_blocking(move || {
-                    let _imp = ActiveUserImpersonationGuard::enter_for_transfers_dir(&dir);
+            let interactive = self.use_interactive_impersonation;
+            let cleanup = move || {
+                // Fail closed if interactive user impersonation fails — NEVER delete files as
+                // `NT AUTHORITY\SYSTEM`, and never delete a symlink/junction/disallowed reparse!
+                let Ok(_imp) = (if interactive {
+                    ActiveUserImpersonationGuard::enter_for_interactive_user()
+                } else {
+                    ActiveUserImpersonationGuard::enter_for_transfers_dir(&dir)
+                }) else {
+                    return;
+                };
+                if !is_disallowed_reparse_path(&p).unwrap_or(true) {
                     let _ = fs::remove_file(p);
-                });
+                }
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(cleanup);
             } else {
-                let _imp = ActiveUserImpersonationGuard::enter_for_transfers_dir(&dir);
-                let _ = fs::remove_file(p);
+                cleanup();
             }
         }
     }
@@ -7649,6 +8069,7 @@ enum ActiveHostTransfer {
         chunk_tx: mpsc::Sender<FileChunkPayload>,
         cancel_tx: watch::Sender<bool>,
         cancelling: AtomicBool,
+        resume_key: Option<String>,
         task: tokio::task::JoinHandle<()>,
     },
     Download {
@@ -7659,6 +8080,16 @@ enum ActiveHostTransfer {
 }
 
 impl ActiveHostTransfer {
+    fn matches_resume_key(&self, key: &str) -> bool {
+        match self {
+            Self::Upload {
+                resume_key: Some(rk),
+                ..
+            } => rk == key,
+            _ => false,
+        }
+    }
+
     fn is_finished(&self) -> bool {
         match self {
             Self::Upload { task, .. } | Self::Download { task, .. } => task.is_finished(),
@@ -7751,7 +8182,9 @@ fn list_host_transfer_files(dir: &Path) -> Result<Vec<RemoteFileEntry>, String> 
             continue;
         }
         let raw_name = entry.file_name().to_string_lossy().to_string();
-        if raw_name.starts_with(HOST_PART_FILE_PREFIX) {
+        if raw_name.starts_with(HOST_PART_FILE_PREFIX)
+            || raw_name.starts_with(RESUME_PART_FILE_PREFIX)
+        {
             continue;
         }
         let Ok(clean_name) = sanitize_native_filename(&raw_name) else {
@@ -7816,81 +8249,514 @@ fn open_regular_file_reparse_safe(candidate: &Path) -> Result<fs::File, String> 
     fs::File::open(candidate).map_err(|e| format!("Failed opening file for download: {e}"))
 }
 
-/// Opens a regular non-symlink file strictly inside `dir` for Host -> Client download, enforcing:
-/// 1. Active console user impersonation when running as `SYSTEM`.
-/// 2. Zero symlinks or NTFS junctions anywhere along `dir` (permitting OneDrive Cloud Files).
-/// 3. Handle-level validation (`FileAttributeTagInfo` + `GetFinalPathNameByHandleW`) AFTER opening
-///    so no symlink-swap TOCTOU window exists between inspection and open.
-fn open_host_transfer_file_for_download(
-    dir: &Path,
-    clean_name: &str,
-) -> Result<(fs::File, u64, PathBuf), String> {
-    if clean_name.starts_with(HOST_PART_FILE_PREFIX) {
-        return Err("Cannot download an in-progress temporary transfer file.".into());
+#[cfg(target_os = "windows")]
+fn open_regular_file_reparse_safe_rw_exclusive(candidate: &Path) -> Result<fs::File, String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let probed = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(candidate)
+        .map_err(|e| format!("Failed opening resumable partial file: {e}"))?;
+    let meta = probed
+        .metadata()
+        .map_err(|e| format!("Failed reading partial file metadata: {e}"))?;
+    let is_reparse = (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+    if !is_reparse {
+        return Ok(probed);
     }
-    let _imp_guard = ActiveUserImpersonationGuard::enter_for_transfers_dir(dir)?;
-    validate_dir_chain_no_disallowed_reparse(dir)?;
-    let canon_dir = fs::canonicalize(dir)
-        .map_err(|_| "Transfers directory does not exist on the remote host.".to_string())?;
-    let candidate = canon_dir.join(clean_name);
+    drop(probed);
+    if is_disallowed_reparse_path(candidate).unwrap_or(true) {
+        return Err("Refusing to resume over symlink, junction, or disallowed reparse point.".into());
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(candidate)
+        .map_err(|e| format!("Failed opening resumable partial file: {e}"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_regular_file_reparse_safe_rw_exclusive(candidate: &Path) -> Result<fs::File, String> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(candidate)
+        .map_err(|e| format!("Failed opening resumable partial file: {e}"))
+}
+
+#[cfg(target_os = "windows")]
+fn create_staging_file_exclusive(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(path)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn create_staging_file_exclusive(path: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+fn canonical_path_is_under_base(child: &Path, base: &Path) -> bool {
+    let base_s = base
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase();
+    let child_s = child
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase();
+    if base_s.is_empty() {
+        return false;
+    }
+    child_s == base_s
+        || (child_s.starts_with(&base_s) && child_s.as_bytes().get(base_s.len()) == Some(&b'\\'))
+}
+
+struct OpenedHostDownload {
+    file: fs::File,
+    total_bytes: u64,
+    display_source: PathBuf,
+    resume_offset: u64,
+    resume_prefix_sha256: Option<String>,
+    hasher: IncrementalSha256,
+    resume_negotiated: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_host_transfer_file_for_download_v2(
+    base_dir: &Path,
+    use_interactive_impersonation: bool,
+    clean_name: &str,
+    relative_path: Option<&str>,
+    req_resume_offset: Option<u64>,
+    req_resume_prefix_sha256: Option<&str>,
+    allow_files: &AtomicBool,
+    allow_file_browser: &AtomicBool,
+    cancel_rx: &watch::Receiver<bool>,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> Result<OpenedHostDownload, String> {
+    let _imp_guard = if use_interactive_impersonation {
+        ActiveUserImpersonationGuard::enter_for_interactive_user()?
+    } else {
+        ActiveUserImpersonationGuard::enter_for_transfers_dir(base_dir)?
+    };
+    validate_dir_chain_no_disallowed_reparse(base_dir)?;
+    let canon_base = fs::canonicalize(base_dir)
+        .map_err(|_| "Source directory does not exist on the remote host.".to_string())?;
+
+    let (candidate, display_source) = if let Some(rel) = relative_path {
+        let segs = sanitize_native_relative_path(rel)?;
+        let mut cur_canon = canon_base.clone();
+        let mut cur_raw = base_dir.to_path_buf();
+        for (idx, seg) in segs.iter().enumerate() {
+            if seg.starts_with(HOST_PART_FILE_PREFIX) || seg.starts_with(RESUME_PART_FILE_PREFIX) {
+                return Err("Cannot download an in-progress temporary transfer file.".into());
+            }
+            cur_canon.push(seg);
+            cur_raw.push(seg);
+            if idx + 1 < segs.len() && is_disallowed_reparse_path(&cur_raw).unwrap_or(true) {
+                return Err(
+                    "Refusing to traverse symlink, junction, or disallowed reparse point.".into(),
+                );
+            }
+        }
+        (cur_canon, cur_raw)
+    } else {
+        if clean_name.starts_with(HOST_PART_FILE_PREFIX)
+            || clean_name.starts_with(RESUME_PART_FILE_PREFIX)
+        {
+            return Err("Cannot download an in-progress temporary transfer file.".into());
+        }
+        (canon_base.join(clean_name), base_dir.join(clean_name))
+    };
+
     if is_disallowed_reparse_path(&candidate)
-        .map_err(|_| format!("File '{clean_name}' was not found in the host transfers folder."))?
+        .map_err(|_| format!("File '{clean_name}' was not found on the remote host."))?
     {
         return Err("Refusing to read symlink, junction, or disallowed reparse point.".into());
     }
-    let file = open_regular_file_reparse_safe(&candidate)?;
-    let _final_path = validate_opened_regular_file_in_dir(&file, &canon_dir)?;
+    let mut file = open_regular_file_reparse_safe(&candidate)?;
+    let _final_path = validate_opened_regular_file_under_base_dir(&file, &canon_base)?;
     let file_meta = file
         .metadata()
         .map_err(|e| format!("Failed reading file metadata: {e}"))?;
-    let len = file_meta.len();
-    if len > MAX_CHUNKED_FILE_BYTES {
+    let total_bytes = file_meta.len();
+    if total_bytes > MAX_CHUNKED_FILE_BYTES {
         return Err(format!(
             "File exceeds maximum chunked transfer size of {} MiB.",
             MAX_CHUNKED_FILE_BYTES / (1024 * 1024)
         ));
     }
-    Ok((file, len, dir.join(clean_name)))
+
+    let mut hasher = IncrementalSha256::new();
+    let mut resume_offset = 0u64;
+    let mut resume_prefix_sha256 = None;
+    let resume_negotiated = req_resume_offset.is_some();
+
+    if let (Some(req_off), Some(client_sha)) = (req_resume_offset, req_resume_prefix_sha256)
+        && req_off > 0
+        && req_off <= total_bytes
+        && align_resume_offset(req_off) == req_off
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut remaining = req_off;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut prefix_ok = true;
+        while remaining > 0 {
+            if !allow_files.load(Ordering::Acquire) {
+                return Err("File transfers were disabled by the host.".into());
+            }
+            if use_interactive_impersonation && !allow_file_browser.load(Ordering::Acquire) {
+                return Err("Remote File Browser was disabled by the host.".into());
+            }
+            if *cancel_rx.borrow() {
+                return Err("Transfer cancelled.".into());
+            }
+            if *shutdown_rx.borrow() {
+                return Err("Session closed.".into());
+            }
+            let to_read = remaining.min(buf.len() as u64) as usize;
+            match file.read(&mut buf[..to_read]) {
+                Ok(0) => {
+                    prefix_ok = false;
+                    break;
+                }
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                    remaining -= n as u64;
+                }
+                Err(e) => return Err(format!("Failed reading file prefix for resume: {e}")),
+            }
+        }
+        if prefix_ok {
+            let host_prefix_sha = hasher.clone_finalize_hex();
+            if constant_time_hex_eq(client_sha, &host_prefix_sha) {
+                resume_offset = req_off;
+                resume_prefix_sha256 = Some(host_prefix_sha);
+            } else {
+                // File changed on disk while disconnected: rewind cleanly to byte 0.
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|e| format!("Failed rewinding source file: {e}"))?;
+                hasher = IncrementalSha256::new();
+            }
+        } else {
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| format!("Failed rewinding source file: {e}"))?;
+            hasher = IncrementalSha256::new();
+        }
+    }
+
+    Ok(OpenedHostDownload {
+        file,
+        total_bytes,
+        display_source,
+        resume_offset,
+        resume_prefix_sha256,
+        hasher,
+        resume_negotiated,
+    })
 }
 
-fn prepare_host_upload_staging(
+/// Opens a regular non-symlink file strictly inside `dir` for Host -> Client download, enforcing:
+/// 1. Active console user impersonation when running as `SYSTEM`.
+/// 2. Zero symlinks or NTFS junctions anywhere along `dir` (permitting OneDrive Cloud Files).
+/// 3. Handle-level validation (`FileAttributeTagInfo` + `GetFinalPathNameByHandleW`) AFTER opening
+///    so no symlink-swap TOCTOU window exists between inspection and open.
+#[cfg(test)]
+fn open_host_transfer_file_for_download(
     dir: &Path,
     clean_name: &str,
+) -> Result<(fs::File, u64, PathBuf), String> {
+    let allow = AtomicBool::new(true);
+    let allow_fb = AtomicBool::new(true);
+    let (_c_tx, c_rx) = watch::channel(false);
+    let (_sh_tx, sh_rx) = watch::channel(false);
+    let opened = open_host_transfer_file_for_download_v2(
+        dir, false, clean_name, None, None, None, &allow, &allow_fb, &c_rx, &sh_rx,
+    )?;
+    Ok((opened.file, opened.total_bytes, opened.display_source))
+}
+
+struct StagedHostUpload {
+    file: fs::File,
+    part_path: PathBuf,
+    target_path: PathBuf,
+    raw_parent: PathBuf,
+    canon_parent: PathBuf,
+    display_target: PathBuf,
+    resume_offset: u64,
+    resume_prefix_sha256: Option<String>,
+    hasher: IncrementalSha256,
+    is_resumable: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_host_upload_staging_v2(
+    base_dir: &Path,
+    use_interactive_impersonation: bool,
+    clean_name: &str,
+    relative_path: Option<&str>,
     transfer_id: u64,
-) -> Result<(fs::File, PathBuf, PathBuf, PathBuf, PathBuf), String> {
-    if clean_name.starts_with(HOST_PART_FILE_PREFIX) {
-        return Err("Reserved temporary filename prefix is not permitted.".into());
+    total_bytes: u64,
+    resume_key: Option<&str>,
+    force_fresh: bool,
+    allow_files: &AtomicBool,
+    allow_file_browser: &AtomicBool,
+    cancel_rx: &watch::Receiver<bool>,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> Result<StagedHostUpload, String> {
+    let _imp_guard = if use_interactive_impersonation {
+        ActiveUserImpersonationGuard::enter_for_interactive_user()?
+    } else {
+        ActiveUserImpersonationGuard::enter_for_transfers_dir(base_dir)?
+    };
+    validate_dir_chain_no_disallowed_reparse(base_dir)?;
+    if use_interactive_impersonation {
+        if !fs::symlink_metadata(base_dir).is_ok_and(|m| m.is_dir()) {
+            return Err("Target remote directory does not exist on the host.".into());
+        }
+    } else {
+        fs::create_dir_all(base_dir).map_err(|e| format!("Failed creating transfers dir: {e}"))?;
+        validate_dir_chain_no_disallowed_reparse(base_dir)?;
     }
-    let _imp_guard = ActiveUserImpersonationGuard::enter_for_transfers_dir(dir)?;
-    validate_dir_chain_no_disallowed_reparse(dir)?;
-    fs::create_dir_all(dir).map_err(|e| format!("Failed creating transfers dir: {e}"))?;
-    validate_dir_chain_no_disallowed_reparse(dir)?;
-    let canon_dir =
-        fs::canonicalize(dir).map_err(|e| format!("Failed resolving transfers dir: {e}"))?;
-    let target = canon_dir.join(clean_name);
-    if let Ok(meta) = fs::symlink_metadata(&target)
-        && (is_disallowed_reparse_path(&target).unwrap_or(true) || meta.is_dir())
+    let canon_base =
+        fs::canonicalize(base_dir).map_err(|e| format!("Failed resolving target directory: {e}"))?;
+
+    let (raw_parent, canon_parent, leaf_name) = if let Some(rel) = relative_path {
+        let segs = sanitize_native_relative_path(rel)?;
+        let (leaf, parent_segs) = segs
+            .split_last()
+            .ok_or_else(|| "Relative upload path cannot be empty.".to_string())?;
+        for seg in &segs {
+            if seg.starts_with(HOST_PART_FILE_PREFIX) || seg.starts_with(RESUME_PART_FILE_PREFIX) {
+                return Err("Reserved temporary filename prefix is not permitted.".into());
+            }
+        }
+        let mut cur_raw = base_dir.to_path_buf();
+        for seg in parent_segs {
+            cur_raw.push(seg);
+            if let Ok(meta) = fs::symlink_metadata(&cur_raw) {
+                if is_disallowed_reparse_path(&cur_raw).unwrap_or(true) || !meta.is_dir() {
+                    return Err(
+                        "Refusing to create or traverse symlink, junction, or non-directory parent."
+                            .into(),
+                    );
+                }
+            } else {
+                match fs::create_dir(&cur_raw) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        // Concurrent recursive upload worker created this parent folder simultaneously;
+                        // verify it is a genuine non-reparse directory before continuing.
+                        let meta = fs::symlink_metadata(&cur_raw)
+                            .map_err(|me| format!("Failed verifying subfolder '{seg}': {me}"))?;
+                        if is_disallowed_reparse_path(&cur_raw).unwrap_or(true) || !meta.is_dir() {
+                            return Err(
+                                "Refusing to traverse symlink, junction, or non-directory parent."
+                                    .into(),
+                            );
+                        }
+                    }
+                    Err(e) => return Err(format!("Failed creating subfolder '{seg}': {e}")),
+                }
+            }
+        }
+        validate_dir_chain_no_disallowed_reparse(&cur_raw)?;
+        let c_parent = fs::canonicalize(&cur_raw)
+            .map_err(|e| format!("Failed resolving upload subfolder: {e}"))?;
+        if !canonical_path_is_under_base(&c_parent, &canon_base) {
+            return Err("Resolved upload subfolder escapes target base directory.".into());
+        }
+        (cur_raw, c_parent, leaf.clone())
+    } else {
+        if clean_name.starts_with(HOST_PART_FILE_PREFIX)
+            || clean_name.starts_with(RESUME_PART_FILE_PREFIX)
+        {
+            return Err("Reserved temporary filename prefix is not permitted.".into());
+        }
+        (
+            base_dir.to_path_buf(),
+            canon_base.clone(),
+            clean_name.to_string(),
+        )
+    };
+
+    let target_path = canon_parent.join(&leaf_name);
+    if let Ok(meta) = fs::symlink_metadata(&target_path)
+        && (is_disallowed_reparse_path(&target_path).unwrap_or(true) || meta.is_dir())
     {
         return Err("Refusing to overwrite symlink, junction, or directory.".into());
     }
-    if target.parent() != Some(canon_dir.as_path()) {
-        return Err("Resolved upload target escapes configured transfers directory.".into());
+    if target_path.parent() != Some(canon_parent.as_path()) {
+        return Err("Resolved upload target escapes configured destination directory.".into());
+    }
+    let display_target = raw_parent.join(&leaf_name);
+
+    if let Some(rk) = resume_key
+        && total_bytes > 0
+    {
+        let part_path = canon_parent.join(resume_part_filename(rk)?);
+        if force_fresh && let Ok(meta) = fs::symlink_metadata(&part_path) {
+            if is_disallowed_reparse_path(&part_path).unwrap_or(true) || meta.is_dir() {
+                return Err("Refusing to replace symlink, junction, or directory partial.".into());
+            }
+            // Fail closed if the stale partial cannot be removed so `force_fresh` never silently
+            // resumes a corrupted or mismatched `.part` file.
+            if let Err(e) = fs::remove_file(&part_path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!(
+                    "Failed removing stale partial file for fresh upload: {e}"
+                ));
+            }
+        }
+
+        if !force_fresh && let Ok(meta) = fs::symlink_metadata(&part_path) {
+            if is_disallowed_reparse_path(&part_path).unwrap_or(true) || meta.is_dir() {
+                return Err("Refusing to resume over symlink, junction, or directory.".into());
+            }
+            let mut std_file = open_regular_file_reparse_safe_rw_exclusive(&part_path)?;
+            let _ = validate_opened_regular_file_in_dir(&std_file, &canon_parent)?;
+            let raw_len = std_file
+                .metadata()
+                .map_err(|e| format!("Failed reading partial file length: {e}"))?
+                .len();
+            let aligned = align_resume_offset(raw_len.min(total_bytes));
+            if raw_len != aligned {
+                std_file
+                    .set_len(aligned)
+                    .map_err(|e| format!("Failed truncating partial file to chunk boundary: {e}"))?;
+            }
+            use std::io::{Read, Seek, SeekFrom};
+            std_file
+                .seek(SeekFrom::Start(0))
+                .map_err(|e| format!("Failed seeking partial file: {e}"))?;
+            let mut hasher = IncrementalSha256::new();
+            let mut remaining = aligned;
+            let mut buf = vec![0u8; 64 * 1024];
+            while remaining > 0 {
+                if !allow_files.load(Ordering::Acquire) {
+                    return Err("File transfers were disabled by the host.".into());
+                }
+                if use_interactive_impersonation && !allow_file_browser.load(Ordering::Acquire) {
+                    return Err("Remote File Browser was disabled by the host.".into());
+                }
+                if *cancel_rx.borrow() {
+                    // Explicit cancel during prefix verification: drop exclusive handle and remove
+                    // `.vxd-resume-*.part` under active impersonation so no stale partial remains.
+                    drop(std_file);
+                    if !is_disallowed_reparse_path(&part_path).unwrap_or(true) {
+                        let _ = fs::remove_file(&part_path);
+                    }
+                    return Err("Transfer cancelled.".into());
+                }
+                if *shutdown_rx.borrow() {
+                    return Err("Session closed.".into());
+                }
+                let to_read = remaining.min(buf.len() as u64) as usize;
+                let n = std_file
+                    .read(&mut buf[..to_read])
+                    .map_err(|e| format!("Failed hashing resumable partial file: {e}"))?;
+                if n == 0 {
+                    return Err("Resumable partial file shrank during prefix verification.".into());
+                }
+                hasher.update(&buf[..n]);
+                remaining -= n as u64;
+            }
+            let prefix_sha = if aligned > 0 {
+                Some(hasher.clone_finalize_hex())
+            } else {
+                None
+            };
+            std_file
+                .seek(SeekFrom::Start(aligned))
+                .map_err(|e| format!("Failed seeking partial file to resume offset: {e}"))?;
+            return Ok(StagedHostUpload {
+                file: std_file,
+                part_path,
+                target_path,
+                raw_parent,
+                canon_parent,
+                display_target,
+                resume_offset: aligned,
+                resume_prefix_sha256: prefix_sha,
+                hasher,
+                is_resumable: true,
+            });
+        }
+
+        let std_file = create_staging_file_exclusive(&part_path)
+            .map_err(|e| format!("Failed creating resumable upload staging file: {e}"))?;
+        return Ok(StagedHostUpload {
+            file: std_file,
+            part_path,
+            target_path,
+            raw_parent,
+            canon_parent,
+            display_target,
+            resume_offset: 0,
+            resume_prefix_sha256: None,
+            hasher: IncrementalSha256::new(),
+            is_resumable: true,
+        });
     }
 
     let mut rand_bytes = [0u8; 6];
     rand::rng().fill_bytes(&mut rand_bytes);
     let rand_hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let part_path = canon_dir.join(format!(
+    let part_path = canon_parent.join(format!(
         "{HOST_PART_FILE_PREFIX}{}-{transfer_id}-{rand_hex}.tmp",
         std::process::id()
     ));
-    let std_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&part_path)
+    let std_file = create_staging_file_exclusive(&part_path)
         .map_err(|e| format!("Failed creating temporary upload staging file: {e}"))?;
-    let display_target = dir.join(clean_name);
-    Ok((std_file, part_path, target, canon_dir, display_target))
+    Ok(StagedHostUpload {
+        file: std_file,
+        part_path,
+        target_path,
+        raw_parent,
+        canon_parent,
+        display_target,
+        resume_offset: 0,
+        resume_prefix_sha256: None,
+        hasher: IncrementalSha256::new(),
+        is_resumable: false,
+    })
+}
+
+#[cfg(test)]
+fn prepare_host_upload_staging(
+    dir: &Path,
+    clean_name: &str,
+    transfer_id: u64,
+) -> Result<(fs::File, PathBuf, PathBuf, PathBuf, PathBuf), String> {
+    let allow = AtomicBool::new(true);
+    let allow_fb = AtomicBool::new(true);
+    let (_c_tx, c_rx) = watch::channel(false);
+    let (_sh_tx, sh_rx) = watch::channel(false);
+    let staged = prepare_host_upload_staging_v2(
+        dir, false, clean_name, None, transfer_id, 0, None, false, &allow, &allow_fb, &c_rx,
+        &sh_rx,
+    )?;
+    Ok((
+        staged.file,
+        staged.part_path,
+        staged.target_path,
+        staged.canon_parent,
+        staged.display_target,
+    ))
 }
 
 fn dispatch_client_file_list_request(
@@ -7986,10 +8852,36 @@ fn dispatch_client_file_list_request(
     });
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_client_file_transfer_begin(
     raw_req: FileTransferBeginPayload,
     client_capable: bool,
+    shared: &Arc<SharedHostState>,
+    audit_session_id: Option<u64>,
+    active_transfers: &Arc<Mutex<HashMap<u64, ActiveHostTransfer>>>,
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    bulk_tx: &mpsc::Sender<NativeMessage>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    dispatch_client_file_transfer_begin_scoped(
+        raw_req,
+        client_capable,
+        true,
+        shared,
+        audit_session_id,
+        active_transfers,
+        ctrl_tx,
+        bulk_tx,
+        shutdown_rx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_client_file_transfer_begin_scoped(
+    raw_req: FileTransferBeginPayload,
+    client_capable: bool,
+    scope_allow_file_browser: bool,
     shared: &Arc<SharedHostState>,
     audit_session_id: Option<u64>,
     active_transfers: &Arc<Mutex<HashMap<u64, ActiveHostTransfer>>>,
@@ -8046,6 +8938,34 @@ fn dispatch_client_file_transfer_begin(
         );
         return;
     }
+    if req.remote_dir.is_some()
+        && (!scope_allow_file_browser || !shared.allow_file_browser.load(Ordering::Acquire))
+    {
+        spawn_transfer_event_reply(
+            ctrl_tx,
+            shutdown_rx,
+            FileTransferEventPayload {
+                transfer_id: req.transfer_id,
+                direction: req.direction,
+                phase: FileTransferPhase::Failed,
+                filename: req.filename,
+                bytes_transferred: 0,
+                total_bytes: req.total_bytes,
+                sha256: None,
+                saved_path: None,
+                error: Some(if !scope_allow_file_browser {
+                    "Transfers outside VersyxDesk Transfers are only permitted for Owner tokens."
+                        .into()
+                } else {
+                    "Remote File Browser is disabled on the host. Enable it in Host Card Settings."
+                        .into()
+                }),
+                resume_offset: None,
+                resume_prefix_sha256: None,
+            },
+        );
+        return;
+    }
 
     {
         let mut map = active_transfers.lock().unwrap();
@@ -8064,6 +8984,29 @@ fn dispatch_client_file_transfer_begin(
                     sha256: None,
                     saved_path: None,
                     error: Some("Transfer ID is already active.".into()),
+                    resume_offset: None,
+                    resume_prefix_sha256: None,
+                },
+            );
+            return;
+        }
+        if req.direction == FileTransferDirection::Upload
+            && let Some(ref rk) = req.resume_key
+            && map.values().any(|slot| !slot.is_cancelling() && slot.matches_resume_key(rk))
+        {
+            spawn_transfer_event_reply(
+                ctrl_tx,
+                shutdown_rx,
+                FileTransferEventPayload {
+                    transfer_id: req.transfer_id,
+                    direction: req.direction,
+                    phase: FileTransferPhase::Failed,
+                    filename: req.filename,
+                    bytes_transferred: 0,
+                    total_bytes: req.total_bytes,
+                    sha256: None,
+                    saved_path: None,
+                    error: Some("Another upload with the same resume key is already active.".into()),
                     resume_offset: None,
                     resume_prefix_sha256: None,
                 },
@@ -8135,12 +9078,18 @@ fn start_host_chunked_upload(
     let (ready_tx, ready_rx) = oneshot::channel::<()>();
     let transfer_id = req.transfer_id;
     let filename = req.filename.clone();
+    let relative_path = req.relative_path.clone();
+    let remote_dir = req.remote_dir.clone();
+    let use_remote_dir = remote_dir.is_some();
+    let resume_key = req.resume_key.clone();
+    let force_fresh = req.resume_offset == Some(0);
     let total_bytes = req.total_bytes;
     let expected_sha = req.sha256.clone();
     let shared_ref = shared.clone();
     let tx = ctrl_tx.clone();
     let mut sh = shutdown_rx.clone();
     let transfers_ref = active_transfers.clone();
+    let slot_resume_key = resume_key.clone();
 
     let task = tokio::spawn(async move {
         if ready_rx.await.is_err() {
@@ -8151,29 +9100,55 @@ fn start_host_chunked_upload(
             transfer_id,
         };
 
-        // Resolve transfers dir & open staged `.vxd-part-*.tmp` file inside `spawn_blocking` so
-        // `reader_task` never blocks on Win32 `WTSQueryUserToken`/`SHGetKnownFolderPath`/NTFS I/O!
+        // Resolve destination base dir & open staged `.vxd-part-*.tmp` or `.vxd-resume-*.part`
+        // file inside `spawn_blocking` so `reader_task` never blocks on Win32/NTFS I/O!
         let prep_shared = shared_ref.clone();
         let prep_name = filename.clone();
+        let prep_rel = relative_path.clone();
+        let prep_remote_dir = remote_dir.clone();
+        let prep_resume_key = resume_key.clone();
+        let prep_cancel = cancel_rx.clone();
+        let prep_sh = sh.clone();
         let staged = tokio::task::spawn_blocking(move || {
-            let dir = prep_shared.current_transfers_dir();
-            prepare_host_upload_staging(&dir, &prep_name, transfer_id)
-                .map(|(f, p, t, c, d)| (f, p, t, c, d, dir))
+            let base_dir = match prep_remote_dir {
+                Some(rd) => PathBuf::from(rd),
+                None => prep_shared.current_transfers_dir(),
+            };
+            prepare_host_upload_staging_v2(
+                &base_dir,
+                use_remote_dir,
+                &prep_name,
+                prep_rel.as_deref(),
+                transfer_id,
+                total_bytes,
+                prep_resume_key.as_deref(),
+                force_fresh,
+                &prep_shared.allow_files,
+                &prep_shared.allow_file_browser,
+                &prep_cancel,
+                &prep_sh,
+            )
+            .map(|s| (s, base_dir))
         })
         .await
         .map_err(|e| format!("Upload staging worker failed: {e}"))
         .and_then(|r| r);
 
-        let (std_file, part_path, target_path, canon_dir, display_target, raw_dir) = match staged {
+        let (staged, raw_base_dir) = match staged {
             Ok(v) => v,
             Err(err) => {
+                let phase = if *cancel_rx.borrow() {
+                    FileTransferPhase::Cancelled
+                } else {
+                    FileTransferPhase::Failed
+                };
                 let _ = send_ctrl_or_shutdown(
                     &tx,
                     &mut sh,
                     NativeMessage::FileTransferEvent(FileTransferEventPayload {
                         transfer_id,
                         direction: FileTransferDirection::Upload,
-                        phase: FileTransferPhase::Failed,
+                        phase,
                         filename,
                         bytes_transferred: 0,
                         total_bytes,
@@ -8189,11 +9164,62 @@ fn start_host_chunked_upload(
             }
         };
 
-        let mut part_guard = HostPartFileGuard::new(part_path.clone(), raw_dir.clone());
+        let StagedHostUpload {
+            file: std_file,
+            part_path,
+            target_path,
+            raw_parent,
+            canon_parent,
+            display_target,
+            resume_offset,
+            resume_prefix_sha256,
+            mut hasher,
+            is_resumable,
+        } = staged;
+
+        let mut part_guard =
+            HostPartFileGuard::new(part_path.clone(), raw_base_dir.clone(), use_remote_dir);
         let mut file = tokio::fs::File::from_std(std_file);
 
-        // Re-check `allow_files` immediately after blocking staging (anti-TOCTOU, including 0-byte uploads).
-        if !shared_ref.allow_files.load(Ordering::Acquire) {
+        let policy_ok = || {
+            shared_ref.allow_files.load(Ordering::Acquire)
+                && (!use_remote_dir || shared_ref.allow_file_browser.load(Ordering::Acquire))
+        };
+
+        // Re-check explicit cancel & session close BEFORE emitting `Accepted` so a cancel during
+        // prefix hashing never emits a spurious `Accepted` followed by `Cancelled`.
+        if *cancel_rx.borrow() {
+            drop(file);
+            let _ = send_ctrl_or_shutdown(
+                &tx,
+                &mut sh,
+                NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                    transfer_id,
+                    direction: FileTransferDirection::Upload,
+                    phase: FileTransferPhase::Cancelled,
+                    filename,
+                    bytes_transferred: resume_offset,
+                    total_bytes,
+                    sha256: None,
+                    saved_path: None,
+                    error: Some("Transfer cancelled.".into()),
+                    resume_offset: None,
+                    resume_prefix_sha256: None,
+                }),
+            )
+            .await;
+            return;
+        }
+        if *sh.borrow() {
+            if is_resumable && resume_offset > 0 && policy_ok() {
+                part_guard.disarm();
+            }
+            drop(file);
+            return;
+        }
+
+        // Re-check host policy immediately after blocking staging (anti-TOCTOU, including 0-byte uploads).
+        if !policy_ok() {
             drop(file);
             let _ = send_ctrl_or_shutdown(
                 &tx,
@@ -8207,7 +9233,11 @@ fn start_host_chunked_upload(
                     total_bytes,
                     sha256: None,
                     saved_path: None,
-                    error: Some("File transfers were disabled by the host.".into()),
+                    error: Some(if !shared_ref.allow_files.load(Ordering::Acquire) {
+                        "File transfers were disabled by the host.".into()
+                    } else {
+                        "Remote File Browser was disabled by the host.".into()
+                    }),
                     resume_offset: None,
                     resume_prefix_sha256: None,
                 }),
@@ -8225,48 +9255,74 @@ fn start_host_chunked_upload(
                 direction: FileTransferDirection::Upload,
                 phase: FileTransferPhase::Accepted,
                 filename: filename.clone(),
-                bytes_transferred: 0,
+                bytes_transferred: resume_offset,
                 total_bytes,
                 sha256: None,
                 saved_path: None,
                 error: None,
-                resume_offset: None,
-                resume_prefix_sha256: None,
+                resume_offset: is_resumable.then_some(resume_offset),
+                resume_prefix_sha256: resume_prefix_sha256.clone(),
             }),
         )
         .await
         {
+            if is_resumable && resume_offset > 0 && !*cancel_rx.borrow() && policy_ok() {
+                part_guard.disarm();
+            }
             drop(file);
             return;
         }
 
-        let mut hasher = IncrementalSha256::new();
-        let mut bytes_written: u64 = 0;
-        let mut expected_seq: u32 = 0;
+        let mut bytes_written: u64 = resume_offset;
+        let mut expected_seq: u32 = (resume_offset / FILE_CHUNK_SIZE as u64) as u32;
         let mut last_progress = Instant::now();
         let mut allow_files_rx = shared_ref.allow_files_tx.subscribe();
+        let mut fb_policy_rx = shared_ref.file_browser_policy_tx.subscribe();
+        let mut session_dropped_resumable = false;
+        let mut cancel_rx_open = true;
 
         let outcome: Result<String, (FileTransferPhase, String)> = loop {
-            if *sh.borrow() {
-                break Err((FileTransferPhase::Cancelled, "Session closed.".into()));
-            }
             if *cancel_rx.borrow() {
                 break Err((FileTransferPhase::Cancelled, "Transfer cancelled.".into()));
             }
-            if !shared_ref.allow_files.load(Ordering::Acquire) {
+            if *sh.borrow() {
+                session_dropped_resumable = is_resumable && bytes_written > 0 && policy_ok();
+                break Err((FileTransferPhase::Cancelled, "Session closed.".into()));
+            }
+            if !policy_ok() {
                 break Err((
                     FileTransferPhase::Failed,
-                    "File transfers were disabled by the host.".into(),
+                    if !shared_ref.allow_files.load(Ordering::Acquire) {
+                        "File transfers were disabled by the host.".into()
+                    } else {
+                        "Remote File Browser was disabled by the host.".into()
+                    },
                 ));
             }
 
             let next_chunk = tokio::select! {
                 biased;
-                _ = sh.changed() => {
-                    break Err((FileTransferPhase::Cancelled, "Session closed.".into()));
+                res = cancel_rx.changed(), if cancel_rx_open => {
+                    if res.is_err() {
+                        // `cancel_tx` dropped during connection teardown without explicit cancel;
+                        // check `sh` so resumable `.part` files are preserved on network drop!
+                        cancel_rx_open = false;
+                        if *sh.borrow() {
+                            session_dropped_resumable =
+                                is_resumable && bytes_written > 0 && policy_ok();
+                            break Err((FileTransferPhase::Cancelled, "Session closed.".into()));
+                        }
+                        continue;
+                    }
+                    if *cancel_rx.borrow() {
+                        break Err((FileTransferPhase::Cancelled, "Transfer cancelled.".into()));
+                    }
+                    continue;
                 }
-                _ = cancel_rx.changed() => {
-                    break Err((FileTransferPhase::Cancelled, "Transfer cancelled.".into()));
+                _ = sh.changed() => {
+                    session_dropped_resumable =
+                        is_resumable && bytes_written > 0 && !*cancel_rx.borrow() && policy_ok();
+                    break Err((FileTransferPhase::Cancelled, "Session closed.".into()));
                 }
                 _ = allow_files_rx.changed() => {
                     if !*allow_files_rx.borrow() {
@@ -8277,19 +9333,48 @@ fn start_host_chunked_upload(
                     }
                     continue;
                 }
+                res = fb_policy_rx.recv(), if use_remote_dir => {
+                    if matches!(res, Ok(false)) || !policy_ok() {
+                        break Err((
+                            FileTransferPhase::Failed,
+                            if !shared_ref.allow_files.load(Ordering::Acquire) {
+                                "File transfers were disabled by the host.".into()
+                            } else {
+                                "Remote File Browser was disabled by the host.".into()
+                            },
+                        ));
+                    }
+                    continue;
+                }
                 res = tokio::time::timeout(HOST_CHUNK_IDLE_TIMEOUT, chunk_rx.recv()) => {
                     match res {
                         Ok(Some(c)) => c,
-                        Ok(None) => break Err((FileTransferPhase::Cancelled, "Upload channel closed.".into())),
-                        Err(_) => break Err((FileTransferPhase::Failed, "Timed out waiting for upload chunk.".into())),
+                        Ok(None) => {
+                            session_dropped_resumable = is_resumable
+                                && bytes_written > 0
+                                && !*cancel_rx.borrow()
+                                && policy_ok();
+                            break Err((FileTransferPhase::Cancelled, "Upload channel closed.".into()));
+                        }
+                        Err(_) => {
+                            session_dropped_resumable = is_resumable
+                                && bytes_written > 0
+                                && !*cancel_rx.borrow()
+                                && policy_ok();
+                            break Err((FileTransferPhase::Failed, "Timed out waiting for upload chunk.".into()));
+                        }
                     }
                 }
             };
 
-            if !shared_ref.allow_files.load(Ordering::Acquire) {
+            if !policy_ok() {
                 break Err((
                     FileTransferPhase::Failed,
-                    "File transfers were disabled by the host.".into(),
+                    if !shared_ref.allow_files.load(Ordering::Acquire) {
+                        "File transfers were disabled by the host.".into()
+                    } else {
+                        "Remote File Browser was disabled by the host.".into()
+                    },
                 ));
             }
             if next_chunk.data.len() > MAX_FILE_CHUNK_BYTES {
@@ -8362,12 +9447,17 @@ fn start_host_chunked_upload(
             }
         };
 
+        if session_dropped_resumable && !*cancel_rx.borrow() && policy_ok() {
+            let _ = file.flush().await;
+            part_guard.disarm();
+        }
+
         // Close file handle explicitly before Windows rename or delete!
         drop(file);
 
         match outcome {
             Ok(actual_sha) => {
-                if !shared_ref.allow_files.load(Ordering::Acquire) {
+                if !policy_ok() {
                     let _ = send_ctrl_or_shutdown(
                         &tx,
                         &mut sh,
@@ -8380,7 +9470,11 @@ fn start_host_chunked_upload(
                             total_bytes,
                             sha256: None,
                             saved_path: None,
-                            error: Some("File transfers were disabled by the host.".into()),
+                            error: Some(if !shared_ref.allow_files.load(Ordering::Acquire) {
+                                "File transfers were disabled by the host.".into()
+                            } else {
+                                "Remote File Browser was disabled by the host.".into()
+                            }),
                             resume_offset: None,
                             resume_prefix_sha256: None,
                         }),
@@ -8413,12 +9507,17 @@ fn start_host_chunked_upload(
                 }
                 let p_move = part_path.clone();
                 let t_move = target_path.clone();
-                let d_check = canon_dir.clone();
-                let raw_dir_commit = raw_dir.clone();
+                let d_check = canon_parent.clone();
+                let raw_parent_commit = raw_parent.clone();
+                let raw_base_commit = raw_base_dir.clone();
                 let commit_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
-                    let _imp_guard =
-                        ActiveUserImpersonationGuard::enter_for_transfers_dir(&raw_dir_commit)?;
-                    validate_dir_chain_no_disallowed_reparse(&raw_dir_commit)?;
+                    let _imp_guard = if use_remote_dir {
+                        ActiveUserImpersonationGuard::enter_for_interactive_user()?
+                    } else {
+                        ActiveUserImpersonationGuard::enter_for_transfers_dir(&raw_base_commit)?
+                    };
+                    validate_dir_chain_no_disallowed_reparse(&raw_base_commit)?;
+                    validate_dir_chain_no_disallowed_reparse(&raw_parent_commit)?;
                     if let Ok(meta) = fs::symlink_metadata(&t_move)
                         && (is_disallowed_reparse_path(&t_move).unwrap_or(true) || meta.is_dir())
                     {
@@ -8427,7 +9526,7 @@ fn start_host_chunked_upload(
                         );
                     }
                     if t_move.parent() != Some(d_check.as_path()) {
-                        return Err("Target escapes transfers directory.".into());
+                        return Err("Target escapes destination directory.".into());
                     }
                     replace_file_atomically(&p_move, &t_move)
                         .map_err(|e| format!("Failed finalizing uploaded file: {e}"))
@@ -8440,7 +9539,8 @@ fn start_host_chunked_upload(
                     Ok(()) => {
                         part_guard.disarm();
                         if let Some(sid) = audit_session_id {
-                            shared_ref.record_audit_file_received(sid, &filename, bytes_written);
+                            let audit_label = relative_path.as_deref().unwrap_or(&filename);
+                            shared_ref.record_audit_file_received(sid, audit_label, bytes_written);
                         }
                         let saved_str = display_target.to_string_lossy().to_string();
                         tracing::info!(
@@ -8517,6 +9617,7 @@ fn start_host_chunked_upload(
             chunk_tx,
             cancel_tx,
             cancelling: AtomicBool::new(false),
+            resume_key: slot_resume_key,
             task,
         },
     );
@@ -8537,6 +9638,11 @@ fn start_host_chunked_download(
     let (ready_tx, ready_rx) = oneshot::channel::<()>();
     let transfer_id = req.transfer_id;
     let filename = req.filename.clone();
+    let relative_path = req.relative_path.clone();
+    let remote_dir = req.remote_dir.clone();
+    let use_remote_dir = remote_dir.is_some();
+    let req_resume_offset = req.resume_offset;
+    let req_resume_prefix_sha256 = req.resume_prefix_sha256.clone();
     let shared_ref = shared.clone();
     let c_tx = ctrl_tx.clone();
     let b_tx = bulk_tx.clone();
@@ -8552,28 +9658,59 @@ fn start_host_chunked_download(
             transfer_id,
         };
 
-        // Open and handle-validate source file inside `spawn_blocking` so `reader_task` never
-        // blocks on Win32 user-token/folder queries or OneDrive/NTFS disk open!
+        // Open, handle-validate, and verify optional resume prefix inside `spawn_blocking` so
+        // `reader_task` never blocks on Win32 user-token/folder queries or NTFS/SHA-256 disk I/O!
         let open_shared = shared_ref.clone();
         let open_name = filename.clone();
+        let open_rel = relative_path.clone();
+        let open_remote_dir = remote_dir.clone();
+        let open_cancel = cancel_rx.clone();
+        let open_sh = sh.clone();
         let opened = tokio::task::spawn_blocking(move || {
-            let dir = open_shared.current_transfers_dir();
-            open_host_transfer_file_for_download(&dir, &open_name)
+            let base_dir = match open_remote_dir {
+                Some(rd) => PathBuf::from(rd),
+                None => open_shared.current_transfers_dir(),
+            };
+            open_host_transfer_file_for_download_v2(
+                &base_dir,
+                use_remote_dir,
+                &open_name,
+                open_rel.as_deref(),
+                req_resume_offset,
+                req_resume_prefix_sha256.as_deref(),
+                &open_shared.allow_files,
+                &open_shared.allow_file_browser,
+                &open_cancel,
+                &open_sh,
+            )
         })
         .await
         .map_err(|e| format!("Download open worker failed: {e}"))
         .and_then(|r| r);
 
-        let (std_file, total_bytes, source_path) = match opened {
+        let OpenedHostDownload {
+            file: std_file,
+            total_bytes,
+            display_source: source_path,
+            resume_offset,
+            resume_prefix_sha256,
+            mut hasher,
+            resume_negotiated,
+        } = match opened {
             Ok(v) => v,
             Err(err) => {
+                let phase = if *cancel_rx.borrow() {
+                    FileTransferPhase::Cancelled
+                } else {
+                    FileTransferPhase::Failed
+                };
                 let _ = send_ctrl_or_shutdown(
                     &c_tx,
                     &mut sh,
                     NativeMessage::FileTransferEvent(FileTransferEventPayload {
                         transfer_id,
                         direction: FileTransferDirection::Download,
-                        phase: FileTransferPhase::Failed,
+                        phase,
                         filename,
                         bytes_transferred: 0,
                         total_bytes: 0,
@@ -8590,9 +9727,42 @@ fn start_host_chunked_download(
         };
 
         let mut file = tokio::fs::File::from_std(std_file);
+        let policy_ok = || {
+            shared_ref.allow_files.load(Ordering::Acquire)
+                && (!use_remote_dir || shared_ref.allow_file_browser.load(Ordering::Acquire))
+        };
 
-        // Re-check `allow_files` immediately after blocking file open (anti-TOCTOU, including 0-byte downloads).
-        if !shared_ref.allow_files.load(Ordering::Acquire) {
+        // Re-check explicit cancel & session close BEFORE emitting `Accepted` so a cancel during
+        // prefix hashing never emits a spurious `Accepted` followed by `Cancelled`.
+        if *cancel_rx.borrow() {
+            drop(file);
+            let _ = send_ctrl_or_shutdown(
+                &c_tx,
+                &mut sh,
+                NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                    transfer_id,
+                    direction: FileTransferDirection::Download,
+                    phase: FileTransferPhase::Cancelled,
+                    filename,
+                    bytes_transferred: resume_offset,
+                    total_bytes,
+                    sha256: None,
+                    saved_path: None,
+                    error: Some("Transfer cancelled.".into()),
+                    resume_offset: None,
+                    resume_prefix_sha256: None,
+                }),
+            )
+            .await;
+            return;
+        }
+        if *sh.borrow() {
+            drop(file);
+            return;
+        }
+
+        // Re-check host policy immediately after blocking file open (anti-TOCTOU, including 0-byte downloads).
+        if !policy_ok() {
             drop(file);
             let _ = send_ctrl_or_shutdown(
                 &c_tx,
@@ -8606,7 +9776,11 @@ fn start_host_chunked_download(
                     total_bytes: 0,
                     sha256: None,
                     saved_path: None,
-                    error: Some("File transfers were disabled by the host.".into()),
+                    error: Some(if !shared_ref.allow_files.load(Ordering::Acquire) {
+                        "File transfers were disabled by the host.".into()
+                    } else {
+                        "Remote File Browser was disabled by the host.".into()
+                    }),
                     resume_offset: None,
                     resume_prefix_sha256: None,
                 }),
@@ -8623,13 +9797,13 @@ fn start_host_chunked_download(
                 direction: FileTransferDirection::Download,
                 phase: FileTransferPhase::Accepted,
                 filename: filename.clone(),
-                bytes_transferred: 0,
+                bytes_transferred: resume_offset,
                 total_bytes,
                 sha256: None,
                 saved_path: Some(source_path.to_string_lossy().to_string()),
                 error: None,
-                resume_offset: None,
-                resume_prefix_sha256: None,
+                resume_offset: resume_negotiated.then_some(resume_offset),
+                resume_prefix_sha256,
             }),
         )
         .await
@@ -8638,16 +9812,16 @@ fn start_host_chunked_download(
         }
 
         let mut buf = vec![0u8; FILE_CHUNK_SIZE];
-        let mut hasher = IncrementalSha256::new();
-        let mut offset: u64 = 0;
-        let mut seq: u32 = 0;
+        let mut offset: u64 = resume_offset;
+        let mut seq: u32 = (resume_offset / FILE_CHUNK_SIZE as u64) as u32;
         let mut allow_files_rx = shared_ref.allow_files_tx.subscribe();
+        let mut fb_policy_rx = shared_ref.file_browser_policy_tx.subscribe();
 
-        let stream_err: Option<(FileTransferPhase, String)> = if total_bytes == 0 {
+        let stream_err: Option<(FileTransferPhase, String)> = if offset >= total_bytes {
             let chunk = FileChunkPayload {
                 transfer_id,
-                seq: 0,
-                offset: 0,
+                seq,
+                offset,
                 eof: true,
                 data: Vec::new(),
             };
@@ -8665,6 +9839,30 @@ fn start_host_chunked_download(
                         }
                     }
                 } => Some((FileTransferPhase::Failed, "File transfers were disabled by the host.".into())),
+                _ = async {
+                    if !use_remote_dir {
+                        std::future::pending::<()>().await;
+                    }
+                    loop {
+                        if !shared_ref.allow_file_browser.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match fb_policy_rx.recv().await {
+                            Ok(false) => break,
+                            Ok(true) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    }
+                } => Some((
+                    FileTransferPhase::Failed,
+                    if !shared_ref.allow_files.load(Ordering::Acquire) {
+                        "File transfers were disabled by the host.".into()
+                    } else {
+                        "Remote File Browser was disabled by the host.".into()
+                    },
+                )),
                 res = b_tx.send(NativeMessage::FileChunkData(chunk)) => {
                     if res.is_err() {
                         Some((FileTransferPhase::Cancelled, "Outbound connection closed.".into()))
@@ -8681,10 +9879,14 @@ fn start_host_chunked_download(
                 if *cancel_rx.borrow() {
                     break Some((FileTransferPhase::Cancelled, "Transfer cancelled.".into()));
                 }
-                if !shared_ref.allow_files.load(Ordering::Acquire) {
+                if !policy_ok() {
                     break Some((
                         FileTransferPhase::Failed,
-                        "File transfers were disabled by the host.".into(),
+                        if !shared_ref.allow_files.load(Ordering::Acquire) {
+                            "File transfers were disabled by the host.".into()
+                        } else {
+                            "Remote File Browser was disabled by the host.".into()
+                        },
                     ));
                 }
                 let remaining = (total_bytes - offset).min(FILE_CHUNK_SIZE as u64) as usize;
@@ -8727,6 +9929,30 @@ fn start_host_chunked_download(
                             }
                         }
                     } => Err((FileTransferPhase::Failed, "File transfers were disabled by the host.".into())),
+                    _ = async {
+                        if !use_remote_dir {
+                            std::future::pending::<()>().await;
+                        }
+                        loop {
+                            if !shared_ref.allow_file_browser.load(Ordering::Acquire) {
+                                break;
+                            }
+                            match fb_policy_rx.recv().await {
+                                Ok(false) => break,
+                                Ok(true) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        }
+                    } => Err((
+                        FileTransferPhase::Failed,
+                        if !shared_ref.allow_files.load(Ordering::Acquire) {
+                            "File transfers were disabled by the host.".into()
+                        } else {
+                            "Remote File Browser was disabled by the host.".into()
+                        },
+                    )),
                     res = b_tx.send(NativeMessage::FileChunkData(chunk)) => {
                         if res.is_ok() {
                             Ok(())
@@ -8771,8 +9997,8 @@ fn start_host_chunked_download(
             return;
         }
 
-        // Re-check `allow_files` immediately before queuing `Completed` (anti-TOCTOU).
-        if !shared_ref.allow_files.load(Ordering::Acquire) {
+        // Re-check host policy immediately before queuing `Completed` (anti-TOCTOU).
+        if !policy_ok() {
             let _ = send_ctrl_or_shutdown(
                 &c_tx,
                 &mut sh,
@@ -8785,7 +10011,11 @@ fn start_host_chunked_download(
                     total_bytes,
                     sha256: None,
                     saved_path: None,
-                    error: Some("File transfers were disabled by the host.".into()),
+                    error: Some(if !shared_ref.allow_files.load(Ordering::Acquire) {
+                        "File transfers were disabled by the host.".into()
+                    } else {
+                        "Remote File Browser was disabled by the host.".into()
+                    }),
                     resume_offset: None,
                     resume_prefix_sha256: None,
                 }),
@@ -8802,7 +10032,7 @@ fn start_host_chunked_download(
             &sha256_hex[..12],
             source_path.display()
         );
-        let audit_filename = filename.clone();
+        let audit_filename = relative_path.clone().unwrap_or_else(|| filename.clone());
         let completed_msg = NativeMessage::FileTransferEvent(FileTransferEventPayload {
             transfer_id,
             direction: FileTransferDirection::Download,
@@ -8835,6 +10065,23 @@ fn start_host_chunked_download(
                     }
                 }
             } => CompletedSendOutcome::Disabled,
+            _ = async {
+                if !use_remote_dir {
+                    std::future::pending::<()>().await;
+                }
+                loop {
+                    if !shared_ref.allow_file_browser.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match fb_policy_rx.recv().await {
+                        Ok(false) => break,
+                        Ok(true) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                }
+            } => CompletedSendOutcome::Disabled,
             res = b_tx.send(completed_msg) => {
                 if res.is_ok() {
                     CompletedSendOutcome::Sent
@@ -8862,7 +10109,11 @@ fn start_host_chunked_download(
                         total_bytes,
                         sha256: None,
                         saved_path: None,
-                        error: Some("File transfers were disabled by the host.".into()),
+                        error: Some(if !shared_ref.allow_files.load(Ordering::Acquire) {
+                            "File transfers were disabled by the host.".into()
+                        } else {
+                            "Remote File Browser was disabled by the host.".into()
+                        }),
                         resume_offset: None,
                         resume_prefix_sha256: None,
                     }),
@@ -9675,6 +10926,421 @@ async fn run_client_support_chat_event_task(
             }
         }
     }
+}
+
+async fn run_client_shell_policy_event_task(
+    ctrl_tx: mpsc::Sender<NativeMessage>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut policy_rx: broadcast::Receiver<ShellEventPayload>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            res = policy_rx.recv() => {
+                match res {
+                    Ok(ev) => {
+                        if ctrl_tx.send(NativeMessage::ShellEvent(ev)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn run_client_file_browser_policy_event_task(
+    ctrl_tx: mpsc::Sender<NativeMessage>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut policy_rx: broadcast::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            res = policy_rx.recv() => {
+                match res {
+                    Ok(allowed) => {
+                        let resp = FileBrowserResponsePayload {
+                            request_id: 0,
+                            ok: true,
+                            allowed,
+                            ..Default::default()
+                        };
+                        if ctrl_tx
+                            .send(NativeMessage::FileBrowserResponse(resp))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+fn send_ctrl_fast_or_spawn(
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    shutdown_rx: &watch::Receiver<bool>,
+    msg: NativeMessage,
+) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    if let Err(mpsc::error::TrySendError::Full(unsent)) = ctrl_tx.try_send(msg) {
+        let tx = ctrl_tx.clone();
+        let mut sh = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let _ = send_ctrl_or_shutdown(&tx, &mut sh, unsent).await;
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_client_shell_control(
+    raw_ctrl: ShellControlPayload,
+    client_capable: bool,
+    scope_allow_remote_shell: bool,
+    client_id: u64,
+    audit_session_id: u64,
+    shared: &Arc<SharedHostState>,
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    shell_out_tx: &mpsc::Sender<NativeMessage>,
+    open_sem: &Arc<Semaphore>,
+    ctrl_sem: &Arc<Semaphore>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    if !client_capable {
+        return;
+    }
+    let raw_shell_id = match &raw_ctrl {
+        ShellControlPayload::Open { shell_id, .. }
+        | ShellControlPayload::Resize { shell_id, .. }
+        | ShellControlPayload::Close { shell_id } => *shell_id,
+    };
+    let ctrl = match raw_ctrl.validated() {
+        Ok(c) => c,
+        Err(err) => {
+            send_ctrl_fast_or_spawn(
+                ctrl_tx,
+                shutdown_rx,
+                NativeMessage::ShellEvent(ShellEventPayload::Error {
+                    shell_id: raw_shell_id,
+                    message: err,
+                }),
+            );
+            return;
+        }
+    };
+
+    match ctrl {
+        ShellControlPayload::Open {
+            shell_id,
+            kind,
+            cols,
+            rows,
+            initial_cwd,
+        } => {
+            if !scope_allow_remote_shell {
+                send_ctrl_fast_or_spawn(
+                    ctrl_tx,
+                    shutdown_rx,
+                    NativeMessage::ShellEvent(ShellEventPayload::Error {
+                        shell_id,
+                        message: "Remote shell is only permitted for Owner access tokens.".into(),
+                    }),
+                );
+                return;
+            }
+            if !shared.allow_remote_shell.load(Ordering::Acquire) {
+                send_ctrl_fast_or_spawn(
+                    ctrl_tx,
+                    shutdown_rx,
+                    NativeMessage::ShellEvent(ShellEventPayload::Error {
+                        shell_id,
+                        message: "Remote shell is disabled on this host. Enable it in Host Card Settings."
+                            .into(),
+                    }),
+                );
+                return;
+            }
+            if let Err(err) = shared.shell_registry.check_capacity(client_id, shell_id) {
+                send_ctrl_fast_or_spawn(
+                    ctrl_tx,
+                    shutdown_rx,
+                    NativeMessage::ShellEvent(ShellEventPayload::Error {
+                        shell_id,
+                        message: err,
+                    }),
+                );
+                return;
+            }
+            let Ok(permit) = open_sem.clone().try_acquire_owned() else {
+                send_ctrl_fast_or_spawn(
+                    ctrl_tx,
+                    shutdown_rx,
+                    NativeMessage::ShellEvent(ShellEventPayload::Error {
+                        shell_id,
+                        message: "Another remote shell open request is already in progress.".into(),
+                    }),
+                );
+                return;
+            };
+            let shared_ref = shared.clone();
+            let tx = ctrl_tx.clone();
+            let out_tx = shell_out_tx.clone();
+            let mut sh = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                if *sh.borrow() {
+                    return;
+                }
+                let spawn_shared = shared_ref.clone();
+                let spawn_ctrl = tx.clone();
+                let spawn_sh = sh.clone();
+                let ui_notify = shared_ref.ui_notify.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    shell::spawn_conpty_shell(
+                        spawn_shared.shell_registry.clone(),
+                        spawn_shared.allow_remote_shell.clone(),
+                        spawn_sh,
+                        client_id,
+                        shell_id,
+                        kind,
+                        cols,
+                        rows,
+                        initial_cwd,
+                        spawn_ctrl,
+                        out_tx,
+                        Arc::new(move || ui_notify.notify_waiters()),
+                    )
+                })
+                .await
+                .map_err(|e| format!("Remote shell spawn worker failed: {e}"))
+                .and_then(|r| r);
+
+                match res {
+                    Ok((_handle, shell_label, _cwd)) => {
+                        // Re-check shutdown right after `spawn_blocking` returns so a client
+                        // disconnect racing `CreateProcessW` never leaves an orphaned shell or
+                        // records a post-disconnect audit entry!
+                        if *sh.borrow() {
+                            let _ = shared_ref.shell_registry.close_one(
+                                client_id,
+                                shell_id,
+                                Some("Session closed.".into()),
+                            );
+                            shared_ref.ui_notify.notify_waiters();
+                            return;
+                        }
+                        shared_ref.record_audit_shell_started(audit_session_id, &shell_label);
+                        shared_ref.ui_notify.notify_waiters();
+                    }
+                    Err(err) => {
+                        let _ = send_ctrl_or_shutdown(
+                            &tx,
+                            &mut sh,
+                            NativeMessage::ShellEvent(ShellEventPayload::Error {
+                                shell_id,
+                                message: err,
+                            }),
+                        )
+                        .await;
+                    }
+                }
+            });
+        }
+        ShellControlPayload::Resize {
+            shell_id,
+            cols,
+            rows,
+        } => {
+            if !scope_allow_remote_shell || !shared.allow_remote_shell.load(Ordering::Acquire) {
+                return;
+            }
+            if let Ok(permit) = ctrl_sem.clone().try_acquire_owned()
+                && let Some(handle) = shared.shell_registry.get(client_id, shell_id)
+            {
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    if let Err(err) = handle.resize(cols, rows) {
+                        tracing::debug!("ConPTY resize({shell_id}, {cols}x{rows}) ignored: {err}");
+                    }
+                });
+            }
+        }
+        ShellControlPayload::Close { shell_id } => {
+            // `close_one` kills Job/Process synchronously (non-blocking) and dispatches
+            // `ClosePseudoConsole` off-thread so Tokio never blocks and no unbounded tasks spawn.
+            if shared
+                .shell_registry
+                .close_one(client_id, shell_id, Some("Closed by client.".into()))
+            {
+                shared.ui_notify.notify_waiters();
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_client_file_browser_request(
+    raw_req: FileBrowserRequestPayload,
+    client_capable: bool,
+    scope_allow_files: bool,
+    scope_allow_file_browser: bool,
+    shared: &Arc<SharedHostState>,
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    browser_sem: &Arc<Semaphore>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    if !client_capable {
+        return;
+    }
+    let raw_id = raw_req.request_id;
+    let effective_browser_allowed = scope_allow_files
+        && scope_allow_file_browser
+        && shared.allow_files.load(Ordering::Acquire)
+        && shared.allow_file_browser.load(Ordering::Acquire);
+    let req = match raw_req.validated() {
+        Ok(r) => r,
+        Err(err) => {
+            send_ctrl_fast_or_spawn(
+                ctrl_tx,
+                shutdown_rx,
+                NativeMessage::FileBrowserResponse(FileBrowserResponsePayload {
+                    request_id: raw_id,
+                    ok: false,
+                    allowed: effective_browser_allowed,
+                    error: Some(err),
+                    ..Default::default()
+                }),
+            );
+            return;
+        }
+    };
+
+    let requires_full_browser = !matches!(
+        req.op,
+        FileBrowserOp::WalkFolder { base_dir: None, .. }
+    );
+    if !scope_allow_files || !shared.allow_files.load(Ordering::Acquire) {
+        let msg = if !scope_allow_files {
+            "File transfers are not permitted for this access token."
+        } else {
+            "File transfers are disabled by the host."
+        };
+        send_ctrl_fast_or_spawn(
+            ctrl_tx,
+            shutdown_rx,
+            NativeMessage::FileBrowserResponse(FileBrowserResponsePayload {
+                request_id: req.request_id,
+                ok: false,
+                allowed: false,
+                error: Some(msg.into()),
+                ..Default::default()
+            }),
+        );
+        return;
+    }
+    if requires_full_browser && !effective_browser_allowed {
+        let msg = if !scope_allow_file_browser {
+            "Remote File Browser is only permitted for Owner access tokens."
+        } else {
+            "Remote File Browser is disabled on the host. Enable it in Host Card Settings."
+        };
+        send_ctrl_fast_or_spawn(
+            ctrl_tx,
+            shutdown_rx,
+            NativeMessage::FileBrowserResponse(FileBrowserResponsePayload {
+                request_id: req.request_id,
+                ok: false,
+                allowed: false,
+                error: Some(msg.into()),
+                ..Default::default()
+            }),
+        );
+        return;
+    }
+
+    let Ok(permit) = browser_sem.clone().try_acquire_owned() else {
+        send_ctrl_fast_or_spawn(
+            ctrl_tx,
+            shutdown_rx,
+            NativeMessage::FileBrowserResponse(FileBrowserResponsePayload {
+                request_id: req.request_id,
+                ok: false,
+                allowed: effective_browser_allowed,
+                error: Some("Another remote file browser request is already in progress.".into()),
+                ..Default::default()
+            }),
+        );
+        return;
+    };
+
+    let shared_ref = shared.clone();
+    let tx = ctrl_tx.clone();
+    let mut sh = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let req_id = req.request_id;
+        let run_shared = shared_ref.clone();
+        let resp = tokio::task::spawn_blocking(move || {
+            let dir = run_shared.current_transfers_dir();
+            let allow_files = scope_allow_files && run_shared.allow_files.load(Ordering::Acquire);
+            let allow_browser = allow_files
+                && scope_allow_file_browser
+                && run_shared.allow_file_browser.load(Ordering::Acquire);
+            file_browser::execute_file_browser_request(req, &dir, allow_files, allow_browser)
+        })
+        .await
+        .unwrap_or_else(|e| FileBrowserResponsePayload {
+            request_id: req_id,
+            ok: false,
+            allowed: false,
+            error: Some(format!("Remote file browser worker failed: {e}")),
+            ..Default::default()
+        });
+
+        // Anti-TOCTOU policy re-check after blocking disk walk/browse.
+        let post_allow_files = scope_allow_files && shared_ref.allow_files.load(Ordering::Acquire);
+        let post_allow_browser = post_allow_files
+            && scope_allow_file_browser
+            && shared_ref.allow_file_browser.load(Ordering::Acquire);
+        let final_resp = if !post_allow_files || (requires_full_browser && !post_allow_browser) {
+            FileBrowserResponsePayload {
+                request_id: req_id,
+                ok: false,
+                allowed: post_allow_browser,
+                error: Some(if !post_allow_files {
+                    "File transfers were disabled by the host.".into()
+                } else {
+                    "Remote File Browser was disabled by the host.".into()
+                }),
+                ..Default::default()
+            }
+        } else {
+            resp
+        };
+        let _ = send_ctrl_or_shutdown(
+            &tx,
+            &mut sh,
+            NativeMessage::FileBrowserResponse(final_resp),
+        )
+        .await;
+    });
 }
 
 async fn run_client_privacy_curtain_event_task(
@@ -15731,5 +17397,1231 @@ mod tests {
         shared.request_shutdown();
         let _ = tokio::time::timeout(Duration::from_secs(3), server_task).await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn m15_config_cli_and_scoped_token_clamping_fail_closed() {
+        use super::{
+            SharedHostState, build_safe_relaunch_args, parse_cli_args_from, rejected_auth_result,
+        };
+        use versyxdesk_core::desktop::native_proto::{TokenPermissions, TokenRole};
+
+        let defaults = parse_cli_args_from(["--headless"]);
+        assert!(!defaults.allow_remote_shell);
+        assert!(!defaults.allow_file_browser);
+
+        let enabled = parse_cli_args_from(["--allow-remote-shell", "--allow-file-browser"]);
+        assert!(enabled.allow_remote_shell);
+        assert!(enabled.allow_file_browser);
+        let relaunch = build_safe_relaunch_args(&enabled);
+        assert!(
+            !relaunch.iter().any(|a| {
+                let s = a.to_string_lossy();
+                s.contains("remote-shell") || s.contains("file-browser")
+            }),
+            "build_safe_relaunch_args must omit persisted policy toggles"
+        );
+
+        let toggled_off = parse_cli_args_from([
+            "--allow-remote-shell",
+            "--no-remote-shell",
+            "--allow-file-browser",
+            "--no-file-browser",
+        ]);
+        assert!(!toggled_off.allow_remote_shell);
+        assert!(toggled_off.no_remote_shell);
+        assert!(!toggled_off.allow_file_browser);
+        assert!(toggled_off.no_file_browser);
+
+        let rej = rejected_auth_result("denied".into());
+        assert!(!rej.remote_shell_supported);
+        assert!(!rej.remote_shell_allowed);
+        assert!(!rej.file_browser_supported);
+        assert!(!rej.file_browser_allowed);
+
+        // Even if caller passes Owner-level permissions when creating an AI/Guest scoped token,
+        // host MUST unconditionally clamp `allow_remote_shell` & `allow_file_browser` to `false`.
+        let shared = SharedHostState::new_test_fixture();
+        let (ai_tok, _) = shared
+            .create_scoped_token(
+                "Claude".into(),
+                TokenRole::AiAgent,
+                TokenPermissions::owner(),
+                Some(60),
+                None,
+            )
+            .expect("create ai token");
+        assert!(!ai_tok.permissions.allow_remote_shell);
+        assert!(!ai_tok.permissions.allow_file_browser);
+
+        let (guest_tok, _) = shared
+            .create_scoped_token(
+                "Support".into(),
+                TokenRole::SupportGuest,
+                TokenPermissions::owner(),
+                Some(60),
+                None,
+            )
+            .expect("create guest token");
+        assert!(!guest_tok.permissions.allow_remote_shell);
+        assert!(!guest_tok.permissions.allow_file_browser);
+    }
+
+    #[tokio::test]
+    async fn m15_remote_shell_and_file_browser_policy_gating_kill_all_and_e2e_tls() {
+        use super::{SharedHostState, handle_client};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+        use versyxdesk_core::desktop::native_proto::{
+            ClientAuthPayload, FileBrowserOp, FileBrowserRequestPayload, NativeMessage,
+            RemoteShellKind, ShellControlPayload, ShellEventPayload, ShellIoPayload,
+            TokenPermissions, TokenRole, build_client_tls_config, build_server_tls_config,
+            cert_sha256_bytes, compute_client_auth_hmac, load_or_generate_host_cert,
+            read_native_message, write_native_message,
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "versyxdesk-m15-tls-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp_dir).unwrap();
+        let cert_sha256 = cert_sha256_bytes(&cert_der);
+        let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+        let connector = TlsConnector::from(build_client_tls_config());
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+
+        let mut shared_val = SharedHostState::new_test_fixture();
+        shared_val.cert_sha256 = cert_sha256;
+        shared_val.transfers_dir = tmp_dir.clone();
+        shared_val
+            .pause_screen
+            .store(true, std::sync::atomic::Ordering::Release);
+        let shared = Arc::new(shared_val);
+        let owner_token = shared.current_token();
+        let (ai_tok, _) = shared
+            .create_scoped_token(
+                "AI".into(),
+                TokenRole::AiAgent,
+                TokenPermissions::for_role(TokenRole::AiAgent),
+                Some(60),
+                None,
+            )
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let preauth_sem = Arc::new(tokio::sync::Semaphore::new(8));
+        let server_shared = shared.clone();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((stream, peer)) = listener.accept().await else {
+                    break;
+                };
+                let permit = preauth_sem.clone().acquire_owned().await.unwrap();
+                let acc = acceptor.clone();
+                let sh = server_shared.clone();
+                tokio::spawn(async move {
+                    let _ = handle_client(stream, peer, acc, sh, permit).await;
+                });
+            }
+        });
+
+        // 1. Legacy client (`remote_shell_capable: false`, `file_browser_capable: false`)
+        //    MUST NEVER receive unsolicited 0x4A or 0x4B policy broadcasts!
+        let tcp1 = TcpStream::connect(addr).await.unwrap();
+        let tls1 = connector.connect(server_name.clone(), tcp1).await.unwrap();
+        let (mut r1, mut w1) = tokio::io::split(tls1);
+        let NativeMessage::ServerHello(h1) = read_native_message(&mut r1).await.unwrap() else {
+            panic!("expected ServerHello");
+        };
+        let cn1 = [0x11u8; 32];
+        let hm1 = compute_client_auth_hmac(&owner_token, &cert_sha256, &h1.nonce, &cn1);
+        write_native_message(
+            &mut w1,
+            &NativeMessage::ClientAuth(ClientAuthPayload {
+                client_name: "Legacy-Client".into(),
+                client_nonce: cn1,
+                hmac_sha256: hm1,
+                remote_shell_capable: false,
+                file_browser_capable: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let NativeMessage::AuthResult(ar1) = read_native_message(&mut r1).await.unwrap() else {
+            panic!("expected AuthResult");
+        };
+        assert!(ar1.ok);
+        assert!(!ar1.remote_shell_supported);
+        assert!(!ar1.remote_shell_allowed);
+        assert!(!ar1.file_browser_supported);
+        assert!(!ar1.file_browser_allowed);
+
+        shared.set_allow_remote_shell(true);
+        shared.set_allow_file_browser(true);
+        write_native_message(&mut w1, &NativeMessage::Ping(101))
+            .await
+            .unwrap();
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(3), read_native_message(&mut r1))
+                .await
+                .unwrap()
+                .unwrap();
+            match msg {
+                NativeMessage::ShellEvent(ev) => {
+                    panic!("Legacy client MUST NEVER receive 0x4A ShellEvent: {ev:?}");
+                }
+                NativeMessage::FileBrowserResponse(resp) => {
+                    panic!("Legacy client MUST NEVER receive 0x4B FileBrowserResponse: {resp:?}");
+                }
+                NativeMessage::Pong(101) => break,
+                _ => {}
+            }
+        }
+        let _ = w1.shutdown().await;
+
+        // 2. AiAgent scoped token MUST be rejected for both ConPTY Shell & File Browser even when
+        //    both host policies are enabled!
+        let tcp2 = TcpStream::connect(addr).await.unwrap();
+        let tls2 = connector.connect(server_name.clone(), tcp2).await.unwrap();
+        let (mut r2, mut w2) = tokio::io::split(tls2);
+        let NativeMessage::ServerHello(h2) = read_native_message(&mut r2).await.unwrap() else {
+            panic!("expected ServerHello");
+        };
+        let cn2 = [0x22u8; 32];
+        let hm2 = compute_client_auth_hmac(&ai_tok.token, &cert_sha256, &h2.nonce, &cn2);
+        write_native_message(
+            &mut w2,
+            &NativeMessage::ClientAuth(ClientAuthPayload {
+                client_name: "AI-Client".into(),
+                client_nonce: cn2,
+                hmac_sha256: hm2,
+                remote_shell_capable: true,
+                file_browser_capable: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let NativeMessage::AuthResult(ar2) = read_native_message(&mut r2).await.unwrap() else {
+            panic!("expected AuthResult");
+        };
+        assert!(ar2.ok);
+        assert!(!ar2.remote_shell_supported);
+        assert!(!ar2.remote_shell_allowed);
+        assert!(!ar2.file_browser_allowed);
+
+        write_native_message(
+            &mut w2,
+            &NativeMessage::ShellControl(ShellControlPayload::Open {
+                shell_id: 1,
+                kind: RemoteShellKind::Cmd,
+                cols: 80,
+                rows: 24,
+                initial_cwd: None,
+            }),
+        )
+        .await
+        .unwrap();
+        write_native_message(
+            &mut w2,
+            &NativeMessage::FileBrowserRequest(FileBrowserRequestPayload {
+                request_id: 7,
+                op: FileBrowserOp::ListRoots,
+            }),
+        )
+        .await
+        .unwrap();
+        write_native_message(&mut w2, &NativeMessage::Ping(202))
+            .await
+            .unwrap();
+
+        let mut saw_shell_err = false;
+        let mut saw_fb_err = false;
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(3), read_native_message(&mut r2))
+                .await
+                .unwrap()
+                .unwrap();
+            match msg {
+                NativeMessage::ShellEvent(ShellEventPayload::Error { shell_id, message }) => {
+                    assert_eq!(shell_id, 1);
+                    assert!(message.contains("Owner"));
+                    saw_shell_err = true;
+                }
+                NativeMessage::FileBrowserResponse(resp) if resp.request_id == 7 => {
+                    assert!(!resp.ok);
+                    assert!(!resp.allowed);
+                    assert!(resp.error.as_deref().unwrap_or("").contains("Owner"));
+                    saw_fb_err = true;
+                }
+                NativeMessage::Pong(202) => break,
+                _ => {}
+            }
+        }
+        assert!(saw_shell_err);
+        assert!(saw_fb_err);
+        assert_eq!(shared.shell_registry.active_count(), 0);
+        let _ = w2.shutdown().await;
+
+        // 3. Owner token: test policy-off denial, live policy enable, ConPTY echo, audit logging,
+        //    and live policy disable instant kill-all!
+        shared.set_allow_remote_shell(false);
+        let tcp3 = TcpStream::connect(addr).await.unwrap();
+        let tls3 = connector.connect(server_name, tcp3).await.unwrap();
+        let (mut r3, mut w3) = tokio::io::split(tls3);
+        let NativeMessage::ServerHello(h3) = read_native_message(&mut r3).await.unwrap() else {
+            panic!("expected ServerHello");
+        };
+        let cn3 = [0x33u8; 32];
+        let hm3 = compute_client_auth_hmac(&owner_token, &cert_sha256, &h3.nonce, &cn3);
+        write_native_message(
+            &mut w3,
+            &NativeMessage::ClientAuth(ClientAuthPayload {
+                client_name: "Owner-Client".into(),
+                client_nonce: cn3,
+                hmac_sha256: hm3,
+                remote_shell_capable: true,
+                file_browser_capable: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let NativeMessage::AuthResult(ar3) = read_native_message(&mut r3).await.unwrap() else {
+            panic!("expected AuthResult");
+        };
+        assert!(ar3.ok);
+        assert!(ar3.remote_shell_supported);
+        assert!(!ar3.remote_shell_allowed);
+        assert!(ar3.file_browser_supported);
+        assert!(ar3.file_browser_allowed);
+
+        // Policy off -> Open rejected
+        write_native_message(
+            &mut w3,
+            &NativeMessage::ShellControl(ShellControlPayload::Open {
+                shell_id: 1,
+                kind: RemoteShellKind::Cmd,
+                cols: 80,
+                rows: 24,
+                initial_cwd: None,
+            }),
+        )
+        .await
+        .unwrap();
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(3), read_native_message(&mut r3))
+                .await
+                .unwrap()
+                .unwrap();
+            if let NativeMessage::ShellEvent(ShellEventPayload::Error { shell_id, message }) = msg {
+                assert_eq!(shell_id, 1);
+                assert!(message.contains("disabled"));
+                break;
+            }
+        }
+
+        // Toggle policy ON -> client receives live PolicyChanged(true)
+        shared.set_allow_remote_shell(true);
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(3), read_native_message(&mut r3))
+                .await
+                .unwrap()
+                .unwrap();
+            if let NativeMessage::ShellEvent(ShellEventPayload::PolicyChanged { allowed, .. }) = msg
+            {
+                assert!(allowed);
+                break;
+            }
+        }
+
+        // Open real cmd.exe ConPTY, verify Opened arrives BEFORE ShellOutput, run echo, then kill via policy-off
+        write_native_message(
+            &mut w3,
+            &NativeMessage::ShellControl(ShellControlPayload::Open {
+                shell_id: 2,
+                kind: RemoteShellKind::Cmd,
+                cols: 80,
+                rows: 24,
+                initial_cwd: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut saw_opened = false;
+        let mut captured = Vec::new();
+        let mut sent_echo = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            let msg = tokio::time::timeout(Duration::from_secs(3), read_native_message(&mut r3))
+                .await
+                .unwrap()
+                .unwrap();
+            match msg {
+                NativeMessage::ShellEvent(ShellEventPayload::Opened {
+                    shell_id,
+                    shell_label,
+                    ..
+                }) => {
+                    assert_eq!(shell_id, 2);
+                    assert_eq!(shell_label, "Command Prompt");
+                    assert!(
+                        captured.is_empty(),
+                        "ShellEvent::Opened must arrive before first ShellOutput"
+                    );
+                    saw_opened = true;
+                    if !sent_echo {
+                        sent_echo = true;
+                        write_native_message(
+                            &mut w3,
+                            &NativeMessage::ShellInput(ShellIoPayload {
+                                shell_id: 2,
+                                data: b"echo VXD_M15_E2E_SHELL\r".to_vec(),
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+                NativeMessage::ShellOutput(io) if io.shell_id == 2 => {
+                    assert!(saw_opened, "ShellOutput must not overtake ShellEvent::Opened");
+                    captured.extend_from_slice(&io.data);
+                    if String::from_utf8_lossy(&captured).contains("VXD_M15_E2E_SHELL") {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_opened);
+        assert!(String::from_utf8_lossy(&captured).contains("VXD_M15_E2E_SHELL"));
+
+        // Verify audit entry recorded shell kind label ONLY (never typed command!)
+        let recent = shared.recent_audit_sessions_snapshot(5);
+        let owner_entry = recent
+            .iter()
+            .find(|e| e.client_name == "Owner-Client")
+            .expect("owner audit entry");
+        assert!(owner_entry.shell_sessions.iter().any(|s| s == "Command Prompt"));
+        let audit_json = serde_json::to_string(owner_entry).unwrap();
+        assert!(!audit_json.contains("VXD_M15_E2E_SHELL"));
+
+        // Toggle policy OFF -> active shell MUST be killed immediately!
+        shared.set_allow_remote_shell(false);
+        assert_eq!(shared.shell_registry.active_count(), 0);
+        let mut saw_policy_off = false;
+        let mut saw_exited = false;
+        let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < kill_deadline && !(saw_policy_off && saw_exited) {
+            let msg = tokio::time::timeout(Duration::from_secs(3), read_native_message(&mut r3))
+                .await
+                .unwrap()
+                .unwrap();
+            match msg {
+                NativeMessage::ShellEvent(ShellEventPayload::PolicyChanged { allowed, .. }) => {
+                    if !allowed {
+                        saw_policy_off = true;
+                    }
+                }
+                NativeMessage::ShellEvent(ShellEventPayload::Exited { shell_id: 2, .. }) => {
+                    saw_exited = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_policy_off);
+        assert!(saw_exited);
+
+        let _ = w3.shutdown().await;
+        shared.request_shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(3), server_task).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn m15_recursive_folder_resumable_upload_download_and_remote_dir_gating() {
+        use super::{
+            ActiveHostTransfer, HOST_PART_FILE_PREFIX, SharedHostState,
+            cleanup_stale_transfer_files_recursive, dispatch_client_file_chunk_upload,
+            dispatch_client_file_transfer_begin_scoped, dispatch_client_file_transfer_cancel,
+        };
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use tokio::sync::{mpsc, watch};
+        use versyxdesk_core::desktop::native_proto::{
+            FILE_CHUNK_SIZE, FileChunkPayload, FileTransferBeginPayload, FileTransferCancelPayload,
+            FileTransferDirection, FileTransferPhase, IncrementalSha256, NativeMessage,
+            RESUME_PART_FILE_PREFIX, compute_upload_resume_key, resume_part_filename,
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "versyxdesk-m15-resume-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let xfer_dir = tmp.join("Transfers");
+        let custom_dir = tmp.join("CustomDocs");
+        std::fs::create_dir_all(&xfer_dir).unwrap();
+        std::fs::create_dir_all(&custom_dir).unwrap();
+
+        let mut shared_val = SharedHostState::new_test_fixture();
+        shared_val.transfers_dir = xfer_dir.clone();
+        let shared = Arc::new(shared_val);
+
+        // Build a 600 KiB deterministic payload (> 2 chunks of 256 KiB).
+        let payload: Vec<u8> = (0..(600 * 1024))
+            .map(|i| ((i * 31 + 17) & 0xFF) as u8)
+            .collect();
+        let mut full_h = IncrementalSha256::new();
+        full_h.update(&payload);
+        let full_sha = full_h.finalize_hex();
+        let mut prefix_h = IncrementalSha256::new();
+        prefix_h.update(&payload[..FILE_CHUNK_SIZE]);
+        let prefix_sha = prefix_h.finalize_hex();
+        let rkey = compute_upload_resume_key(
+            "transfers",
+            "Proj/sub/report.bin",
+            payload.len() as u64,
+            &full_sha,
+        );
+
+        // --- 1. Interrupted resumable recursive upload preserves .vxd-resume-*.part ---
+        let active1: Arc<Mutex<HashMap<u64, ActiveHostTransfer>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (ctrl_tx1, mut ctrl_rx1) = mpsc::channel::<NativeMessage>(32);
+        let (bulk_tx1, _bulk_rx1) = mpsc::channel::<NativeMessage>(8);
+        let (sh_tx1, mut sh_rx1) = watch::channel(false);
+
+        dispatch_client_file_transfer_begin_scoped(
+            FileTransferBeginPayload {
+                transfer_id: 1,
+                direction: FileTransferDirection::Upload,
+                filename: "report.bin".into(),
+                total_bytes: payload.len() as u64,
+                sha256: Some(full_sha.clone()),
+                relative_path: Some("Proj/sub/report.bin".into()),
+                remote_dir: None,
+                resume_key: Some(rkey.clone()),
+                resume_offset: None,
+                resume_prefix_sha256: None,
+            },
+            true,
+            true,
+            &shared,
+            None,
+            &active1,
+            &ctrl_tx1,
+            &bulk_tx1,
+            &sh_rx1,
+        );
+
+        let ev = tokio::time::timeout(Duration::from_secs(3), ctrl_rx1.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            NativeMessage::FileTransferEvent(e) => {
+                assert_eq!(e.phase, FileTransferPhase::Accepted);
+                assert_eq!(e.resume_offset, Some(0));
+                assert!(e.resume_prefix_sha256.is_none());
+            }
+            other => panic!("expected Accepted, got: {other:?}"),
+        }
+
+        // Upload chunk #0 (256 KiB) + partial chunk #1 (10 KiB), then simulate abrupt network drop!
+        dispatch_client_file_chunk_upload(
+            FileChunkPayload {
+                transfer_id: 1,
+                seq: 0,
+                offset: 0,
+                eof: false,
+                data: payload[..FILE_CHUNK_SIZE].to_vec(),
+            },
+            &active1,
+            &mut sh_rx1,
+        )
+        .await;
+        dispatch_client_file_chunk_upload(
+            FileChunkPayload {
+                transfer_id: 1,
+                seq: 1,
+                offset: FILE_CHUNK_SIZE as u64,
+                eof: false,
+                data: payload[FILE_CHUNK_SIZE..FILE_CHUNK_SIZE + 10_240].to_vec(),
+            },
+            &active1,
+            &mut sh_rx1,
+        )
+        .await;
+        let part_file = xfer_dir
+            .join("Proj")
+            .join("sub")
+            .join(resume_part_filename(&rkey).unwrap());
+        let write_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < write_deadline {
+            if std::fs::metadata(&part_file)
+                .map(|m| m.len() >= (FILE_CHUNK_SIZE as u64 + 10_240))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = sh_tx1.send(true);
+        let tasks1: Vec<_> = active1
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, s)| s.into_task())
+            .collect();
+        for t in tasks1 {
+            let _ = t.await;
+        }
+        assert!(
+            part_file.is_file(),
+            "resumable .part file MUST survive abrupt network disconnect"
+        );
+        assert!(
+            std::fs::metadata(&part_file).unwrap().len() >= FILE_CHUNK_SIZE as u64,
+            "resumable .part file must contain at least 256 KiB before reconnect"
+        );
+
+        // --- 2. Reconnect & resume from verified 256 KiB chunk boundary ---
+        let active2: Arc<Mutex<HashMap<u64, ActiveHostTransfer>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (ctrl_tx2, mut ctrl_rx2) = mpsc::channel::<NativeMessage>(32);
+        let (bulk_tx2, _bulk_rx2) = mpsc::channel::<NativeMessage>(8);
+        let (_sh_tx2, mut sh_rx2) = watch::channel(false);
+
+        dispatch_client_file_transfer_begin_scoped(
+            FileTransferBeginPayload {
+                transfer_id: 2,
+                direction: FileTransferDirection::Upload,
+                filename: "report.bin".into(),
+                total_bytes: payload.len() as u64,
+                sha256: Some(full_sha.clone()),
+                relative_path: Some("Proj/sub/report.bin".into()),
+                remote_dir: None,
+                resume_key: Some(rkey.clone()),
+                resume_offset: None,
+                resume_prefix_sha256: None,
+            },
+            true,
+            true,
+            &shared,
+            None,
+            &active2,
+            &ctrl_tx2,
+            &bulk_tx2,
+            &sh_rx2,
+        );
+        let ev2 = tokio::time::timeout(Duration::from_secs(3), ctrl_rx2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev2 {
+            NativeMessage::FileTransferEvent(e) => {
+                assert_eq!(e.phase, FileTransferPhase::Accepted);
+                assert_eq!(e.resume_offset, Some(FILE_CHUNK_SIZE as u64));
+                assert_eq!(e.resume_prefix_sha256.as_deref(), Some(prefix_sha.as_str()));
+            }
+            other => panic!("expected resumed Accepted, got: {other:?}"),
+        }
+
+        // Send remaining chunks starting at seq=1, offset=256 KiB
+        let mut off = FILE_CHUNK_SIZE;
+        let mut seq = 1u32;
+        while off < payload.len() {
+            let end = (off + FILE_CHUNK_SIZE).min(payload.len());
+            dispatch_client_file_chunk_upload(
+                FileChunkPayload {
+                    transfer_id: 2,
+                    seq,
+                    offset: off as u64,
+                    eof: end == payload.len(),
+                    data: payload[off..end].to_vec(),
+                },
+                &active2,
+                &mut sh_rx2,
+            )
+            .await;
+            off = end;
+            seq += 1;
+        }
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(3), ctrl_rx2.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let NativeMessage::FileTransferEvent(e) = msg {
+                if e.phase == FileTransferPhase::Progress {
+                    continue;
+                }
+                assert_eq!(e.phase, FileTransferPhase::Completed);
+                assert_eq!(e.sha256.as_deref(), Some(full_sha.as_str()));
+                break;
+            }
+        }
+        let final_file = xfer_dir.join("Proj").join("sub").join("report.bin");
+        assert_eq!(std::fs::read(&final_file).unwrap(), payload);
+        assert!(!part_file.exists(), "committed resume .part must be moved away");
+
+        // --- 3. Resumable Download (matching prefix -> resumes @ 256 KiB; mismatch -> rewinds to 0) ---
+        let (ctrl_tx3, mut ctrl_rx3) = mpsc::channel::<NativeMessage>(32);
+        let (bulk_tx3, mut bulk_rx3) = mpsc::channel::<NativeMessage>(16);
+        let (_sh_tx3, sh_rx3) = watch::channel(false);
+        dispatch_client_file_transfer_begin_scoped(
+            FileTransferBeginPayload {
+                transfer_id: 3,
+                direction: FileTransferDirection::Download,
+                filename: "report.bin".into(),
+                total_bytes: 0,
+                sha256: None,
+                relative_path: Some("Proj/sub/report.bin".into()),
+                remote_dir: None,
+                resume_key: None,
+                resume_offset: Some(FILE_CHUNK_SIZE as u64),
+                resume_prefix_sha256: Some(prefix_sha.clone()),
+            },
+            true,
+            true,
+            &shared,
+            None,
+            &active2,
+            &ctrl_tx3,
+            &bulk_tx3,
+            &sh_rx3,
+        );
+        let acc3 = tokio::time::timeout(Duration::from_secs(3), ctrl_rx3.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match acc3 {
+            NativeMessage::FileTransferEvent(e) => {
+                assert_eq!(e.phase, FileTransferPhase::Accepted);
+                assert_eq!(e.resume_offset, Some(FILE_CHUNK_SIZE as u64));
+                assert_eq!(e.total_bytes, payload.len() as u64);
+            }
+            other => panic!("expected Download Accepted, got: {other:?}"),
+        }
+        let mut dl_buf = payload[..FILE_CHUNK_SIZE].to_vec();
+        let mut first_seq = None;
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(3), bulk_rx3.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match msg {
+                NativeMessage::FileChunkData(ch) => {
+                    if first_seq.is_none() {
+                        first_seq = Some(ch.seq);
+                        assert_eq!(ch.offset, FILE_CHUNK_SIZE as u64);
+                    }
+                    dl_buf.extend_from_slice(&ch.data);
+                }
+                NativeMessage::FileTransferEvent(e) => {
+                    assert_eq!(e.phase, FileTransferPhase::Completed);
+                    assert_eq!(e.sha256.as_deref(), Some(full_sha.as_str()));
+                    break;
+                }
+                other => panic!("unexpected bulk msg: {other:?}"),
+            }
+        }
+        assert_eq!(first_seq, Some(1));
+        assert_eq!(dl_buf, payload);
+
+        // Mismatched prefix -> cleanly rewinds to 0
+        dispatch_client_file_transfer_begin_scoped(
+            FileTransferBeginPayload {
+                transfer_id: 4,
+                direction: FileTransferDirection::Download,
+                filename: "report.bin".into(),
+                total_bytes: 0,
+                sha256: None,
+                relative_path: Some("Proj/sub/report.bin".into()),
+                remote_dir: None,
+                resume_key: None,
+                resume_offset: Some(FILE_CHUNK_SIZE as u64),
+                resume_prefix_sha256: Some("0".repeat(64)),
+            },
+            true,
+            true,
+            &shared,
+            None,
+            &active2,
+            &ctrl_tx3,
+            &bulk_tx3,
+            &sh_rx3,
+        );
+        let acc4 = tokio::time::timeout(Duration::from_secs(3), ctrl_rx3.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match acc4 {
+            NativeMessage::FileTransferEvent(e) => {
+                assert_eq!(e.phase, FileTransferPhase::Accepted);
+                assert_eq!(e.resume_offset, Some(0));
+            }
+            other => panic!("expected rewind Accepted(0), got: {other:?}"),
+        }
+        let mut rewound = Vec::new();
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(3), bulk_rx3.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match msg {
+                NativeMessage::FileChunkData(ch) => rewound.extend_from_slice(&ch.data),
+                NativeMessage::FileTransferEvent(e)
+                    if e.phase == FileTransferPhase::Completed =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(rewound, payload);
+
+        // --- 4. Explicit Cancel deletes resumable .part file immediately ---
+        let rkey_cancel = compute_upload_resume_key("transfers", "cancel.bin", 300_000, &full_sha);
+        dispatch_client_file_transfer_begin_scoped(
+            FileTransferBeginPayload {
+                transfer_id: 5,
+                direction: FileTransferDirection::Upload,
+                filename: "cancel.bin".into(),
+                total_bytes: 300_000,
+                sha256: None,
+                relative_path: None,
+                remote_dir: None,
+                resume_key: Some(rkey_cancel.clone()),
+                resume_offset: None,
+                resume_prefix_sha256: None,
+            },
+            true,
+            true,
+            &shared,
+            None,
+            &active2,
+            &ctrl_tx3,
+            &bulk_tx3,
+            &sh_rx3,
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(3), ctrl_rx3.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        dispatch_client_file_transfer_cancel(
+            FileTransferCancelPayload {
+                transfer_id: 5,
+                reason: Some("User cancelled".into()),
+            },
+            &active2,
+        );
+        let cancel_ev = tokio::time::timeout(Duration::from_secs(3), ctrl_rx3.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match cancel_ev {
+            NativeMessage::FileTransferEvent(e) => {
+                assert_eq!(e.phase, FileTransferPhase::Cancelled);
+            }
+            other => panic!("expected Cancelled, got: {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !xfer_dir
+                .join(resume_part_filename(&rkey_cancel).unwrap())
+                .exists(),
+            "explicit cancel MUST delete resumable .part file"
+        );
+
+        // --- 5. remote_dir policy gating (default OFF -> fail; scope=false -> fail; ON+Owner -> ok) ---
+        let custom_str = custom_dir.to_string_lossy().to_string();
+        dispatch_client_file_transfer_begin_scoped(
+            FileTransferBeginPayload {
+                transfer_id: 6,
+                direction: FileTransferDirection::Upload,
+                filename: "note.txt".into(),
+                total_bytes: 4,
+                sha256: None,
+                relative_path: None,
+                remote_dir: Some(custom_str.clone()),
+                resume_key: None,
+                resume_offset: None,
+                resume_prefix_sha256: None,
+            },
+            true,
+            true,
+            &shared,
+            None,
+            &active2,
+            &ctrl_tx3,
+            &bulk_tx3,
+            &sh_rx3,
+        );
+        let denied_ev = tokio::time::timeout(Duration::from_secs(3), ctrl_rx3.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match denied_ev {
+            NativeMessage::FileTransferEvent(e) => {
+                assert_eq!(e.phase, FileTransferPhase::Failed);
+                assert!(e.error.as_deref().unwrap_or("").contains("File Browser"));
+            }
+            other => panic!("expected policy-denied Failed, got: {other:?}"),
+        }
+
+        // Enable host policy, still deny when scope_allow_file_browser == false (Guest/AI)
+        shared.set_allow_file_browser(true);
+        dispatch_client_file_transfer_begin_scoped(
+            FileTransferBeginPayload {
+                transfer_id: 7,
+                direction: FileTransferDirection::Upload,
+                filename: "note.txt".into(),
+                total_bytes: 4,
+                sha256: None,
+                relative_path: None,
+                remote_dir: Some(custom_str.clone()),
+                resume_key: None,
+                resume_offset: None,
+                resume_prefix_sha256: None,
+            },
+            true,
+            false,
+            &shared,
+            None,
+            &active2,
+            &ctrl_tx3,
+            &bulk_tx3,
+            &sh_rx3,
+        );
+        let scope_denied_ev = tokio::time::timeout(Duration::from_secs(3), ctrl_rx3.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match scope_denied_ev {
+            NativeMessage::FileTransferEvent(e) => {
+                assert_eq!(e.phase, FileTransferPhase::Failed);
+                assert!(e.error.as_deref().unwrap_or("").contains("Owner"));
+            }
+            other => panic!("expected scope-denied Failed, got: {other:?}"),
+        }
+
+        // Sweep helper cleans stale .vxd-resume-*.part AND nested .vxd-part-*.tmp in subdirectories
+        let nested_stale = xfer_dir
+            .join("Proj")
+            .join("sub")
+            .join(format!("{RESUME_PART_FILE_PREFIX}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.part"));
+        let nested_tmp = xfer_dir
+            .join("Proj")
+            .join("sub")
+            .join(format!("{HOST_PART_FILE_PREFIX}1234-1-abcdef.tmp"));
+        std::fs::write(&nested_stale, b"stale").unwrap();
+        std::fs::write(&nested_tmp, b"stale-tmp").unwrap();
+        let cleaned = cleanup_stale_transfer_files_recursive(&xfer_dir, Duration::ZERO);
+        assert!(cleaned >= 2);
+        assert!(!nested_stale.exists());
+        assert!(!nested_tmp.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn m15_wire_force_fresh_sha_mismatch_concurrent_folders_and_config_reload_clamp() {
+        use super::{
+            ActiveHostTransfer, HostAgentConfig, ScopedAccessToken, SharedHostState,
+            dispatch_client_file_chunk_upload, dispatch_client_file_transfer_begin_scoped,
+            load_or_create_host_config, parse_cli_args_from,
+        };
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use tokio::sync::{mpsc, watch};
+        use versyxdesk_core::desktop::native_proto::{
+            FILE_CHUNK_SIZE, FileChunkPayload, FileTransferBeginPayload, FileTransferDirection,
+            FileTransferPhase, IncrementalSha256, NativeMessage, TokenPermissions, TokenRole,
+            compute_upload_resume_key, read_native_message, resume_part_filename,
+            write_native_message,
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "versyxdesk-m15-wire-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let xfer_dir = tmp.join("Transfers");
+        let cfg_dir = tmp.join("Config");
+        std::fs::create_dir_all(&xfer_dir).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        // 1. Reloading hand-edited host.json drops fake `role: owner` scoped token and clamps
+        //    `allow_remote_shell` & `allow_file_browser` to `false` on non-Owner tokens.
+        let crafted_cfg = HostAgentConfig {
+            bind: "127.0.0.1".into(),
+            port: 14685,
+            token: "VXD-DEMO-1111-2222-3333".into(),
+            fps: 60,
+            transfers_dir: None,
+            allow_audio: true,
+            allow_telemetry: true,
+            allow_ui_automation: true,
+            allow_remote_update: false,
+            allow_discovery: true,
+            allow_power_actions: false,
+            allow_display_resize: false,
+            allow_privacy_curtain: false,
+            require_approval_to_connect: false,
+            allow_attended_support: true,
+            allow_remote_shell: false,
+            allow_file_browser: false,
+            scoped_tokens: vec![
+                ScopedAccessToken {
+                    id: "tok-fake-owner".into(),
+                    label: "FakeOwner".into(),
+                    token: "VXD-DEMO-AAAA-BBBB-CCCC".into(),
+                    role: TokenRole::Owner,
+                    permissions: TokenPermissions::owner(),
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                    expires_at: None,
+                    max_uses: None,
+                    use_count: 0,
+                    revoked: false,
+                },
+                ScopedAccessToken {
+                    id: "tok-escalated-guest".into(),
+                    label: "Guest".into(),
+                    token: "VXD-DEMO-DDDD-EEEE-FFFF".into(),
+                    role: TokenRole::SupportGuest,
+                    permissions: TokenPermissions::owner(),
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                    expires_at: None,
+                    max_uses: None,
+                    use_count: 0,
+                    revoked: false,
+                },
+            ],
+        };
+        std::fs::write(
+            cfg_dir.join("host.json"),
+            serde_json::to_string_pretty(&crafted_cfg).unwrap(),
+        )
+        .unwrap();
+        let reloaded =
+            load_or_create_host_config(&cfg_dir, &parse_cli_args_from(["--headless"])).unwrap();
+        assert_eq!(reloaded.scoped_tokens.len(), 1);
+        assert_eq!(reloaded.scoped_tokens[0].id, "tok-escalated-guest");
+        assert!(!reloaded.scoped_tokens[0].permissions.allow_remote_shell);
+        assert!(!reloaded.scoped_tokens[0].permissions.allow_file_browser);
+
+        // 2. Wire round-trip preserves `resume_offset: Some(0)` on Upload force_fresh AND Event!
+        let payload = vec![0x5Au8; FILE_CHUNK_SIZE + 4096];
+        let mut h = IncrementalSha256::new();
+        h.update(&payload);
+        let full_sha = h.finalize_hex();
+        let rkey = compute_upload_resume_key("transfers", "fresh.bin", payload.len() as u64, &full_sha);
+        let stale_part = xfer_dir.join(resume_part_filename(&rkey).unwrap());
+        std::fs::write(&stale_part, vec![0xEEu8; FILE_CHUNK_SIZE]).unwrap();
+
+        let begin_wire_msg = NativeMessage::FileTransferBegin(FileTransferBeginPayload {
+            transfer_id: 10,
+            direction: FileTransferDirection::Upload,
+            filename: "fresh.bin".into(),
+            total_bytes: payload.len() as u64,
+            sha256: Some(full_sha.clone()),
+            relative_path: None,
+            remote_dir: None,
+            resume_key: Some(rkey.clone()),
+            resume_offset: Some(0), // force_fresh!
+            resume_prefix_sha256: None,
+        });
+        let mut wire_buf = Vec::new();
+        write_native_message(&mut wire_buf, &begin_wire_msg)
+            .await
+            .unwrap();
+        let NativeMessage::FileTransferBegin(decoded_begin) =
+            read_native_message(&mut &wire_buf[..]).await.unwrap()
+        else {
+            panic!("expected FileTransferBegin");
+        };
+        assert_eq!(
+            decoded_begin.resume_offset,
+            Some(0),
+            "wire codec must preserve Upload force_fresh resume_offset: Some(0)"
+        );
+
+        let mut shared_val = SharedHostState::new_test_fixture();
+        shared_val.transfers_dir = xfer_dir.clone();
+        let shared = Arc::new(shared_val);
+        let active: Arc<Mutex<HashMap<u64, ActiveHostTransfer>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(32);
+        let (bulk_tx, _bulk_rx) = mpsc::channel::<NativeMessage>(8);
+        let (_sh_tx, mut sh_rx) = watch::channel(false);
+
+        dispatch_client_file_transfer_begin_scoped(
+            decoded_begin,
+            true,
+            true,
+            &shared,
+            None,
+            &active,
+            &ctrl_tx,
+            &bulk_tx,
+            &sh_rx,
+        );
+        let acc_msg = tokio::time::timeout(Duration::from_secs(3), ctrl_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // Run Accepted through wire encode/decode too and verify `Some(0)` is preserved!
+        let mut ev_buf = Vec::new();
+        write_native_message(&mut ev_buf, &acc_msg).await.unwrap();
+        let NativeMessage::FileTransferEvent(decoded_acc) =
+            read_native_message(&mut &ev_buf[..]).await.unwrap()
+        else {
+            panic!("expected FileTransferEvent");
+        };
+        assert_eq!(decoded_acc.phase, FileTransferPhase::Accepted);
+        assert_eq!(
+            decoded_acc.resume_offset,
+            Some(0),
+            "force_fresh must discard stale partial and wire-preserve resume_offset: Some(0)"
+        );
+
+        // Deliberately send corrupted bytes -> SHA-256 mismatch MUST delete `.vxd-resume-*.part`!
+        let bad_payload = vec![0x99u8; payload.len()];
+        dispatch_client_file_chunk_upload(
+            FileChunkPayload {
+                transfer_id: 10,
+                seq: 0,
+                offset: 0,
+                eof: false,
+                data: bad_payload[..FILE_CHUNK_SIZE].to_vec(),
+            },
+            &active,
+            &mut sh_rx,
+        )
+        .await;
+        dispatch_client_file_chunk_upload(
+            FileChunkPayload {
+                transfer_id: 10,
+                seq: 1,
+                offset: FILE_CHUNK_SIZE as u64,
+                eof: true,
+                data: bad_payload[FILE_CHUNK_SIZE..].to_vec(),
+            },
+            &active,
+            &mut sh_rx,
+        )
+        .await;
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let NativeMessage::FileTransferEvent(e) = ev
+                && e.phase != FileTransferPhase::Progress
+            {
+                assert_eq!(e.phase, FileTransferPhase::Failed);
+                assert!(e.error.as_deref().unwrap_or("").contains("SHA-256"));
+                break;
+            }
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while stale_part.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !stale_part.exists(),
+            "SHA-256 mismatch MUST delete .vxd-resume-*.part"
+        );
+
+        // 3. Concurrent recursive uploads creating the exact same new subfolder succeed cleanly!
+        for (tid, name) in [(20u64, "a.bin"), (21u64, "b.bin")] {
+            dispatch_client_file_transfer_begin_scoped(
+                FileTransferBeginPayload {
+                    transfer_id: tid,
+                    direction: FileTransferDirection::Upload,
+                    filename: name.into(),
+                    total_bytes: 5,
+                    sha256: None,
+                    relative_path: Some(format!("ConcurrentDir/nested/{name}")),
+                    remote_dir: None,
+                    resume_key: None,
+                    resume_offset: None,
+                    resume_prefix_sha256: None,
+                },
+                true,
+                true,
+                &shared,
+                None,
+                &active,
+                &ctrl_tx,
+                &bulk_tx,
+                &sh_rx,
+            );
+        }
+        let mut accepted = 0usize;
+        while accepted < 2 {
+            let ev = tokio::time::timeout(Duration::from_secs(3), ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let NativeMessage::FileTransferEvent(e) = ev {
+                assert_eq!(
+                    e.phase,
+                    FileTransferPhase::Accepted,
+                    "concurrent folder upload failed: {:?}",
+                    e.error
+                );
+                accepted += 1;
+            }
+        }
+        for tid in [20u64, 21u64] {
+            dispatch_client_file_chunk_upload(
+                FileChunkPayload {
+                    transfer_id: tid,
+                    seq: 0,
+                    offset: 0,
+                    eof: true,
+                    data: b"hello".to_vec(),
+                },
+                &active,
+                &mut sh_rx,
+            )
+            .await;
+        }
+        let mut completed = 0usize;
+        while completed < 2 {
+            let ev = tokio::time::timeout(Duration::from_secs(3), ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let NativeMessage::FileTransferEvent(e) = ev
+                && e.phase == FileTransferPhase::Completed
+            {
+                completed += 1;
+            }
+        }
+        assert_eq!(
+            std::fs::read(xfer_dir.join("ConcurrentDir/nested/a.bin")).unwrap(),
+            b"hello"
+        );
+        assert_eq!(
+            std::fs::read(xfer_dir.join("ConcurrentDir/nested/b.bin")).unwrap(),
+            b"hello"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

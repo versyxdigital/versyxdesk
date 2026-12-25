@@ -36,6 +36,8 @@ pub enum PermissionKind {
     PrivacyCurtain,
     RequireApproval,
     AttendedSupport,
+    RemoteShell,
+    FileBrowser,
     PauseScreen,
 }
 
@@ -131,6 +133,12 @@ pub struct HostSnapshot {
     #[serde(default = "default_true")]
     pub allow_attended_support: bool,
     #[serde(default)]
+    pub allow_remote_shell: bool,
+    #[serde(default)]
+    pub allow_file_browser: bool,
+    #[serde(default)]
+    pub active_shells: u32,
+    #[serde(default)]
     pub annotations_active: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub support_chat_messages: Vec<SupportChatEventPayload>,
@@ -206,6 +214,9 @@ impl HostSnapshot {
                 .require_approval_to_connect
                 .load(Ordering::Relaxed),
             allow_attended_support: shared.allow_attended_support.load(Ordering::Relaxed),
+            allow_remote_shell: shared.allow_remote_shell.load(Ordering::Relaxed),
+            allow_file_browser: shared.allow_file_browser.load(Ordering::Relaxed),
+            active_shells: shared.shell_registry.active_count(),
             annotations_active: shared.annotation_manager.is_active(),
             support_chat_messages,
             support_chat_unread,
@@ -371,6 +382,8 @@ fn dispatch_ipc_request(shared: &SharedHostState, req: IpcRequest) -> IpcRespons
                 PermissionKind::PrivacyCurtain => shared.set_allow_privacy_curtain(value),
                 PermissionKind::RequireApproval => shared.set_require_approval_to_connect(value),
                 PermissionKind::AttendedSupport => shared.set_allow_attended_support(value),
+                PermissionKind::RemoteShell => shared.set_allow_remote_shell(value),
+                PermissionKind::FileBrowser => shared.set_allow_file_browser(value),
                 PermissionKind::PauseScreen => shared.set_pause_screen(value),
             }
             shared.ui_notify.notify_waiters();
@@ -2276,5 +2289,50 @@ mod tests {
             dispatch_ipc_request(&fixture, IpcRequest::ClearAnnotations),
             IpcResponse::State { .. }
         ));
+
+        // 6. Milestone 15 IPC round-trip: RemoteShell & FileBrowser opt-in toggles + legacy snapshot fallback
+        let snap_initial = HostSnapshot::from_shared(&fixture);
+        assert!(!snap_initial.allow_remote_shell);
+        assert!(!snap_initial.allow_file_browser);
+        assert_eq!(snap_initial.active_shells, 0);
+
+        let sh_on = encode_framed_json(
+            &IpcRequest::SetPermission {
+                kind: PermissionKind::RemoteShell,
+                value: true,
+            },
+            MAX_IPC_REQUEST_BYTES,
+        )
+        .unwrap();
+        let sh_on_dec: IpcRequest = decode_framed_json(&sh_on, MAX_IPC_REQUEST_BYTES).unwrap();
+        match dispatch_ipc_request(&fixture, sh_on_dec) {
+            IpcResponse::State { snapshot, .. } => assert!(snapshot.allow_remote_shell),
+            other => panic!("expected State on RemoteShell toggle, got {other:?}"),
+        }
+
+        let fb_on = encode_framed_json(
+            &IpcRequest::SetPermission {
+                kind: PermissionKind::FileBrowser,
+                value: true,
+            },
+            MAX_IPC_REQUEST_BYTES,
+        )
+        .unwrap();
+        let fb_on_dec: IpcRequest = decode_framed_json(&fb_on, MAX_IPC_REQUEST_BYTES).unwrap();
+        match dispatch_ipc_request(&fixture, fb_on_dec) {
+            IpcResponse::State { snapshot, .. } => assert!(snapshot.allow_file_browser),
+            other => panic!("expected State on FileBrowser toggle, got {other:?}"),
+        }
+
+        // Backward-compatible HostSnapshot JSON without M15 fields defaults to false / 0
+        let mut legacy_val = serde_json::to_value(HostSnapshot::from_shared(&fixture)).unwrap();
+        let obj = legacy_val.as_object_mut().unwrap();
+        obj.remove("allowRemoteShell");
+        obj.remove("allowFileBrowser");
+        obj.remove("activeShells");
+        let legacy_snap: HostSnapshot = serde_json::from_value(legacy_val).unwrap();
+        assert!(!legacy_snap.allow_remote_shell);
+        assert!(!legacy_snap.allow_file_browser);
+        assert_eq!(legacy_snap.active_shells, 0);
     }
 }

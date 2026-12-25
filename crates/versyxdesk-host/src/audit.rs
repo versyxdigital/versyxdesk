@@ -97,6 +97,11 @@ pub struct SessionAuditEntry {
     pub power_actions: Vec<String>,
     #[serde(default)]
     pub extra_power_actions: u32,
+    /// Labels of opened ConPTY remote shell sessions (e.g. "PowerShell", "CMD") — NEVER commands or output.
+    #[serde(default)]
+    pub shell_sessions: Vec<String>,
+    #[serde(default)]
+    pub extra_shell_sessions: u32,
     #[serde(default)]
     pub attempt_count: u32,
     #[serde(default)]
@@ -254,6 +259,18 @@ fn sanitize_loaded_entry(mut entry: SessionAuditEntry) -> (SessionAuditEntry, bo
     }
     entry.power_actions = clean_power;
     entry.extra_power_actions = entry.extra_power_actions.saturating_add(dropped_power);
+
+    let mut clean_shells = Vec::new();
+    let mut dropped_shells = 0u32;
+    for s in entry.shell_sessions {
+        if clean_shells.len() < MAX_AUDIT_POWER_ACTIONS {
+            clean_shells.push(sanitize_audit_text(&s, MAX_POWER_ACTION_CHARS, "shell"));
+        } else {
+            dropped_shells = dropped_shells.saturating_add(1);
+        }
+    }
+    entry.shell_sessions = clean_shells;
+    entry.extra_shell_sessions = entry.extra_shell_sessions.saturating_add(dropped_shells);
 
     let mut recovered_orphan = false;
     // Any session still marked `Active` on disk belonged to a previous host process that
@@ -557,6 +574,8 @@ impl AuditLog {
             bytes_sent: 0,
             power_actions: Vec::new(),
             extra_power_actions: 0,
+            shell_sessions: Vec::new(),
+            extra_shell_sessions: 0,
             attempt_count: 0,
             locked_out: false,
             token_label: clean_token_label,
@@ -608,6 +627,20 @@ impl AuditLog {
             entry.power_actions.push(clean);
         } else {
             entry.extra_power_actions = entry.extra_power_actions.saturating_add(1);
+        }
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
+    pub fn record_shell_started(&mut self, session_id: u64, shell_label: &str) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == session_id) else {
+            return false;
+        };
+        let clean = sanitize_audit_text(shell_label, MAX_POWER_ACTION_CHARS, "shell");
+        if entry.shell_sessions.len() < MAX_AUDIT_POWER_ACTIONS {
+            entry.shell_sessions.push(clean);
+        } else {
+            entry.extra_shell_sessions = entry.extra_shell_sessions.saturating_add(1);
         }
         self.revision = self.revision.saturating_add(1);
         true
@@ -746,6 +779,8 @@ impl AuditLog {
                 bytes_sent: 0,
                 power_actions: Vec::new(),
                 extra_power_actions: 0,
+                shell_sessions: Vec::new(),
+                extra_shell_sessions: 0,
                 attempt_count: 1,
                 locked_out,
                 token_label: None,
@@ -844,6 +879,8 @@ impl AuditLog {
                 bytes_sent: 0,
                 power_actions: Vec::new(),
                 extra_power_actions: 0,
+                shell_sessions: Vec::new(),
+                extra_shell_sessions: 0,
                 attempt_count: 1,
                 locked_out: false,
                 token_label: clean_token_label,
@@ -1053,6 +1090,21 @@ pub fn format_plain_audit_summary(host_name: &str, entries: &[SessionAuditEntry]
                 list.push_str(&format!("+{} more", entry.extra_power_actions));
             }
             out.push_str(&format!("  Power actions: {}\n", list));
+        }
+        if !entry.shell_sessions.is_empty() || entry.extra_shell_sessions > 0 {
+            let mut list = entry
+                .shell_sessions
+                .iter()
+                .map(|s| sanitize_audit_text(s, MAX_POWER_ACTION_CHARS, "shell"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if entry.extra_shell_sessions > 0 {
+                if !list.is_empty() {
+                    list.push_str(", ");
+                }
+                list.push_str(&format!("+{} more", entry.extra_shell_sessions));
+            }
+            out.push_str(&format!("  Remote shells: {}\n", list));
         }
     }
     out
@@ -1319,6 +1371,8 @@ mod tests {
             bytes_sent: 200,
             power_actions: (0..19).map(|_| "Lock".to_string()).collect(),
             extra_power_actions: 0,
+            shell_sessions: Vec::new(),
+            extra_shell_sessions: 0,
             attempt_count: 0,
             locked_out: false,
             token_label: None,
@@ -1341,6 +1395,8 @@ mod tests {
                 bytes_sent: 0,
                 power_actions: Vec::new(),
                 extra_power_actions: 0,
+                shell_sessions: Vec::new(),
+                extra_shell_sessions: 0,
                 attempt_count: 1,
                 locked_out: false,
                 token_label: None,
@@ -1466,6 +1522,8 @@ mod tests {
                 bytes_sent: 0,
                 power_actions: Vec::new(),
                 extra_power_actions: 0,
+                shell_sessions: Vec::new(),
+                extra_shell_sessions: 0,
                 attempt_count: 1,
                 locked_out: false,
                 token_label: None,
@@ -1551,6 +1609,31 @@ mod tests {
         let plain = format_plain_audit_summary("WORKSTATION", &snap);
         assert!(plain.contains("[Support Guest: AliceSupport] | Expired"));
         assert!(plain.contains("[View-Only: Demo Viewer] | Revoked"));
+        assert!(!plain.contains('\u{202E}'));
+    }
+
+    #[test]
+    fn m15_audit_shell_sessions_sanitize_overflow_and_format_plain_summary() {
+        let mut log = AuditLog::default();
+        let sid = log.record_session_start("OperatorPC", IpAddr::V4(Ipv4Addr::new(192, 0, 2, 91)));
+        assert!(log.record_shell_started(sid, "PowerShell 7\u{202E}\r\n"));
+        for _ in 0..17 {
+            assert!(log.record_shell_started(sid, "Command Prompt"));
+        }
+        log.record_session_end(sid, 45, SessionAuditOutcome::Closed);
+
+        let snap = log.snapshot_recent(5);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].shell_sessions.len(), MAX_AUDIT_POWER_ACTIONS);
+        assert_eq!(snap[0].shell_sessions[0], "PowerShell 7");
+        assert_eq!(
+            snap[0].extra_shell_sessions,
+            18 - MAX_AUDIT_POWER_ACTIONS as u32
+        );
+
+        let plain = format_plain_audit_summary("DEV-HOST", &snap);
+        assert!(plain.contains("Remote shells: PowerShell 7"));
+        assert!(plain.contains(&format!("+{} more", 18 - MAX_AUDIT_POWER_ACTIONS)));
         assert!(!plain.contains('\u{202E}'));
     }
 }

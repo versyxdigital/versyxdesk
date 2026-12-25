@@ -2320,7 +2320,16 @@ impl FileTransferBeginPayload {
         };
         let clean_resume_key = sanitize_resume_key(self.resume_key)?;
         let clean_resume_offset = match self.resume_offset {
-            None | Some(0) => None,
+            None => None,
+            // Preserve explicit `Some(0)` on Upload with `resume_key` as a force-fresh reset signal
+            // (instructing host to discard any mismatched `.vxd-resume-*.part` and start from byte 0).
+            Some(0) => {
+                if self.direction == FileTransferDirection::Upload && clean_resume_key.is_some() {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
             Some(off) => {
                 if off > MAX_CHUNKED_FILE_BYTES
                     || (off % FILE_CHUNK_SIZE as u64) != 0
@@ -2343,10 +2352,11 @@ impl FileTransferBeginPayload {
                     .ok_or_else(|| "Invalid resumePrefixSha256 in FileTransferBegin.".to_string())?,
             ),
         };
-        if clean_resume_offset.is_some() && clean_resume_prefix_sha.is_none() {
+        let has_nonzero_resume = clean_resume_offset.is_some_and(|off| off > 0);
+        if has_nonzero_resume && clean_resume_prefix_sha.is_none() {
             return Err("FileTransferBegin resumeOffset requires resumePrefixSha256.".into());
         }
-        if clean_resume_offset.is_none() && clean_resume_prefix_sha.is_some() {
+        if !has_nonzero_resume && clean_resume_prefix_sha.is_some() {
             return Err(
                 "FileTransferBegin resumePrefixSha256 requires a non-zero resumeOffset.".into(),
             );
@@ -2412,12 +2422,11 @@ impl FileTransferEventPayload {
         let safe_name = sanitize_native_filename(&self.filename)
             .unwrap_or_else(|_| sanitize_update_text(Some(self.filename), 200).unwrap_or_else(|| "file".into()));
         let safe_resume_offset = self.resume_offset.filter(|&off| {
-            off > 0
-                && off <= MAX_CHUNKED_FILE_BYTES
+            off <= MAX_CHUNKED_FILE_BYTES
                 && (off % FILE_CHUNK_SIZE as u64) == 0
                 && (total == 0 || off <= total)
         });
-        let safe_resume_prefix_sha = if safe_resume_offset.is_some() {
+        let safe_resume_prefix_sha = if safe_resume_offset.is_some_and(|off| off > 0) {
             sanitize_hex_sha256(self.resume_prefix_sha256)
         } else {
             None

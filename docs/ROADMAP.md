@@ -181,18 +181,18 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 13. HDR Capture, Zero-Copy GPU Video & Precision Input *(In Progress)*
+## 13. HDR Capture, Zero-Copy GPU Video & Precision Input *(Shipped in v0.1.26)*
 
-- `[~]` **HDR-to-SDR Tone Mapping in DXGI Capture**
+- `[x]` **HDR-to-SDR Tone Mapping in DXGI Capture** *(v0.1.26)*
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`
   - **Scope:** Upgrade DXGI capture to `IDXGIOutput5::DuplicateOutput1` supporting `DXGI_FORMAT_R16G16B16A16_FLOAT` scRGB surfaces with fast ACES/Reinhard HDR-to-SDR tone mapping so Windows 11 HDR monitors stream naturally without clipped highlights or forcing users to disable HDR on the host.
-- `[~]` **Zero-Copy D3D11 Video Pipeline & Multi-Monitor Hardware Video Codec**
+- `[x]` **Zero-Copy D3D11 Video Pipeline & Multi-Monitor Hardware Video Codec** *(v0.1.26)*
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Pass DXGI frames directly into hardware Windows Media Foundation MFTs via `IMFDXGIDeviceManager` + D3D11 Video Processor (`BGRA → NV12` on GPU) to eliminate CPU staging readbacks at 4K60/120Hz, and extend hardware H.264/HEVC video streaming to subscribed secondary simultaneous monitors.
-- `[~]` **Relative Mouse Lock Mode (3D / CAD / Creative Apps)**
+- `[x]` **Relative Mouse Lock Mode (3D / CAD / Creative Apps)** *(v0.1.26)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
   - **Scope:** Add a toggleable raw relative-mouse lock (`WM_INPUT` raw deltas → Win32 `SendInput` relative `MOUSEEVENTF_MOVE`) paired with `Grab All Keys` and the `Ctrl+Alt+G` escape chord so camera orbiting and viewport navigation work seamlessly in Blender, CAD suites, game engines, and 3D apps.
-- `[~]` **Pen / Stylus Pressure & High-Precision Trackpad Gestures**
+- `[x]` **Pen / Stylus Pressure & High-Precision Trackpad Gestures** *(v0.1.26)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
   - **Scope:** Forward Windows stylus pressure and tilt (`InjectSyntheticPointerInput`) alongside smooth high-precision trackpad scrolling and pinch-to-zoom gestures for Surface, Wacom, and precision touchpad workflows.
 

@@ -98,7 +98,8 @@ use versyxdesk_core::types::{
     ProviderId,
     RdpSecurity, RecordedAction, RegionWatcherAlert, RegionWatcherInfo, RegionWatcherTrigger,
     RemoteWindowInfo, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion,
-    SessionCoopSnapshot, SessionInfo, SessionStreamEvent, SshAuthMethod, SshTunnelConfig,
+    SessionCoopSnapshot, SessionInfo, SessionRecordingFormat, SessionRecordingOptions,
+    SessionStreamEvent, SshAuthMethod, SshTunnelConfig,
     TimelineFrame, TransferredFileInfo, TypeMethod, UiInspectOptions, UiInspectScope,
     VaultLockMode, VaultPublicStatus, WindowsHelloAvailability,
 };
@@ -1601,6 +1602,9 @@ pub struct VersyxDeskWorkbench {
     pub key_deck_editing_id: Option<String>,
     pub key_deck_error: Option<String>,
     pending_clear_key_deck_inputs: bool,
+    pub recording_format: SessionRecordingFormat,
+    pub recording_include_audio: bool,
+    pub recording_busy: HashSet<String>,
     pub control_inputs: ControlInputs,
 
     // Providers tab & telemetry state
@@ -2392,6 +2396,9 @@ impl VersyxDeskWorkbench {
             key_deck_editing_id: None,
             key_deck_error: None,
             pending_clear_key_deck_inputs: false,
+            recording_format: SessionRecordingFormat::Mp4,
+            recording_include_audio: true,
+            recording_busy: HashSet::new(),
             control_inputs,
             provider_inputs,
             provider_banner: None,
@@ -5126,6 +5133,7 @@ impl VersyxDeskWorkbench {
         // single active session exists and `sessions_revision` has not changed (falling back to
         // 1 Hz safety reconciliation).
         let mut sessions_polled_changed = false;
+        let mut recording_stop_toasted_this_tick = false;
         let current_sessions_rev = SESSION_MANAGER.sessions_revision();
         let sessions_rev_changed = current_sessions_rev != self.last_seen_sessions_rev;
         let single_active_steady =
@@ -5202,9 +5210,43 @@ impl VersyxDeskWorkbench {
                             || a.files_allowed != b.files_allowed
                             || a.remote_update != b.remote_update
                             || a.reconnect != b.reconnect
+                            || a.video_recording != b.video_recording
                     })
             {
+                let prev_active_rec = self.active_session_id.as_ref().is_some_and(|sid| {
+                    self.sessions
+                        .iter()
+                        .find(|s| &s.id == sid)
+                        .and_then(|s| s.video_recording.as_ref())
+                        .is_some_and(|r| r.recording)
+                });
                 self.sessions = next_sessions;
+                if prev_active_rec
+                    && let Some(ref sid) = self.active_session_id
+                    && !self.recording_busy.contains(sid)
+                    && let Some(rec) = self
+                        .sessions
+                        .iter()
+                        .find(|s| &s.id == sid)
+                        .and_then(|s| s.video_recording.as_ref())
+                    && !rec.recording
+                {
+                    if let Some(ref err) = rec.last_error {
+                        self.hud_toast = Some(HudToast {
+                            text: format!("Recording error: {err}"),
+                            kind: "error".into(),
+                            expires_at: Instant::now() + Duration::from_millis(4000),
+                        });
+                        recording_stop_toasted_this_tick = true;
+                    } else if let Some(ref note) = rec.notice {
+                        self.hud_toast = Some(HudToast {
+                            text: note.clone(),
+                            kind: "info".into(),
+                            expires_at: Instant::now() + Duration::from_millis(4000),
+                        });
+                        recording_stop_toasted_this_tick = true;
+                    }
+                }
                 // Close any pop-out windows whose session was terminated externally (REST / MCP)
                 let live_sids: HashSet<&str> = self.sessions.iter().map(|s| s.id.as_str()).collect();
                 let orphan_sids: Vec<String> = self
@@ -5623,6 +5665,39 @@ impl VersyxDeskWorkbench {
                             kind: "info".into(),
                             expires_at: Instant::now() + Duration::from_millis(3600),
                         });
+                    }
+                }
+                SessionStreamEvent::RecordingStatus { status } => {
+                    if let Some(ref sid) = self.active_session_id
+                        && let Some(existing) = self.sessions.iter_mut().find(|s| &s.id == sid)
+                    {
+                        let was_recording = existing
+                            .video_recording
+                            .as_ref()
+                            .is_some_and(|r| r.recording);
+                        existing.video_recording = Some((*status).clone());
+                        if was_recording
+                            && !status.recording
+                            && !recording_stop_toasted_this_tick
+                            && !self.recording_busy.contains(sid)
+                        {
+                            if let Some(ref err) = status.last_error {
+                                self.hud_toast = Some(HudToast {
+                                    text: format!("Recording error: {err}"),
+                                    kind: "error".into(),
+                                    expires_at: Instant::now() + Duration::from_millis(4000),
+                                });
+                                recording_stop_toasted_this_tick = true;
+                            } else if let Some(ref note) = status.notice {
+                                self.hud_toast = Some(HudToast {
+                                    text: note.clone(),
+                                    kind: "info".into(),
+                                    expires_at: Instant::now() + Duration::from_millis(4000),
+                                });
+                                recording_stop_toasted_this_tick = true;
+                            }
+                        }
+                        changed = true;
                     }
                 }
                 SessionStreamEvent::RegionWatcherUpdate { .. }
@@ -6897,6 +6972,7 @@ impl VersyxDeskWorkbench {
         self.close_popout_windows_for_session(session_id, cx);
         self.pending_remote_updates.remove(session_id);
         self.dismissed_remote_update_status.remove(session_id);
+        self.recording_busy.remove(session_id);
         self.power_actions_in_flight.remove(session_id);
         self.display_mode_in_flight.remove(session_id);
         self.session_curtain_lock_prefs.remove(session_id);
@@ -7377,6 +7453,151 @@ impl VersyxDeskWorkbench {
                 self.show_toast(err.to_string(), "error", cx);
             }
         }
+    }
+
+    pub fn is_active_session_video_recording(&self) -> bool {
+        self.active_session
+            .as_ref()
+            .and_then(|s| s.video_recording_status())
+            .is_some_and(|r| r.recording)
+    }
+
+    pub fn toggle_session_video_recording(&mut self, cx: &mut Context<Self>) {
+        let Some(sess) = self.active_session.clone() else {
+            self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        };
+        let target_sid = sess.id.clone();
+        if self.recording_busy.contains(&target_sid) {
+            return;
+        }
+        let is_rec = sess.video_recording_status().is_some_and(|r| r.recording);
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+
+        if is_rec {
+            self.recording_busy.insert(target_sid.clone());
+            cx.notify();
+            cx.spawn(async move |_, cx| {
+                let res = rt
+                    .spawn_blocking(move || sess.stop_video_recording())
+                    .await
+                    .unwrap_or_else(|e| {
+                        Err(versyxdesk_core::desktop::session_manager::SessionRecordingError::Failed(
+                            format!("Recording finalize task failed: {e}"),
+                        ))
+                    });
+                let _ = weak.update(cx, |this, cx| {
+                    this.recording_busy.remove(&target_sid);
+                    match res {
+                        Ok(status) => {
+                            let latest = SESSION_MANAGER
+                                .get_session(&target_sid)
+                                .and_then(|s| s.video_recording_status())
+                                .unwrap_or_else(|| status.clone());
+                            if let Some(existing) =
+                                this.sessions.iter_mut().find(|s| s.id == target_sid)
+                            {
+                                existing.video_recording = Some(latest);
+                            }
+                            if let Some(ref path) = status.last_completed_path {
+                                let fname = std::path::Path::new(path)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(path.as_str());
+                                this.show_toast(format!("Saved recording: {fname}"), "success", cx);
+                            } else if let Some(ref err) = status.last_error {
+                                this.show_toast(format!("Recording error: {err}"), "error", cx);
+                            } else if let Some(ref note) = status.notice {
+                                this.show_toast(note.clone(), "info", cx);
+                            } else {
+                                this.show_toast("Recording stopped", "info", cx);
+                            }
+                        }
+                        Err(err) => {
+                            this.show_toast(err.to_string(), "error", cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let info = sess.get_info();
+        if info.protocol != HostProtocol::Native {
+            self.show_toast(
+                "Zero-re-encode recording requires Versyx Native (use DVR Export for RDP/VNC/Sandbox)",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        if !info.connected {
+            self.show_toast("Session is not connected", "warning", cx);
+            return;
+        }
+        if !info.video_codec_supported {
+            self.show_toast(
+                "Update VersyxDesk-Host to v0.1.17+ for H.264/HEVC video recording",
+                "warning",
+                cx,
+            );
+            return;
+        }
+
+        let opts = SessionRecordingOptions {
+            format: self.recording_format,
+            include_audio: self.recording_include_audio,
+        };
+        let fmt_lbl = opts.format.label();
+        self.recording_busy.insert(target_sid.clone());
+        cx.notify();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn_blocking(move || sess.start_video_recording(opts, None))
+                .await
+                .unwrap_or_else(|e| {
+                    Err(versyxdesk_core::desktop::session_manager::SessionRecordingError::Failed(
+                        format!("Recording start task failed: {e}"),
+                    ))
+                });
+            let _ = weak.update(cx, |this, cx| {
+                this.recording_busy.remove(&target_sid);
+                match res {
+                    Ok(status) => {
+                        if let Some(cfg) = this.session_video_configs.get_mut(&target_sid)
+                            && cfg.mode == versyxdesk_core::types::VideoCodecMode::Tiles
+                        {
+                            // Keep UI Video Stream mode aligned after `start_video_recording`
+                            // switched the host from `Tiles` -> `Auto` so subsequent bitrate or
+                            // polish tweaks never accidentally bounce back to `Tiles`.
+                            cfg.mode = versyxdesk_core::types::VideoCodecMode::Auto;
+                        }
+                        let latest = SESSION_MANAGER
+                            .get_session(&target_sid)
+                            .and_then(|s| s.video_recording_status())
+                            .unwrap_or(status);
+                        if let Some(existing) =
+                            this.sessions.iter_mut().find(|s| s.id == target_sid)
+                        {
+                            existing.video_recording = Some(latest);
+                        }
+                        this.show_toast(
+                            format!("Recording session ({fmt_lbl}, zero re-encode)…"),
+                            "success",
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        this.show_toast(err.to_string(), "error", cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// True when a modal dialog or TopBar popover is open (excluding interactive Draw Mode).
@@ -15462,12 +15683,13 @@ impl VersyxDeskWorkbench {
         match CONFIG_STORE.lock_vault() {
             Ok(status) => {
                 if status.disconnect_sessions_on_lock {
-                    SESSION_MANAGER.dispose_all();
+                    SESSION_MANAGER.dispose_all_nonblocking();
                     self.active_session = None;
                     self.active_session_id = None;
                     self.active_host_cache_id = None;
                     self.sessions.clear();
                 }
+                self.recording_busy.clear();
                 self.vault_status = status;
                 self.vault_unlock_error = None;
                 self.hosts.clear();

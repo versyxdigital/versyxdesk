@@ -17,7 +17,7 @@ use versyxdesk_core::desktop::watchers::{
 };
 use versyxdesk_core::types::{
     FileTransferState, HostProtocol, OcrMatchMode, PinchGestureMode, RegionWatcherStatus,
-    RegionWatcherTrigger, SessionInfo,
+    RegionWatcherTrigger, SessionInfo, SessionRecordingFormat,
 };
 use versyxdesk_core::updater::SemVer;
 use gpui::{
@@ -28,7 +28,7 @@ use gpui::{
 use gpui_component::checkbox::Checkbox;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Icon, IconName, Sizable as _};
+use gpui_component::{Disableable as _, Icon, IconName, Sizable as _};
 
 const GUARDRAIL_HOTKEY_PRESETS: [(&str, &str); 3] = [
     ("win+l", "Win+L (Lock)"),
@@ -2639,6 +2639,368 @@ pub fn render_controls_tab(
                             }),
                     ))
                 })
+                // ---------------- 3a3b. SESSION VIDEO RECORDING (MP4 / MKV, NATIVE ONLY) ----------------
+                .when_some(
+                    active_info.filter(|i| i.protocol == HostProtocol::Native),
+                    |col, info| {
+                        let rec = info.video_recording.as_ref();
+                        let is_rec = rec.is_some_and(|r| r.recording);
+                        let awaiting_idr = rec.is_some_and(|r| r.recording && r.awaiting_keyframe);
+                        let can_record = info.connected && info.video_codec_supported;
+                        let busy = wb.recording_busy.contains(&info.id);
+                        let active_fmt = rec
+                            .filter(|r| r.recording)
+                            .map(|r| r.format)
+                            .unwrap_or(wb.recording_format);
+                        let active_audio = rec
+                            .filter(|r| r.recording)
+                            .map(|r| r.include_audio)
+                            .unwrap_or(wb.recording_include_audio);
+
+                        let (badge_lbl, badge_bg, badge_fg) = if is_rec && awaiting_idr {
+                            ("Awaiting IDR", theme::amber_bg(), theme::amber_200())
+                        } else if is_rec {
+                            ("REC", theme::rose_bg(), theme::rose_200())
+                        } else if !info.connected {
+                            ("Disconnected", theme::bg_pill(), theme::text_dim())
+                        } else if !info.video_codec_supported {
+                            ("Host < v0.1.17", theme::bg_pill(), theme::text_muted())
+                        } else {
+                            ("Ready", theme::bg_pill(), theme::text_secondary())
+                        };
+
+                        let last_saved_path = rec.and_then(|r| r.last_completed_path.clone());
+                        let rec_notice = rec.and_then(|r| r.notice.clone());
+                        let rec_error = rec.and_then(|r| r.last_error.clone());
+
+                        col.child(section_card(
+                            "Session Video Recording",
+                            Some(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(badge_bg)
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(badge_fg)
+                                    .child(badge_lbl)
+                                    .into_any_element(),
+                            ),
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .text_color(theme::text_muted())
+                                        .child("Directly remuxes incoming H.264/HEVC video and Opus audio at near-zero CPU overhead into Videos\\VersyxDesk."),
+                                )
+                                // Format selector (MP4 / MKV) + Include Opus Audio
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .children(
+                                                    [
+                                                        SessionRecordingFormat::Mp4,
+                                                        SessionRecordingFormat::Mkv,
+                                                    ]
+                                                    .into_iter()
+                                                    .enumerate()
+                                                    .map(|(ix, fmt)| {
+                                                        let selected = active_fmt == fmt;
+                                                        let disabled = is_rec || busy;
+                                                        div()
+                                                            .id(("ctrl-rec-fmt", ix))
+                                                            .h(px(24.))
+                                                            .px(px(9.))
+                                                            .rounded(px(theme::RADIUS_XS))
+                                                            .bg(if selected {
+                                                                theme::bg_selected()
+                                                            } else {
+                                                                theme::bg_input()
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if selected {
+                                                                theme::border_strong()
+                                                            } else {
+                                                                theme::border_subtle()
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .font_family(theme::MONO_FONT)
+                                                            .text_size(px(theme::TEXT_2XS))
+                                                            .text_color(if selected {
+                                                                theme::text_white()
+                                                            } else if disabled {
+                                                                theme::text_dim()
+                                                            } else {
+                                                                theme::text_muted()
+                                                            })
+                                                            .when(!disabled, |el| {
+                                                                el.cursor_pointer()
+                                                                    .hover(|s| {
+                                                                        s.bg(theme::bg_pill_hover())
+                                                                            .text_color(
+                                                                                theme::text_white(),
+                                                                            )
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.recording_format =
+                                                                                fmt;
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                            })
+                                                            .child(fmt.label())
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            Checkbox::new("ctrl-rec-audio")
+                                                .checked(active_audio)
+                                                .disabled(is_rec || busy)
+                                                .label("Opus audio")
+                                                .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                                    if !this.is_active_session_video_recording() {
+                                                        this.recording_include_audio = *v;
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        ),
+                                )
+                                // Primary Record / Stop CTA
+                                .child({
+                                    let btn_enabled = !busy && (is_rec || can_record);
+                                    div()
+                                        .id("ctrl-rec-toggle-btn")
+                                        .w_full()
+                                        .h(px(28.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if is_rec {
+                                            theme::rose_bg()
+                                        } else if btn_enabled {
+                                            theme::btn_elevated_bg()
+                                        } else {
+                                            theme::bg_pill()
+                                        })
+                                        .border_1()
+                                        .border_color(if is_rec {
+                                            theme::rose_border()
+                                        } else {
+                                            theme::border_subtle()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(6.))
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if is_rec {
+                                            theme::rose_200()
+                                        } else if btn_enabled {
+                                            theme::text_white()
+                                        } else {
+                                            theme::text_dim()
+                                        })
+                                        .when(btn_enabled, |el| {
+                                            el.cursor_pointer()
+                                                .hover(|s| {
+                                                    if is_rec {
+                                                        s.bg(rgba(0xf43f5e35))
+                                                    } else {
+                                                        s.bg(theme::btn_elevated_hover())
+                                                    }
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_session_video_recording(cx);
+                                                }))
+                                        })
+                                        .child(
+                                            div()
+                                                .size(px(7.))
+                                                .rounded(px(if is_rec { 1.5 } else { 99. }))
+                                                .bg(if is_rec {
+                                                    theme::rose_400()
+                                                } else if btn_enabled {
+                                                    theme::rose_300()
+                                                } else {
+                                                    theme::text_dim()
+                                                }),
+                                        )
+                                        .child(if busy {
+                                            if is_rec {
+                                                "Finalizing recording…"
+                                            } else {
+                                                "Starting recording…"
+                                            }
+                                        } else if is_rec {
+                                            "Stop Recording"
+                                        } else {
+                                            "Record Session"
+                                        })
+                                })
+                                // Live telemetry strip while recording
+                                .when_some(rec.filter(|r| r.recording), |inner, r| {
+                                    let secs = r.duration_ms / 1000;
+                                    let dur = format!("{:02}:{:02}", secs / 60, secs % 60);
+                                    let codec_str = r
+                                        .codec
+                                        .map(|c| c.badge_label(false))
+                                        .unwrap_or("Awaiting keyframe…");
+                                    let dims = if r.width > 0 && r.height > 0 {
+                                        format!("{}×{}", r.width, r.height)
+                                    } else {
+                                        "—".into()
+                                    };
+                                    let size_str = format_update_bytes(r.bytes_written);
+                                    inner.child(
+                                        div()
+                                            .w_full()
+                                            .p(px(8.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(theme::bg_input())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.))
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(theme::TEXT_2XS))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_color(theme::text_primary())
+                                                            .child(format!(
+                                                                "{dur} · {codec_str} · {dims}"
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_color(theme::text_secondary())
+                                                            .child(size_str),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .truncate()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(10.))
+                                                    .text_color(theme::text_dim())
+                                                    .child(format!(
+                                                        "{} video · {} audio · {} dropped",
+                                                        r.video_frames,
+                                                        r.audio_frames,
+                                                        r.dropped_packets
+                                                    )),
+                                            ),
+                                    )
+                                })
+                                // Last saved file row with Open Folder
+                                .when_some(last_saved_path.filter(|_| !is_rec), |inner, saved| {
+                                    let fname = std::path::Path::new(&saved)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or(&saved)
+                                        .to_string();
+                                    inner.child(
+                                        div()
+                                            .w_full()
+                                            .px(px(8.))
+                                            .py(px(6.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(theme::bg_input())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(theme::TEXT_2XS))
+                                                    .text_color(theme::signal_live_text())
+                                                    .child(fname),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("ctrl-rec-open-folder")
+                                                    .flex_none()
+                                                    .px(px(6.))
+                                                    .py(px(2.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::bg_pill())
+                                                    .text_size(px(theme::TEXT_2XS))
+                                                    .text_color(theme::text_primary())
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme::bg_pill_hover())
+                                                            .text_color(theme::text_white())
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.open_local_path_in_explorer(
+                                                            std::path::PathBuf::from(saved.clone()),
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child("Open Folder"),
+                                            ),
+                                    )
+                                })
+                                .when_some(rec_notice, |inner, note| {
+                                    inner.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(theme::text_muted())
+                                            .child(note),
+                                    )
+                                })
+                                .when_some(rec_error, |inner, err| {
+                                    inner.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(theme::rose_200())
+                                            .child(err),
+                                    )
+                                }),
+                        ))
+                    },
+                )
                 // ---------------- 3a4. PRECISION INPUT (NATIVE ONLY) ----------------
                 .when_some(
                     active_info.filter(|i| i.protocol == HostProtocol::Native),
@@ -6603,6 +6965,7 @@ mod tests {
             clipboard_allowed: true,
             files_allowed: true,
             ssh_jump_via: None,
+            video_recording: None,
             remote_update: None,
             reconnect: None,
         };
@@ -6980,6 +7343,7 @@ mod tests {
             clipboard_allowed: true,
             files_allowed: true,
             ssh_jump_via: None,
+            video_recording: None,
             remote_update: None,
             reconnect: None,
         };
@@ -7300,6 +7664,7 @@ mod tests {
             clipboard_allowed: true,
             files_allowed: true,
             ssh_jump_via: None,
+            video_recording: None,
             remote_update: None,
             reconnect: None,
         };
@@ -7442,6 +7807,7 @@ mod tests {
             clipboard_allowed: true,
             files_allowed: true,
             ssh_jump_via: None,
+            video_recording: None,
             remote_update: None,
             reconnect: None,
         };
@@ -7542,6 +7908,7 @@ mod tests {
             clipboard_allowed: true,
             files_allowed: true,
             ssh_jump_via: None,
+            video_recording: None,
             remote_update: None,
             reconnect: None,
         };

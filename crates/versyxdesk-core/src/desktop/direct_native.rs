@@ -1,6 +1,6 @@
 use crate::desktop::audio::SessionAudioPacket;
 use crate::desktop::native_proto::{
-    ActiveVideoCodec, ClientAuthPayload, DisplayModeOp, DisplayModeRequestPayload,
+    ActiveVideoCodec, AudioCodec, ClientAuthPayload, DisplayModeOp, DisplayModeRequestPayload,
     DisplayModeResponsePayload, FileChunkPayload, FileListRequestPayload, FileListResponsePayload,
     FileTransferBeginPayload, FileTransferCancelPayload, FileTransferEventPayload,
     FrameDecodeScratch, HeadlessDisplayStatus, HostInstallMode, HostTelemetryPayload,
@@ -20,6 +20,7 @@ use crate::desktop::native_proto::{
     write_native_message,
 };
 use crate::desktop::power::parse_and_normalize_mac;
+use crate::desktop::session_recorder::RecordingTapSlot;
 use crate::desktop::ssh_tunnel::connect_host_transport;
 use crate::desktop::ui_tree::{UiTreeRequestPayload, UiTreeResponsePayload};
 use crate::desktop::video_codec::{
@@ -979,6 +980,16 @@ pub fn connect_direct_native_with_sinks(
     audio_sink: Option<AudioSinkSlot>,
     cursor_sink: Option<CursorSinkSlot>,
 ) -> (DirectNativeHandle, mpsc::Receiver<DirectNativeEvent>) {
+    connect_direct_native_with_taps(host, initial_audio_enabled, audio_sink, cursor_sink, None)
+}
+
+pub fn connect_direct_native_with_taps(
+    host: HostConfig,
+    initial_audio_enabled: bool,
+    audio_sink: Option<AudioSinkSlot>,
+    cursor_sink: Option<CursorSinkSlot>,
+    recording_tap: Option<RecordingTapSlot>,
+) -> (DirectNativeHandle, mpsc::Receiver<DirectNativeEvent>) {
     let (ev_tx, ev_rx) = mpsc::channel(NATIVE_EVENT_CHANNEL_CAPACITY);
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (bulk_tx, bulk_rx) = mpsc::channel(CLIENT_BULK_CHUNK_QUEUE_CAPACITY);
@@ -1033,6 +1044,7 @@ pub fn connect_direct_native_with_sinks(
             initial_audio_enabled,
             audio_sink,
             cursor_sink,
+            recording_tap,
             ev_tx.clone(),
             out_rx,
             bulk_rx,
@@ -1140,6 +1152,7 @@ async fn run_direct_native_loop(
     initial_audio_enabled: bool,
     audio_sink: Option<AudioSinkSlot>,
     cursor_sink: Option<CursorSinkSlot>,
+    recording_tap: Option<RecordingTapSlot>,
     ev_tx: mpsc::Sender<DirectNativeEvent>,
     mut out_rx: mpsc::UnboundedReceiver<NativeOutbound>,
     mut bulk_rx: mpsc::Receiver<FileChunkPayload>,
@@ -2198,10 +2211,19 @@ async fn run_direct_native_loop(
                 }
                 NativeMessage::AudioFrame(audio_frame) => {
                     win_audio_bytes = win_audio_bytes.saturating_add(wire_bytes as u64);
-                    if host_audio_supported
-                        && let Some(ref sink) = audio_sink
-                    {
-                        sink.try_push(audio_frame);
+                    if host_audio_supported {
+                        if audio_frame.codec == AudioCodec::Opus
+                            && let Some(ref tap) = recording_tap
+                        {
+                            tap.try_push_audio(
+                                audio_frame.sample_rate,
+                                audio_frame.channels,
+                                &audio_frame.payload,
+                            );
+                        }
+                        if let Some(ref sink) = audio_sink {
+                            sink.try_push(audio_frame);
+                        }
                     }
                 }
                 NativeMessage::AudioStatus(status) => {
@@ -2660,6 +2682,19 @@ async fn run_direct_native_loop(
                             }
                         }
                         continue;
+                    }
+
+                    // Tap primary-monitor raw Annex-B video straight into active zero-re-encode
+                    // session recorder BEFORE decoding (single acquire atomic check when idle).
+                    if let Some(ref tap) = recording_tap {
+                        tap.try_push_video(
+                            vf.monitor_index,
+                            vf.codec,
+                            vf.width,
+                            vf.height,
+                            vf.is_keyframe,
+                            &vf.data,
+                        );
                     }
 
                     // After requesting a recovery keyframe over WAN/Tailscale, skip in-flight

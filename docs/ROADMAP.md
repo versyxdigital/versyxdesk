@@ -203,7 +203,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 - `[ ]` **Mission Control Organization (Search, Tag Groups, Reachability) & `Ctrl+K` Command Palette**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Surface `HostConfig.tags` as filterable groups and instant search in Mission Control with optional lightweight online/sleeping reachability dots (paired with 1-click Wake-on-LAN), plus a global `Ctrl+K` Command Palette to jump between hosts, switch session tabs, launch Playbooks, or toggle Curtain/Grid/Grab/Key Deck actions.
-- `[ ]` **Zero-Re-Encode Session Video Recording (MP4 / MKV)**
+- `[~]` **Zero-Re-Encode Session Video Recording (MP4 / MKV)**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Add a 1-click **Record Session** toggle that directly muxes incoming H.264/HEVC Annex-B frames and Opus audio into local MP4/MKV files at near-zero CPU overhead, complementing the 120-frame action DVR with smooth full-session 60 FPS video capture.
 - `[ ]` **Attended Support Tools (On-Screen Laser Pointer, Annotations & Host ↔ Client Chat)**

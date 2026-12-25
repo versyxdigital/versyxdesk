@@ -4700,6 +4700,7 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         clipboard_allowed: true,
         files_allowed: true,
         ssh_jump_via: None,
+        video_recording: None,
         remote_update: None,
         reconnect: None,
     };
@@ -6975,6 +6976,7 @@ fn milestone2_json_camel_case_wire_contract() {
         clipboard_allowed: true,
         files_allowed: true,
         ssh_jump_via: None,
+        video_recording: None,
         remote_update: None,
         reconnect: Some(ReconnectStatus {
             attempt: 3,
@@ -29881,4 +29883,720 @@ async fn key_deck_rest_endpoints_are_human_only_and_validate() {
     assert_eq!(missing_put.status(), reqwest::StatusCode::NOT_FOUND);
 
     handle.shutdown();
+}
+
+#[test]
+fn session_recorder_annex_b_avcc_hvcc_and_opus_headers() {
+    use versyxdesk_core::desktop::session_recorder::{
+        build_avcc, build_hvcc, build_opus_dops_mp4, build_opus_head_mkv, split_annex_b_nals,
+        unescape_rbsp,
+    };
+
+    // Mixed 4-byte, 3-byte, and 5-zero-padded Annex-B start codes (trailing 0x00 trimmed per Annex B)
+    let sps = vec![0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9];
+    let pps = vec![0x68, 0xEE, 0x3C, 0xB0];
+    let idr = vec![0x65, 0x88, 0x84, 0x21, 0xA0];
+    let mut annex_b = Vec::new();
+    annex_b.extend_from_slice(&[0, 0, 0, 1]);
+    annex_b.extend_from_slice(&sps);
+    annex_b.extend_from_slice(&[0, 0, 0, 0, 1]); // extra leading zero_byte padding
+    annex_b.extend_from_slice(&pps);
+    annex_b.extend_from_slice(&[0, 0, 1]);
+    annex_b.extend_from_slice(&idr);
+    annex_b.extend_from_slice(&[0, 0]); // trailing zero padding
+
+    let nals = split_annex_b_nals(&annex_b);
+    assert_eq!(nals.len(), 3);
+    assert_eq!(nals[0], sps.as_slice());
+    assert_eq!(nals[1], pps.as_slice());
+    assert_eq!(nals[2], idr.as_slice());
+
+    // RBSP emulation-prevention removal
+    assert_eq!(
+        unescape_rbsp(&[0x00, 0x00, 0x03, 0x01, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00]),
+        vec![0x00, 0x00, 0x01, 0x00, 0x03, 0x00, 0x00, 0x00]
+    );
+
+    // High-profile (0x64 = 100) avcC MUST end with 4-byte ISO/IEC 14496-15 §5.3.3.1.2 extension
+    let avcc =
+        build_avcc(std::slice::from_ref(&sps), std::slice::from_ref(&pps)).expect("build_avcc");
+    assert_eq!(avcc[0], 1); // version
+    assert_eq!(avcc[1], 0x64); // High profile
+    assert_eq!(avcc[2], 0x00);
+    assert_eq!(avcc[3], 0x28); // Level 4.0
+    assert_eq!(avcc[4], 0xFF); // 4-byte NAL length
+    assert_eq!(avcc[5], 0xE1); // 1 SPS
+    assert_eq!(u16::from_be_bytes([avcc[6], avcc[7]]) as usize, sps.len());
+    assert_eq!(&avcc[avcc.len() - 4..], &[0xFD, 0xF8, 0xF8, 0x00]);
+    assert!(build_avcc(&[], std::slice::from_ref(&pps)).is_err());
+    assert!(build_avcc(&[sps], &[]).is_err());
+
+    // hvcC structure with RBSP-escaped SPS; VPS MUST be required
+    let vps = vec![0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF];
+    let hevc_sps = vec![
+        0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+        0x00, 0x03, 0x00, 0x78,
+    ];
+    let hevc_pps = vec![0x44, 0x01, 0xC1, 0x73, 0xD1, 0x89];
+    assert!(
+        build_hvcc(&[], std::slice::from_ref(&hevc_sps), std::slice::from_ref(&hevc_pps)).is_err(),
+        "hvcC must reject missing VPS"
+    );
+    let hvcc = build_hvcc(&[vps], &[hevc_sps], &[hevc_pps]).expect("build_hvcc");
+    assert_eq!(hvcc[0], 1);
+    assert_eq!(hvcc[1] & 0x1F, 1);
+    assert_eq!(hvcc[12], 0x78);
+    assert_eq!(hvcc[22], 3);
+
+    // Opus headers
+    let opus_head = build_opus_head_mkv(48_000, 2);
+    assert_eq!(&opus_head[0..8], b"OpusHead");
+    assert_eq!(opus_head[8], 1);
+    assert_eq!(opus_head[9], 2);
+    assert_eq!(u16::from_le_bytes([opus_head[10], opus_head[11]]), 312);
+    assert_eq!(
+        u32::from_le_bytes([opus_head[12], opus_head[13], opus_head[14], opus_head[15]]),
+        48_000
+    );
+
+    let dops = build_opus_dops_mp4(48_000, 2);
+    assert_eq!(dops[0], 0);
+    assert_eq!(dops[1], 2);
+    assert_eq!(u16::from_be_bytes([dops[2], dops[3]]), 312);
+    assert_eq!(u32::from_be_bytes([dops[4], dops[5], dops[6], dops[7]]), 48_000);
+}
+
+#[test]
+fn session_recorder_mp4_and_mkv_structural_muxing_dtx_and_format_guards() {
+    use std::sync::Arc;
+    use versyxdesk_core::desktop::audio::{
+        AUDIO_CHANNELS, AUDIO_FRAME_INTERLEAVED_SAMPLES, AUDIO_SAMPLE_RATE, NativeAudioEncoder,
+    };
+    use versyxdesk_core::desktop::native_proto::ActiveVideoCodec;
+    use versyxdesk_core::desktop::session_recorder::{
+        ActiveSessionRecorder, Mp4Muxer, RecordingTapSlot, build_avcc, create_recording_file_in_dir,
+    };
+    use versyxdesk_core::types::{SessionRecordingFormat, SessionRecordingOptions};
+
+    // Helper: iterate ISO BMFF boxes within a slice -> Vec<([u8;4], payload_slice)>
+    fn parse_mp4_children(mut buf: &[u8]) -> Vec<([u8; 4], &[u8])> {
+        let mut out = Vec::new();
+        while buf.len() >= 8 {
+            let sz32 = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            let fourcc: [u8; 4] = buf[4..8].try_into().unwrap();
+            let (total, hdr) = if sz32 == 1 {
+                assert!(buf.len() >= 16, "truncated largesize box {fourcc:?}");
+                let sz64 = u64::from_be_bytes(buf[8..16].try_into().unwrap()) as usize;
+                (sz64, 16)
+            } else {
+                (sz32, 8)
+            };
+            assert!(total >= hdr && total <= buf.len(), "invalid box size {total} for {fourcc:?}");
+            out.push((fourcc, &buf[hdr..total]));
+            buf = &buf[total..];
+        }
+        assert!(buf.is_empty(), "trailing unparsed MP4 bytes: {}", buf.len());
+        out
+    }
+
+    fn find_mp4_box<'a>(boxes: &[([u8; 4], &'a [u8])], fourcc: &[u8; 4]) -> &'a [u8] {
+        boxes
+            .iter()
+            .find(|(id, _)| id == fourcc)
+            .unwrap_or_else(|| panic!("missing MP4 box {:?}", std::str::from_utf8(fourcc)))
+            .1
+    }
+
+    // Helper: read EBML ID + VINT size at `pos`, returning `(id, data_start, data_len)`
+    fn read_ebml_elem(buf: &[u8], pos: usize) -> (u32, usize, usize) {
+        let b0 = buf[pos];
+        let id_len = b0.leading_zeros() as usize + 1;
+        let mut id = 0u32;
+        for i in 0..id_len {
+            id = (id << 8) | u32::from(buf[pos + i]);
+        }
+        let s_pos = pos + id_len;
+        let sb0 = buf[s_pos];
+        let sz_len = sb0.leading_zeros() as usize + 1;
+        let mut sz = u64::from(sb0 & ((1u8 << (8 - sz_len)) - 1));
+        for i in 1..sz_len {
+            sz = (sz << 8) | u64::from(buf[s_pos + i]);
+        }
+        (id, s_pos + sz_len, sz as usize)
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "vxd-rec-test-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let sps = vec![0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9];
+    let pps = vec![0x68, 0xEE, 0x3C, 0xB0];
+    let idr_nal = vec![0x65, 0x88, 0x84, 0x21, 0xA0, 0x01, 0x02];
+    let p_nal = vec![0x41, 0x9A, 0x22, 0x33, 0x44];
+    let mut h264_idr = Vec::new();
+    h264_idr.extend_from_slice(&[0, 0, 0, 1]);
+    h264_idr.extend_from_slice(&sps);
+    h264_idr.extend_from_slice(&[0, 0, 0, 1]);
+    h264_idr.extend_from_slice(&pps);
+    h264_idr.extend_from_slice(&[0, 0, 0, 1]);
+    h264_idr.extend_from_slice(&idr_nal);
+    let mut h264_p = Vec::new();
+    h264_p.extend_from_slice(&[0, 0, 0, 1]);
+    h264_p.extend_from_slice(&p_nal);
+
+    let mut opus_enc = NativeAudioEncoder::new().expect("opus encoder");
+    let opus_pkt = opus_enc
+        .encode_frame(&vec![0.15f32; AUDIO_FRAME_INTERLEAVED_SAMPLES])
+        .expect("encode opus");
+
+    // 1. Structural MP4 H.264 + Opus recording (NO sleep needed: stop_and_finalize drains channel)
+    let tap = RecordingTapSlot::new();
+    let (rec_mp4, init_mp4) = ActiveSessionRecorder::start(
+        tap.clone(),
+        &tmp_dir,
+        "Studio PC",
+        SessionRecordingOptions {
+            format: SessionRecordingFormat::Mp4,
+            include_audio: true,
+        },
+        None,
+        Arc::new(|_| {}),
+    )
+    .expect("start mp4");
+    assert!(init_mp4.recording && init_mp4.awaiting_keyframe);
+    tap.try_push_video(0, ActiveVideoCodec::H264, 1920, 1080, false, &h264_p); // pre-IDR skipped
+    tap.try_push_video(0, ActiveVideoCodec::H264, 1920, 1080, true, &h264_idr);
+    tap.try_push_audio(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, &opus_pkt);
+    tap.try_push_video(0, ActiveVideoCodec::H264, 1920, 1080, false, &h264_p);
+    tap.try_push_audio(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, &opus_pkt);
+    let done_mp4 = rec_mp4.stop_and_finalize();
+    assert!(!done_mp4.recording);
+    assert_eq!(done_mp4.video_frames, 2);
+    assert_eq!(done_mp4.audio_frames, 2);
+    assert!(done_mp4.last_error.is_none());
+
+    let mp4_path = done_mp4.last_completed_path.expect("mp4 saved path");
+    let mp4_bytes = std::fs::read(&mp4_path).expect("read mp4");
+    let top_boxes = parse_mp4_children(&mp4_bytes);
+    assert_eq!(top_boxes.len(), 3);
+    assert_eq!(&top_boxes[0].0, b"ftyp");
+    assert_eq!(&top_boxes[1].0, b"mdat");
+    assert_eq!(&top_boxes[2].0, b"moov");
+
+    let moov_children = parse_mp4_children(top_boxes[2].1);
+    let traks: Vec<&[u8]> = moov_children
+        .iter()
+        .filter(|(id, _)| id == b"trak")
+        .map(|(_, p)| *p)
+        .collect();
+    assert_eq!(traks.len(), 2, "expected video + audio trak");
+
+    // Validate Video trak: stts delta sum == mdhd.duration == tkhd.duration, and co64+stsz extract exact NALs
+    let v_children = parse_mp4_children(traks[0]);
+    let v_tkhd = find_mp4_box(&v_children, b"tkhd");
+    let v_tkhd_dur = u64::from_be_bytes(v_tkhd[28..36].try_into().unwrap());
+    let v_mdia = parse_mp4_children(find_mp4_box(&v_children, b"mdia"));
+    let v_mdhd = find_mp4_box(&v_mdia, b"mdhd");
+    let v_mdhd_dur = u64::from_be_bytes(v_mdhd[24..32].try_into().unwrap());
+    let v_minf = parse_mp4_children(find_mp4_box(&v_mdia, b"minf"));
+    let v_stbl = parse_mp4_children(find_mp4_box(&v_minf, b"stbl"));
+    let v_stts = find_mp4_box(&v_stbl, b"stts");
+    let stts_entries = u32::from_be_bytes(v_stts[4..8].try_into().unwrap()) as usize;
+    let mut stts_sum = 0u64;
+    for i in 0..stts_entries {
+        let base = 8 + i * 8;
+        let cnt = u32::from_be_bytes(v_stts[base..base + 4].try_into().unwrap());
+        let delta = u32::from_be_bytes(v_stts[base + 4..base + 8].try_into().unwrap());
+        stts_sum += u64::from(cnt) * u64::from(delta);
+    }
+    assert_eq!(stts_sum, v_mdhd_dur, "stts sum must equal mdhd.duration");
+    assert_eq!(v_tkhd_dur, v_mdhd_dur, "tkhd.duration must equal mdhd.duration");
+
+    let v_stsz = find_mp4_box(&v_stbl, b"stsz");
+    let v_co64 = find_mp4_box(&v_stbl, b"co64");
+    assert_eq!(u32::from_be_bytes(v_stsz[8..12].try_into().unwrap()), 2);
+    let s0_sz = u32::from_be_bytes(v_stsz[12..16].try_into().unwrap()) as usize;
+    let s0_off = u64::from_be_bytes(v_co64[8..16].try_into().unwrap()) as usize;
+    let mut expected_s0 = (idr_nal.len() as u32).to_be_bytes().to_vec();
+    expected_s0.extend_from_slice(&idr_nal);
+    assert_eq!(&mp4_bytes[s0_off..s0_off + s0_sz], expected_s0.as_slice());
+
+    // Validate Audio trak: edts/elst + Opus/dOps + sgpd/sbgp 'roll'
+    let a_children = parse_mp4_children(traks[1]);
+    let a_edts = parse_mp4_children(find_mp4_box(&a_children, b"edts"));
+    let a_elst = find_mp4_box(&a_edts, b"elst");
+    assert_eq!(i64::from_be_bytes(a_elst[16..24].try_into().unwrap()), 312);
+    let a_mdia = parse_mp4_children(find_mp4_box(&a_children, b"mdia"));
+    let a_minf = parse_mp4_children(find_mp4_box(&a_mdia, b"minf"));
+    let a_stbl = parse_mp4_children(find_mp4_box(&a_minf, b"stbl"));
+    let a_sgpd = find_mp4_box(&a_stbl, b"sgpd");
+    assert_eq!(&a_sgpd[4..8], b"roll");
+    assert_eq!(i16::from_be_bytes(a_sgpd[16..18].try_into().unwrap()), -4);
+
+    // 2. MP4 >30s DTX silence gap MUST fill full gap contiguously (zero 30s packet tearing)
+    let dtx_path = tmp_dir.join("dtx-65s.mp4");
+    let avcc = build_avcc(std::slice::from_ref(&sps), std::slice::from_ref(&pps)).unwrap();
+    {
+        let f = std::fs::File::create(&dtx_path).unwrap();
+        let mut m = Mp4Muxer::start(f, ActiveVideoCodec::H264, 1920, 1080, avcc, true).unwrap();
+        assert!(m.write_video(0, true, &expected_s0).unwrap());
+        assert!(m.write_audio(0, &opus_pkt).unwrap());
+        // 65-second silent desktop pause -> resumed audio burst of 2 consecutive 20ms packets + 60ms jitter
+        assert!(m.write_video(65_000, true, &expected_s0).unwrap());
+        assert!(m.write_audio(65_000, &opus_pkt).unwrap());
+        assert!(m.write_audio(65_020, &opus_pkt).unwrap());
+        assert!(m.write_audio(65_080, &opus_pkt).unwrap()); // 60ms jitter (< 120ms threshold) -> NO silence fill
+        m.finish().unwrap();
+    }
+    let dtx_bytes = std::fs::read(&dtx_path).unwrap();
+    let dtx_top = parse_mp4_children(&dtx_bytes);
+    let dtx_moov = parse_mp4_children(dtx_top[2].1);
+    let dtx_traks: Vec<&[u8]> = dtx_moov
+        .iter()
+        .filter(|(id, _)| id == b"trak")
+        .map(|(_, p)| *p)
+        .collect();
+    let dtx_a_stbl = parse_mp4_children(find_mp4_box(
+        &parse_mp4_children(find_mp4_box(
+            &parse_mp4_children(find_mp4_box(&parse_mp4_children(dtx_traks[1]), b"mdia")),
+            b"minf",
+        )),
+        b"stbl",
+    ));
+    let dtx_a_stsz = find_mp4_box(&dtx_a_stbl, b"stsz");
+    let dtx_a_count = u32::from_be_bytes(dtx_a_stsz[8..12].try_into().unwrap()) as usize;
+    // 1 initial + (64980/20 = 3249) silent fill + 3 consecutive resumed packets = 3253 total
+    assert_eq!(dtx_a_count, 1 + 3249 + 3);
+    // Final 3 samples MUST be the real opus_pkt consecutively (never separated by 30s silence)
+    for idx in (dtx_a_count - 3)..dtx_a_count {
+        let off = 12 + idx * 4;
+        let sz = u32::from_be_bytes(dtx_a_stsz[off..off + 4].try_into().unwrap()) as usize;
+        assert_eq!(sz, opus_pkt.len(), "resumed audio packet #{idx} must not be split");
+    }
+
+    // 3. Structural MKV HEVC + Opus recording: verify SeekHead -> Info/Tracks/Cues & CueClusterPosition
+    let mut hevc_idr = Vec::new();
+    hevc_idr.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF]);
+    hevc_idr.extend_from_slice(&[
+        0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00,
+        0x03, 0x00, 0x00, 0x03, 0x00, 0x78,
+    ]);
+    hevc_idr.extend_from_slice(&[0, 0, 0, 1, 0x44, 0x01, 0xC1, 0x73, 0xD1, 0x89]);
+    hevc_idr.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x01, 0x02, 0x03]);
+
+    let (rec_mkv, _) = ActiveSessionRecorder::start(
+        tap.clone(),
+        &tmp_dir,
+        "Studio PC",
+        SessionRecordingOptions {
+            format: SessionRecordingFormat::Mkv,
+            include_audio: true,
+        },
+        None,
+        Arc::new(|_| {}),
+    )
+    .expect("start mkv");
+    tap.try_push_video(0, ActiveVideoCodec::Hevc, 2560, 1440, true, &hevc_idr);
+    tap.try_push_audio(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, &opus_pkt);
+    // Mid-recording resolution change auto-finalizes cleanly
+    tap.try_push_video(0, ActiveVideoCodec::Hevc, 1920, 1080, true, &hevc_idr);
+    let done_mkv = rec_mkv.stop_and_finalize();
+    assert!(!done_mkv.recording);
+    assert_eq!(done_mkv.video_frames, 1);
+    assert!(done_mkv.notice.as_deref().unwrap_or("").contains("remote stream changed"));
+    let mkv_path = done_mkv.last_completed_path.expect("mkv saved path");
+    let mkv_bytes = std::fs::read(&mkv_path).expect("read mkv");
+    let (ebml_id, ebml_data, ebml_len) = read_ebml_elem(&mkv_bytes, 0);
+    assert_eq!(ebml_id, 0x1A45DFA3);
+    let (seg_id, seg_data, seg_len) = read_ebml_elem(&mkv_bytes, ebml_data + ebml_len);
+    assert_eq!(seg_id, 0x18538067);
+    assert_eq!(seg_data + seg_len, mkv_bytes.len(), "Segment size must span cleanly to EOF");
+    // First child of Segment MUST be SeekHead (0x114D9B74)
+    let (sh_id, _, _) = read_ebml_elem(&mkv_bytes, seg_data);
+    assert_eq!(sh_id, 0x114D9B74, "SeekHead must be patched at start of Segment");
+    // Walk top-level Segment children and verify Info, Tracks, Cluster, and Cues
+    let mut cursor = seg_data;
+    let mut seen_ids = Vec::new();
+    while cursor < seg_data + seg_len {
+        let (eid, dstart, dlen) = read_ebml_elem(&mkv_bytes, cursor);
+        seen_ids.push(eid);
+        cursor = dstart + dlen;
+    }
+    assert_eq!(cursor, seg_data + seg_len);
+    assert!(seen_ids.contains(&0x1549A966), "missing Info");
+    assert!(seen_ids.contains(&0x1654AE6B), "missing Tracks");
+    assert!(seen_ids.contains(&0x1F43B675), "missing Cluster");
+    assert!(seen_ids.contains(&0x1C53BB6B), "missing Cues");
+
+    // 4. Mid-stream encoder parameter-set change (H264 HW -> SW at identical 1920x1080) auto-finalizes
+    let (rec_param, _) = ActiveSessionRecorder::start(
+        tap.clone(),
+        &tmp_dir,
+        "Param Swap",
+        SessionRecordingOptions {
+            format: SessionRecordingFormat::Mp4,
+            include_audio: false,
+        },
+        None,
+        Arc::new(|_| {}),
+    )
+    .expect("start param swap");
+    tap.try_push_video(0, ActiveVideoCodec::H264, 1920, 1080, true, &h264_idr);
+    let mut h264_idr_diff_sps = Vec::new();
+    h264_idr_diff_sps.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x28, 0xAC, 0xD9]); // Baseline profile
+    h264_idr_diff_sps.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0xB0]);
+    h264_idr_diff_sps.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xA0]);
+    tap.try_push_video(0, ActiveVideoCodec::H264, 1920, 1080, true, &h264_idr_diff_sps);
+    let done_param = rec_param.stop_and_finalize();
+    assert_eq!(done_param.video_frames, 1);
+    assert!(
+        done_param
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("encoder parameters changed")
+    );
+
+    // 5. Same-resolution monitor switch (monitor 0 -> monitor 1) auto-finalizes cleanly
+    let (rec_mon, _) = ActiveSessionRecorder::start(
+        tap.clone(),
+        &tmp_dir,
+        "Monitor Swap",
+        SessionRecordingOptions {
+            format: SessionRecordingFormat::Mp4,
+            include_audio: false,
+        },
+        None,
+        Arc::new(|_| {}),
+    )
+    .expect("start mon swap");
+    tap.try_push_video(0, ActiveVideoCodec::H264, 1920, 1080, true, &h264_idr);
+    tap.try_push_video(1, ActiveVideoCodec::H264, 1920, 1080, true, &h264_idr);
+    let done_mon = rec_mon.stop_and_finalize();
+    assert_eq!(done_mon.video_frames, 1);
+    assert!(
+        done_mon
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("switched from monitor #1 to monitor #2")
+    );
+
+    // 6. Stopping before any keyframe removes the empty placeholder file
+    let (rec_empty, init_empty) = ActiveSessionRecorder::start(
+        tap.clone(),
+        &tmp_dir,
+        "Empty Test",
+        SessionRecordingOptions {
+            format: SessionRecordingFormat::Mp4,
+            include_audio: false,
+        },
+        None,
+        Arc::new(|_| {}),
+    )
+    .expect("start empty");
+    let placeholder_path = init_empty.file_path.expect("placeholder path");
+    let done_empty = rec_empty.stop_and_finalize();
+    assert!(done_empty.last_completed_path.is_none());
+    assert!(
+        !std::path::Path::new(&placeholder_path).exists(),
+        "0-frame placeholder file must be deleted cleanly"
+    );
+
+    // 7. Windows NTFS junction (including grandparent junction before create_dir_all) MUST be rejected
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let real_dir = tmp_dir.join("real-rec-target");
+        let junc_dir = tmp_dir.join("junc-rec-parent");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let status = std::process::Command::new("cmd.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc_dir)
+            .arg(&real_dir)
+            .status()
+            .expect("mklink /J");
+        assert!(
+            status.success(),
+            "mklink /J must succeed on Windows to validate NTFS junction rejection"
+        );
+        let nested = junc_dir.join("missing-sub1").join("missing-sub2");
+        assert!(
+            create_recording_file_in_dir(&nested, "Junc", SessionRecordingFormat::Mp4).is_err(),
+            "must reject grandparent NTFS junction before create_dir_all"
+        );
+        assert!(
+            !real_dir.join("missing-sub1").exists(),
+            "must never create subdirectories through a junction"
+        );
+        let _ = std::fs::remove_dir(&junc_dir);
+    }
+
+    let wait_for_video_frames = |rec: &ActiveSessionRecorder, expected: u64| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = rec.snapshot();
+            if snap.video_frames >= expected || std::time::Instant::now() >= deadline {
+                return snap;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // 8. Standalone mid-stream SPS/PPS parameter-set change (empty slice bytes) must auto-finalize,
+    //    and transient startup notice must clear once frame #1 is written while explicit stop notices win.
+    {
+        let tap = RecordingTapSlot::new();
+        let (rec, _) = ActiveSessionRecorder::start(
+            tap.clone(),
+            &tmp_dir,
+            "StandaloneSps",
+            SessionRecordingOptions {
+                format: SessionRecordingFormat::Mp4,
+                include_audio: false,
+            },
+            Some("Switched stream to Auto video codec for recording.".into()),
+            Arc::new(|_| {}),
+        )
+        .expect("start standalone sps test");
+
+        // Pre-IDR HEVC fragment followed by H.264 IDR must reset stale pre-IDR caches cleanly
+        tap.try_push_video(
+            0,
+            ActiveVideoCodec::Hevc,
+            640,
+            360,
+            false,
+            &[0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0xAA],
+        );
+        tap.try_push_video(0, ActiveVideoCodec::H264, 640, 360, true, &h264_idr);
+        // Startup notice should be cleared once frame #1 is written
+        let mid_snap = wait_for_video_frames(&rec, 1);
+        assert_eq!(mid_snap.video_frames, 1);
+        assert!(
+            mid_snap.notice.is_none(),
+            "transient startup notice should clear after first keyframe"
+        );
+
+        // Standalone altered SPS-only packet (no slice NAL) must trigger auto-finalize
+        let mut sps_only_changed = Vec::new();
+        sps_only_changed.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x67, 0x4D, 0x00, 0x1F, 0x99]);
+        tap.try_push_video(0, ActiveVideoCodec::H264, 640, 360, false, &sps_only_changed);
+        let final_st = rec.stop_and_finalize();
+        assert!(!final_st.recording);
+        assert!(
+            final_st
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("encoder parameters changed"),
+            "standalone parameter-set change must auto-finalize, got {:?}",
+            final_st.notice
+        );
+    }
+
+    // 9. Explicit `signal_stop_with_notice` overrides startup notice cleanly
+    {
+        let tap = RecordingTapSlot::new();
+        let (rec, _) = ActiveSessionRecorder::start(
+            tap.clone(),
+            &tmp_dir,
+            "TilesStopNotice",
+            SessionRecordingOptions {
+                format: SessionRecordingFormat::Mkv,
+                include_audio: false,
+            },
+            Some("Switched stream to Auto video codec for recording.".into()),
+            Arc::new(|_| {}),
+        )
+        .expect("start tiles notice test");
+        tap.try_push_video(0, ActiveVideoCodec::H264, 640, 360, true, &h264_idr);
+        let mid_snap = wait_for_video_frames(&rec, 1);
+        assert_eq!(mid_snap.video_frames, 1);
+        rec.signal_stop_with_notice(
+            "Recording finalized cleanly: remote stream switched to Tiles mode.".into(),
+        );
+        let final_st = rec.stop_and_finalize();
+        assert!(
+            final_st
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("switched to Tiles mode"),
+            "explicit stop notice must override startup notice, got {:?}",
+            final_st.notice
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn session_recorder_rest_endpoints_are_human_only_and_validate() {
+    use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
+    use versyxdesk_core::mcp::{handle_mcp_json_rpc, mcp_tool_definitions};
+
+    // Ensure session video recording is strictly excluded from MCP (human-only)
+    for tool in mcp_tool_definitions().as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap_or("");
+        assert!(
+            !name.contains("record_session")
+                && !name.contains("video_record")
+                && !name.contains("session_record"),
+            "Session video recording must remain human-only, found MCP tool: {name}"
+        );
+    }
+
+    let handle = start_server("127.0.0.1", 0, None)
+        .await
+        .expect("start_server");
+    let base = format!("http://{}", handle.local_addr);
+    let client = reqwest::Client::new();
+
+    let sess = SESSION_MANAGER
+        .create_session("sandbox-win11", Some(640), Some(360))
+        .expect("sandbox session");
+
+    // GET /api/sessions/{id}/recording returns inactive status
+    let get_resp = client
+        .get(format!("{base}/api/sessions/{}/recording", sess.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), reqwest::StatusCode::OK);
+    let get_val: serde_json::Value = get_resp.json().await.unwrap();
+    assert_eq!(get_val["recording"]["recording"], false);
+
+    // POST /api/sessions/{id}/recording/start rejects Sandbox with 400
+    let start_resp = client
+        .post(format!("{base}/api/sessions/{}/recording/start", sess.id))
+        .json(&serde_json::json!({ "format": "mp4", "includeAudio": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // POST /api/sessions/{id}/recording/stop returns 409 when not recording
+    let stop_resp = client
+        .post(format!("{base}/api/sessions/{}/recording/stop", sess.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // Unknown session returns 404
+    let miss_resp = client
+        .get(format!("{base}/api/sessions/no-such-sess/recording"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(miss_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Verify MCP tools & resources (`desktop_info`, `desktop_list_sessions`, `resources/read`) never leak local paths
+    let info_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "tools/call",
+        "params": { "name": "desktop_info", "arguments": { "sessionId": sess.id } }
+    });
+    let info_res = handle_mcp_json_rpc(&info_req, None, None)
+        .await
+        .expect("mcp desktop_info response");
+    let info_str = info_res.to_string();
+    assert!(!info_str.contains("filePath") && !info_str.contains("lastCompletedPath"));
+
+    let mcp_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "desktop_list_sessions", "arguments": {} }
+    });
+    let mcp_res = handle_mcp_json_rpc(&mcp_req, None, None)
+        .await
+        .expect("mcp response");
+    let mcp_str = mcp_res.to_string();
+    assert!(!mcp_str.contains("filePath") && !mcp_str.contains("lastCompletedPath"));
+
+    let res_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "resources/read",
+        "params": { "uri": format!("versyxdesk://sessions/{}/info", sess.id) }
+    });
+    let res_resp = handle_mcp_json_rpc(&res_req, None, None)
+        .await
+        .expect("mcp resource response");
+    let res_str = res_resp.to_string();
+    assert!(!res_str.contains("filePath") && !res_str.contains("lastCompletedPath"));
+
+    // Verify redact_session_info_for_mcp strips populated local paths while keeping metadata
+    let mut populated_info = SESSION_MANAGER
+        .list_sessions()
+        .into_iter()
+        .find(|s| s.id == sess.id)
+        .expect("session info");
+    populated_info.video_recording = Some(versyxdesk_core::types::SessionRecordingStatus {
+        recording: true,
+        format: versyxdesk_core::types::SessionRecordingFormat::Mp4,
+        include_audio: true,
+        file_path: Some("C:\\Users\\demo\\Videos\\VersyxDesk\\secret.mp4".to_string()),
+        last_completed_path: Some("C:\\Users\\demo\\Videos\\VersyxDesk\\prev.mkv".to_string()),
+        ..Default::default()
+    });
+    let redacted = versyxdesk_core::mcp::redact_session_info_for_mcp(populated_info);
+    let rec = redacted.video_recording.expect("recording metadata kept");
+    assert!(rec.recording);
+    assert!(rec.file_path.is_none());
+    assert!(rec.last_completed_path.is_none());
+
+    SESSION_MANAGER.delete_session(&sess.id);
+    handle.shutdown();
+}
+
+#[test]
+fn session_recorder_tap_slot_generation_and_connection_scope_guards() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use versyxdesk_core::desktop::session_recorder::RecordingTapSlot;
+
+    let slot = RecordingTapSlot::new();
+    let active_conn = Arc::new(AtomicU64::new(1));
+    let scoped_conn1 = slot.scoped(active_conn.clone(), 1);
+    let scoped_conn2 = slot.scoped(active_conn.clone(), 2);
+
+    assert!(!slot.is_active());
+    assert!(!scoped_conn1.is_active());
+
+    let (tx1, _rx1) = std::sync::mpsc::sync_channel(4);
+    let gen1 = slot.attach(tx1, true, Arc::new(AtomicU64::new(0)));
+    assert!(slot.is_active());
+    assert!(slot.wants_audio());
+    assert!(scoped_conn1.is_active());
+    assert!(!scoped_conn2.is_active());
+
+    // Overwriting with a newer recorder generation
+    let (tx2, _rx2) = std::sync::mpsc::sync_channel(4);
+    let gen2 = slot.attach(tx2, false, Arc::new(AtomicU64::new(0)));
+    assert_ne!(gen1, gen2);
+    assert!(slot.is_active());
+    assert!(!slot.wants_audio());
+
+    // Stale gen1 detach must NOT kill active gen2 recorder
+    assert!(!slot.detach_if_gen(gen1));
+    assert!(slot.is_active());
+
+    // Connection ID advancing immediately gates off stale connection 1 without locking
+    active_conn.store(2, Ordering::Release);
+    assert!(!scoped_conn1.is_active());
+    assert!(scoped_conn2.is_active());
+
+    // Current gen2 detach succeeds cleanly
+    assert!(slot.detach_if_gen(gen2));
+    assert!(!slot.is_active());
 }

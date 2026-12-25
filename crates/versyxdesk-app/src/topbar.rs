@@ -542,7 +542,10 @@ pub fn render_session_tabbar(
                     let is_recording_tab = wb.playbook_recording.as_ref().is_some_and(|r| {
                         r.mode == crate::state::RecorderUiMode::Recording
                             && r.session_id == sess.id
-                    });
+                    }) || sess
+                        .video_recording
+                        .as_ref()
+                        .is_some_and(|r| r.recording);
                     let has_pending_approval = wb
                         .all_pending_approvals
                         .iter()
@@ -2025,6 +2028,116 @@ pub fn render_topbar(
                                     btn.child(if grab_on { "Grabbed" } else { "Grab" })
                                 })
                         })
+                        // 1-click Zero-Re-Encode Session Video Recording toggle (Native v0.1.17+ H.264/HEVC)
+                        .when_some(
+                            active_info.filter(|i| {
+                                i.protocol == HostProtocol::Native && i.video_codec_supported
+                            }),
+                            |row, info| {
+                                let rec = info.video_recording.as_ref();
+                                let is_rec = rec.is_some_and(|r| r.recording);
+                                let awaiting_idr = rec.is_some_and(|r| r.recording && r.awaiting_keyframe);
+                                let dur_secs = rec.map(|r| r.duration_ms / 1000).unwrap_or(0);
+                                let rec_label = if !is_rec {
+                                    "Rec".to_string()
+                                } else if awaiting_idr {
+                                    "IDR…".to_string()
+                                } else {
+                                    format!("{:02}:{:02}", dur_secs / 60, dur_secs % 60)
+                                };
+                                let tip = if let Some(r) = rec.filter(|r| r.recording) {
+                                    let mb = r.bytes_written as f64 / (1024.0 * 1024.0);
+                                    let codec_str = r
+                                        .codec
+                                        .map(|c| c.badge_label(false))
+                                        .unwrap_or("Awaiting keyframe");
+                                    format!(
+                                        "Stop {} recording ({codec_str} · {} frames · {mb:.1} MB)",
+                                        r.format.label(),
+                                        r.video_frames
+                                    )
+                                } else {
+                                    format!(
+                                        "Record session to {} (zero re-encode H.264/HEVC + Opus)",
+                                        wb.recording_format.label()
+                                    )
+                                };
+                                let can_click =
+                                    !wb.recording_busy.contains(&info.id) && (is_rec || info.connected);
+                                row.child(
+                                    div()
+                                        .id("tb-record-session")
+                                        .flex_none()
+                                        .h(px(CTRL_HEIGHT))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(if tight_bar { 3. } else { 5. }))
+                                        .px(px(if ultra_tight_bar {
+                                            5.
+                                        } else if tight_bar {
+                                            6.
+                                        } else {
+                                            7.
+                                        }))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if is_rec {
+                                            theme::rose_bg()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .border_1()
+                                        .border_color(if is_rec {
+                                            theme::rose_border()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .font_family(if is_rec {
+                                            theme::MONO_FONT
+                                        } else {
+                                            theme::UI_FONT
+                                        })
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if is_rec {
+                                            theme::rose_200()
+                                        } else if can_click {
+                                            theme::text_secondary()
+                                        } else {
+                                            theme::text_dim()
+                                        })
+                                        .when(can_click, |el| {
+                                            el.cursor_pointer()
+                                                .hover(|s| {
+                                                    if is_rec {
+                                                        s
+                                                    } else {
+                                                        s.bg(theme::bg_hover())
+                                                            .text_color(theme::text_white())
+                                                    }
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_session_video_recording(cx);
+                                                }))
+                                        })
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(7.))
+                                                .rounded_full()
+                                                .bg(if is_rec {
+                                                    theme::rose_400()
+                                                } else {
+                                                    theme::text_muted()
+                                                }),
+                                        )
+                                        .when(!tight_bar || is_rec, |btn| btn.child(rec_label)),
+                                )
+                            },
+                        )
                         .child(
                             div()
                                 .id("tb-fullscreen")
@@ -5592,6 +5705,7 @@ mod tests {
             clipboard_allowed: true,
             files_allowed: true,
             ssh_jump_via: None,
+            video_recording: None,
             remote_update: None,
             reconnect: None,
         }

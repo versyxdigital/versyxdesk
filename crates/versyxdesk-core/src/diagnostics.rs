@@ -1173,6 +1173,7 @@ mod tests {
             clipboard_allowed: true,
             files_allowed: true,
             ssh_jump_via: None,
+            video_recording: None,
             remote_update: None,
             reconnect: None,
         }]

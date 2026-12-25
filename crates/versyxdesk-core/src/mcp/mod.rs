@@ -1592,7 +1592,7 @@ pub async fn execute_mcp_tool_with_grant(
         "desktop_info" => {
             let res = session
                 .track_mcp_call(name, "Inspect session info", &summary, None, false, || async {
-                    let info = session.get_info();
+                    let info = redact_session_info_for_mcp(session.get_info());
                     let host = CONFIG_STORE
                         .get_host(&session.host.id)
                         .map(|h| ConfigStore::to_public_host(&h));
@@ -3094,6 +3094,15 @@ fn build_sanitized_hosts_payload(protocol_filter: Option<HostProtocol>) -> Value
     })
 }
 
+pub fn redact_session_info_for_mcp(mut info: crate::types::SessionInfo) -> crate::types::SessionInfo {
+    // Never disclose local client filesystem paths (%USERPROFILE%\Videos\VersyxDesk\...) to MCP clients.
+    if let Some(ref mut rec) = info.video_recording {
+        rec.file_path = None;
+        rec.last_completed_path = None;
+    }
+    info
+}
+
 fn build_sessions_payload(
     host_id_filter: Option<&str>,
     pinned_session_id: Option<&str>,
@@ -3106,7 +3115,8 @@ fn build_sessions_payload(
         .filter(|s| host_id_filter.is_none_or(|hid| s.host_id == hid))
         .map(|s| {
             let is_active = active_sid.as_deref() == Some(s.id.as_str());
-            let mut val = serde_json::to_value(&s).unwrap_or_else(|_| json!({}));
+            let clean = redact_session_info_for_mcp(s);
+            let mut val = serde_json::to_value(&clean).unwrap_or_else(|_| json!({}));
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("isActive".into(), json!(is_active));
             }
@@ -3128,7 +3138,7 @@ fn build_sessions_payload(
 }
 
 fn build_session_info_payload(session: &DesktopSession) -> Value {
-    let info = session.get_info();
+    let info = redact_session_info_for_mcp(session.get_info());
     let raw_host = CONFIG_STORE.get_host(&session.host.id);
     let host = raw_host.as_ref().map(ConfigStore::to_public_host);
     let host_regions = raw_host
@@ -3369,6 +3379,7 @@ async fn execute_desktop_connect_host(args: &Value) -> Value {
     }
 
     let is_active = SESSION_MANAGER.active_session_id().as_deref() == Some(session.id.as_str());
+    let clean_info = redact_session_info_for_mcp(info);
     mcp_ok(vec![mcp_text(json!({
         "sessionId": session.id,
         "hostId": session.host.id,
@@ -3376,14 +3387,14 @@ async fn execute_desktop_connect_host(args: &Value) -> Value {
         "protocol": session.host.protocol,
         "reused": reused,
         "isActive": is_active,
-        "ready": info.connected && info.headless_ready,
-        "connected": info.connected,
+        "ready": clean_info.connected && clean_info.headless_ready,
+        "connected": clean_info.connected,
         "connecting": connecting,
-        "headlessReady": info.headless_ready,
-        "width": info.width,
-        "height": info.height,
+        "headlessReady": clean_info.headless_ready,
+        "width": clean_info.width,
+        "height": clean_info.height,
         "lastError": last_error,
-        "session": info,
+        "session": clean_info,
     }))])
 }
 
@@ -3944,5 +3955,84 @@ mod tests {
                 .unwrap_err()
                 .contains("Host mismatch")
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_desktop_info_list_and_resource_redact_recording_paths() {
+        let sess = SESSION_MANAGER
+            .create_session("sandbox-win11", Some(640), Some(360))
+            .expect("sandbox session");
+        let secret_active = "C:\\Users\\demo-user\\Videos\\VersyxDesk\\active-secret.mp4";
+        let secret_prev = "C:\\Users\\demo-user\\Videos\\VersyxDesk\\prev-secret.mkv";
+        sess.set_test_recording_status(Some(crate::types::SessionRecordingStatus {
+            recording: true,
+            format: crate::types::SessionRecordingFormat::Mp4,
+            include_audio: true,
+            file_path: Some(secret_active.to_string()),
+            last_completed_path: Some(secret_prev.to_string()),
+            ..Default::default()
+        }));
+
+        // 1. desktop_info tool
+        let info_req = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "desktop_info", "arguments": { "sessionId": sess.id } }
+        });
+        let info_str = handle_mcp_json_rpc(&info_req, None, None)
+            .await
+            .expect("desktop_info")
+            .to_string();
+        assert!(!info_str.contains(secret_active) && !info_str.contains(secret_prev));
+        assert!(!info_str.contains("filePath") && !info_str.contains("lastCompletedPath"));
+        assert!(info_str.contains("videoRecording"));
+
+        // 2. desktop_list_sessions tool
+        let list_req = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "desktop_list_sessions", "arguments": {} }
+        });
+        let list_str = handle_mcp_json_rpc(&list_req, None, None)
+            .await
+            .expect("desktop_list_sessions")
+            .to_string();
+        assert!(!list_str.contains(secret_active) && !list_str.contains(secret_prev));
+        assert!(!list_str.contains("filePath") && !list_str.contains("lastCompletedPath"));
+
+        // 3. versyxdesk://sessions/{id}/info resource
+        let res_req = json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "resources/read",
+            "params": { "uri": format!("versyxdesk://sessions/{}/info", sess.id) }
+        });
+        let res_str = handle_mcp_json_rpc(&res_req, None, None)
+            .await
+            .expect("resources/read")
+            .to_string();
+        assert!(!res_str.contains(secret_active) && !res_str.contains(secret_prev));
+        assert!(!res_str.contains("filePath") && !res_str.contains("lastCompletedPath"));
+
+        // 4. desktop_connect_host reusing existing live session must also redact paths
+        let connect_req = json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_connect_host",
+                "arguments": { "hostId": "sandbox-win11", "reuseExisting": true, "waitMs": 0 }
+            }
+        });
+        let connect_str = handle_mcp_json_rpc(&connect_req, None, None)
+            .await
+            .expect("desktop_connect_host")
+            .to_string();
+        assert!(!connect_str.contains(secret_active) && !connect_str.contains(secret_prev));
+        assert!(!connect_str.contains("filePath") && !connect_str.contains("lastCompletedPath"));
+
+        SESSION_MANAGER.delete_session(&sess.id);
     }
 }

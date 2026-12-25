@@ -2094,6 +2094,76 @@ pub struct ApprovalPendingStatus {
     pub expires_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionRecordingFormat {
+    #[default]
+    Mp4,
+    Mkv,
+}
+
+impl SessionRecordingFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mp4 => "MP4",
+            Self::Mkv => "MKV",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRecordingOptions {
+    #[serde(default)]
+    pub format: SessionRecordingFormat,
+    #[serde(default = "default_true")]
+    pub include_audio: bool,
+}
+
+impl Default for SessionRecordingOptions {
+    fn default() -> Self {
+        Self {
+            format: SessionRecordingFormat::Mp4,
+            include_audio: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRecordingStatus {
+    pub recording: bool,
+    pub awaiting_keyframe: bool,
+    pub format: SessionRecordingFormat,
+    pub include_audio: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<ActiveVideoCodec>,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    pub duration_ms: u64,
+    pub video_frames: u64,
+    pub audio_frames: u64,
+    pub bytes_written: u64,
+    pub dropped_packets: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_completed_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
@@ -2215,6 +2285,9 @@ pub struct SessionInfo {
     /// When tunneled through an SSH jump host, carries `"user@jump-host:port"` (zero secrets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_jump_via: Option<String>,
+    /// Live zero-re-encode MP4/MKV session video recording status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_recording: Option<SessionRecordingStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2303,6 +2376,10 @@ pub enum SessionStreamEvent {
     #[serde(rename = "video_codec_status")]
     VideoCodecStatus {
         status: VideoCodecStatusPayload,
+    },
+    #[serde(rename = "recording_status")]
+    RecordingStatus {
+        status: Box<SessionRecordingStatus>,
     },
     #[serde(rename = "region_watcher_update")]
     RegionWatcherUpdate {

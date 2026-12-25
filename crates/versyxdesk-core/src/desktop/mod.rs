@@ -18,6 +18,7 @@ pub mod power;
 pub mod protocol;
 pub mod sandbox;
 pub mod session_manager;
+pub mod session_recorder;
 pub mod ssh_tunnel;
 pub mod ui_tree;
 pub mod video_codec;

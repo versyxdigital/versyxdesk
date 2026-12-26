@@ -989,6 +989,7 @@ pub fn render_controls_tab(
                                         div()
                                             .id("ctrl-upload")
                                             .flex_none()
+                                            .whitespace_nowrap()
                                             .px(px(7.))
                                             .py(px(3.))
                                             .rounded(px(theme::RADIUS_SM))

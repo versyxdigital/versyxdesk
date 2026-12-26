@@ -280,13 +280,13 @@ pub fn resolve_jailed_rdp_path(
     {
         return Err(NtStatus::OBJECT_NAME_INVALID);
     }
+    // Always re-verify the jail root itself has not been swapped for a symlink/junction.
+    if is_disallowed_reparse_path(canonical_root).unwrap_or(true) {
+        return Err(NtStatus::ACCESS_DENIED);
+    }
     let normalized = raw_rdp_path.replace('/', "\\");
     let trimmed = normalized.trim_matches('\\');
     if trimmed.is_empty() {
-        // Re-verify jail root itself has not been swapped for a symlink/junction.
-        if is_disallowed_reparse_path(canonical_root).unwrap_or(true) {
-            return Err(NtStatus::ACCESS_DENIED);
-        }
         return Ok((canonical_root.to_path_buf(), "\\".to_string()));
     }
 
@@ -925,11 +925,17 @@ impl RdpDriveWorker {
                 self.emit_activity("write", &h.display_path, h.bytes_written_reported);
             }
             if h.delete_pending && !self.read_only && h.path != self.canonical_root {
-                match fs::symlink_metadata(&h.path) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => status = io_err_to_ntstatus(&e),
-                    Ok(_) => {
-                        if !is_disallowed_reparse_path(&h.path).unwrap_or(true) {
+                // Re-verify the entire ancestor chain & canonical jail containment immediately
+                // before deleting (defense-in-depth against ancestor junction swaps after Create).
+                match resolve_jailed_rdp_path(&self.canonical_root, &h.display_path) {
+                    Err(st) => status = st,
+                    Ok((resolved, _)) if resolved != h.path || resolved == self.canonical_root => {
+                        status = NtStatus::ACCESS_DENIED;
+                    }
+                    Ok(_) => match fs::symlink_metadata(&h.path) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => status = io_err_to_ntstatus(&e),
+                        Ok(_) => {
                             let res = if h.is_dir {
                                 fs::remove_dir(&h.path)
                             } else {
@@ -942,10 +948,8 @@ impl RdpDriveWorker {
                                 }
                                 Err(_) => {}
                             }
-                        } else {
-                            status = NtStatus::ACCESS_DENIED;
                         }
-                    }
+                    },
                 }
             }
         }
@@ -1107,7 +1111,11 @@ impl RdpDriveWorker {
             ));
             return;
         };
-        let meta = match fs::symlink_metadata(&h.path) {
+        let meta = match h.file.as_ref() {
+            Some(f) => f.metadata(),
+            None => fs::symlink_metadata(&h.path),
+        };
+        let meta = match meta {
             Ok(m) => m,
             Err(e) => {
                 self.emit_response(RdpdrPdu::ClientDriveQueryInformationResponse(
@@ -1310,15 +1318,6 @@ impl RdpDriveWorker {
                                     // return ERROR_SHARING_VIOLATION, then reopen at the new path.
                                     let was_open_file = h.file.take().is_some();
                                     let old_path = h.path.clone();
-                                    let rename_res = if is_case_only_rename
-                                        || rename.replace_if_exists == RdpBool::True
-                                    {
-                                        // On Windows, `std::fs::rename` performs an atomic replace
-                                        // (`FileRenameInfo`) and preserves case-only renames safely.
-                                        fs::rename(&old_path, &dest_path)
-                                    } else {
-                                        move_file_no_replace(&old_path, &dest_path)
-                                    };
                                     let root = self.canonical_root.as_path();
                                     let reopen = |path: &Path, writable: &mut bool| -> Option<File> {
                                         let opened = if *writable {
@@ -1337,21 +1336,44 @@ impl RdpDriveWorker {
                                             .ok()?;
                                         Some(opened)
                                     };
-                                    match rename_res {
-                                        Ok(()) => {
-                                            h.path = dest_path.clone();
-                                            h.display_path = dest_display.clone();
-                                            if was_open_file {
-                                                h.file = reopen(&dest_path, &mut h.writable);
-                                            }
-                                            self.emit_activity("rename", &dest_display, 0);
-                                            NtStatus::SUCCESS
+                                    // Re-verify source ancestor chain & canonical containment
+                                    // immediately before executing rename (blocks ancestor swaps).
+                                    let source_ok = matches!(
+                                        resolve_jailed_rdp_path(root, &h.display_path),
+                                        Ok((ref resolved, _))
+                                            if resolved == &old_path && resolved != root
+                                    );
+                                    if !source_ok {
+                                        if was_open_file {
+                                            h.file = reopen(&old_path, &mut h.writable);
                                         }
-                                        Err(e) => {
-                                            if was_open_file {
-                                                h.file = reopen(&old_path, &mut h.writable);
+                                        NtStatus::ACCESS_DENIED
+                                    } else {
+                                        let rename_res = if is_case_only_rename
+                                            || rename.replace_if_exists == RdpBool::True
+                                        {
+                                            // On Windows, `std::fs::rename` performs an atomic replace
+                                            // (`FileRenameInfo`) and preserves case-only renames safely.
+                                            fs::rename(&old_path, &dest_path)
+                                        } else {
+                                            move_file_no_replace(&old_path, &dest_path)
+                                        };
+                                        match rename_res {
+                                            Ok(()) => {
+                                                h.path = dest_path.clone();
+                                                h.display_path = dest_display.clone();
+                                                if was_open_file {
+                                                    h.file = reopen(&dest_path, &mut h.writable);
+                                                }
+                                                self.emit_activity("rename", &dest_display, 0);
+                                                NtStatus::SUCCESS
                                             }
-                                            io_err_to_ntstatus(&e)
+                                            Err(e) => {
+                                                if was_open_file {
+                                                    h.file = reopen(&old_path, &mut h.writable);
+                                                }
+                                                io_err_to_ntstatus(&e)
+                                            }
                                         }
                                     }
                                 }
@@ -1403,6 +1425,20 @@ impl RdpDriveWorker {
                 .trim_matches('\0');
             let pattern = if pattern.is_empty() { "*" } else { pattern };
 
+            // Re-verify the directory's ancestor chain & canonical jail containment before reading.
+            let dir_ok = matches!(
+                resolve_jailed_rdp_path(&self.canonical_root, &h.display_path),
+                Ok((ref resolved, _)) if resolved == &h.path
+            );
+            if !dir_ok {
+                self.emit_response(RdpdrPdu::ClientDriveQueryDirectoryResponse(
+                    ClientDriveQueryDirectoryResponse {
+                        device_io_reply: DeviceIoResponse::new(dev_req, NtStatus::ACCESS_DENIED),
+                        buffer: None,
+                    },
+                ));
+                return;
+            }
             if let Ok(read_dir) = fs::read_dir(&h.path) {
                 for entry in read_dir.flatten() {
                     if h.dir_entries.len() >= MAX_RDPDR_DIR_ENTRIES {
@@ -1988,10 +2024,14 @@ pub fn copy_local_file_to_rdp_shared_dir(
         .create_new(true)
         .open(&dest_path)
         .map_err(|e| format!("Failed creating file in RDP shared folder: {e}"))?;
-    let copied = std::io::copy(&mut limited, &mut writer).map_err(|e| {
-        let _ = fs::remove_file(&dest_path);
-        format!("Failed copying file into RDP shared folder: {e}")
-    })?;
+    let copied = match std::io::copy(&mut limited, &mut writer) {
+        Ok(n) => n,
+        Err(e) => {
+            drop(writer);
+            let _ = fs::remove_file(&dest_path);
+            return Err(format!("Failed copying file into RDP shared folder: {e}"));
+        }
+    };
     if copied > MAX_RDPDR_FILE_BYTES {
         drop(writer);
         let _ = fs::remove_file(&dest_path);
@@ -2023,10 +2063,11 @@ pub fn write_bytes_to_rdp_shared_dir(
         .create_new(true)
         .open(&dest_path)
         .map_err(|e| format!("Failed creating file in RDP shared folder: {e}"))?;
-    writer.write_all(bytes).map_err(|e| {
+    if let Err(e) = writer.write_all(bytes) {
+        drop(writer);
         let _ = fs::remove_file(&dest_path);
-        format!("Failed writing file into RDP shared folder: {e}")
-    })?;
+        return Err(format!("Failed writing file into RDP shared folder: {e}"));
+    }
     let _ = writer.flush();
     Ok((dest_path, dest_name, bytes.len() as u64))
 }

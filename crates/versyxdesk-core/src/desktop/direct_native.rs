@@ -3453,13 +3453,13 @@ async fn run_direct_native_loop(
                             Ok(None) => break,
                             Ok(Some((msg, wire_bytes))) => {
                                 if !is_allowed_on_host_to_client_lane(QuicLaneId::Control, &msg) {
-                                    let _ = c_err
-                                        .send("Host sent disallowed message on QUIC Control lane".into())
-                                        .await;
                                     c_conn.close(
                                         QuicVarInt::from_u32(QUIC_ERR_DISALLOWED_MESSAGE),
                                         b"disallowed host control message",
                                     );
+                                    let _ = c_err
+                                        .send("Host sent disallowed message on QUIC Control lane".into())
+                                        .await;
                                     break;
                                 }
                                 if ctrl_in_tx.send((msg, wire_bytes)).await.is_err() {
@@ -3502,22 +3502,22 @@ async fn run_direct_native_loop(
                             Ok(Ok(l)) => l,
                             Ok(Err(err)) => {
                                 if !is_graceful_quic_close(&u_conn) {
-                                    let _ = u_err.send(err).await;
                                     u_conn.close(
                                         QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
                                         b"invalid host uni lane header",
                                     );
+                                    let _ = u_err.send(err).await;
                                 }
                                 break;
                             }
                             Err(_) => {
-                                let _ = u_err
-                                    .send("Timed out reading host QUIC uni lane header".into())
-                                    .await;
                                 u_conn.close(
                                     QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
                                     b"host uni lane header timeout",
                                 );
+                                let _ = u_err
+                                    .send("Timed out reading host QUIC uni lane header".into())
+                                    .await;
                                 break;
                             }
                         };
@@ -3542,18 +3542,18 @@ async fn run_direct_native_loop(
                                                     QuicLaneId::Media,
                                                     &msg,
                                                 ) {
-                                                    let _ = m_err
-                                                        .send(
-                                                            "Host sent disallowed message on QUIC Media lane"
-                                                                .into(),
-                                                        )
-                                                        .await;
                                                     m_conn.close(
                                                         QuicVarInt::from_u32(
                                                             QUIC_ERR_DISALLOWED_MESSAGE,
                                                         ),
                                                         b"disallowed host media message",
                                                     );
+                                                    let _ = m_err
+                                                        .send(
+                                                            "Host sent disallowed message on QUIC Media lane"
+                                                                .into(),
+                                                        )
+                                                        .await;
                                                     break;
                                                 }
                                                 if m_tx.send((msg, wire_bytes)).await.is_err() {
@@ -3593,18 +3593,18 @@ async fn run_direct_native_loop(
                                                     QuicLaneId::Audio,
                                                     &msg,
                                                 ) {
-                                                    let _ = a_err
-                                                        .send(
-                                                            "Host sent disallowed message on QUIC Audio lane"
-                                                                .into(),
-                                                        )
-                                                        .await;
                                                     a_conn.close(
                                                         QuicVarInt::from_u32(
                                                             QUIC_ERR_DISALLOWED_MESSAGE,
                                                         ),
                                                         b"disallowed host audio message",
                                                     );
+                                                    let _ = a_err
+                                                        .send(
+                                                            "Host sent disallowed message on QUIC Audio lane"
+                                                                .into(),
+                                                        )
+                                                        .await;
                                                     break;
                                                 }
                                                 a_rx.fetch_add(
@@ -3644,15 +3644,15 @@ async fn run_direct_native_loop(
                                 }));
                             }
                             other => {
+                                u_conn.close(
+                                    QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
+                                    b"unexpected or duplicate host uni lane",
+                                );
                                 let _ = u_err
                                     .send(format!(
                                         "Unexpected or duplicate host QUIC uni lane: {other:?}"
                                     ))
                                     .await;
-                                u_conn.close(
-                                    QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
-                                    b"unexpected or duplicate host uni lane",
-                                );
                                 break;
                             }
                         }
@@ -3667,13 +3667,13 @@ async fn run_direct_native_loop(
                 let b_err = lane_err_tx.clone();
                 lane_tasks.push(tokio::spawn(async move {
                     if b_conn.accept_bi().await.is_ok() {
-                        let _ = b_err
-                            .send("Host opened unexpected QUIC bidirectional stream".into())
-                            .await;
                         b_conn.close(
                             QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
                             b"unexpected host bidi stream",
                         );
+                        let _ = b_err
+                            .send("Host opened unexpected QUIC bidirectional stream".into())
+                            .await;
                     }
                 }));
             }
@@ -3717,15 +3717,15 @@ async fn run_direct_native_loop(
                                 bad_datagrams = bad_datagrams.saturating_add(1);
                                 tracing::debug!("Ignored malformed QUIC audio datagram: {err}");
                                 if bad_datagrams >= 16 {
+                                    d_conn.close(
+                                        QuicVarInt::from_u32(QUIC_ERR_PROTOCOL_ERROR),
+                                        b"repeated invalid datagrams",
+                                    );
                                     let _ = d_err
                                         .send(format!(
                                             "Host sent repeated invalid QUIC datagrams: {err}"
                                         ))
                                         .await;
-                                    d_conn.close(
-                                        QuicVarInt::from_u32(QUIC_ERR_PROTOCOL_ERROR),
-                                        b"repeated invalid datagrams",
-                                    );
                                     break;
                                 }
                             }
@@ -3752,13 +3752,13 @@ async fn run_direct_native_loop(
                             Ok(None) => break,
                             Ok(Some((msg, wire_bytes))) => {
                                 if !is_allowed_on_host_to_client_lane(QuicLaneId::Shell, &msg) {
-                                    let _ = s_err
-                                        .send("Host sent disallowed message on QUIC Shell lane".into())
-                                        .await;
                                     s_conn.close(
                                         QuicVarInt::from_u32(QUIC_ERR_DISALLOWED_MESSAGE),
                                         b"disallowed host shell message",
                                     );
+                                    let _ = s_err
+                                        .send("Host sent disallowed message on QUIC Shell lane".into())
+                                        .await;
                                     break;
                                 }
                                 s_rx_bytes.fetch_add(wire_bytes as u64, Ordering::Relaxed);
@@ -3839,13 +3839,13 @@ async fn run_direct_native_loop(
                             Ok(None) => break,
                             Ok(Some((msg, wire_bytes))) => {
                                 if !is_allowed_on_host_to_client_lane(QuicLaneId::Bulk, &msg) {
-                                    let _ = bk_err
-                                        .send("Host sent disallowed message on QUIC Bulk lane".into())
-                                        .await;
                                     bk_conn.close(
                                         QuicVarInt::from_u32(QUIC_ERR_DISALLOWED_MESSAGE),
                                         b"disallowed host bulk message",
                                     );
+                                    let _ = bk_err
+                                        .send("Host sent disallowed message on QUIC Bulk lane".into())
+                                        .await;
                                     break;
                                 }
                                 bk_rx_bytes.fetch_add(wire_bytes as u64, Ordering::Relaxed);

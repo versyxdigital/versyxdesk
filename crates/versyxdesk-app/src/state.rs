@@ -6067,8 +6067,14 @@ impl VersyxDeskWorkbench {
                     .retain(|sid, _| live_sids.contains(sid.as_str()));
                 self.shell_watcher_tasks
                     .retain(|sid, _| live_sids.contains(sid.as_str()));
+                let connected_sids: HashSet<&str> = self
+                    .sessions
+                    .iter()
+                    .filter(|s| s.connected)
+                    .map(|s| s.id.as_str())
+                    .collect();
                 self.rdp_monitor_layout_by_session
-                    .retain(|sid, _| live_sids.contains(sid.as_str()));
+                    .retain(|sid, _| connected_sids.contains(sid.as_str()));
                 let fb_orphaned = self
                     .file_browser_session_id
                     .as_deref()
@@ -6392,6 +6398,9 @@ impl VersyxDeskWorkbench {
                     };
                     if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == session.id) {
                         *existing = *session;
+                    }
+                    if !is_connected {
+                        self.rdp_monitor_layout_by_session.remove(&session_id);
                     }
                     if is_active {
                         self.reconcile_file_browser_policy_change(
@@ -8026,6 +8035,14 @@ impl VersyxDeskWorkbench {
         cx: &mut Context<Self>,
     ) -> Option<(u32, u32)> {
         let s = self.active_session.clone()?;
+        if s.host.protocol != HostProtocol::Sandbox && !s.get_info().connected {
+            self.show_toast(
+                "Display resize requires a connected session",
+                "warning",
+                cx,
+            );
+            return None;
+        }
         let (nw, nh) = s.request_resize(width, height);
         if s.host.protocol == HostProtocol::Rdp {
             self.rdp_monitor_layout_by_session

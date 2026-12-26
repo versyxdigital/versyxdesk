@@ -6489,20 +6489,28 @@ async fn handle_client_transport(
                         bi.map_err(|e| format!("QUIC control stream accept failed: {e}"))
                     }
                     uni = conn.accept_uni() => {
-                        let _ = uni;
-                        conn.close(
-                            QuicVarInt::from_u32(QUIC_ERR_PREAUTH_VIOLATION),
-                            b"pre-auth uni stream rejected",
-                        );
-                        Err("Rejected unsolicited pre-auth QUIC unidirectional stream".to_string())
+                        match uni {
+                            Ok(_) => {
+                                conn.close(
+                                    QuicVarInt::from_u32(QUIC_ERR_PREAUTH_VIOLATION),
+                                    b"pre-auth uni stream rejected",
+                                );
+                                Err("Rejected unsolicited pre-auth QUIC unidirectional stream".to_string())
+                            }
+                            Err(e) => Err(format!("QUIC connection closed before control stream: {e}")),
+                        }
                     }
                     dg = conn.read_datagram() => {
-                        let _ = dg;
-                        conn.close(
-                            QuicVarInt::from_u32(QUIC_ERR_PREAUTH_VIOLATION),
-                            b"pre-auth datagram rejected",
-                        );
-                        Err("Rejected unsolicited pre-auth QUIC datagram".to_string())
+                        match dg {
+                            Ok(_) => {
+                                conn.close(
+                                    QuicVarInt::from_u32(QUIC_ERR_PREAUTH_VIOLATION),
+                                    b"pre-auth datagram rejected",
+                                );
+                                Err("Rejected unsolicited pre-auth QUIC datagram".to_string())
+                            }
+                            Err(e) => Err(format!("QUIC connection closed before control stream: {e}")),
+                        }
                     }
                 }
             })
@@ -6528,28 +6536,40 @@ async fn handle_client_transport(
                         res
                     },
                     bi = conn.accept_bi() => {
-                        let _ = bi;
-                        conn.close(
-                            QuicVarInt::from_u32(QUIC_ERR_PREAUTH_VIOLATION),
-                            b"pre-auth extra bidi stream rejected",
-                        );
-                        Err("Rejected pre-auth extra QUIC bidirectional stream".to_string())
+                        match bi {
+                            Ok(_) => {
+                                conn.close(
+                                    QuicVarInt::from_u32(QUIC_ERR_PREAUTH_VIOLATION),
+                                    b"pre-auth extra bidi stream rejected",
+                                );
+                                Err("Rejected pre-auth extra QUIC bidirectional stream".to_string())
+                            }
+                            Err(e) => Err(format!("QUIC connection closed while reading lane header: {e}")),
+                        }
                     }
                     uni = conn.accept_uni() => {
-                        let _ = uni;
-                        conn.close(
-                            QuicVarInt::from_u32(QUIC_ERR_PREAUTH_VIOLATION),
-                            b"pre-auth uni stream rejected",
-                        );
-                        Err("Rejected pre-auth QUIC unidirectional stream".to_string())
+                        match uni {
+                            Ok(_) => {
+                                conn.close(
+                                    QuicVarInt::from_u32(QUIC_ERR_PREAUTH_VIOLATION),
+                                    b"pre-auth uni stream rejected",
+                                );
+                                Err("Rejected pre-auth QUIC unidirectional stream".to_string())
+                            }
+                            Err(e) => Err(format!("QUIC connection closed while reading lane header: {e}")),
+                        }
                     }
                     dg = conn.read_datagram() => {
-                        let _ = dg;
-                        conn.close(
-                            QuicVarInt::from_u32(QUIC_ERR_PREAUTH_VIOLATION),
-                            b"pre-auth datagram rejected",
-                        );
-                        Err("Rejected pre-auth QUIC datagram".to_string())
+                        match dg {
+                            Ok(_) => {
+                                conn.close(
+                                    QuicVarInt::from_u32(QUIC_ERR_PREAUTH_VIOLATION),
+                                    b"pre-auth datagram rejected",
+                                );
+                                Err("Rejected pre-auth QUIC datagram".to_string())
+                            }
+                            Err(e) => Err(format!("QUIC connection closed while reading lane header: {e}")),
+                        }
                     }
                 }
             })
@@ -8044,13 +8064,13 @@ async fn handle_client_transport(
                             Ok(None) => break,
                             Ok(Some(msg)) => {
                                 if !is_allowed_on_client_to_host_lane(QuicLaneId::Control, &msg) {
-                                    let _ = c_err
-                                        .send("Disallowed message received on QUIC Control lane".into())
-                                        .await;
                                     c_conn.close(
                                         QuicVarInt::from_u32(QUIC_ERR_DISALLOWED_MESSAGE),
                                         b"disallowed message on control lane",
                                     );
+                                    let _ = c_err
+                                        .send("Disallowed message received on QUIC Control lane".into())
+                                        .await;
                                     break;
                                 }
                                 if ctrl_in_tx.send(msg).await.is_err() {
@@ -8089,35 +8109,35 @@ async fn handle_client_transport(
                             Ok(Ok(l)) => l,
                             Ok(Err(err)) => {
                                 if !is_graceful_quic_close(&b_conn) {
-                                    let _ = b_err.send(err).await;
                                     b_conn.close(
                                         QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
                                         b"invalid bidi lane header",
                                     );
+                                    let _ = b_err.send(err).await;
                                 }
                                 break;
                             }
                             Err(_) => {
-                                let _ = b_err
-                                    .send("Timed out reading QUIC bidi lane header".into())
-                                    .await;
                                 b_conn.close(
                                     QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
                                     b"bidi lane header timeout",
                                 );
+                                let _ = b_err
+                                    .send("Timed out reading QUIC bidi lane header".into())
+                                    .await;
                                 break;
                             }
                         };
                         match lane {
                             QuicLaneId::Shell => {
                                 let Some(tx_send) = shell_send_slot.take() else {
-                                    let _ = b_err
-                                        .send("Duplicate QUIC Shell lane rejected".into())
-                                        .await;
                                     b_conn.close(
                                         QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
                                         b"duplicate shell lane",
                                     );
+                                    let _ = b_err
+                                        .send("Duplicate QUIC Shell lane rejected".into())
+                                        .await;
                                     break;
                                 };
                                 let _ = send.set_priority(QuicLaneId::Shell.priority());
@@ -8135,18 +8155,18 @@ async fn handle_client_transport(
                                                     QuicLaneId::Shell,
                                                     &msg,
                                                 ) {
-                                                    let _ = s_err
-                                                        .send(
-                                                            "Disallowed message on QUIC Shell lane"
-                                                                .into(),
-                                                        )
-                                                        .await;
                                                     s_conn.close(
                                                         QuicVarInt::from_u32(
                                                             QUIC_ERR_DISALLOWED_MESSAGE,
                                                         ),
                                                         b"disallowed message on shell lane",
                                                     );
+                                                    let _ = s_err
+                                                        .send(
+                                                            "Disallowed message on QUIC Shell lane"
+                                                                .into(),
+                                                        )
+                                                        .await;
                                                     break;
                                                 }
                                                 if s_tx.send(msg).await.is_err() {
@@ -8165,13 +8185,13 @@ async fn handle_client_transport(
                             }
                             QuicLaneId::Bulk => {
                                 let Some(tx_send) = bulk_send_slot.take() else {
-                                    let _ = b_err
-                                        .send("Duplicate QUIC Bulk lane rejected".into())
-                                        .await;
                                     b_conn.close(
                                         QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
                                         b"duplicate bulk lane",
                                     );
+                                    let _ = b_err
+                                        .send("Duplicate QUIC Bulk lane rejected".into())
+                                        .await;
                                     break;
                                 };
                                 let _ = send.set_priority(QuicLaneId::Bulk.priority());
@@ -8189,18 +8209,18 @@ async fn handle_client_transport(
                                                     QuicLaneId::Bulk,
                                                     &msg,
                                                 ) {
-                                                    let _ = bk_err
-                                                        .send(
-                                                            "Disallowed message on QUIC Bulk lane"
-                                                                .into(),
-                                                        )
-                                                        .await;
                                                     bk_conn.close(
                                                         QuicVarInt::from_u32(
                                                             QUIC_ERR_DISALLOWED_MESSAGE,
                                                         ),
                                                         b"disallowed message on bulk lane",
                                                     );
+                                                    let _ = bk_err
+                                                        .send(
+                                                            "Disallowed message on QUIC Bulk lane"
+                                                                .into(),
+                                                        )
+                                                        .await;
                                                     break;
                                                 }
                                                 if bk_tx.send(msg).await.is_err() {
@@ -8218,15 +8238,15 @@ async fn handle_client_transport(
                                 }));
                             }
                             other => {
+                                b_conn.close(
+                                    QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
+                                    b"unexpected client bidi lane",
+                                );
                                 let _ = b_err
                                     .send(format!(
                                         "Unexpected client-initiated QUIC bidi lane: {other:?}"
                                     ))
                                     .await;
-                                b_conn.close(
-                                    QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
-                                    b"unexpected client bidi lane",
-                                );
                                 break;
                             }
                         }
@@ -8255,35 +8275,35 @@ async fn handle_client_transport(
                             Ok(Ok(l)) => l,
                             Ok(Err(err)) => {
                                 if !is_graceful_quic_close(&u_conn) {
-                                    let _ = u_err.send(err).await;
                                     u_conn.close(
                                         QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
                                         b"invalid uni lane header",
                                     );
+                                    let _ = u_err.send(err).await;
                                 }
                                 break;
                             }
                             Err(_) => {
-                                let _ = u_err
-                                    .send("Timed out reading QUIC uni lane header".into())
-                                    .await;
                                 u_conn.close(
                                     QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
                                     b"uni lane header timeout",
                                 );
+                                let _ = u_err
+                                    .send("Timed out reading QUIC uni lane header".into())
+                                    .await;
                                 break;
                             }
                         };
                         if lane != QuicLaneId::Input || input_opened {
+                            u_conn.close(
+                                QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
+                                b"invalid or duplicate uni lane",
+                            );
                             let _ = u_err
                                 .send(format!(
                                     "Unexpected or duplicate client QUIC uni lane: {lane:?}"
                                 ))
                                 .await;
-                            u_conn.close(
-                                QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
-                                b"invalid or duplicate uni lane",
-                            );
                             break;
                         }
                         input_opened = true;
@@ -8300,15 +8320,15 @@ async fn handle_client_transport(
                                             QuicLaneId::Input,
                                             &msg,
                                         ) {
+                                            i_conn.close(
+                                                QuicVarInt::from_u32(QUIC_ERR_DISALLOWED_MESSAGE),
+                                                b"disallowed message on input lane",
+                                            );
                                             let _ = i_err
                                                 .send(
                                                     "Disallowed message on QUIC Input lane".into(),
                                                 )
                                                 .await;
-                                            i_conn.close(
-                                                QuicVarInt::from_u32(QUIC_ERR_DISALLOWED_MESSAGE),
-                                                b"disallowed message on input lane",
-                                            );
                                             break;
                                         }
                                         if i_tx.send(msg).await.is_err() {
@@ -8335,13 +8355,13 @@ async fn handle_client_transport(
                 let d_err = lane_err_tx;
                 lane_tasks.push(tokio::spawn(async move {
                     if d_conn.read_datagram().await.is_ok() {
-                        let _ = d_err
-                            .send("Rejected unsolicited client-to-host QUIC datagram".into())
-                            .await;
                         d_conn.close(
                             QuicVarInt::from_u32(QUIC_ERR_DISALLOWED_MESSAGE),
                             b"unexpected client datagram",
                         );
+                        let _ = d_err
+                            .send("Rejected unsolicited client-to-host QUIC datagram".into())
+                            .await;
                     }
                 }));
             }

@@ -6270,21 +6270,35 @@ fn infer_active_rdp_layout_preset(
     host_configured: Option<RdpMonitorLayoutPreset>,
     monitors: &[versyxdesk_core::types::MonitorInfo],
 ) -> Option<RdpMonitorLayoutPreset> {
-    if let Some(p) = tracked {
-        return Some(p);
-    }
     if monitors.len() == 1 {
+        // Never highlight Dual1080p/Dual1440p when live topology is 1 monitor (e.g. server ignored
+        // MS-RDPEDISP or session reconnected to Single); only honor MatchLocal if explicitly chosen.
+        if tracked == Some(RdpMonitorLayoutPreset::MatchLocal)
+            || (tracked.is_none() && host_configured == Some(RdpMonitorLayoutPreset::MatchLocal))
+        {
+            return Some(RdpMonitorLayoutPreset::MatchLocal);
+        }
         return Some(RdpMonitorLayoutPreset::Single);
     }
     if monitors.len() == 2 {
-        if monitors.iter().all(|m| m.width == 1920 && m.height == 1080) {
+        let all_1080 = monitors.iter().all(|m| m.width == 1920 && m.height == 1080);
+        let all_1440 = monitors.iter().all(|m| m.width == 2560 && m.height == 1440);
+        if let Some(p) = tracked {
+            match p {
+                RdpMonitorLayoutPreset::Dual1080p if all_1080 => return Some(p),
+                RdpMonitorLayoutPreset::Dual1440p if all_1440 => return Some(p),
+                RdpMonitorLayoutPreset::MatchLocal => return Some(p),
+                _ => {}
+            }
+        }
+        if all_1080 {
             return Some(if host_configured == Some(RdpMonitorLayoutPreset::MatchLocal) {
                 RdpMonitorLayoutPreset::MatchLocal
             } else {
                 RdpMonitorLayoutPreset::Dual1080p
             });
         }
-        if monitors.iter().all(|m| m.width == 2560 && m.height == 1440) {
+        if all_1440 {
             return Some(if host_configured == Some(RdpMonitorLayoutPreset::MatchLocal) {
                 RdpMonitorLayoutPreset::MatchLocal
             } else {
@@ -6296,7 +6310,11 @@ fn infer_active_rdp_layout_preset(
     if monitors.len() > 2 {
         return Some(RdpMonitorLayoutPreset::MatchLocal);
     }
-    Some(host_configured.unwrap_or(RdpMonitorLayoutPreset::Single))
+    Some(
+        tracked
+            .or(host_configured)
+            .unwrap_or(RdpMonitorLayoutPreset::Single),
+    )
 }
 
 fn format_cwnd_bytes(bytes: u64) -> String {
@@ -6696,11 +6714,47 @@ mod tests {
             ),
             Some(RdpMonitorLayoutPreset::Dual1440p)
         );
+        // Stale multi-monitor tracked preset must NOT contradict live single-monitor topology
+        // (e.g. if server ignored MS-RDPEDISP or session reconnected to Single).
         assert_eq!(
             infer_active_rdp_layout_preset(
                 Some(RdpMonitorLayoutPreset::Dual1440p),
                 Some(RdpMonitorLayoutPreset::Single),
                 &[mk_mon(0, 1920, 1080)]
+            ),
+            Some(RdpMonitorLayoutPreset::Single)
+        );
+        // Stale Single tracked preset must NOT contradict live dual-1080p topology.
+        assert_eq!(
+            infer_active_rdp_layout_preset(
+                Some(RdpMonitorLayoutPreset::Single),
+                Some(RdpMonitorLayoutPreset::Single),
+                &[mk_mon(0, 1920, 1080), mk_mon(1, 1920, 1080)]
+            ),
+            Some(RdpMonitorLayoutPreset::Dual1080p)
+        );
+        // Tracked preset is honored when topology matches or before monitor list arrives.
+        assert_eq!(
+            infer_active_rdp_layout_preset(
+                Some(RdpMonitorLayoutPreset::Dual1440p),
+                Some(RdpMonitorLayoutPreset::Single),
+                &[mk_mon(0, 2560, 1440), mk_mon(1, 2560, 1440)]
+            ),
+            Some(RdpMonitorLayoutPreset::Dual1440p)
+        );
+        assert_eq!(
+            infer_active_rdp_layout_preset(
+                Some(RdpMonitorLayoutPreset::MatchLocal),
+                Some(RdpMonitorLayoutPreset::Single),
+                &[mk_mon(0, 1920, 1080), mk_mon(1, 1920, 1080)]
+            ),
+            Some(RdpMonitorLayoutPreset::MatchLocal)
+        );
+        assert_eq!(
+            infer_active_rdp_layout_preset(
+                Some(RdpMonitorLayoutPreset::Dual1440p),
+                Some(RdpMonitorLayoutPreset::Single),
+                &[]
             ),
             Some(RdpMonitorLayoutPreset::Dual1440p)
         );

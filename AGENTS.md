@@ -34,14 +34,15 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     ├── versyxdesk-core/               # Pure-Rust engine (zero GUI dependencies) + headless server
     │   ├── src/
     │   │   ├── bin/versyxdesk-server.rs # Headless REST/WS/MCP binary
-    │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/SHA-256), coop (multi-agent FIFO lease,
+    │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/DIB/DIBv5/SHA-256), coop (multi-agent FIFO lease,
     │   │   │                          # freshness barrier & Shared Board), discovery (mDNS/Tailscale/URI),
     │   │   │                          # hdr (scRGB FP16 / PQ10 ACES & Reinhard HDR→SDR),
-    │   │   │                          # native_proto, power (Wake-on-LAN MAC/Magic Packet), reachability (bounded TCP liveness),
+    │   │   │                          # native_proto, power (Wake-on-LAN MAC/Magic Packet), quic_transport (quinn/ring UDP + TLS 1.3),
+    │   │   │                          # rdp_drive (sandboxed RDPDR \\tsclient\VersyxDesk), reachability (bounded TCP liveness),
     │   │   │                          # ssh_tunnel (russh/ring), terminal_emu (VT100/ANSI/UTF-8 ConPTY emulator),
     │   │   │                          # ui_tree (UIA/redaction), ocr (WinRT Windows.Media.Ocr),
     │   │   │                          # video_codec (Win MF H.264/HEVC + BT.709 NV12),
-    │   │   │                          # direct_native, direct_rdp (ironrdp + RDPSND audio), direct_vnc, sandbox,
+    │   │   │                          # direct_native, direct_rdp (ironrdp + RDPSND/CLIPRDR/RDPDR/multi-monitor), direct_vnc, sandbox,
     │   │   │                          # framebuffer, canvas, dvr_cache (two-tier 1920px cache),
     │   │   │                          # dvr_export (WebP/GIF/MP4/Markdown), session_recorder (MP4/MKV muxer),
     │   │   │                          # keysyms, protocol, visual_diff,

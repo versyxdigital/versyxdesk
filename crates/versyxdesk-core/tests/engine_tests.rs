@@ -2256,6 +2256,11 @@ async fn direct_native_tls_end_to_end_live_session() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     // 1. Bad token must be rejected cleanly with DirectNativeEvent::Error
@@ -2590,6 +2595,11 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let (handle, mut ev_rx) = connect_direct_native(host);
@@ -4741,6 +4751,10 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         file_browser_allowed: false,
         remote_update: None,
         reconnect: None,
+        active_transport: None,
+        rdp_drive_enabled: false,
+        rdp_drive_read_only: false,
+        rdp_shared_dir: None,
     };
     let none_val = serde_json::to_value(&info).expect("serialize SessionInfo without hostVersion");
     assert!(
@@ -4929,6 +4943,11 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let session = DesktopSession::new(host, Some(64), Some(48));
@@ -5188,6 +5207,7 @@ fn config_store_audio_defaults_and_ui_volume_clamping() {
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
     assert_eq!(native_host.enable_audio, Some(true));
 
@@ -5218,6 +5238,7 @@ fn config_store_audio_defaults_and_ui_volume_clamping() {
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
     assert_eq!(rdp_host.enable_audio, Some(true));
 
@@ -5248,6 +5269,7 @@ fn config_store_audio_defaults_and_ui_volume_clamping() {
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
     assert_eq!(vnc_host.enable_audio, Some(false));
 
@@ -5483,6 +5505,11 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     // Part A: Modern host streams Opus frame on dedicated sink and processes SetAudio + AudioStatus
@@ -5796,6 +5823,11 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let session = DesktopSession::new(host, Some(64), Some(48));
@@ -6438,6 +6470,11 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let session = DesktopSession::new(host, Some(64), Some(48));
@@ -6615,6 +6652,11 @@ async fn auto_reconnect_skips_initial_failure_halts_on_disconnect_notice_and_exh
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     // 1. Initial connection failure (ever_connected == false) MUST NOT schedule auto-reconnect.
@@ -6936,6 +6978,8 @@ fn milestone2_json_camel_case_wire_contract() {
         host_ram_used_mb: Some(8192),
         host_ram_total_mb: Some(32768),
         host_ram_percent: Some(25.0),
+        quic_lost_packets: None,
+        quic_cwnd_bytes: None,
     };
     let tel_ev = serde_json::to_value(SessionStreamEvent::TelemetryUpdate { telemetry: tel })
         .unwrap();
@@ -7034,6 +7078,10 @@ fn milestone2_json_camel_case_wire_contract() {
             next_retry_at_ms: 1_766_200_000_000,
             last_error: Some("Connection reset by peer".into()),
         }),
+        active_transport: None,
+        rdp_drive_enabled: false,
+        rdp_drive_read_only: false,
+        rdp_shared_dir: None,
     };
     let info_json = serde_json::to_value(&info).unwrap();
     assert_eq!(info_json["clipboardImageSupported"], true);
@@ -7511,6 +7559,11 @@ async fn milestone3_direct_native_ui_tree_roundtrip_and_legacy_gating() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     // Conn 0: v0.1.9 Native host
@@ -8023,6 +8076,11 @@ async fn milestone3_reconnect_resets_uia_and_handle_inflight_limits_and_disconne
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let (handle, mut ev_rx) = connect_direct_native(host_cfg.clone());
@@ -8544,6 +8602,11 @@ async fn m4_pinned_tls_cert_enforced_pre_auth_and_blocks_mitm() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     // 1. Mismatched pin MUST fail BEFORE sending ClientAuth and be non-recoverable
@@ -8808,6 +8871,11 @@ async fn m4_remote_host_update_end_to_end_with_restart_and_auto_reconnect() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let sess = DesktopSession::new(host_cfg, Some(64), Some(48));
@@ -9317,6 +9385,7 @@ fn config_store_upsert_host_clears_password_on_empty_string_and_preserves_on_non
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     };
 
     // 1. Create Host A with an access token
@@ -9761,6 +9830,7 @@ fn saved_region_upsert_uses_unicode_case_folding_matching_delete() {
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
 
     let after_first = store
@@ -10274,6 +10344,11 @@ async fn direct_native_cursor_shape_sync_negotiates_and_gates_legacy_hosts() {
         ssh_tunnel: None,
             created_at: String::new(),
             updated_at: String::new(),
+            transport_mode: None,
+            rdp_monitor_layout: None,
+            rdp_drive_redirection: None,
+            rdp_shared_dir: None,
+            rdp_drive_read_only: None,
         };
 
         let (handle, mut ev_rx) =
@@ -10634,6 +10709,11 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let session = DesktopSession::new(host, None, None);
@@ -11134,6 +11214,11 @@ async fn desktop_session_multi_monitor_subscribe_frames_mouse_and_legacy_gating(
         ssh_tunnel: None,
             created_at: String::new(),
             updated_at: String::new(),
+            transport_mode: None,
+            rdp_monitor_layout: None,
+            rdp_drive_redirection: None,
+            rdp_shared_dir: None,
+            rdp_drive_read_only: None,
         };
 
         let session = DesktopSession::new(host, Some(16), Some(16));
@@ -11423,6 +11508,11 @@ async fn desktop_session_multi_monitor_auto_resubscribe_and_disconnect_unsubscri
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let session = DesktopSession::new(host, Some(16), Some(16));
@@ -11526,6 +11616,11 @@ async fn set_subscribed_monitors_preserves_live_receivers_and_drops_unreferenced
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let session = DesktopSession::new(sandbox_host, Some(1280), Some(720));
@@ -11754,6 +11849,11 @@ async fn single_monitor_non_zero_primary_sends_no_subscribe_and_exit_sends_empty
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let session = DesktopSession::new(host, Some(1920), Some(1080));
@@ -11948,6 +12048,11 @@ async fn test_mcp_approval_gate_populates_ghost_action_preview_for_single_and_se
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let session = std::sync::Arc::new(DesktopSession::new(host, Some(1280), Some(720)));
@@ -14027,6 +14132,7 @@ async fn native_v2_chunked_upload_pull_cancel_collision_and_rest_e2e() {
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
     let host_id = host_cfg.id.clone();
 
@@ -14542,6 +14648,7 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
     let sess = SESSION_MANAGER
         .create_session(&host_v2.id, Some(1280), Some(720))
@@ -14834,6 +14941,7 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
     let leg_sess = SESSION_MANAGER
         .create_session(&host_leg.id, Some(1280), Some(720))
@@ -15411,6 +15519,7 @@ async fn test_m8_p2_wol_persistence_and_rest_api() {
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
     let no_mac_resp = client
         .post(format!("{base}/api/hosts/{}/wake", no_mac_host.id))
@@ -15788,6 +15897,7 @@ async fn test_m8_p2_remote_power_rest_e2e_and_mcp_exclusion() {
             mac_address: None,
             wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
         })
     };
     let h_ok = make_host("M8 Power Allowed", port_ok);
@@ -16453,6 +16563,7 @@ fn m9_p1_rdpsnd_format_negotiation_decoding_resampling_and_guards() {
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
     assert_eq!(rdp_default.enable_audio, Some(true));
 
@@ -16483,6 +16594,7 @@ fn m9_p1_rdpsnd_format_negotiation_decoding_resampling_and_guards() {
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
     assert_eq!(rdp_opt_out.enable_audio, Some(false));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -16909,6 +17021,11 @@ async fn desktop_session_display_mode_roundtrip_auto_revert_and_legacy_gating() 
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
     let sess = DesktopSession::new(host_cfg, None, None);
     let mut ev_rx = sess.subscribe_events();
@@ -17209,6 +17326,11 @@ async fn knock_to_connect_approve_deny_cancel_and_privacy_curtain_e2e() {
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     // Scenario A: Knock -> AuthPending -> Owner Approves -> Privacy Curtain toggle + unsolicited off
@@ -17954,6 +18076,11 @@ async fn desktop_session_video_codec_config_status_and_legacy_gating_e2e() {
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let sess = DesktopSession::new(host_cfg, None, None);
@@ -18496,6 +18623,11 @@ async fn live_power_policy_broadcast_updates_session_info_and_hevc_stepdown_reac
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let sess = DesktopSession::new(host_cfg, None, None);
@@ -18897,6 +19029,11 @@ async fn m10_p2_scoped_token_ready_forces_watch_mode_and_expiry_halts_reconnect(
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
     let session = DesktopSession::new(host, None, None);
 
@@ -19326,6 +19463,11 @@ async fn m10_p4_ssh_bastion_end_to_end_native_tls_pin_and_secret_sealing() {
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     // 5a. Wrong host key pin MUST fail closed AND halt DesktopSession auto-reconnect immediately!
@@ -21787,6 +21929,7 @@ async fn milestone11_phase4_concurrent_agents_unified_approvals_and_fleet_dispat
             enable_audio: Some(false),
             color_depth: None,
             tags: None,
+            ..Default::default()
         })
     };
     let first_sb = mk_temp_sandbox("a");
@@ -22345,6 +22488,7 @@ async fn milestone11_phase5_region_watchers_visual_settle_change_playbook_and_re
         enable_audio: Some(false),
         color_depth: None,
         tags: None,
+        ..Default::default()
     });
     let other_host_pb = CONFIG_STORE
         .upsert_playbook(UpsertPlaybookInput {
@@ -22576,6 +22720,7 @@ async fn milestone11_phase5_region_watchers_visual_settle_change_playbook_and_re
         enable_audio: Some(false),
         color_depth: None,
         tags: None,
+        ..Default::default()
     });
     let seq0_sess = SESSION_MANAGER
         .create_session(&unreach_host.id, None, None)
@@ -24694,6 +24839,11 @@ async fn milestone12_phase2_review_hardening_and_stale_races() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
     let native_sess = DesktopSession::new(native_host, Some(64), Some(48));
     for _ in 0..100 {
@@ -25317,6 +25467,11 @@ async fn milestone12_phase3_windows_coop_board_and_25_mcp_tools() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
     let legacy_sess = DesktopSession::new(make_native_host("native-legacy-p3"), Some(1280), Some(720));
     for _ in 0..100 {
@@ -28520,6 +28675,11 @@ async fn direct_native_multi_monitor_video_frames_route_only_when_negotiated_and
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
     let (handle, mut ev_rx) = connect_direct_native(host);
 
@@ -28808,6 +28968,11 @@ async fn phase3_relative_mouse_protocol_coalescing_legacy_gating_and_human_only_
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     // Conn 0: legacy host
@@ -28915,6 +29080,11 @@ async fn phase3_relative_mouse_protocol_coalescing_legacy_gating_and_human_only_
             ssh_tunnel: None,
             created_at: String::new(),
             updated_at: String::new(),
+            transport_mode: None,
+            rdp_monitor_layout: None,
+            rdp_drive_redirection: None,
+            rdp_shared_dir: None,
+            rdp_drive_read_only: None,
         },
         None,
         None,
@@ -29058,6 +29228,11 @@ async fn phase3_relative_mouse_protocol_coalescing_legacy_gating_and_human_only_
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let sess0 = DesktopSession::new(make_sess_host("p3-sess-0"), None, None);
@@ -29430,6 +29605,11 @@ async fn phase4_pen_pinch_precision_scroll_legacy_gating_and_human_only_surface(
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     // Conn 0: direct_native against legacy host must suppress 0x37 & 0x38 completely.
@@ -31568,6 +31748,11 @@ fn m15_test_native_host(id: &str, port: u16, token: &str) -> versyxdesk_core::ty
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
         created_at: String::new(),
         updated_at: String::new(),
     }
@@ -34166,4 +34351,1314 @@ async fn m15_duplicate_download_rejection_and_cancel_during_resume_no_resurrecti
     sess.dispose();
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+
+#[tokio::test]
+async fn m16_phase1_host_config_transport_and_rdp_parity_sanitization_and_mcp_redaction() {
+    use versyxdesk_core::mcp::{handle_mcp_json_rpc, redact_session_info_for_mcp};
+    use versyxdesk_core::store::config::{
+        ConfigStore, UpsertHostInput, sanitize_optional_rdp_shared_dir,
+    };
+    use versyxdesk_core::types::{
+        ActiveTransportKind, HostProtocol, NativeTransportMode, RdpMonitorLayoutPreset,
+    };
+
+    // 1. Path validator blocks UNC, mixed-slash UNC/device, drive roots, relative/drive-relative,
+    //    ADS, wildcards, reserved DOS device names, trailing dots/spaces, traversal, and control/BiDi chars
+    for rejected in [
+        "",
+        "   ",
+        r"\\server\share",
+        r"\/server\share",
+        r"/\?\C:\Temp",
+        "//server/share",
+        r"\\.\PhysicalDrive0",
+        r"\\?\C:\Temp",
+        r"C:\",
+        "C:/",
+        r"C:\...",
+        r"C:\. \",
+        r"C:\.\",
+        "C:foo",
+        r"\Windows",
+        r"relative\folder",
+        r"C:\Users\Demo\..\Windows",
+        r"C:\Users\Demo\.. \Windows",
+        r"C:\Temp\dir:stream",
+        r"C:\Temp\bad*",
+        r"C:\Temp\bad?",
+        r"C:\Temp\a<b",
+        r"C:\Temp\a|b",
+        r"C:\Temp\CON",
+        r"C:\Temp\CON .txt",
+        r"C:\Temp\NUL  .log",
+        "C:\\Temp\\COM\u{00B9}",
+        "C:\\Temp\\LPT\u{00B2}.txt",
+        r"C:\Temp\CONIN$",
+        r"C:\Temp\.\Sub",
+        r"C:\Temp\aux.txt",
+        r"C:\Temp\nul",
+        r"C:\Temp\COM1",
+        r"C:\Temp\LPT9.log",
+        r"C:\Temp\prn.",
+        r"C:\Temp\foo.",
+        r"C:\Temp\foo \bar",
+        "C:\\Users\\Demo\u{202E}txt",
+        "C:\\Users\\Demo\u{2028}sub",
+        "C:\\Users\\Demo\u{2029}sub",
+        "C:\\Users\\Demo\0sub",
+        "C:\\Users\\Demo\nsub",
+    ] {
+        assert_eq!(
+            sanitize_optional_rdp_shared_dir(rejected),
+            None,
+            "expected rejected rdp_shared_dir: {rejected:?}"
+        );
+    }
+    assert_eq!(
+        sanitize_optional_rdp_shared_dir(r"  C:\Users\Demo\RdpShare  "),
+        Some(r"C:\Users\Demo\RdpShare".to_string())
+    );
+    assert_eq!(
+        sanitize_optional_rdp_shared_dir(r"D:\Shared\Work\"),
+        Some(r"D:\Shared\Work".to_string())
+    );
+    assert_eq!(
+        sanitize_optional_rdp_shared_dir("c:/Users/Demo/Share"),
+        Some(r"C:\Users\Demo\Share".to_string())
+    );
+
+    // 1b. JSON wire-name contract for M16 enums
+    assert_eq!(
+        serde_json::to_string(&NativeTransportMode::Auto).unwrap(),
+        "\"auto\""
+    );
+    assert_eq!(
+        serde_json::to_string(&NativeTransportMode::Quic).unwrap(),
+        "\"quic\""
+    );
+    assert_eq!(
+        serde_json::to_string(&NativeTransportMode::Tcp).unwrap(),
+        "\"tcp\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ActiveTransportKind::Quic).unwrap(),
+        "\"quic\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ActiveTransportKind::Tcp).unwrap(),
+        "\"tcp\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ActiveTransportKind::SshTcp).unwrap(),
+        "\"ssh_tcp\""
+    );
+    assert_eq!(
+        serde_json::to_string(&RdpMonitorLayoutPreset::Single).unwrap(),
+        "\"single\""
+    );
+    assert_eq!(
+        serde_json::to_string(&RdpMonitorLayoutPreset::Dual1080p).unwrap(),
+        "\"dual1080p\""
+    );
+    assert_eq!(
+        serde_json::to_string(&RdpMonitorLayoutPreset::Dual1440p).unwrap(),
+        "\"dual1440p\""
+    );
+    assert_eq!(
+        serde_json::to_string(&RdpMonitorLayoutPreset::MatchLocal).unwrap(),
+        "\"match_local\""
+    );
+
+    // 2. ConfigStore persistence & protocol scoping
+    let tmp = std::env::temp_dir().join(format!("vxd-m16-p1-cfg-{}", uuid::Uuid::new_v4()));
+    let store = ConfigStore::new_at(tmp.clone());
+
+    let native = store.upsert_host(UpsertHostInput {
+        id: Some("m16-native".into()),
+        name: "QUIC PC".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "192.0.2.20".into(),
+        port: Some(4685),
+        transport_mode: Some(NativeTransportMode::Quic),
+        // RDP-only fields must be dropped on Native hosts
+        rdp_monitor_layout: Some(RdpMonitorLayoutPreset::Dual1080p),
+        rdp_drive_redirection: Some(true),
+        rdp_shared_dir: Some(r"C:\Users\Demo\RdpShare".into()),
+        rdp_drive_read_only: Some(true),
+        ..Default::default()
+    });
+    assert_eq!(native.transport_mode, Some(NativeTransportMode::Quic));
+    assert_eq!(native.rdp_monitor_layout, None);
+    assert_eq!(native.rdp_drive_redirection, None);
+    assert_eq!(native.rdp_shared_dir, None);
+    assert_eq!(native.rdp_drive_read_only, None);
+
+    let rdp = store.upsert_host(UpsertHostInput {
+        id: Some("m16-rdp".into()),
+        name: "RDP PC".into(),
+        protocol: Some(HostProtocol::Rdp),
+        hostname: "192.0.2.30".into(),
+        port: Some(3389),
+        // Native-only fields must be dropped on RDP hosts
+        transport_mode: Some(NativeTransportMode::Quic),
+        rdp_monitor_layout: Some(RdpMonitorLayoutPreset::Dual1440p),
+        rdp_drive_redirection: Some(true),
+        rdp_shared_dir: Some(r"C:\Users\Demo\RdpShare".into()),
+        rdp_drive_read_only: Some(true),
+        ..Default::default()
+    });
+    assert_eq!(rdp.transport_mode, None);
+    assert_eq!(rdp.rdp_monitor_layout, Some(RdpMonitorLayoutPreset::Dual1440p));
+    assert_eq!(rdp.rdp_drive_redirection, Some(true));
+    assert_eq!(rdp.rdp_shared_dir.as_deref(), Some(r"C:\Users\Demo\RdpShare"));
+    assert_eq!(rdp.rdp_drive_read_only, Some(true));
+
+    // Reload from disk and verify public host projection preserves fields
+    let reloaded = ConfigStore::new_at(tmp.clone());
+    let pub_rdp = ConfigStore::to_public_host(&reloaded.get_host("m16-rdp").unwrap());
+    assert_eq!(pub_rdp.rdp_monitor_layout, Some(RdpMonitorLayoutPreset::Dual1440p));
+    assert_eq!(pub_rdp.rdp_drive_redirection, Some(true));
+    assert_eq!(
+        pub_rdp.rdp_shared_dir.as_deref(),
+        Some(r"C:\Users\Demo\RdpShare")
+    );
+    assert_eq!(pub_rdp.rdp_drive_read_only, Some(true));
+
+    // Empty rdp_shared_dir on update clears it cleanly
+    let cleared = reloaded.upsert_host(UpsertHostInput {
+        id: Some("m16-rdp".into()),
+        name: "RDP PC".into(),
+        protocol: Some(HostProtocol::Rdp),
+        hostname: "192.0.2.30".into(),
+        port: Some(3389),
+        rdp_shared_dir: Some(String::new()),
+        ..Default::default()
+    });
+    assert_eq!(cleared.rdp_shared_dir, None);
+    assert_eq!(
+        cleared.rdp_monitor_layout,
+        Some(RdpMonitorLayoutPreset::Dual1440p)
+    );
+
+    // 2b. On-disk tampered config.json (both full load_from AND partial hydrate_partial)
+    //     must scrub malicious rdpSharedDir & cross-protocol fields, and pre-M16 configs load cleanly.
+    let tamper_dir = std::env::temp_dir().join(format!("vxd-m16-p1-tamper-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tamper_dir).unwrap();
+    let tampered_json = serde_json::json!({
+        "hosts": [
+            {
+                "id": "tampered-rdp",
+                "name": "Tampered RDP",
+                "protocol": "rdp",
+                "hostname": "192.0.2.40",
+                "port": 3389,
+                "transportMode": "quic",
+                "rdpMonitorLayout": "dual1080p",
+                "rdpDriveRedirection": true,
+                "rdpSharedDir": r"\/evil\share",
+                "rdpDriveReadOnly": true,
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z"
+            },
+            {
+                "id": "tampered-native",
+                "name": "Tampered Native",
+                "protocol": "native",
+                "hostname": "192.0.2.41",
+                "port": 4685,
+                "transportMode": "quic",
+                "rdpMonitorLayout": "dual1440p",
+                "rdpDriveRedirection": true,
+                "rdpSharedDir": r"C:\Users\Demo\Share",
+                "rdpDriveReadOnly": true,
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z"
+            },
+            {
+                "id": "legacy-pre-m16",
+                "name": "Legacy Pre-M16",
+                "protocol": "rdp",
+                "hostname": "192.0.2.42",
+                "port": 3389,
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z"
+            }
+        ]
+    });
+    std::fs::write(
+        tamper_dir.join("config.json"),
+        serde_json::to_string_pretty(&tampered_json).unwrap(),
+    )
+    .unwrap();
+    let loaded_tampered = ConfigStore::new_at(tamper_dir.clone());
+    let h_rdp = loaded_tampered.get_host("tampered-rdp").unwrap();
+    assert_eq!(h_rdp.transport_mode, None);
+    assert_eq!(h_rdp.rdp_shared_dir, None);
+    assert_eq!(h_rdp.rdp_monitor_layout, Some(RdpMonitorLayoutPreset::Dual1080p));
+    let h_nat = loaded_tampered.get_host("tampered-native").unwrap();
+    assert_eq!(h_nat.transport_mode, Some(NativeTransportMode::Quic));
+    assert_eq!(h_nat.rdp_monitor_layout, None);
+    assert_eq!(h_nat.rdp_drive_redirection, None);
+    assert_eq!(h_nat.rdp_shared_dir, None);
+    assert_eq!(h_nat.rdp_drive_read_only, None);
+    let h_leg = loaded_tampered.get_host("legacy-pre-m16").unwrap();
+    assert_eq!(h_leg.transport_mode, None);
+    assert_eq!(h_leg.rdp_monitor_layout, None);
+    assert_eq!(h_leg.rdp_drive_redirection, None);
+    assert_eq!(h_leg.rdp_shared_dir, None);
+    assert_eq!(h_leg.rdp_drive_read_only, None);
+
+    // Partial recovery path (corrupt top-level `activeProvider` forces hydrate_partial)
+    let partial_dir = std::env::temp_dir().join(format!("vxd-m16-p1-partial-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&partial_dir).unwrap();
+    let partial_json = serde_json::json!({
+        "activeProvider": 99999,
+        "hosts": [
+            {
+                "id": "partial-rdp",
+                "name": "Partial RDP",
+                "protocol": "rdp",
+                "hostname": "192.0.2.43",
+                "port": 3389,
+                "transportMode": "quic",
+                "rdpSharedDir": r"C:\Temp\CON",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z"
+            }
+        ]
+    });
+    std::fs::write(
+        partial_dir.join("config.json"),
+        serde_json::to_string_pretty(&partial_json).unwrap(),
+    )
+    .unwrap();
+    let loaded_partial = ConfigStore::new_at(partial_dir.clone());
+    let h_part = loaded_partial.get_host("partial-rdp").unwrap();
+    assert_eq!(h_part.transport_mode, None);
+    assert_eq!(h_part.rdp_shared_dir, None);
+
+    // 3. MCP session info redaction strips local rdp_shared_dir while preserving non-path state
+    let sess = versyxdesk_core::desktop::session_manager::DesktopSession::new(
+        rdp.clone(),
+        None,
+        None,
+    );
+    let mut sess_info = sess.get_info();
+    sess.dispose();
+    sess_info.active_transport = Some(ActiveTransportKind::Quic);
+    sess_info.rdp_drive_enabled = true;
+    sess_info.rdp_drive_read_only = true;
+    sess_info.rdp_shared_dir = Some(r"C:\Users\PrivateUser\RdpShare".into());
+    let redacted = redact_session_info_for_mcp(sess_info);
+    assert_eq!(redacted.rdp_shared_dir, None);
+    assert_eq!(redacted.active_transport, Some(ActiveTransportKind::Quic));
+    assert!(redacted.rdp_drive_enabled);
+    assert!(redacted.rdp_drive_read_only);
+
+    // 4. REST POST/PUT /api/hosts validation + live MCP desktop_list_hosts & resources/read redaction
+    let srv = start_server("127.0.0.1", 0, None)
+        .await
+        .expect("start ephemeral M16 server");
+    let base = format!("http://{}", srv.local_addr);
+    let http = reqwest::Client::new();
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let rest_rdp_id = format!("m16-rest-rdp-{suffix}");
+    let rest_nat_id = format!("m16-rest-nat-{suffix}");
+
+    // 4a. Reject malformed rdpSharedDir on POST /api/hosts (400 Bad Request)
+    for bad_dir in [r"\/evil\share", r"C:\", r"C:\Temp\CON", r"C:\Users\Demo\..\Windows"] {
+        let resp = http
+            .post(format!("{base}/api/hosts"))
+            .json(&serde_json::json!({
+                "id": format!("m16-bad-{suffix}"),
+                "name": "Bad RDP",
+                "protocol": "rdp",
+                "hostname": "192.0.2.50",
+                "port": 3389,
+                "rdpSharedDir": bad_dir
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "expected 400 for rdpSharedDir={bad_dir:?}"
+        );
+    }
+
+    // 4b. Reject rdpSharedDir on Sandbox host (400 Bad Request)
+    let sandbox_resp = http
+        .post(format!("{base}/api/hosts"))
+        .json(&serde_json::json!({
+            "id": format!("m16-bad-sb-{suffix}"),
+            "name": "Bad Sandbox",
+            "protocol": "sandbox",
+            "hostname": "127.0.0.1",
+            "port": 0,
+            "rdpSharedDir": r"C:\Users\Demo\RdpShare"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sandbox_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 4c. Create valid RDP + Native hosts via REST and verify PUT update & clear
+    let create_rdp = http
+        .post(format!("{base}/api/hosts"))
+        .json(&serde_json::json!({
+            "id": rest_rdp_id,
+            "name": format!("M16 REST RDP {suffix}"),
+            "protocol": "rdp",
+            "hostname": "192.0.2.51",
+            "port": 3389,
+            "rdpMonitorLayout": "dual1440p",
+            "rdpDriveRedirection": true,
+            "rdpSharedDir": r"C:\Users\PrivateRestUser\SecretRdpShare",
+            "rdpDriveReadOnly": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_rdp.status(), reqwest::StatusCode::CREATED);
+    let created_rdp_json: serde_json::Value = create_rdp.json().await.unwrap();
+    let created_rdp = &created_rdp_json["host"];
+    assert_eq!(created_rdp["rdpMonitorLayout"], "dual1440p");
+    assert_eq!(created_rdp["rdpDriveRedirection"], true);
+    assert_eq!(created_rdp["rdpDriveReadOnly"], true);
+    assert_eq!(
+        created_rdp["rdpSharedDir"],
+        r"C:\Users\PrivateRestUser\SecretRdpShare"
+    );
+
+    let create_nat = http
+        .post(format!("{base}/api/hosts"))
+        .json(&serde_json::json!({
+            "id": rest_nat_id,
+            "name": format!("M16 REST Native {suffix}"),
+            "protocol": "native",
+            "hostname": "192.0.2.52",
+            "port": 4685,
+            "transportMode": "quic"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_nat.status(), reqwest::StatusCode::CREATED);
+    let created_nat_json: serde_json::Value = create_nat.json().await.unwrap();
+    assert_eq!(created_nat_json["host"]["transportMode"], "quic");
+
+    // 4d. MCP desktop_list_hosts MUST redact rdpSharedDir while preserving non-path M16 fields
+    let mcp_hosts = handle_mcp_json_rpc(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": { "name": "desktop_list_hosts", "arguments": {} }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mcp_hosts["result"]["isError"], false);
+    let mcp_hosts_text = mcp_hosts["result"]["content"][0]["text"]
+        .as_str()
+        .expect("mcp hosts text");
+    assert!(
+        !mcp_hosts_text.contains("PrivateRestUser") && !mcp_hosts_text.contains("SecretRdpShare"),
+        "MCP desktop_list_hosts leaked local rdpSharedDir: {mcp_hosts_text}"
+    );
+    let mcp_hosts_val: serde_json::Value = serde_json::from_str(mcp_hosts_text).unwrap();
+    let mcp_rdp = mcp_hosts_val["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == rest_rdp_id)
+        .expect("rdp host in MCP list");
+    assert!(mcp_rdp.get("rdpSharedDir").is_none() || mcp_rdp["rdpSharedDir"].is_null());
+    assert_eq!(mcp_rdp["rdpMonitorLayout"], "dual1440p");
+    assert_eq!(mcp_rdp["rdpDriveRedirection"], true);
+    assert_eq!(mcp_rdp["rdpDriveReadOnly"], true);
+
+    // 4e. MCP resources/read on versyxdesk://sessions/{id}/info MUST redact rdpSharedDir from BOTH
+    //     `host` and `session` sub-objects when the host has a real local rdpSharedDir configured!
+    let rdp_sess_resp = http
+        .post(format!("{base}/api/sessions"))
+        .json(&serde_json::json!({ "hostId": rest_rdp_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rdp_sess_resp.status(), reqwest::StatusCode::CREATED);
+    let rdp_sess_val: serde_json::Value = rdp_sess_resp.json().await.unwrap();
+    let rdp_sid = rdp_sess_val["session"]["id"].as_str().unwrap().to_string();
+    let info_res = handle_mcp_json_rpc(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "resources/read",
+            "params": { "uri": format!("versyxdesk://sessions/{rdp_sid}/info") }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let info_text = info_res["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("session info JSON");
+    assert!(
+        !info_text.contains("PrivateRestUser") && !info_text.contains("SecretRdpShare"),
+        "MCP versyxdesk://sessions/{{id}}/info leaked local rdpSharedDir: {info_text}"
+    );
+    let info_val: serde_json::Value = serde_json::from_str(info_text).unwrap();
+    assert_eq!(info_val["host"]["id"], rest_rdp_id);
+    assert!(
+        info_val["host"].get("rdpSharedDir").is_none() || info_val["host"]["rdpSharedDir"].is_null()
+    );
+    assert!(
+        info_val["session"].get("rdpSharedDir").is_none()
+            || info_val["session"]["rdpSharedDir"].is_null()
+    );
+    let _ = http
+        .delete(format!("{base}/api/sessions/{rdp_sid}"))
+        .send()
+        .await;
+
+    // 4f. PUT /api/hosts/{id} rejects invalid rdpSharedDir and clears on empty string
+    let bad_put = http
+        .put(format!("{base}/api/hosts/{rest_rdp_id}"))
+        .json(&serde_json::json!({
+            "name": format!("M16 REST RDP {suffix}"),
+            "protocol": "rdp",
+            "hostname": "192.0.2.51",
+            "port": 3389,
+            "rdpSharedDir": r"\\unc\escape"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_put.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let clear_put = http
+        .put(format!("{base}/api/hosts/{rest_rdp_id}"))
+        .json(&serde_json::json!({
+            "name": format!("M16 REST RDP {suffix}"),
+            "protocol": "rdp",
+            "hostname": "192.0.2.51",
+            "port": 3389,
+            "rdpSharedDir": ""
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_put.status(), reqwest::StatusCode::OK);
+    let cleared_json: serde_json::Value = clear_put.json().await.unwrap();
+    let cleared_host = &cleared_json["host"];
+    assert!(cleared_host.get("rdpSharedDir").is_none() || cleared_host["rdpSharedDir"].is_null());
+
+    // Cleanup global test hosts & server
+    CONFIG_STORE.delete_host(&rest_rdp_id);
+    CONFIG_STORE.delete_host(&rest_nat_id);
+    srv.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tamper_dir);
+    let _ = std::fs::remove_dir_all(&partial_dir);
+}
+
+#[tokio::test]
+async fn m16_phase2_client_quic_modes_fallback_pin_ssh_guard_audio_and_lane_allowlist() {
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::audio::{AUDIO_SAMPLE_RATE, SessionAudioPacket};
+    use versyxdesk_core::desktop::direct_native::{
+        AudioSinkSlot, DirectNativeEvent, connect_direct_native_full,
+    };
+    use versyxdesk_core::desktop::native_proto::{
+        AudioCodec, AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeMessage,
+        ServerHelloPayload, build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+        load_or_generate_host_cert, read_native_message, verify_client_auth_hmac,
+        write_native_message,
+    };
+    use versyxdesk_core::desktop::quic_transport::{
+        AudioDatagramSendResult, ConnectionError as QuicConnectionError,
+        QUIC_ERR_DISALLOWED_MESSAGE, QuicLaneId, VarInt, bind_quic_server_endpoint,
+        read_lane_header, try_send_audio_datagram, write_lane_header,
+    };
+    use versyxdesk_core::desktop::session_manager::is_non_recoverable_disconnect_error;
+    use versyxdesk_core::types::{
+        ActiveTransportKind, HostConfig, HostProtocol, MonitorInfo, NativeTransportMode,
+        SshAuthMethod, SshTunnelConfig,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("vxd-m16-p2-cli-{}", uuid::Uuid::new_v4()));
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp).unwrap();
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
+    let secret = "VXD-DEMO-M16-CLI-9999".to_string();
+
+    // 1. SSH Jump Host + explicit Quic mode MUST fail immediately and be non-recoverable
+    let mut ssh_quic_host = m15_test_native_host("m16-ssh-quic", 4685, &secret);
+    ssh_quic_host.transport_mode = Some(NativeTransportMode::Quic);
+    ssh_quic_host.ssh_tunnel = Some(SshTunnelConfig {
+        enabled: true,
+        jump_host: "192.0.2.99".into(),
+        jump_port: 22,
+        username: "demo".into(),
+        auth_method: SshAuthMethod::Password,
+        private_key_path: None,
+        key_passphrase: None,
+        password: Some("demo".into()),
+        pinned_host_key_sha256: None,
+        use_known_hosts: false,
+    });
+    let (ssh_h, mut ssh_rx) =
+        connect_direct_native_full(ssh_quic_host, false, None, None, None, None);
+    let ssh_err = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = ssh_rx.recv().await {
+            if let DirectNativeEvent::Error(e) = ev {
+                return e;
+            }
+        }
+        panic!("expected ssh+quic error");
+    })
+    .await
+    .expect("ssh+quic error");
+    assert!(is_non_recoverable_disconnect_error(&ssh_err));
+    ssh_h.close();
+
+    // 2. TCP-only mock server (no UDP bound on port): Auto falls back seamlessly to Tcp!
+    let tcp_only_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_only_port = tcp_only_listener.local_addr().unwrap().port();
+    let tcp_acceptor = TlsAcceptor::from(
+        build_server_tls_config(cert_der.clone(), key_der.clone()).unwrap(),
+    );
+    let tcp_secret = secret.clone();
+    let tcp_srv = tokio::spawn(async move {
+        let (tcp, _) = tcp_only_listener.accept().await.unwrap();
+        let mut tls = tcp_acceptor.accept(tcp).await.unwrap();
+        let nonce = [0x12u8; 32];
+        write_native_message(
+            &mut tls,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce,
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let NativeMessage::ClientAuth(ca) = read_native_message(&mut tls).await.unwrap() else {
+            panic!("expected ClientAuth");
+        };
+        assert!(verify_client_auth_hmac(
+            &tcp_secret,
+            &cert_sha256,
+            &nonce,
+            &ca.client_nonce,
+            &ca.hmac_sha256
+        ));
+        let shmac = compute_server_auth_hmac(&tcp_secret, &cert_sha256, &nonce, &ca.client_nonce);
+        write_native_message(
+            &mut tls,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "OK".into(),
+                server_hmac: shmac,
+                host_name: "TcpOnly".into(),
+                host_version: "0.1.29".into(),
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Display 1".into(),
+                    width: 64,
+                    height: 64,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                    hdr: false,
+                }],
+                active_monitor: 0,
+                width: 64,
+                height: 64,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+
+    let mut auto_tcp_host = m15_test_native_host("m16-auto-tcp", tcp_only_port, &secret);
+    auto_tcp_host.transport_mode = Some(NativeTransportMode::Auto);
+    let (h_auto, mut rx_auto) =
+        connect_direct_native_full(auto_tcp_host, false, None, None, None, None);
+    let got_transport = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx_auto.recv().await {
+            if let DirectNativeEvent::Ready {
+                active_transport, ..
+            } = ev
+            {
+                return active_transport;
+            }
+        }
+        panic!("expected Ready over TCP fallback");
+    })
+    .await
+    .expect("Auto fallback to TCP");
+    assert_eq!(got_transport, ActiveTransportKind::Tcp);
+    h_auto.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), tcp_srv).await;
+
+    // 3. Mock QUIC server:
+    //    Conn 0: Cert pin mismatch rejected BEFORE client sends ClientAuth!
+    //    Conn 1: Valid QUIC auth -> audio datagram + fallback Audio Uni stream -> host sends
+    //            disallowed Pong on Media lane -> client closes with QUIC_ERR_DISALLOWED_MESSAGE!
+    let quic_ep = bind_quic_server_endpoint(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        cert_der.clone(),
+        key_der.clone(),
+    )
+    .unwrap();
+    let quic_port = quic_ep.local_addr().unwrap().port();
+    let (pin_saw_stream_tx, pin_saw_stream_rx) = tokio::sync::oneshot::channel::<bool>();
+    let (bad_lane_code_tx, bad_lane_code_rx) = tokio::sync::oneshot::channel::<u32>();
+    let quic_secret = secret.clone();
+
+    let quic_srv = tokio::spawn(async move {
+        // Conn 0: mismatched pinned_cert_sha256 -> client must close BEFORE opening Control stream
+        {
+            let inc = quic_ep.accept().await.unwrap();
+            let conn = inc.await.unwrap();
+            let saw_bi = tokio::time::timeout(Duration::from_millis(400), conn.accept_bi())
+                .await
+                .is_ok_and(|r| r.is_ok());
+            let _ = pin_saw_stream_tx.send(saw_bi);
+        }
+
+        // Conn 1: valid auth + datagram audio + fallback uni audio + disallowed Media message
+        {
+            let inc = quic_ep.accept().await.unwrap();
+            let conn = inc.await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            assert_eq!(read_lane_header(&mut recv).await.unwrap(), QuicLaneId::Control);
+            let nonce = [0x34u8; 32];
+            write_native_message(
+                &mut send,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: String::new(),
+                    nonce,
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+            let NativeMessage::ClientAuth(ca) = read_native_message(&mut recv).await.unwrap()
+            else {
+                panic!("expected ClientAuth");
+            };
+            assert!(verify_client_auth_hmac(
+                &quic_secret,
+                &cert_sha256,
+                &nonce,
+                &ca.client_nonce,
+                &ca.hmac_sha256
+            ));
+            let shmac =
+                compute_server_auth_hmac(&quic_secret, &cert_sha256, &nonce, &ca.client_nonce);
+            write_native_message(
+                &mut send,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "OK".into(),
+                    server_hmac: shmac,
+                    host_name: "QuicMock".into(),
+                    host_version: "0.1.29".into(),
+                    monitors: vec![MonitorInfo {
+                        index: 0,
+                        name: "Display 1".into(),
+                        width: 64,
+                        height: 64,
+                        x: 0,
+                        y: 0,
+                        primary: true,
+                        hdr: false,
+                    }],
+                    active_monitor: 0,
+                    width: 64,
+                    height: 64,
+                    audio_supported: true,
+                    audio_allowed: true,
+                    audio_sample_rate: AUDIO_SAMPLE_RATE,
+                    audio_channels: 2,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+            // Send seq=10 via unreliable audio datagram AND seq=11 via fallback Audio Uni stream
+            let dg_frame = NativeAudioFrame {
+                seq: 10,
+                timestamp_ms: 200,
+                sample_rate: AUDIO_SAMPLE_RATE,
+                channels: 2,
+                codec: AudioCodec::Opus,
+                payload: vec![0xFC, 1, 2, 3],
+            };
+            assert_eq!(
+                try_send_audio_datagram(&conn, &dg_frame),
+                AudioDatagramSendResult::Sent
+            );
+            let mut audio_uni = conn.open_uni().await.unwrap();
+            write_lane_header(&mut audio_uni, QuicLaneId::Audio)
+                .await
+                .unwrap();
+            write_native_message(
+                &mut audio_uni,
+                &NativeMessage::AudioFrame(NativeAudioFrame {
+                    seq: 11,
+                    timestamp_ms: 220,
+                    sample_rate: AUDIO_SAMPLE_RATE,
+                    channels: 2,
+                    codec: AudioCodec::Opus,
+                    payload: vec![0xFC, 4, 5, 6],
+                }),
+            )
+            .await
+            .unwrap();
+
+            tokio::time::sleep(Duration::from_millis(120)).await;
+
+            // Now send a disallowed Pong message on the Media uni lane -> client MUST close!
+            let mut bad_media = conn.open_uni().await.unwrap();
+            write_lane_header(&mut bad_media, QuicLaneId::Media)
+                .await
+                .unwrap();
+            write_native_message(&mut bad_media, &NativeMessage::Pong(42))
+                .await
+                .unwrap();
+            let err = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+                .await
+                .expect("client closed disallowed media lane");
+            let code = match err {
+                QuicConnectionError::ApplicationClosed(f) => f.error_code.into_inner() as u32,
+                _ => 0,
+            };
+            let _ = bad_lane_code_tx.send(code);
+        }
+        quic_ep.close(VarInt::from_u32(0), b"done");
+    });
+
+    // 3a. Mismatched TLS certificate pin on QUIC must reject pre-auth without opening streams
+    let mut bad_pin_host = m15_test_native_host("m16-bad-pin", quic_port, &secret);
+    bad_pin_host.transport_mode = Some(NativeTransportMode::Quic);
+    bad_pin_host.pinned_cert_sha256 = Some("ff".repeat(32));
+    let (h_pin, mut rx_pin) =
+        connect_direct_native_full(bad_pin_host, false, None, None, None, None);
+    let pin_err = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx_pin.recv().await {
+            if let DirectNativeEvent::Error(e) = ev {
+                return e;
+            }
+        }
+        panic!("expected pin mismatch error");
+    })
+    .await
+    .expect("pin mismatch error");
+    assert!(is_non_recoverable_disconnect_error(&pin_err));
+    assert!(
+        !pin_saw_stream_rx.await.unwrap(),
+        "client must NOT open Control stream or send ClientAuth on pin mismatch"
+    );
+    h_pin.close();
+
+    // 3b. Valid QUIC connection receives BOTH datagram audio (seq=10) AND fallback Audio Uni (seq=11),
+    //     then closes with QUIC_ERR_DISALLOWED_MESSAGE when host smuggles Pong on Media lane!
+    let audio_slot = AudioSinkSlot::new();
+    let (a_tx, mut a_rx) = tokio::sync::mpsc::channel::<SessionAudioPacket>(8);
+    audio_slot.attach(a_tx);
+    let mut ok_quic_host = HostConfig {
+        transport_mode: Some(NativeTransportMode::Quic),
+        ..m15_test_native_host("m16-ok-quic", quic_port, &secret)
+    };
+    ok_quic_host.protocol = HostProtocol::Native;
+    let (h_ok, mut rx_ok) =
+        connect_direct_native_full(ok_quic_host, true, Some(audio_slot), None, None, None);
+    let mut saw_ready_quic = false;
+    let mut saw_lane_err = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx_ok.recv().await {
+            match ev {
+                DirectNativeEvent::Ready {
+                    active_transport, ..
+                } => {
+                    assert_eq!(active_transport, ActiveTransportKind::Quic);
+                    saw_ready_quic = true;
+                }
+                DirectNativeEvent::Error(e) if e.contains("disallowed message") => {
+                    saw_lane_err = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("quic ok + lane rejection");
+    assert!(saw_ready_quic);
+    assert!(saw_lane_err);
+    let mut seqs = Vec::new();
+    while let Ok(pkt) = a_rx.try_recv() {
+        seqs.push(pkt.seq());
+    }
+    assert!(seqs.contains(&10), "expected audio datagram seq 10, got {seqs:?}");
+    assert!(seqs.contains(&11), "expected fallback uni audio seq 11, got {seqs:?}");
+    assert_eq!(
+        bad_lane_code_rx.await.unwrap(),
+        QUIC_ERR_DISALLOWED_MESSAGE
+    );
+    h_ok.close();
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), quic_srv).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn m16_phase2_quic_input_media_tiles_suppression_and_legacy_bulk_lazy_open() {
+    use versyxdesk_core::desktop::direct_native::{DirectNativeEvent, connect_direct_native_full};
+    use versyxdesk_core::desktop::native_proto::{
+        ActiveVideoCodec, AuthResultPayload, DirtyTile, FileTransferAckPayload,
+        NATIVE_PROTOCOL_VERSION, NativeFrameUpdate, NativeMessage, NativeVideoFrame,
+        ServerHelloPayload, TileEncoding, VideoCodecStatusPayload,
+        cert_sha256_bytes, compute_server_auth_hmac, load_or_generate_host_cert,
+        read_native_message, read_native_message_or_eof, verify_client_auth_hmac,
+        write_native_message,
+    };
+    use versyxdesk_core::desktop::quic_transport::{
+        QuicLaneId, VarInt, bind_quic_server_endpoint, read_lane_header, write_lane_header,
+    };
+    use versyxdesk_core::types::{ActiveTransportKind, MonitorInfo, NativeTransportMode};
+
+    let tmp = std::env::temp_dir().join(format!("vxd-m16-p2-lanes-{}", uuid::Uuid::new_v4()));
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp).unwrap();
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
+    let secret = "VXD-DEMO-M16-LANES-7777".to_string();
+
+    let quic_ep = bind_quic_server_endpoint(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        cert_der,
+        key_der,
+    )
+    .unwrap();
+    let quic_port = quic_ep.local_addr().unwrap().port();
+    let (input_ok_tx, input_ok_rx) = tokio::sync::oneshot::channel::<bool>();
+    let (bulk_upload_tx, bulk_upload_rx) = tokio::sync::oneshot::channel::<(String, Vec<u8>)>();
+    let (unexpected_video_fb_tx, unexpected_video_fb_rx) = tokio::sync::oneshot::channel::<bool>();
+
+    let srv_secret = secret.clone();
+    let srv = tokio::spawn(async move {
+        let inc = quic_ep.accept().await.unwrap();
+        let conn = inc.await.unwrap();
+        let (mut ctrl_send, mut ctrl_recv) = conn.accept_bi().await.unwrap();
+        assert_eq!(
+            read_lane_header(&mut ctrl_recv).await.unwrap(),
+            QuicLaneId::Control
+        );
+        let nonce = [0x67u8; 32];
+        write_native_message(
+            &mut ctrl_send,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce,
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let NativeMessage::ClientAuth(ca) = read_native_message(&mut ctrl_recv).await.unwrap()
+        else {
+            panic!("expected ClientAuth");
+        };
+        assert!(verify_client_auth_hmac(
+            &srv_secret,
+            &cert_sha256,
+            &nonce,
+            &ca.client_nonce,
+            &ca.hmac_sha256
+        ));
+        let shmac = compute_server_auth_hmac(&srv_secret, &cert_sha256, &nonce, &ca.client_nonce);
+        // Deliberately advertise `file_transfer_v2_supported: false` so client must lazily open
+        // `QuicLaneId::Bulk` on legacy `FileUpload` (`0x25`), AND advertise H.264 support so we
+        // can verify `VideoCodecStatus(Tiles)` suppresses trailing corrupt `VideoFrame` on Media!
+        write_native_message(
+            &mut ctrl_send,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "OK".into(),
+                server_hmac: shmac,
+                host_name: "LaneMock".into(),
+                host_version: "0.1.29".into(),
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Display 1".into(),
+                    width: 4,
+                    height: 4,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                    hdr: false,
+                }],
+                active_monitor: 0,
+                width: 4,
+                height: 4,
+                file_transfer_v2_supported: false,
+                video_h264_supported: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Accept client's `Input` uni lane (MouseEvent + KeyEvent)
+        let input_conn = conn.clone();
+        let input_task = tokio::spawn(async move {
+            let mut uni = input_conn.accept_uni().await.unwrap();
+            assert_eq!(read_lane_header(&mut uni).await.unwrap(), QuicLaneId::Input);
+            let m1 = read_native_message(&mut uni).await.unwrap();
+            let m2 = read_native_message(&mut uni).await.unwrap();
+            let ok = matches!(
+                m1,
+                NativeMessage::MouseEvent {
+                    x: 12,
+                    y: 34,
+                    button_mask: 1,
+                    ..
+                }
+            ) && matches!(
+                m2,
+                NativeMessage::KeyEvent {
+                    keysym: 0x0041,
+                    pressed: true
+                }
+            );
+            let _ = input_ok_tx.send(ok);
+        });
+
+        // Accept client's lazily-opened `Bulk` bidi lane carrying legacy `0x25 FileUpload`
+        let bulk_conn = conn.clone();
+        let bulk_task = tokio::spawn(async move {
+            let (_b_send, mut b_recv) = bulk_conn.accept_bi().await.unwrap();
+            assert_eq!(read_lane_header(&mut b_recv).await.unwrap(), QuicLaneId::Bulk);
+            let msg = read_native_message(&mut b_recv).await.unwrap();
+            if let NativeMessage::FileUpload { filename, data } = msg {
+                let _ = bulk_upload_tx.send((filename, data));
+            }
+        });
+
+        // Send a Media Uni `FrameUpdate` (4x4 solid red RGBA compressed with LZ4)
+        let mut media_uni = conn.open_uni().await.unwrap();
+        write_lane_header(&mut media_uni, QuicLaneId::Media)
+            .await
+            .unwrap();
+        let mut solid_red = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            solid_red.extend_from_slice(&[255, 0, 0, 255]);
+        }
+        let lz4_payload = lz4_flex::compress_prepend_size(&solid_red);
+        write_native_message(
+            &mut media_uni,
+            &NativeMessage::FrameUpdate(NativeFrameUpdate {
+                seq: 1,
+                width: 4,
+                height: 4,
+                monitor_index: 0,
+                moves: Vec::new(),
+                tiles: vec![DirtyTile {
+                    x: 0,
+                    y: 0,
+                    w: 4,
+                    h: 4,
+                    encoding: TileEncoding::Lz4Rgba,
+                    payload: lz4_payload,
+                }],
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Send `VideoCodecStatus(Tiles)` on Control (+30) followed by 6 corrupt trailing H.264
+        // `VideoFrame` packets on Media (+10): client MUST ignore them (no RequestKeyframe /
+        // no VideoCodecConfig fallback emitted on Control!).
+        write_native_message(
+            &mut ctrl_send,
+            &NativeMessage::VideoCodecStatus(VideoCodecStatusPayload {
+                active_codec: ActiveVideoCodec::Tiles,
+                h264_supported: true,
+                hevc_supported: false,
+                hardware_accelerated: false,
+                zero_copy_gpu: false,
+                encoder_name: None,
+                target_bitrate_kbps: 0,
+                lossless_text_refinement: true,
+                hdr_active: false,
+                hdr_tone_map: versyxdesk_core::desktop::hdr::HdrToneMapOperator::Aces,
+                active_video_monitors: 0,
+                message: None,
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        for seq in 1..=6u64 {
+            write_native_message(
+                &mut media_uni,
+                &NativeMessage::VideoFrame(NativeVideoFrame {
+                    seq,
+                    width: 64,
+                    height: 64,
+                    monitor_index: 0,
+                    codec: ActiveVideoCodec::H264,
+                    is_keyframe: true,
+                    bitrate_kbps: 4000,
+                    data: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02],
+                }),
+            )
+            .await
+            .unwrap();
+        }
+
+        // Wait for lazy Bulk upload, then reply FileTransferAck { ok: true } on Control
+        let _ = tokio::time::timeout(Duration::from_secs(4), bulk_task).await;
+        write_native_message(
+            &mut ctrl_send,
+            &NativeMessage::FileTransferAck(FileTransferAckPayload {
+                filename: "lazy-v1.txt".into(),
+                ok: true,
+                saved_path: Some("lazy-v1.txt".into()),
+                error: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Watch Control for 250 ms to verify client emitted ZERO bogus VideoCodecConfig/RequestKeyframe
+        let mut saw_unexpected_video_fb = false;
+        let watch_until = tokio::time::Instant::now() + Duration::from_millis(250);
+        while tokio::time::Instant::now() < watch_until {
+            let rem = watch_until.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, read_native_message_or_eof(&mut ctrl_recv)).await {
+                Ok(Ok(Some(
+                    NativeMessage::RequestKeyframe | NativeMessage::VideoCodecConfig(_),
+                ))) => {
+                    saw_unexpected_video_fb = true;
+                    break;
+                }
+                Ok(Ok(Some(_))) => continue,
+                _ => break,
+            }
+        }
+        let _ = unexpected_video_fb_tx.send(saw_unexpected_video_fb);
+        let _ = tokio::time::timeout(Duration::from_secs(2), input_task).await;
+        quic_ep.close(VarInt::from_u32(0), b"done");
+    });
+
+    let mut host = m15_test_native_host("m16-lanes-mock", quic_port, &secret);
+    host.transport_mode = Some(NativeTransportMode::Quic);
+    let (handle, mut ev_rx) = connect_direct_native_full(host, false, None, None, None, None);
+
+    let mut saw_ready = false;
+    let mut saw_red_frame = false;
+    let mut saw_tiles_status = false;
+    let mut saw_legacy_ack = false;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                DirectNativeEvent::Ready {
+                    active_transport, ..
+                } => {
+                    assert_eq!(active_transport, ActiveTransportKind::Quic);
+                    saw_ready = true;
+                    // Send Input lane messages + lazy Bulk legacy FileUpload
+                    handle.send_mouse(12, 34, 1);
+                    handle.send_key(0x0041, true);
+                    handle.send_file("lazy-v1.txt".into(), b"hello-quic-v1".to_vec());
+                }
+                DirectNativeEvent::Frame(f) => {
+                    if f.width == 4 && f.height == 4 && f.data.starts_with(&[255, 0, 0, 255]) {
+                        saw_red_frame = true;
+                    }
+                }
+                DirectNativeEvent::VideoCodecStatus(st) => {
+                    if st.active_codec == ActiveVideoCodec::Tiles {
+                        saw_tiles_status = true;
+                    }
+                }
+                DirectNativeEvent::FileTransferAck { filename, ok, .. }
+                    if filename == "lazy-v1.txt" && ok =>
+                {
+                    saw_legacy_ack = true;
+                }
+                _ => {}
+            }
+            if saw_ready && saw_red_frame && saw_tiles_status && saw_legacy_ack {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("QUIC input + media + tiles + lazy bulk events");
+
+    assert!(saw_ready);
+    assert!(saw_red_frame, "expected Media lane FrameUpdate 4x4 red RGBA");
+    assert!(saw_tiles_status, "expected VideoCodecStatus(Tiles)");
+    assert!(saw_legacy_ack, "expected FileTransferAck for lazy Bulk v1 upload");
+    assert!(
+        input_ok_rx.await.unwrap(),
+        "expected MouseEvent + KeyEvent delivered on QUIC Input uni lane"
+    );
+    assert_eq!(
+        bulk_upload_rx.await.unwrap(),
+        ("lazy-v1.txt".to_string(), b"hello-quic-v1".to_vec())
+    );
+    assert!(
+        !unexpected_video_fb_rx.await.unwrap(),
+        "late VideoFrames after VideoCodecStatus(Tiles) must be ignored without triggering decode fallback!"
+    );
+
+    handle.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+
+    // Dropping `DirectNativeHandle` without calling `.close()` must cleanly terminate the dial
+    // task and emit `Closed` (never spin a Tokio worker on `watch::Receiver::changed() -> Err`).
+    let mut blackhole_host = m15_test_native_host("m16-drop-handle", 1, &secret);
+    blackhole_host.hostname = "192.0.2.254".into();
+    blackhole_host.transport_mode = Some(NativeTransportMode::Auto);
+    let (drop_handle, mut drop_rx) =
+        connect_direct_native_full(blackhole_host, false, None, None, None, None);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    drop(drop_handle);
+    let saw_drop_closed = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(ev) = drop_rx.recv().await {
+            if matches!(ev, DirectNativeEvent::Closed) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("dropping DirectNativeHandle without close() must emit Closed promptly");
+    assert!(saw_drop_closed);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn m16_phase3_rdp_clipboard_dib_multimonitor_and_drive_integration() {
+    use versyxdesk_core::desktop::clipboard_image::{
+        decode_dib_to_clipboard_png, decode_raw_png_to_clipboard_image,
+        encode_clipboard_png_to_dib, encode_rgba_to_clipboard_png,
+    };
+    use versyxdesk_core::desktop::direct_rdp::{
+        build_rdp_monitor_layout, crop_rgba_subrect, translate_rdp_monitor_mouse,
+    };
+    use versyxdesk_core::desktop::rdp_drive::{
+        copy_local_file_to_rdp_shared_dir, display_rdp_shared_dir,
+        resolve_and_prepare_rdp_shared_dir, write_bytes_to_rdp_shared_dir,
+    };
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::types::{HostConfig, RdpMonitorLayoutPreset};
+
+    // 1. CLIPRDR PNG <-> CF_DIB / CF_DIBV5 round-trip
+    let encoded = encode_rgba_to_clipboard_png(
+        3,
+        2,
+        &[
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255, 0, 255, 255, 255,
+            255, 0, 255, 255,
+        ],
+    )
+    .unwrap();
+    let img = decode_raw_png_to_clipboard_image(&encoded.png_bytes).unwrap();
+    assert_eq!((img.width, img.height), (3, 2));
+    let dib_v3 = encode_clipboard_png_to_dib(&img, false).unwrap();
+    let dib_v5 = encode_clipboard_png_to_dib(&img, true).unwrap();
+    let rt_v3 = decode_dib_to_clipboard_png(&dib_v3).unwrap();
+    let rt_v5 = decode_dib_to_clipboard_png(&dib_v5).unwrap();
+    assert_eq!((rt_v3.width, rt_v3.height), (3, 2));
+    assert_eq!((rt_v5.width, rt_v5.height), (3, 2));
+    assert!(decode_dib_to_clipboard_png(&[0u8; 16]).is_err());
+
+    // 2. Multi-monitor RDP layout presets, cropping, and mouse translation
+    let dual = build_rdp_monitor_layout(RdpMonitorLayoutPreset::Dual1080p, 1920, 1080, None);
+    assert_eq!(dual.monitors.len(), 2);
+    assert_eq!((dual.virtual_width, dual.virtual_height), (3840, 1080));
+    assert_eq!(translate_rdp_monitor_mouse(&dual, 0, 50, 75), (50, 75));
+    assert_eq!(translate_rdp_monitor_mouse(&dual, 1, 50, 75), (1970, 75));
+    let (gcc, gcc_ext) = dual.to_gcc_monitor_data();
+    assert_eq!(gcc.monitors.len(), 2);
+    assert_eq!(gcc_ext.extended_monitors_info.len(), 2);
+    assert_eq!(gcc.monitors[0].right, 1919);
+    assert_eq!(gcc.monitors[1].left, 1920);
+    assert_eq!(gcc.monitors[1].right, 3839);
+
+    let full_rgba = vec![0xAAu8; 4 * 4 * 4];
+    let sub = crop_rgba_subrect(&full_rgba, 4, 4, 2, 1, 2, 2).unwrap();
+    assert_eq!(sub.len(), 2 * 2 * 4);
+    assert!(crop_rgba_subrect(&full_rgba, 4, 4, 3, 0, 2, 2).is_none());
+
+    // 3. RDP Shared Drive directory preparation, validation, and collision-safe copies
+    let tmp = std::env::temp_dir().join(format!(
+        "vxd-m16-p3-int-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let share = tmp.join("share");
+    let src_dir = tmp.join("src");
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let src_file = src_dir.join("deck.txt");
+    std::fs::write(&src_file, b"slide-deck").unwrap();
+
+    assert!(resolve_and_prepare_rdp_shared_dir(Some(r"\\server\share")).is_err());
+    assert!(resolve_and_prepare_rdp_shared_dir(Some(r"C:\")).is_err());
+    let canon = resolve_and_prepare_rdp_shared_dir(Some(&share.to_string_lossy())).unwrap();
+    assert!(!display_rdp_shared_dir(&canon).starts_with(r"\\?\"));
+
+    let (_, copied_name, copied_len) =
+        copy_local_file_to_rdp_shared_dir(&canon, &src_file).unwrap();
+    assert_eq!(copied_name, "deck.txt");
+    assert_eq!(copied_len, 10);
+    let (_, second_name, _) =
+        write_bytes_to_rdp_shared_dir(&canon, "deck.txt", b"v2").unwrap();
+    assert_eq!(second_name, "deck (1).txt");
+
+    // 4. Sandbox session rejects RDP-only helpers fail-closed
+    let sb_host: HostConfig = serde_json::from_value(serde_json::json!({
+        "id": "sb-m16-p3",
+        "name": "Sandbox",
+        "protocol": "sandbox",
+        "hostname": "127.0.0.1",
+        "port": 0,
+        "createdAt": "2026-01-01T00:00:00Z",
+        "updatedAt": "2026-01-01T00:00:00Z"
+    }))
+    .expect("valid sandbox HostConfig");
+    let sb = DesktopSession::new(sb_host, Some(1280), Some(720));
+    assert!(sb.copy_file_to_rdp_shared_drive(src_file).await.is_err());
+    assert!(!sb.set_rdp_monitor_layout(RdpMonitorLayoutPreset::Dual1080p));
+    sb.dispose();
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

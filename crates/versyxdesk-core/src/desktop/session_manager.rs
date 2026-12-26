@@ -36,6 +36,9 @@ use crate::desktop::ocr::run_local_windows_ocr;
 use crate::desktop::direct_rdp::{
     DirectRdpEvent, DirectRdpHandle, connect_direct_rdp_with_audio,
 };
+use crate::desktop::rdp_drive::{
+    RDP_DRIVE_SHARE_NAME, copy_local_file_to_rdp_shared_dir, display_rdp_shared_dir,
+};
 use crate::desktop::direct_vnc::{DirectVncEvent, DirectVncHandle, connect_direct_vnc};
 use crate::desktop::dvr_cache::{
     CachedFrameFile, DVR_HIGH_RES_JPEG_QUALITY, DVR_HIGH_RES_MAX_HEIGHT, DVR_HIGH_RES_MAX_WIDTH,
@@ -68,7 +71,8 @@ use crate::types::{
     ActionSource, ApprovalPendingStatus, CapturedScreenshot, ClipboardImageMeta, ControlMode,
     CoopBoardKind, DesktopAction, FileTransferProgressInfo, FileTransferState, HostConfig,
     HostProtocol, McpActivityRecord, McpActivityStatus, McpApprovalMode, MonitorInfo,
-    MonitorPreset, MouseButton, NewlineMode, ReconnectStatus, RecordedAction, RemoteWindowInfo,
+    MonitorPreset, MouseButton, NewlineMode, RdpDriveActivityEntry, RdpMonitorLayoutPreset,
+    ReconnectStatus, RecordedAction, RemoteWindowInfo,
     RgbaFrame, ScreenRegion, SequenceStepStatus, SessionInfo, SessionRecordingOptions,
     SessionRecordingStatus, SessionStreamEvent, SessionTelemetry, TimelineActionHighlight,
     TimelineFrame, TransferredFileInfo, TypeMethod, VideoCodecStatusPayload, VisualWaitMode,
@@ -94,6 +98,7 @@ const MAX_AUTO_RESUME_ATTEMPTS: u32 = 5;
 const MAX_WALK_FOLDER_PAGES: usize = 64;
 const MAX_LOCAL_WALK_DIRS: usize = 4_096;
 const MAX_RESUMABLE_TRANSFERS: usize = 64;
+const MAX_RDP_DRIVE_ACTIVITY: usize = 50;
 
 /// Aggregated result of a paginated recursive `WalkFolder` query (`0x3D` / `0x4B`).
 #[derive(Debug, Clone)]
@@ -245,6 +250,7 @@ pub fn is_non_recoverable_disconnect_error(err: &str) -> bool {
         "certificate mismatch",
         "fingerprint mismatch",
         "invalid pinned tls certificate",
+        "quic (udp) transport cannot be used over an ssh jump host",
         "invalid peer certificate",
         "certificate verify",
         "certificate chain",
@@ -363,6 +369,10 @@ impl TransportHandle {
                 h.send_clipboard_image(img);
                 true
             }
+            TransportHandle::Rdp(h) => {
+                h.send_clipboard_image(img);
+                true
+            }
             _ => false,
         }
     }
@@ -381,6 +391,10 @@ impl TransportHandle {
                 h.select_monitor(monitor_index);
                 true
             }
+            TransportHandle::Rdp(h) => {
+                h.select_monitor(monitor_index);
+                true
+            }
             _ => false,
         }
     }
@@ -389,6 +403,20 @@ impl TransportHandle {
         match self {
             TransportHandle::Native(h) => {
                 h.subscribe_monitors(monitors);
+                true
+            }
+            TransportHandle::Rdp(h) => {
+                h.subscribe_monitors(monitors);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn set_rdp_monitor_layout(&self, preset: RdpMonitorLayoutPreset) -> bool {
+        match self {
+            TransportHandle::Rdp(h) => {
+                h.set_monitor_layout(preset);
                 true
             }
             _ => false,
@@ -406,6 +434,10 @@ impl TransportHandle {
     ) -> bool {
         match self {
             TransportHandle::Native(h) => {
+                h.send_monitor_mouse(monitor_index, x, y, mask, delta_y, delta_x);
+                true
+            }
+            TransportHandle::Rdp(h) => {
                 h.send_monitor_mouse(monitor_index, x, y, mask, delta_y, delta_x);
                 true
             }
@@ -692,6 +724,7 @@ pub struct DesktopSession {
     timeline_notify: Arc<Notify>,
     timeline_gen: AtomicU64,
     dvr_cache: Arc<DvrSessionCache>,
+    rdp_drive_activity_rev: AtomicU64,
     has_frame: AtomicBool,
     width_atomic: AtomicU32,
     height_atomic: AtomicU32,
@@ -820,6 +853,11 @@ struct SessionMutableState {
     pub remote_shell_allowed: bool,
     pub file_browser_supported: bool,
     pub file_browser_allowed: bool,
+    pub active_transport: Option<crate::types::ActiveTransportKind>,
+    pub rdp_drive_enabled: bool,
+    pub rdp_drive_read_only: bool,
+    pub rdp_shared_dir: Option<String>,
+    pub rdp_drive_activity: VecDeque<RdpDriveActivityEntry>,
     pub remote_update_supported: bool,
     pub remote_update_allowed: bool,
     pub host_install_mode: Option<HostInstallMode>,
@@ -952,6 +990,11 @@ impl DesktopSession {
                 remote_shell_allowed: false,
                 file_browser_supported: false,
                 file_browser_allowed: false,
+                active_transport: None,
+                rdp_drive_enabled: false,
+                rdp_drive_read_only: false,
+                rdp_shared_dir: None,
+                rdp_drive_activity: VecDeque::new(),
                 remote_update_supported: false,
                 remote_update_allowed: false,
                 host_install_mode: None,
@@ -1033,6 +1076,7 @@ impl DesktopSession {
             timeline_notify: Arc::new(Notify::new()),
             timeline_gen: AtomicU64::new(0),
             dvr_cache,
+            rdp_drive_activity_rev: AtomicU64::new(0),
             has_frame: AtomicBool::new(is_sandbox),
             width_atomic: AtomicU32::new(w),
             height_atomic: AtomicU32::new(h),
@@ -1405,6 +1449,10 @@ impl DesktopSession {
             remote_shell_allowed: st.remote_shell_allowed,
             file_browser_supported: st.file_browser_supported,
             file_browser_allowed: st.file_browser_allowed,
+            active_transport: st.active_transport,
+            rdp_drive_enabled: st.rdp_drive_enabled,
+            rdp_drive_read_only: st.rdp_drive_read_only,
+            rdp_shared_dir: st.rdp_shared_dir.clone(),
             created_at: self.created_at.clone(),
             last_activity_at,
             clipboard_text: st.clipboard_text.clone(),
@@ -1857,6 +1905,11 @@ impl DesktopSession {
             st.remote_shell_allowed = false;
             st.file_browser_supported = false;
             st.file_browser_allowed = false;
+            st.active_transport = None;
+            st.rdp_drive_enabled = false;
+            st.rdp_drive_read_only = false;
+            st.rdp_shared_dir = None;
+            self.clear_rdp_drive_activity_locked(&mut st);
             st.remote_update_supported = false;
             st.remote_update_allowed = false;
             st.host_install_mode = None;
@@ -1974,6 +2027,11 @@ impl DesktopSession {
                 st.remote_shell_allowed = false;
                 st.file_browser_supported = false;
                 st.file_browser_allowed = false;
+                st.active_transport = None;
+                st.rdp_drive_enabled = false;
+                st.rdp_drive_read_only = false;
+                st.rdp_shared_dir = None;
+                self.clear_rdp_drive_activity_locked(&mut st);
                 st.remote_update_supported = false;
                 st.remote_update_allowed = false;
                 st.host_install_mode = None;
@@ -2378,6 +2436,18 @@ impl DesktopSession {
     }
 
     pub fn select_monitor(&self, monitor_index: u32) -> bool {
+        if self.host.protocol == HostProtocol::Rdp {
+            let valid = self
+                .state
+                .lock()
+                .unwrap()
+                .remote_monitors
+                .iter()
+                .any(|m| m.index == monitor_index);
+            if !valid {
+                return false;
+            }
+        }
         let sent = self
             .transport_handle
             .lock()
@@ -2405,6 +2475,81 @@ impl DesktopSession {
             });
         }
         sent
+    }
+
+    /// Requests a runtime Direct RDP multi-monitor layout change via `MS-RDPEDISP`.
+    /// Returns `true` if queued on an active Direct RDP connection.
+    pub fn set_rdp_monitor_layout(&self, preset: RdpMonitorLayoutPreset) -> bool {
+        if self.disposed.load(Ordering::Acquire) || self.host.protocol != HostProtocol::Rdp {
+            return false;
+        }
+        let sent = self
+            .transport_handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, h)| h.set_rdp_monitor_layout(preset))
+            .unwrap_or(false);
+        if sent {
+            let label = match preset {
+                RdpMonitorLayoutPreset::Single => "Single",
+                RdpMonitorLayoutPreset::MatchLocal => "Match Local",
+                RdpMonitorLayoutPreset::Dual1080p => "Dual 1080p",
+                RdpMonitorLayoutPreset::Dual1440p => "Dual 1440p",
+            };
+            self.broadcast_event(SessionStreamEvent::AgentHud {
+                text: format!(
+                    "Requested {label} RDP layout (requires server Display Control)…"
+                ),
+                kind: "info".into(),
+                timestamp: Utc::now().timestamp_millis(),
+            });
+        }
+        sent
+    }
+
+    /// Monotonic revision counter bumped whenever `rdp_drive_activity` changes so UI ticks can
+    /// detect live remote RDP Shared Drive reads/writes in O(1) without locking `state`.
+    pub fn rdp_drive_activity_revision(&self) -> u64 {
+        self.rdp_drive_activity_rev.load(Ordering::Acquire)
+    }
+
+    /// Returns recent Direct RDP Shared Drive (`\\tsclient\VersyxDesk`) file operations
+    /// (chronological order, bounded to the last 50 events).
+    pub fn rdp_drive_activity(&self) -> Vec<RdpDriveActivityEntry> {
+        self.state
+            .lock()
+            .unwrap()
+            .rdp_drive_activity
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn push_rdp_drive_activity(
+        &self,
+        st: &mut SessionMutableState,
+        entry: RdpDriveActivityEntry,
+    ) {
+        Self::push_rdp_drive_activity_locked(st, entry);
+        self.rdp_drive_activity_rev.fetch_add(1, Ordering::Release);
+    }
+
+    fn clear_rdp_drive_activity_locked(&self, st: &mut SessionMutableState) {
+        if !st.rdp_drive_activity.is_empty() {
+            st.rdp_drive_activity.clear();
+            self.rdp_drive_activity_rev.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn push_rdp_drive_activity_locked(
+        st: &mut SessionMutableState,
+        entry: RdpDriveActivityEntry,
+    ) {
+        st.rdp_drive_activity.push_back(entry);
+        while st.rdp_drive_activity.len() > MAX_RDP_DRIVE_ACTIVITY {
+            st.rdp_drive_activity.pop_front();
+        }
     }
 
     pub fn request_resize(&self, width: u32, height: u32) -> (u32, u32) {
@@ -2778,6 +2923,7 @@ impl DesktopSession {
                         remote_shell_allowed,
                         file_browser_supported,
                         file_browser_allowed,
+                        active_transport,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
@@ -2831,6 +2977,7 @@ impl DesktopSession {
                                 st.file_browser_supported = file_browser_supported;
                                 st.file_browser_allowed =
                                     file_browser_supported && file_browser_allowed && is_owner_token;
+                                st.active_transport = Some(active_transport);
                                 st.remote_update_supported = remote_update_supported;
                                 st.remote_update_allowed =
                                     remote_update_supported && remote_update_allowed;
@@ -3440,6 +3587,10 @@ impl DesktopSession {
                             st.remote_shell_allowed = false;
                             st.file_browser_supported = false;
                             st.file_browser_allowed = false;
+                            st.active_transport = None;
+                            st.rdp_drive_enabled = false;
+                            st.rdp_drive_read_only = false;
+                            st.rdp_shared_dir = None;
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -3648,6 +3799,10 @@ impl DesktopSession {
                             st.remote_shell_allowed = false;
                             st.file_browser_supported = false;
                             st.file_browser_allowed = false;
+                            st.active_transport = None;
+                            st.rdp_drive_enabled = false;
+                            st.rdp_drive_read_only = false;
+                            st.rdp_shared_dir = None;
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -3715,11 +3870,21 @@ impl DesktopSession {
                     DirectRdpEvent::Ready {
                         width,
                         height,
+                        monitors,
+                        active_monitor,
+                        multi_monitor_supported,
                         audio_supported,
                         audio_allowed,
+                        clipboard_image_supported,
+                        rdp_drive_enabled,
+                        rdp_drive_read_only,
+                        rdp_shared_dir,
+                        active_transport,
                         ..
                     } => {
-                        let Some(info) = ({
+                        let width = width.clamp(1, MAX_DESKTOP_WIDTH);
+                        let height = height.clamp(1, MAX_DESKTOP_HEIGHT);
+                        let Some((info, resubscribe)) = ({
                             let mut st = sess.state.lock().unwrap();
                             if sess.disposed.load(Ordering::Acquire)
                                 || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
@@ -3733,6 +3898,24 @@ impl DesktopSession {
                                 sess.reconnect_gen.fetch_add(1, Ordering::SeqCst);
                                 st.width = width;
                                 st.height = height;
+                                st.remote_monitors = monitors;
+                                st.active_monitor_index = active_monitor;
+                                st.multi_monitor_supported = multi_monitor_supported;
+                                st.clipboard_image_supported = clipboard_image_supported;
+                                st.rdp_drive_enabled = rdp_drive_enabled;
+                                st.rdp_drive_read_only = rdp_drive_read_only;
+                                st.rdp_shared_dir = rdp_shared_dir;
+                                st.active_transport = Some(active_transport);
+                                if !multi_monitor_supported {
+                                    st.subscribed_monitors.clear();
+                                }
+                                let resub = if multi_monitor_supported
+                                    && !st.subscribed_monitors.is_empty()
+                                {
+                                    Some(st.subscribed_monitors.clone())
+                                } else {
+                                    None
+                                };
                                 st.connected = true;
                                 sess.connected_atomic.store(true, Ordering::Release);
                                 st.connecting = false;
@@ -3758,33 +3941,165 @@ impl DesktopSession {
                                 st.fps_window_start = Instant::now();
                                 st.fps_window_frames = 0;
                                 st.last_frame_at = None;
-                                Some(sess.build_session_info_locked(&st))
+                                Some((sess.build_session_info_locked(&st), resub))
                             }
                         }) else {
                             break;
                         };
+                        if let Some(subs) = resubscribe {
+                            let handle_opt = sess.transport_handle.lock().unwrap().clone();
+                            if let Some((cid, handle)) = handle_opt
+                                && cid == conn_id
+                            {
+                                handle.subscribe_monitors(subs);
+                            }
+                        }
                         sess.reconnect_notify.notify_waiters();
                         sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
                     }
                     DirectRdpEvent::Frame(frame) => {
                         sess.ingest_direct_frame(frame);
                     }
-                    DirectRdpEvent::Resize { width, height } => {
-                        sess.width_atomic.store(width, Ordering::Relaxed);
-                        sess.height_atomic.store(height, Ordering::Relaxed);
-                        {
+                    DirectRdpEvent::MonitorFrame {
+                        monitor_index,
+                        frame,
+                    } => {
+                        sess.ingest_monitor_frame(monitor_index, frame);
+                    }
+                    DirectRdpEvent::MonitorsChanged {
+                        monitors,
+                        active_monitor,
+                        width,
+                        height,
+                    } => {
+                        let width = width.clamp(1, MAX_DESKTOP_WIDTH);
+                        let height = height.clamp(1, MAX_DESKTOP_HEIGHT);
+                        let valid_indices: HashSet<u32> =
+                            monitors.iter().map(|m| m.index).collect();
+                        let label = monitors
+                            .iter()
+                            .find(|m| m.index == active_monitor)
+                            .map(|m| format!("{} ({}×{})", m.name, m.width, m.height))
+                            .unwrap_or_else(|| {
+                                format!("Monitor {} ({}×{})", active_monitor + 1, width, height)
+                            });
+                        let Some(info) = ({
                             let mut st = sess.state.lock().unwrap();
-                            st.width = width;
-                            st.height = height;
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                            {
+                                None
+                            } else {
+                                sess.width_atomic.store(width, Ordering::Relaxed);
+                                sess.height_atomic.store(height, Ordering::Relaxed);
+                                st.width = width;
+                                st.height = height;
+                                st.remote_monitors = monitors;
+                                st.active_monitor_index = active_monitor;
+                                // Preserve `st.multi_monitor_supported` (transport capability set
+                                // at Ready) so single-monitor Pop-Out remains available; prune any
+                                // subscribed monitor indices that no longer exist.
+                                if valid_indices.len() <= 1 {
+                                    st.subscribed_monitors.clear();
+                                } else {
+                                    st.subscribed_monitors
+                                        .retain(|idx| valid_indices.contains(idx));
+                                }
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        }) else {
+                            break;
+                        };
+                        if let Ok(mut map) = sess.monitor_frames.lock() {
+                            map.retain(|idx, tx| {
+                                if valid_indices.contains(idx) {
+                                    true
+                                } else if tx.receiver_count() > 0 {
+                                    tx.send_replace(Arc::new(RgbaFrame {
+                                        width: 1,
+                                        height: 1,
+                                        data: Arc::new(vec![0, 0, 0, 255]),
+                                        seq: 0,
+                                    }));
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
                         }
+                        sess.broadcast_event(SessionStreamEvent::AgentHud {
+                            text: format!("Active display: {label}"),
+                            kind: "info".into(),
+                            timestamp: Utc::now().timestamp_millis(),
+                        });
                         sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                            session: Box::new(sess.get_info()),
+                            session: Box::new(info),
+                        });
+                    }
+                    DirectRdpEvent::Resize { width, height } => {
+                        let width = width.clamp(1, MAX_DESKTOP_WIDTH);
+                        let height = height.clamp(1, MAX_DESKTOP_HEIGHT);
+                        let Some(info) = ({
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                            {
+                                None
+                            } else {
+                                sess.width_atomic.store(width, Ordering::Relaxed);
+                                sess.height_atomic.store(height, Ordering::Relaxed);
+                                st.width = width;
+                                st.height = height;
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        }) else {
+                            break;
+                        };
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                            session: Box::new(info),
                         });
                     }
                     DirectRdpEvent::Clipboard(text) => {
                         if !sess.ingest_remote_clipboard_text(Some(conn_id), text) {
                             break;
                         }
+                    }
+                    DirectRdpEvent::ClipboardImage(img) => {
+                        let meta = ClipboardImageMeta {
+                            width: img.width,
+                            height: img.height,
+                            bytes_len: img.png_bytes.len(),
+                            sha256_hex: sha256_hex(&img.png_bytes),
+                            updated_at: Utc::now().to_rfc3339(),
+                        };
+                        let accepted = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                            {
+                                false
+                            } else {
+                                st.clipboard_image = Some(Arc::new(img));
+                                st.clipboard_image_meta = Some(meta.clone());
+                                true
+                            }
+                        };
+                        if !accepted {
+                            break;
+                        }
+                        sess.broadcast_event(SessionStreamEvent::ClipboardImageUpdate {
+                            meta,
+                            from_remote: true,
+                        });
+                    }
+                    DirectRdpEvent::DriveActivity(entry) => {
+                        let mut st = sess.state.lock().unwrap();
+                        if sess.disposed.load(Ordering::Acquire)
+                            || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                        {
+                            break;
+                        }
+                        sess.push_rdp_drive_activity(&mut st, entry);
                     }
                     DirectRdpEvent::AudioStatus {
                         supported,
@@ -3860,6 +4175,11 @@ impl DesktopSession {
                             st.remote_shell_allowed = false;
                             st.file_browser_supported = false;
                             st.file_browser_allowed = false;
+                            st.active_transport = None;
+                            st.rdp_drive_enabled = false;
+                            st.rdp_drive_read_only = false;
+                            st.rdp_shared_dir = None;
+                            sess.clear_rdp_drive_activity_locked(&mut st);
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -9499,8 +9819,76 @@ impl DesktopSession {
             .count() as u32
     }
 
+    /// Copies a local regular file into this Direct RDP session's active sandboxed Shared Drive
+    /// (`\\tsclient\VersyxDesk`). Human-only (never exposed via MCP or autonomous AI tools) and
+    /// executes all filesystem I/O off the Tokio runtime via `spawn_blocking`.
+    pub async fn copy_file_to_rdp_shared_drive(
+        &self,
+        source_path: PathBuf,
+    ) -> Result<TransferredFileInfo, String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is disposed.".into());
+        }
+        if self.host.protocol != HostProtocol::Rdp {
+            return Err(
+                "RDP Shared Drive copy is only supported for Direct RDP sessions.".into(),
+            );
+        }
+        let shared_dir = {
+            let st = self.state.lock().unwrap();
+            if !st.rdp_drive_enabled {
+                return Err(
+                    "RDP Drive Redirection is disabled on this session. Enable Drive Redirection in Edit Host and reconnect."
+                        .into(),
+                );
+            }
+            st.rdp_shared_dir
+                .clone()
+                .ok_or_else(|| "RDP shared folder path is unavailable.".to_string())?
+        };
+        let shared_dir_path = PathBuf::from(shared_dir);
+        let (dest_path, dest_name, copied) = tokio::task::spawn_blocking(move || {
+            copy_local_file_to_rdp_shared_dir(&shared_dir_path, &source_path)
+        })
+        .await
+        .map_err(|e| format!("RDP Shared Drive copy worker failed: {e}"))??;
+
+        let now = Utc::now();
+        let remote_path = format!(r"\\tsclient\{RDP_DRIVE_SHARE_NAME}\{dest_name}");
+        let info = TransferredFileInfo {
+            name: dest_name.clone(),
+            size: copied,
+            updated_at: now.to_rfc3339(),
+            path: display_rdp_shared_dir(&dest_path),
+            remote_path: Some(remote_path),
+        };
+        {
+            let mut st = self.state.lock().unwrap();
+            self.push_rdp_drive_activity(
+                &mut st,
+                RdpDriveActivityEntry {
+                    action: "local_copy".to_string(),
+                    path: format!("\\{dest_name}"),
+                    bytes: copied,
+                    timestamp_ms: now.timestamp_millis(),
+                },
+            );
+        }
+        self.broadcast_event(SessionStreamEvent::FileTransferred { file: info.clone() });
+        self.broadcast_event(SessionStreamEvent::AgentHud {
+            text: format!(
+                "Copied {dest_name} to RDP Shared Drive (\\\\tsclient\\{RDP_DRIVE_SHARE_NAME})"
+            ),
+            kind: "info".into(),
+            timestamp: now.timestamp_millis(),
+        });
+        Ok(info)
+    }
+
     /// Uploads a local file to `VersyxDesk Transfers` (`remote_dir == None`) or to a browsed
     /// remote folder (`remote_dir == Some(...)`, requires `v0.1.28+` host with Remote File Browser).
+    /// On Direct RDP sessions with Drive Redirection enabled, copies directly into the active
+    /// RDP Shared Drive (`\\tsclient\VersyxDesk`).
     pub async fn upload_file_from_path_to_dir(
         self: &Arc<Self>,
         source_path: PathBuf,
@@ -9510,6 +9898,13 @@ impl DesktopSession {
             Some(ref s) if !s.trim().is_empty() => Some(sanitize_remote_browse_path(s)?),
             _ => None,
         };
+        if self.host.protocol == HostProtocol::Rdp && clean_remote_dir.is_none() {
+            let drive_active = self.state.lock().unwrap().rdp_drive_enabled;
+            if drive_active {
+                let info = self.copy_file_to_rdp_shared_drive(source_path).await?;
+                return Ok(UploadPathOutcome::Legacy(info));
+            }
+        }
         let meta = tokio::fs::metadata(&source_path)
             .await
             .map_err(|e| format!("Failed reading file metadata: {e}"))?;
@@ -12938,6 +13333,11 @@ impl DesktopSession {
             st.remote_shell_allowed = false;
             st.file_browser_supported = false;
             st.file_browser_allowed = false;
+            st.active_transport = None;
+            st.rdp_drive_enabled = false;
+            st.rdp_drive_read_only = false;
+            st.rdp_shared_dir = None;
+            self.clear_rdp_drive_activity_locked(&mut st);
             st.cursor_shape_supported = false;
             st.multi_monitor_supported = false;
             st.file_transfer_v2_supported = false;
@@ -14557,6 +14957,146 @@ mod tests {
         {
             let _ = fs::remove_dir(root.join("evil_junction"));
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn direct_rdp_shared_drive_copy_activity_and_mcp_isolation() {
+        let base = std::env::temp_dir().join(format!(
+            "versyxdesk-rdp-sess-share-{}",
+            random_hex(6)
+        ));
+        let shared = base.join("shared");
+        let src_dir = base.join("src");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+        let src_file = src_dir.join("notes.txt");
+        fs::write(&src_file, b"hello-rdp-shared-drive").unwrap();
+
+        let host: HostConfig = serde_json::from_value(serde_json::json!({
+            "id": format!("rdp-test-{}", random_hex(4)),
+            "name": "RDP Share Test",
+            "protocol": "rdp",
+            "hostname": "192.0.2.42",
+            "port": 3389,
+            "username": "demo",
+            "width": 1280,
+            "height": 720,
+            "ignoreCert": false,
+            "enableAudio": false,
+            "rdpDriveRedirection": true,
+            "rdpSharedDir": shared.to_string_lossy().to_string(),
+            "rdpDriveReadOnly": true,
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z"
+        }))
+        .expect("valid RDP HostConfig");
+        let sess = DesktopSession::new(host, Some(1280), Some(720));
+        // Cancel initial remote connection attempt to RFC-5737 test IP immediately.
+        sess.cancel_auto_reconnect();
+
+        // Fail closed when RDP drive redirection is not active yet.
+        assert!(
+            sess.copy_file_to_rdp_shared_drive(src_file.clone())
+                .await
+                .is_err()
+        );
+
+        // Simulate active connected Direct RDP session with Drive Redirection enabled.
+        {
+            let mut st = sess.state.lock().unwrap();
+            st.connected = true;
+            st.rdp_drive_enabled = true;
+            st.rdp_drive_read_only = true;
+            st.rdp_shared_dir = Some(shared.to_string_lossy().to_string());
+        }
+
+        // 1. Human upload routes straight into RDP Shared Drive with collision-safe naming.
+        let out1 = sess
+            .upload_file_from_path_to_dir(src_file.clone(), None)
+            .await
+            .expect("first RDP shared-drive copy");
+        let UploadPathOutcome::Legacy(info1) = out1 else {
+            panic!("expected Legacy outcome for RDP shared-drive copy");
+        };
+        assert_eq!(info1.name, "notes.txt");
+        assert!(
+            !info1.path.starts_with(r"\\?\"),
+            "display path must not leak verbatim Windows \\\\?\\ prefix"
+        );
+        assert_eq!(
+            info1.remote_path.as_deref(),
+            Some(r"\\tsclient\VersyxDesk\notes.txt")
+        );
+        assert_eq!(fs::read(shared.join("notes.txt")).unwrap(), b"hello-rdp-shared-drive");
+
+        let info2 = sess
+            .copy_file_to_rdp_shared_drive(src_file.clone())
+            .await
+            .expect("second collision-safe copy");
+        assert_eq!(info2.name, "notes (1).txt");
+        assert_eq!(
+            info2.remote_path.as_deref(),
+            Some(r"\\tsclient\VersyxDesk\notes (1).txt")
+        );
+
+        // 2. Activity ring captures local copies, bumps monotonic revision, and enforces cap.
+        assert_eq!(sess.rdp_drive_activity().len(), 2);
+        let rev_after_copies = sess.rdp_drive_activity_revision();
+        assert_eq!(rev_after_copies, 2);
+        {
+            let mut st = sess.state.lock().unwrap();
+            for i in 0..80u64 {
+                sess.push_rdp_drive_activity(
+                    &mut st,
+                    RdpDriveActivityEntry {
+                        action: "read".into(),
+                        path: format!("\\file-{i}.bin"),
+                        bytes: i,
+                        timestamp_ms: i as i64,
+                    },
+                );
+            }
+        }
+        assert_eq!(sess.rdp_drive_activity_revision(), rev_after_copies + 80);
+        let act = sess.rdp_drive_activity();
+        assert_eq!(act.len(), MAX_RDP_DRIVE_ACTIVITY);
+        assert_eq!(act.last().unwrap().path, "\\file-79.bin");
+
+        // 3. `save_transferred_file_async` (used by MCP `desktop_files`) MUST stay isolated in
+        // session transfers dir, NEVER touch or leak `rdp_shared_dir`, and NEVER inherit
+        // `\\tsclient\VersyxDesk\...` remote_path for same-named files in `list_transferred_files`!
+        let mcp_info = sess
+            .save_transferred_file_async("notes.txt", b"isolated".to_vec())
+            .await
+            .expect("isolated staging write");
+        assert_eq!(
+            fs::read(shared.join("notes.txt")).unwrap(),
+            b"hello-rdp-shared-drive",
+            "MCP/staging writes must NEVER overwrite user's RDP Shared Drive folder!"
+        );
+        assert!(
+            !mcp_info
+                .path
+                .to_ascii_lowercase()
+                .contains(&shared.to_string_lossy().to_ascii_lowercase()),
+            "MCP/staging response must NEVER leak rdp_shared_dir path!"
+        );
+        let listed = sess.list_transferred_files();
+        let mcp_listed = listed
+            .iter()
+            .find(|f| f.name == "notes.txt")
+            .expect("listed isolated staging file");
+        assert_eq!(
+            mcp_listed.remote_path, None,
+            "RDP Shared Drive copy must not pollute st.remote_file_paths for isolated staging files!"
+        );
+
+        let rev_before_dispose = sess.rdp_drive_activity_revision();
+        sess.dispose();
+        assert!(sess.rdp_drive_activity().is_empty());
+        assert!(sess.rdp_drive_activity_revision() > rev_before_dispose);
+        assert!(!sess.set_rdp_monitor_layout(RdpMonitorLayoutPreset::Dual1080p));
         let _ = fs::remove_dir_all(&base);
     }
 }

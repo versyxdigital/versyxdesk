@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use versyxdesk_core::desktop::native_proto::{
     TokenRole, is_disallowed_reparse_path, validate_dir_chain_no_disallowed_reparse,
 };
+use versyxdesk_core::types::ActiveTransportKind;
 
 pub const AUDIT_HISTORY_FILENAME: &str = "audit-history.json";
 pub const MAX_AUDIT_ENTRIES: usize = 50;
@@ -112,6 +113,9 @@ pub struct SessionAuditEntry {
     /// Role of the access token used to authenticate (`Owner`, `ViewOnly`, `SupportGuest`, `AiAgent`, `Custom`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_role: Option<TokenRole>,
+    /// Underlying transport used for this connection (`quic` or `tcp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<ActiveTransportKind>,
 }
 
 impl SessionAuditEntry {
@@ -544,15 +548,33 @@ impl AuditLog {
 
     #[cfg(test)]
     pub fn record_session_start(&mut self, client_name: &str, peer_ip: IpAddr) -> u64 {
-        self.record_session_start_with_token(client_name, peer_ip, None, None)
+        self.record_session_start_with_token_and_transport(client_name, peer_ip, None, None, None)
     }
 
+    #[cfg(test)]
     pub fn record_session_start_with_token(
         &mut self,
         client_name: &str,
         peer_ip: IpAddr,
         token_label: Option<&str>,
         token_role: Option<TokenRole>,
+    ) -> u64 {
+        self.record_session_start_with_token_and_transport(
+            client_name,
+            peer_ip,
+            token_label,
+            token_role,
+            None,
+        )
+    }
+
+    pub fn record_session_start_with_token_and_transport(
+        &mut self,
+        client_name: &str,
+        peer_ip: IpAddr,
+        token_label: Option<&str>,
+        token_role: Option<TokenRole>,
+        transport: Option<ActiveTransportKind>,
     ) -> u64 {
         let id = self.alloc_id();
         let clean_token_label = token_label
@@ -580,6 +602,7 @@ impl AuditLog {
             locked_out: false,
             token_label: clean_token_label,
             token_role,
+            transport,
         };
         self.active_started_at.insert(id, Instant::now());
         self.entries.insert(0, entry);
@@ -785,6 +808,7 @@ impl AuditLog {
                 locked_out,
                 token_label: None,
                 token_role: None,
+                transport: None,
             },
         );
         self.trim_ring();
@@ -885,6 +909,7 @@ impl AuditLog {
                 locked_out: false,
                 token_label: clean_token_label,
                 token_role,
+                transport: None,
             },
         );
         self.trim_ring();
@@ -1377,6 +1402,7 @@ mod tests {
             locked_out: false,
             token_label: None,
             token_role: None,
+            transport: None,
         });
         for i in 0..15u64 {
             entries.push(SessionAuditEntry {
@@ -1401,6 +1427,7 @@ mod tests {
                 locked_out: false,
                 token_label: None,
                 token_role: None,
+                transport: None,
             });
         }
         let persisted = PersistedAuditLog {
@@ -1528,6 +1555,7 @@ mod tests {
                 locked_out: false,
                 token_label: None,
                 token_role: None,
+                transport: None,
             });
         }
         let persisted = PersistedAuditLog {

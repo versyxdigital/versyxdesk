@@ -632,6 +632,20 @@ pub fn render_controls_tab(
         .as_ref()
         .map(|s| s.host.protocol == HostProtocol::Native)
         .unwrap_or(false);
+    let is_rdp_session = wb
+        .active_session
+        .as_ref()
+        .map(|s| s.host.protocol == HostProtocol::Rdp)
+        .unwrap_or(false);
+    let rdp_drive_active =
+        is_rdp_session && active_info.is_some_and(|i| i.connected && i.rdp_drive_enabled);
+    let rdp_drive_ro = active_info.is_some_and(|i| i.rdp_drive_read_only);
+    let rdp_shared_dir = active_info.and_then(|i| i.rdp_shared_dir.clone());
+    let rdp_drive_activity: &[versyxdesk_core::types::RdpDriveActivityEntry] = if rdp_drive_active {
+        &wb.rdp_drive_activity
+    } else {
+        &[]
+    };
     let uia_status = ui_automation_status(active_info);
     let dismissed_remote_update = active_info
         .and_then(|info| wb.dismissed_remote_update_status.get(&info.id));
@@ -817,6 +831,8 @@ pub fn render_controls_tab(
                             .filter(|&b| b > 0)
                             .unwrap_or(2 * 1024 * 1024 * 1024);
                         crate::state::format_transfer_byte_limit(limit)
+                    } else if rdp_drive_active {
+                        "2 GB".to_string()
                     } else {
                         "25 MB".to_string()
                     };
@@ -863,6 +879,8 @@ pub fn render_controls_tab(
                         .child(section_card(
                             if is_native_session {
                                 "File Transfer (Direct to PC)"
+                            } else if rdp_drive_active {
+                                "RDP Shared Drive"
                             } else {
                                 "File Transfer (Local Staging)"
                             },
@@ -872,6 +890,35 @@ pub fn render_controls_tab(
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
+                                    .when(rdp_drive_active, |row| {
+                                        row.child(
+                                            div()
+                                                .id("ctrl-open-rdp-share")
+                                                .flex_none()
+                                                .whitespace_nowrap()
+                                                .px(px(6.))
+                                                .py(px(3.))
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::text_muted())
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(theme::bg_hover())
+                                                        .text_color(theme::text_white())
+                                                })
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new(
+                                                        "Open RDP Shared Folder in File Explorer",
+                                                    )
+                                                    .build(window, cx)
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_active_rdp_shared_folder(cx);
+                                                }))
+                                                .child("Open Folder"),
+                                        )
+                                    })
                                     .when(v2_supported, |row| {
                                         row.child(
                                             div()
@@ -942,6 +989,7 @@ pub fn render_controls_tab(
                                         div()
                                             .id("ctrl-upload")
                                             .flex_none()
+                                            .whitespace_nowrap()
                                             .px(px(7.))
                                             .py(px(3.))
                                             .rounded(px(theme::RADIUS_SM))
@@ -961,7 +1009,11 @@ pub fn render_controls_tab(
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.pick_and_upload_file(cx);
                                             }))
-                                            .child("+ Upload")
+                                            .child(if rdp_drive_active {
+                                                "+ Copy File"
+                                            } else {
+                                                "+ Upload"
+                                            })
                                     })
                                     .into_any_element(),
                             ),
@@ -970,6 +1022,8 @@ pub fn render_controls_tab(
                                 .flex_col()
                                 .gap(px(8.))
                                 .when(has_session, |col| {
+                                    let rdp_unc_path = r"\\tsclient\VersyxDesk".to_string();
+                                    let rdp_unc_copy = rdp_unc_path.clone();
                                     col.child(
                                         div()
                                             .px(px(8.))
@@ -990,12 +1044,62 @@ pub fn render_controls_tab(
                                                     .child(
                                                         div()
                                                             .w_full()
-                                                            .text_size(px(theme::TEXT_2XS))
-                                                            .text_color(theme::text_dim())
-                                                            .child(if is_native_session {
-                                                                "Saves directly on remote PC:"
-                                                            } else {
-                                                                "Staged locally for AI / MCP tools:"
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .items_center()
+                                                            .gap(px(6.))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(theme::TEXT_2XS))
+                                                                    .text_color(theme::text_dim())
+                                                                    .child(if is_native_session {
+                                                                        "Saves directly on remote PC:"
+                                                                    } else if rdp_drive_active {
+                                                                        "Mounted in RDP session:"
+                                                                    } else {
+                                                                        "Staged locally for AI / MCP tools:"
+                                                                    }),
+                                                            )
+                                                            .when(rdp_drive_active, |r| {
+                                                                r.child(
+                                                                    div()
+                                                                        .flex_none()
+                                                                        .whitespace_nowrap()
+                                                                        .px(px(5.))
+                                                                        .py(px(1.))
+                                                                        .rounded(px(
+                                                                            theme::RADIUS_XS,
+                                                                        ))
+                                                                        .bg(if rdp_drive_ro {
+                                                                            theme::amber_bg()
+                                                                        } else {
+                                                                            theme::signal_live_bg()
+                                                                        })
+                                                                        .border_1()
+                                                                        .border_color(
+                                                                            if rdp_drive_ro {
+                                                                                theme::amber_border()
+                                                                            } else {
+                                                                                theme::signal_live_border()
+                                                                            },
+                                                                        )
+                                                                        .font_family(
+                                                                            theme::MONO_FONT,
+                                                                        )
+                                                                        .text_size(px(9.0))
+                                                                        .text_color(
+                                                                            if rdp_drive_ro {
+                                                                                theme::amber_300()
+                                                                            } else {
+                                                                                theme::signal_live_text()
+                                                                            },
+                                                                        )
+                                                                        .child(if rdp_drive_ro {
+                                                                            "READ-ONLY"
+                                                                        } else {
+                                                                            "READ / WRITE"
+                                                                        }),
+                                                                )
                                                             }),
                                                     )
                                                     .child(
@@ -1004,19 +1108,49 @@ pub fn render_controls_tab(
                                                             .truncate()
                                                             .font_family(theme::MONO_FONT)
                                                             .text_size(px(theme::TEXT_2XS))
-                                                            .text_color(if is_native_session {
-                                                                theme::signal_live_text()
-                                                            } else {
-                                                                theme::text_secondary()
-                                                            })
+                                                            .text_color(
+                                                                if is_native_session
+                                                                    || rdp_drive_active
+                                                                {
+                                                                    theme::signal_live_text()
+                                                                } else {
+                                                                    theme::text_secondary()
+                                                                },
+                                                            )
                                                             .child(if is_native_session {
                                                                 remote_dest_display.clone()
+                                                            } else if rdp_drive_active {
+                                                                rdp_unc_path
                                                             } else {
-                                                                "%LOCALAPPDATA%\\VersyxDesk\\transfers".to_string()
+                                                                "%LOCALAPPDATA%\\VersyxDesk\\transfers"
+                                                                    .to_string()
                                                             }),
+                                                    )
+                                                    .when_some(
+                                                        rdp_drive_active
+                                                            .then_some(rdp_shared_dir.clone())
+                                                            .flatten(),
+                                                        |inner, local_dir| {
+                                                            inner.child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .truncate()
+                                                                    .font_family(theme::MONO_FONT)
+                                                                    .text_size(px(9.5))
+                                                                    .text_color(theme::text_dim())
+                                                                    .child(format!(
+                                                                        "Local: {local_dir}"
+                                                                    )),
+                                                            )
+                                                        },
                                                     ),
                                             )
-                                            .when(is_native_session, |row| {
+                                            .when(is_native_session || rdp_drive_active, |row| {
+                                                let clip_val = if rdp_drive_active {
+                                                    rdp_unc_copy
+                                                } else {
+                                                    copy_dest_path.clone()
+                                                };
                                                 row.child(
                                                     div()
                                                         .id("ctrl-copy-remote-dir")
@@ -1028,11 +1162,11 @@ pub fn render_controls_tab(
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             cx.write_to_clipboard(
                                                                 gpui::ClipboardItem::new_string(
-                                                                    copy_dest_path.clone(),
+                                                                    clip_val.clone(),
                                                                 ),
                                                             );
                                                             this.show_toast(
-                                                                format!("Copied host path: {copy_dest_path}"),
+                                                                format!("Copied path: {clip_val}"),
                                                                 "info",
                                                                 cx,
                                                             );
@@ -1045,6 +1179,100 @@ pub fn render_controls_tab(
                                                 )
                                             }),
                                     )
+                                    .when(is_rdp_session && !rdp_drive_active && is_connected, |col| {
+                                        col.child(
+                                            div()
+                                                .px(px(8.))
+                                                .py(px(6.))
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .bg(theme::bg_elevated())
+                                                .border_1()
+                                                .border_color(theme::border_subtle())
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .text_color(theme::text_dim())
+                                                .child("RDP Drive Redirection (\\\\tsclient\\VersyxDesk) is off. Enable it in Edit Host and reconnect to share a local folder."),
+                                        )
+                                    })
+                                    .when(!rdp_drive_activity.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .px(px(8.))
+                                                .py(px(6.))
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .bg(theme::bg_elevated())
+                                                .border_1()
+                                                .border_color(theme::border_subtle())
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(4.))
+                                                .child(
+                                                    div()
+                                                        .font_family(theme::MONO_FONT)
+                                                        .text_size(px(9.5))
+                                                        .text_color(theme::text_muted())
+                                                        .child("RECENT SHARED DRIVE ACTIVITY"),
+                                                )
+                                                .children(
+                                                    rdp_drive_activity
+                                                        .iter()
+                                                        .rev()
+                                                        .take(6)
+                                                        .map(|entry| {
+                                                            let badge = format_rdp_drive_action_badge(
+                                                                &entry.action,
+                                                            );
+                                                            let size_str = if entry.bytes > 0 {
+                                                                format_update_bytes(entry.bytes)
+                                                            } else {
+                                                                String::new()
+                                                            };
+                                                            div()
+                                                                .w_full()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(6.))
+                                                                .font_family(theme::MONO_FONT)
+                                                                .text_size(px(9.5))
+                                                                .child(
+                                                                    div()
+                                                                        .flex_none()
+                                                                        .px(px(4.))
+                                                                        .py(px(0.5))
+                                                                        .rounded(px(
+                                                                            theme::RADIUS_XS,
+                                                                        ))
+                                                                        .bg(theme::bg_card())
+                                                                        .text_color(
+                                                                            theme::text_secondary(),
+                                                                        )
+                                                                        .child(badge),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .truncate()
+                                                                        .text_color(
+                                                                            theme::text_primary(),
+                                                                        )
+                                                                        .child(entry.path.clone()),
+                                                                )
+                                                                .when(!size_str.is_empty(), |r| {
+                                                                    r.child(
+                                                                        div()
+                                                                            .flex_none()
+                                                                            .text_color(
+                                                                                theme::text_dim(),
+                                                                            )
+                                                                            .child(size_str),
+                                                                    )
+                                                                })
+                                                        }),
+                                                ),
+                                        )
+                                    })
                                 })
                                 // Opt-in Remote File Browser launcher (Native v0.1.28+ Owner)
                                 .when(
@@ -1727,14 +1955,20 @@ pub fn render_controls_tab(
                                     )
                                 })
                                 .when(
-                                    wb.transferred_files.is_empty() && wb.active_transfers.is_empty(),
+                                    wb.transferred_files.is_empty()
+                                        && wb.active_transfers.is_empty()
+                                        && !(rdp_drive_active && !rdp_drive_activity.is_empty()),
                                     |col| {
                                         col.child(
                                             div()
                                                 .text_size(px(theme::TEXT_XS))
                                                 .text_color(theme::text_dim())
                                                 .child(if has_session {
-                                                    if v2_supported && folder_sync_supported {
+                                                    if rdp_drive_active {
+                                                        format!(
+                                                            "Drop files here or on the desktop, or click + Copy File ({max_file_label} max) to copy into \\\\tsclient\\VersyxDesk."
+                                                        )
+                                                    } else if v2_supported && folder_sync_supported {
                                                         format!(
                                                             "Drop files or folders here or on the desktop, or click + Upload / + Folder ({max_file_label} max)."
                                                         )
@@ -7184,11 +7418,25 @@ fn render_region_watchers_card(
         })
 }
 
+fn format_rdp_drive_action_badge(action: &str) -> &'static str {
+    match action {
+        "read" => "READ",
+        "write" => "WRITE",
+        "create" => "CREATE",
+        "mkdir" => "MKDIR",
+        "rename" => "RENAME",
+        "delete" => "DEL",
+        "local_copy" => "COPY",
+        _ => "IO",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         RemoteHostUpdateCardModel, RemoteHostUpdateNotice, UiAutomationUiTone,
-        remote_host_update_card_model, remote_host_update_notice, ui_automation_status,
+        format_rdp_drive_action_badge, remote_host_update_card_model, remote_host_update_notice,
+        ui_automation_status,
     };
     use crate::state::UpdateUiState;
     use std::path::PathBuf;
@@ -7301,6 +7549,10 @@ mod tests {
             remote_shell_allowed: false,
             file_browser_supported: false,
             file_browser_allowed: false,
+            active_transport: None,
+            rdp_drive_enabled: false,
+            rdp_drive_read_only: false,
+            rdp_shared_dir: None,
             remote_update: None,
             reconnect: None,
         };
@@ -7691,6 +7943,10 @@ mod tests {
             remote_shell_allowed: false,
             file_browser_supported: false,
             file_browser_allowed: false,
+            active_transport: None,
+            rdp_drive_enabled: false,
+            rdp_drive_read_only: false,
+            rdp_shared_dir: None,
             remote_update: None,
             reconnect: None,
         };
@@ -8024,6 +8280,10 @@ mod tests {
             remote_shell_allowed: false,
             file_browser_supported: false,
             file_browser_allowed: false,
+            active_transport: None,
+            rdp_drive_enabled: false,
+            rdp_drive_read_only: false,
+            rdp_shared_dir: None,
             remote_update: None,
             reconnect: None,
         };
@@ -8179,6 +8439,10 @@ mod tests {
             remote_shell_allowed: false,
             file_browser_supported: false,
             file_browser_allowed: false,
+            active_transport: None,
+            rdp_drive_enabled: false,
+            rdp_drive_read_only: false,
+            rdp_shared_dir: None,
             remote_update: None,
             reconnect: None,
         };
@@ -8292,6 +8556,10 @@ mod tests {
             remote_shell_allowed: false,
             file_browser_supported: false,
             file_browser_allowed: false,
+            active_transport: None,
+            rdp_drive_enabled: false,
+            rdp_drive_read_only: false,
+            rdp_shared_dir: None,
             remote_update: None,
             reconnect: None,
         };
@@ -8315,5 +8583,11 @@ mod tests {
             info.protocol = proto;
             assert_eq!(video_codec_ui_state(Some(&info)), None);
         }
+
+        assert_eq!(format_rdp_drive_action_badge("read"), "READ");
+        assert_eq!(format_rdp_drive_action_badge("write"), "WRITE");
+        assert_eq!(format_rdp_drive_action_badge("local_copy"), "COPY");
+        assert_eq!(format_rdp_drive_action_badge("delete"), "DEL");
+        assert_eq!(format_rdp_drive_action_badge("unknown"), "IO");
     }
 }

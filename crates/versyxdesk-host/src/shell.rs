@@ -328,7 +328,7 @@ impl HostShellRegistry {
 }
 
 /// Spawns a live Windows ConPTY shell session, registers it in `registry`, emits
-/// `ShellEventPayload::Opened` on `ctrl_tx` BEFORE starting stdout capture (guaranteeing FIFO
+/// `ShellEventPayload::Opened` on `shell_out_tx` BEFORE starting stdout capture (guaranteeing FIFO
 /// ordering), and returns `(ActiveShellHandle, shell_label, cwd)`.
 /// Must be called inside `tokio::task::spawn_blocking` (never directly on an async worker).
 #[allow(clippy::too_many_arguments)]
@@ -961,9 +961,10 @@ mod win_conpty {
             return Err(format!("Failed spawning ConPTY stdin thread: {e}"));
         }
 
-        // Queue `ShellEvent::Opened` on high-priority `ctrl_tx` BEFORE starting stdout capture so
-        // the client is guaranteed to see `Opened` strictly before any `ShellOutput` or `Exited`.
-        if ctrl_tx
+        // Queue `ShellEvent::Opened` on `shell_out_tx` BEFORE starting stdout capture so
+        // the client is guaranteed to see `Opened` strictly before any `ShellOutput` or `Exited`
+        // on both TCP and QUIC (`QuicLaneId::Shell`).
+        if shell_out_tx
             .blocking_send(NativeMessage::ShellEvent(ShellEventPayload::Opened {
                 shell_id,
                 shell_kind: spec.kind,
@@ -1230,7 +1231,7 @@ mod tests {
             let registry = Arc::new(HostShellRegistry::new());
             let allow_shell = Arc::new(AtomicBool::new(true));
             let (_sh_tx, sh_rx) = watch::channel(false);
-            let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(16);
+            let (ctrl_tx, _ctrl_rx) = mpsc::channel::<NativeMessage>(16);
             let (out_tx, mut out_rx) = mpsc::channel::<NativeMessage>(64);
             let notified = Arc::new(AtomicBool::new(false));
             let n2 = notified.clone();
@@ -1254,7 +1255,7 @@ mod tests {
             assert_eq!(label, "Command Prompt");
             assert!(!cwd.is_empty());
             assert_eq!(registry.active_count(), 1);
-            match ctrl_rx.try_recv() {
+            match out_rx.try_recv() {
                 Ok(NativeMessage::ShellEvent(ShellEventPayload::Opened {
                     shell_id,
                     shell_label,
@@ -1263,7 +1264,7 @@ mod tests {
                     assert_eq!(shell_id, 1);
                     assert_eq!(shell_label, "Command Prompt");
                 }
-                other => panic!("expected ShellEvent::Opened on ctrl_tx, got: {other:?}"),
+                other => panic!("expected ShellEvent::Opened on shell_out_tx, got: {other:?}"),
             }
 
             // Resize must succeed live

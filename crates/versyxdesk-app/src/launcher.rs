@@ -3,7 +3,10 @@ use crate::state::VersyxDeskWorkbench;
 use crate::theme::{self, SidebarTab};
 use std::collections::BTreeMap;
 use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
-use versyxdesk_core::types::{HostProtocol, HostPublicConfig, HostReachabilityState};
+use versyxdesk_core::types::{
+    HostProtocol, HostPublicConfig, HostReachabilityState, NativeTransportMode,
+    RdpMonitorLayoutPreset,
+};
 use gpui::{
     AnyElement, Bounds, Context, Corners, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, canvas, div, linear_color_stop,
@@ -2289,10 +2292,28 @@ fn render_host_card(
                             direct_badge().into_any_element()
                         })
                         .when(host.protocol == HostProtocol::Native, |r| {
-                            r.child(meta_pill("TLS 1.3 · DXGI"))
+                            let mode_lbl = match host.transport_mode {
+                                Some(NativeTransportMode::Quic) => "QUIC",
+                                Some(NativeTransportMode::Tcp) => "TCP",
+                                _ => "TLS 1.3 · DXGI",
+                            };
+                            r.child(meta_pill(mode_lbl))
                         })
                         .when(host.protocol == HostProtocol::Rdp, |r| {
                             r.child(meta_pill(&sec_label))
+                                .when(
+                                    host.rdp_monitor_layout.is_some_and(|l| {
+                                        l != RdpMonitorLayoutPreset::Single
+                                    }),
+                                    |r| r.child(meta_pill("MULTI-MON")),
+                                )
+                                .when(host.rdp_drive_redirection == Some(true), |r| {
+                                    r.child(meta_pill(if host.rdp_drive_read_only == Some(true) {
+                                        "DRIVE RO"
+                                    } else {
+                                        "DRIVE"
+                                    }))
+                                })
                         })
                         .when(host.protocol != HostProtocol::Native, |r| {
                             r.child(meta_pill(&res_label))

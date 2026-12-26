@@ -676,6 +676,24 @@ pub fn build_diagnostics_bundle(
             if s.ssh_jump_via.is_some() {
                 caps.push("ssh");
             }
+            if let Some(transport) = s.active_transport {
+                match transport {
+                    crate::types::ActiveTransportKind::Quic => caps.push("quic"),
+                    crate::types::ActiveTransportKind::Tcp => caps.push("tcp"),
+                    crate::types::ActiveTransportKind::SshTcp => {
+                        if !caps.contains(&"ssh") {
+                            caps.push("ssh");
+                        }
+                    }
+                }
+            }
+            if s.rdp_drive_enabled {
+                caps.push(if s.rdp_drive_read_only {
+                    "rdpdr:ro"
+                } else {
+                    "rdpdr"
+                });
+            }
             if s.power_actions_supported {
                 caps.push(if s.power_actions_allowed {
                     "pwr"
@@ -1057,6 +1075,11 @@ mod tests {
                 guardrails: HostGuardrails::default(),
                 key_deck: Vec::new(),
                 ssh_tunnel: None,
+                transport_mode: Some(crate::types::NativeTransportMode::Quic),
+                rdp_monitor_layout: None,
+                rdp_drive_redirection: Some(true),
+                rdp_shared_dir: Some(r"C:\Users\SecretRdpUser\PrivateShare".into()),
+                rdp_drive_read_only: Some(true),
                 tags: None,
                 created_at: String::new(),
                 updated_at: String::new(),
@@ -1106,6 +1129,11 @@ mod tests {
                 },
                 key_deck: Vec::new(),
                 ssh_tunnel: None,
+                transport_mode: Some(crate::types::NativeTransportMode::Quic),
+                rdp_monitor_layout: None,
+                rdp_drive_redirection: Some(true),
+                rdp_shared_dir: Some(r"C:\Users\SecretRdpUser\PrivateShare".into()),
+                rdp_drive_read_only: Some(true),
                 tags: None,
                 created_at: String::new(),
                 updated_at: String::new(),
@@ -1193,6 +1221,10 @@ mod tests {
             remote_shell_allowed: false,
             file_browser_supported: false,
             file_browser_allowed: false,
+            active_transport: Some(crate::types::ActiveTransportKind::Quic),
+            rdp_drive_enabled: true,
+            rdp_drive_read_only: true,
+            rdp_shared_dir: Some(r"C:\Users\SecretRdpUser\LiveShare".into()),
             remote_update: None,
             reconnect: None,
         }]
@@ -1275,6 +1307,9 @@ mod tests {
             "198.51.100.42",
             "internal-proxy.corp.local",
             "internal-litellm.corp.local",
+            "SecretRdpUser",
+            "PrivateShare",
+            "LiveShare",
         ]
         .into_iter()
         .enumerate()
@@ -1287,6 +1322,8 @@ mod tests {
         assert!(masked.markdown.contains("`host-1`"));
         assert!(masked.markdown.contains("[masked]:4685"));
         assert!(masked.markdown.contains("Enabled (token value redacted)"));
+        assert!(masked.markdown.contains("quic"));
+        assert!(masked.markdown.contains("rdpdr:ro"));
         assert_eq!(masked.summary.saved_hosts, 2);
         assert_eq!(masked.summary.connected_sessions, 1);
 
@@ -1300,6 +1337,8 @@ mod tests {
         );
         assert!(unmasked.markdown.contains("FINANCE-WORKSTATION-01"));
         assert!(unmasked.markdown.contains("198.51.100.77:4685"));
+        assert!(unmasked.markdown.contains("quic"));
+        assert!(unmasked.markdown.contains("rdpdr:ro"));
         for (idx, still_forbidden) in [
             "sk-ant-SECRET",
             "sk-proj-OPENAI",
@@ -1318,6 +1357,9 @@ mod tests {
             "SECRET_TEMPLATE_TEXT",
             "corp_admin_secret",
             "02:AA:BB:CC:DD:EE",
+            "SecretRdpUser",
+            "PrivateShare",
+            "LiveShare",
         ]
         .into_iter()
         .enumerate()

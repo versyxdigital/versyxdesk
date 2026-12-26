@@ -3935,16 +3935,31 @@ pub fn build_server_tls_config(
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
 ) -> Result<Arc<rustls::ServerConfig>, String> {
+    build_server_tls_config_with_alpn(cert_der, key_der, &[])
+}
+
+/// Builds a TLS 1.3-only `ServerConfig` backed by `ring` with optional ALPN protocol IDs
+/// (used by both TLS-over-TCP and QUIC `versyxdesk-v2`). Strictly disables 0-RTT early data.
+pub fn build_server_tls_config_with_alpn(
+    cert_der: Vec<u8>,
+    key_der: Vec<u8>,
+    alpn_protocols: &[&[u8]],
+) -> Result<Arc<rustls::ServerConfig>, String> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let certs = vec![CertificateDer::from(cert_der)];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
-    let cfg = rustls::ServerConfig::builder_with_provider(provider)
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("TLS protocol config error: {e}"))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("TLS server certificate error: {e}"))?;
+    cfg.max_early_data_size = 0;
+    cfg.send_tls13_tickets = 0;
+    if !alpn_protocols.is_empty() {
+        cfg.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
+    }
     Ok(Arc::new(cfg))
 }
 
@@ -4004,17 +4019,28 @@ impl ServerCertVerifier for SelfSignedCertVerifier {
 /// Builds a TLS 1.3-only `ClientConfig` backed by `ring`. Peer authenticity is enforced via
 /// channel-bound mutual HMAC-SHA256 tied to the exact negotiated server leaf certificate SHA-256.
 pub fn build_client_tls_config() -> Arc<rustls::ClientConfig> {
+    build_client_tls_config_with_alpn(&[])
+}
+
+/// Builds a TLS 1.3-only `ClientConfig` backed by `ring` with optional ALPN protocol IDs
+/// (used by both TLS-over-TCP and QUIC `versyxdesk-v2`). Strictly disables 0-RTT early data.
+pub fn build_client_tls_config_with_alpn(alpn_protocols: &[&[u8]]) -> Arc<rustls::ClientConfig> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(SelfSignedCertVerifier {
         provider: provider.clone(),
     });
-    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("TLS 1.3 version")
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
+    cfg.enable_early_data = false;
+    cfg.resumption = rustls::client::Resumption::disabled();
+    if !alpn_protocols.is_empty() {
+        cfg.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
+    }
     Arc::new(cfg)
 }
 

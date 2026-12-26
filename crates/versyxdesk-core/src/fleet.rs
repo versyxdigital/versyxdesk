@@ -979,6 +979,7 @@ mod tests {
                 enable_audio: None,
                 color_depth: None,
                 tags: None,
+                ..Default::default()
             });
             ids.push(h.id);
         }

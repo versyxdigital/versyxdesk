@@ -70,6 +70,9 @@ pub struct DiscoveredHost {
     pub host_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_fp_prefix: Option<String>,
+    /// True when the discovered host advertises QUIC (UDP + TLS 1.3) support (`quic=1`).
+    #[serde(default)]
+    pub quic_enabled: bool,
     pub online: bool,
     pub host_ready: bool,
 }
@@ -110,6 +113,7 @@ pub struct MdnsServiceRecord {
     pub port: u16,
     pub host_version: String,
     pub cert_fp_prefix: String,
+    pub quic_enabled: bool,
 }
 
 /// Summary of a parsed mDNS query targeting `_versyxdesk._tcp.local.`.
@@ -817,7 +821,7 @@ pub fn build_mdns_service_announcement(
         &srv_rdata,
     )?;
 
-    // 3. TXT: ver=<ver>, proto=2, fp=<16-hex-prefix> (never includes tokens or monitors)
+    // 3. TXT: ver=<ver>, proto=2, fp=<16-hex-prefix>[, quic=1] (never includes tokens or monitors)
     let mut txt_rdata = Vec::with_capacity(64);
     let mut kv_entries = vec!["proto=2".to_string()];
     if let Some(ver) = sanitize_version_tag(&record.host_version) {
@@ -825,6 +829,9 @@ pub fn build_mdns_service_announcement(
     }
     if let Some(fp_prefix) = sanitize_txt_fp_prefix(&record.cert_fp_prefix) {
         kv_entries.push(format!("fp={fp_prefix}"));
+    }
+    if record.quic_enabled {
+        kv_entries.push("quic=1".to_string());
     }
     for entry in kv_entries {
         let bytes = entry.as_bytes();
@@ -946,6 +953,7 @@ fn parse_mdns_response_detailed(packet: &[u8]) -> ParsedMdnsPacket {
         version: Option<String>,
         proto: Option<String>,
         fp_prefix: Option<String>,
+        quic_enabled: bool,
     }
 
     let mut ptr_instances: Vec<String> = Vec::new();
@@ -1039,6 +1047,7 @@ fn parse_mdns_response_detailed(packet: &[u8]) -> ParsedMdnsPacket {
                 let mut ver: Option<String> = None;
                 let mut proto: Option<String> = None;
                 let mut fp: Option<String> = None;
+                let mut quic_enabled = false;
                 while pos < rdata_end {
                     let chunk_len = packet[pos] as usize;
                     pos += 1;
@@ -1058,6 +1067,7 @@ fn parse_mdns_response_detailed(packet: &[u8]) -> ParsedMdnsPacket {
                             "ver" => ver = sanitize_version_tag(v),
                             "proto" => proto = Some(v.trim().to_string()),
                             "fp" => fp = sanitize_txt_fp_prefix(v),
+                            "quic" => quic_enabled = v.trim() == "1",
                             _ => {}
                         }
                     }
@@ -1069,6 +1079,7 @@ fn parse_mdns_response_detailed(packet: &[u8]) -> ParsedMdnsPacket {
                         version: ver,
                         proto,
                         fp_prefix: fp,
+                        quic_enabled,
                     },
                 );
             }
@@ -1113,13 +1124,14 @@ fn parse_mdns_response_detailed(packet: &[u8]) -> ParsedMdnsPacket {
         let Some(ip) = a_map.get(target_host) else {
             continue;
         };
-        let (host_version, proto, cert_fp_prefix) = match txt_map.get(&key) {
+        let (host_version, proto, cert_fp_prefix, quic_enabled) = match txt_map.get(&key) {
             Some(meta) => (
                 meta.version.clone(),
                 meta.proto.clone(),
                 meta.fp_prefix.clone(),
+                meta.quic_enabled,
             ),
-            None => (None, None, None),
+            None => (None, None, None, false),
         };
         if let Some(p) = proto.as_deref()
             && p != "2"
@@ -1148,6 +1160,7 @@ fn parse_mdns_response_detailed(packet: &[u8]) -> ParsedMdnsPacket {
             port: *port,
             host_version,
             cert_fp_prefix,
+            quic_enabled,
             online: true,
             host_ready: true,
         });
@@ -1307,10 +1320,23 @@ fn discover_lan_mdns_hosts_blocking(timeout: Duration) -> Vec<DiscoveredHost> {
                         continue;
                     }
                     let key = (host.ip.clone(), host.port);
-                    if !by_key.contains_key(&key) && by_key.len() >= MAX_DISCOVERED_HOSTS {
-                        break;
+                    match by_key.get_mut(&key) {
+                        Some(existing) => {
+                            existing.quic_enabled |= host.quic_enabled;
+                            if existing.host_version.is_none() {
+                                existing.host_version = host.host_version;
+                            }
+                            if existing.cert_fp_prefix.is_none() {
+                                existing.cert_fp_prefix = host.cert_fp_prefix;
+                            }
+                        }
+                        None => {
+                            if by_key.len() >= MAX_DISCOVERED_HOSTS {
+                                break;
+                            }
+                            by_key.insert(key, host);
+                        }
                     }
-                    by_key.entry(key).or_insert(host);
                 }
             }
             Ok(_) => {}
@@ -1424,6 +1450,7 @@ pub fn parse_tailscale_status_json(raw_json: &str) -> Vec<DiscoveredHost> {
             port: NATIVE_DEFAULT_PORT,
             host_version: None,
             cert_fp_prefix: None,
+            quic_enabled: false,
             online,
             host_ready: false,
         });
@@ -1573,6 +1600,7 @@ pub fn merge_discovered_hosts(
             Some(existing) => {
                 existing.online |= host.online;
                 existing.host_ready |= host.host_ready;
+                existing.quic_enabled |= host.quic_enabled;
                 if existing.host_version.is_none() {
                     existing.host_version = host.host_version;
                 }
@@ -1753,6 +1781,7 @@ mod tests {
             port: 4685,
             host_version: "0.1.10".into(),
             cert_fp_prefix: "aabbccddeeff0011".into(),
+            quic_enabled: true,
         };
         let pkt = build_mdns_service_announcement(&record, 120).expect("build announcement");
         let found = parse_mdns_response(&pkt);
@@ -1764,7 +1793,25 @@ mod tests {
         assert_eq!(found[0].port, 4685);
         assert_eq!(found[0].host_version.as_deref(), Some("0.1.10"));
         assert_eq!(found[0].cert_fp_prefix.as_deref(), Some("aabbccddeeff0011"));
+        assert!(found[0].quic_enabled);
         assert!(found[0].host_ready);
+
+        // Legacy mDNS record without `quic=1` decodes with `quic_enabled == false`
+        let mut legacy_rec = record.clone();
+        legacy_rec.quic_enabled = false;
+        let legacy_pkt = build_mdns_service_announcement(&legacy_rec, 120).expect("legacy pkt");
+        let legacy_found = parse_mdns_response(&legacy_pkt);
+        assert_eq!(legacy_found.len(), 1);
+        assert!(!legacy_found[0].quic_enabled);
+
+        // Explicit `quic=0` TXT entry also parses as `quic_enabled == false`
+        let mut quic0_pkt = pkt.clone();
+        if let Some(pos) = quic0_pkt.windows(6).position(|w| w == b"quic=1") {
+            quic0_pkt[pos + 5] = b'0';
+        }
+        let quic0_found = parse_mdns_response(&quic0_pkt);
+        assert_eq!(quic0_found.len(), 1);
+        assert!(!quic0_found[0].quic_enabled);
 
         // Goodbye packet (TTL = 0) MUST NOT surface a discovered host
         let goodbye = build_mdns_service_announcement(&record, 0).expect("build goodbye");
@@ -1901,6 +1948,7 @@ mod tests {
             port: 4685,
             host_version: Some("0.1.10".into()),
             cert_fp_prefix: Some("0123456789abcdef".into()),
+            quic_enabled: true,
             online: true,
             host_ready: true,
         }];
@@ -1908,7 +1956,37 @@ mod tests {
         assert_eq!(merged.len(), 3);
         // Host-ready LAN comes first, then online Tailscale, then offline Tailscale
         assert_eq!(merged[0].ip, "192.0.2.15");
+        assert!(merged[0].quic_enabled);
         assert_eq!(merged[1].ip, "100.64.0.10");
         assert_eq!(merged[2].ip, "100.64.0.30");
+
+        // Deduplicating matching (ip, port) entries preserves `quic_enabled` regardless of order
+        let a = vec![DiscoveredHost {
+            source: DiscoverySource::Lan,
+            name: "Studio".into(),
+            hostname: "studio.local".into(),
+            ip: "192.0.2.15".into(),
+            port: 4685,
+            host_version: None,
+            cert_fp_prefix: None,
+            quic_enabled: false,
+            online: true,
+            host_ready: true,
+        }];
+        let b = vec![DiscoveredHost {
+            source: DiscoverySource::Tailscale,
+            name: "Studio".into(),
+            hostname: "studio.ts.net".into(),
+            ip: "192.0.2.15".into(),
+            port: 4685,
+            host_version: Some("0.1.29".into()),
+            cert_fp_prefix: Some("0123456789abcdef".into()),
+            quic_enabled: true,
+            online: true,
+            host_ready: true,
+        }];
+        let dedup = merge_discovered_hosts(a, b);
+        assert_eq!(dedup.len(), 1);
+        assert!(dedup[0].quic_enabled);
     }
 }

@@ -3073,7 +3073,9 @@ fn build_sanitized_hosts_payload(protocol_filter: Option<HostProtocol>) -> Value
         .into_iter()
         .filter(|h| sandbox_enabled || h.protocol != HostProtocol::Sandbox)
         .filter(|h| protocol_filter.is_none_or(|pf| h.protocol == pf))
-        .map(|h| {
+        .map(|mut h| {
+            // Never disclose local client filesystem paths to external MCP clients.
+            h.rdp_shared_dir = None;
             let active_session_ids = sessions_by_host.remove(&h.id).unwrap_or_default();
             let connected_count = connected_by_host.get(&h.id).copied().unwrap_or(0);
             let mut val = serde_json::to_value(&h).unwrap_or_else(|_| json!({}));
@@ -3095,11 +3097,13 @@ fn build_sanitized_hosts_payload(protocol_filter: Option<HostProtocol>) -> Value
 }
 
 pub fn redact_session_info_for_mcp(mut info: crate::types::SessionInfo) -> crate::types::SessionInfo {
-    // Never disclose local client filesystem paths (%USERPROFILE%\Videos\VersyxDesk\...) to MCP clients.
+    // Never disclose local client filesystem paths (%USERPROFILE%\Videos\VersyxDesk\...,
+    // RDP shared folders, etc.) to MCP clients.
     if let Some(ref mut rec) = info.video_recording {
         rec.file_path = None;
         rec.last_completed_path = None;
     }
+    info.rdp_shared_dir = None;
     info
 }
 
@@ -3140,7 +3144,11 @@ fn build_sessions_payload(
 fn build_session_info_payload(session: &DesktopSession) -> Value {
     let info = redact_session_info_for_mcp(session.get_info());
     let raw_host = CONFIG_STORE.get_host(&session.host.id);
-    let host = raw_host.as_ref().map(ConfigStore::to_public_host);
+    let host = raw_host.as_ref().map(|h| {
+        let mut pub_host = ConfigStore::to_public_host(h);
+        pub_host.rdp_shared_dir = None;
+        pub_host
+    });
     let host_regions = raw_host
         .and_then(|h| h.saved_regions)
         .unwrap_or_default();
@@ -3893,6 +3901,11 @@ mod tests {
             guardrails: None,
             key_deck: None,
             ssh_tunnel: None,
+            transport_mode: None,
+            rdp_monitor_layout: None,
+            rdp_drive_redirection: None,
+            rdp_shared_dir: None,
+            rdp_drive_read_only: None,
             tags: None,
             created_at: String::new(),
             updated_at: String::new(),

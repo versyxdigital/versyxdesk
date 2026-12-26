@@ -4,7 +4,9 @@ use crate::theme;
 use versyxdesk_core::desktop::discovery::{
     DiscoveredHost, DiscoverySource, format_short_fingerprint,
 };
-use versyxdesk_core::types::{HostProtocol, RdpSecurity, SshAuthMethod};
+use versyxdesk_core::types::{
+    HostProtocol, NativeTransportMode, RdpMonitorLayoutPreset, RdpSecurity, SshAuthMethod,
+};
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
@@ -312,6 +314,66 @@ pub fn render_host_modal(
                                                                 )),
                                                         ),
                                                 )
+                                                .child(field_group(
+                                                    "Transport (TLS 1.3)",
+                                                    div()
+                                                        .w_full()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(5.))
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .flex()
+                                                                .flex_wrap()
+                                                                .gap(px(6.))
+                                                                .children([
+                                                                    native_transport_pill(
+                                                                        0,
+                                                                        native_transport_label(
+                                                                            NativeTransportMode::Auto,
+                                                                        ),
+                                                                        NativeTransportMode::Auto,
+                                                                        wb.host_modal_transport_mode,
+                                                                        cx,
+                                                                    ),
+                                                                    native_transport_pill(
+                                                                        1,
+                                                                        native_transport_label(
+                                                                            NativeTransportMode::Quic,
+                                                                        ),
+                                                                        NativeTransportMode::Quic,
+                                                                        wb.host_modal_transport_mode,
+                                                                        cx,
+                                                                    ),
+                                                                    native_transport_pill(
+                                                                        2,
+                                                                        native_transport_label(
+                                                                            NativeTransportMode::Tcp,
+                                                                        ),
+                                                                        NativeTransportMode::Tcp,
+                                                                        wb.host_modal_transport_mode,
+                                                                        cx,
+                                                                    ),
+                                                                ]),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(theme::TEXT_2XS))
+                                                                .text_color(
+                                                                    if wb.host_modal_ssh_enabled {
+                                                                        theme::amber_300()
+                                                                    } else {
+                                                                        theme::text_dim()
+                                                                    },
+                                                                )
+                                                                .child(if wb.host_modal_ssh_enabled {
+                                                                    "QUIC requires direct UDP; SSH jump-host tunnels use TCP."
+                                                                } else {
+                                                                    "Auto tries QUIC (UDP + TLS 1.3) first with instant fallback to TCP."
+                                                                }),
+                                                        ),
+                                                ))
                                             })
                                             .when(is_rdp, |col| {
                                                 col.child(field_group(
@@ -346,6 +408,73 @@ pub fn render_host_modal(
                                                             cx,
                                                         ),
                                                     ]),
+                                                ))
+                                                .child(field_group(
+                                                    "Display Layout (Multi-Monitor)",
+                                                    div()
+                                                        .w_full()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(5.))
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .flex()
+                                                                .flex_wrap()
+                                                                .gap(px(6.))
+                                                                .children([
+                                                                    rdp_layout_pill(
+                                                                        0,
+                                                                        rdp_layout_preset_label(
+                                                                            RdpMonitorLayoutPreset::Single,
+                                                                        ),
+                                                                        RdpMonitorLayoutPreset::Single,
+                                                                        wb.host_modal_rdp_monitor_layout,
+                                                                        cx,
+                                                                    ),
+                                                                    rdp_layout_pill(
+                                                                        1,
+                                                                        rdp_layout_preset_label(
+                                                                            RdpMonitorLayoutPreset::MatchLocal,
+                                                                        ),
+                                                                        RdpMonitorLayoutPreset::MatchLocal,
+                                                                        wb.host_modal_rdp_monitor_layout,
+                                                                        cx,
+                                                                    ),
+                                                                    rdp_layout_pill(
+                                                                        2,
+                                                                        rdp_layout_preset_label(
+                                                                            RdpMonitorLayoutPreset::Dual1080p,
+                                                                        ),
+                                                                        RdpMonitorLayoutPreset::Dual1080p,
+                                                                        wb.host_modal_rdp_monitor_layout,
+                                                                        cx,
+                                                                    ),
+                                                                    rdp_layout_pill(
+                                                                        3,
+                                                                        rdp_layout_preset_label(
+                                                                            RdpMonitorLayoutPreset::Dual1440p,
+                                                                        ),
+                                                                        RdpMonitorLayoutPreset::Dual1440p,
+                                                                        wb.host_modal_rdp_monitor_layout,
+                                                                        cx,
+                                                                    ),
+                                                                ]),
+                                                        )
+                                                        .when(
+                                                            wb.host_modal_rdp_monitor_layout
+                                                                != RdpMonitorLayoutPreset::Single,
+                                                            |c| {
+                                                                c.child(
+                                                                    div()
+                                                                        .text_size(px(
+                                                                            theme::TEXT_2XS,
+                                                                        ))
+                                                                        .text_color(theme::text_dim())
+                                                                        .child("Supports Display Switcher, Side-by-Side, and Pop-Out Monitor Windows."),
+                                                                )
+                                                            },
+                                                        ),
                                                 ))
                                             })
                                             .when(!is_native, |col| {
@@ -494,6 +623,154 @@ pub fn render_host_modal(
                                                                         cx.notify();
                                                                     },
                                                                 )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .p(px(11.))
+                                                        .rounded(px(theme::RADIUS_SM))
+                                                        .bg(theme::bg_card())
+                                                        .border_1()
+                                                        .border_color(if wb.host_modal_rdp_drive_redirection {
+                                                            theme::border_strong()
+                                                        } else {
+                                                            theme::border_subtle()
+                                                        })
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(8.))
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .flex()
+                                                                .flex_wrap()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap_2()
+                                                                .child(
+                                                                    Checkbox::new("hm-rdp-drive")
+                                                                        .checked(
+                                                                            wb.host_modal_rdp_drive_redirection,
+                                                                        )
+                                                                        .label(
+                                                                            "Drive Redirection (\\\\tsclient\\VersyxDesk)",
+                                                                        )
+                                                                        .on_click(cx.listener(
+                                                                            |this, v: &bool, _, cx| {
+                                                                                this.host_modal_rdp_drive_redirection = *v;
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                )
+                                                                .when(
+                                                                    wb.host_modal_rdp_drive_redirection,
+                                                                    |row| {
+                                                                        row.child(
+                                                                            Checkbox::new(
+                                                                                "hm-rdp-drive-ro",
+                                                                            )
+                                                                            .checked(
+                                                                                wb.host_modal_rdp_drive_read_only,
+                                                                            )
+                                                                            .label("Read-Only")
+                                                                            .on_click(cx.listener(
+                                                                                |this,
+                                                                                 v: &bool,
+                                                                                 _,
+                                                                                 cx| {
+                                                                                    this.host_modal_rdp_drive_read_only = *v;
+                                                                                    cx.notify();
+                                                                                },
+                                                                            )),
+                                                                        )
+                                                                    },
+                                                                ),
+                                                        )
+                                                        .when(
+                                                            wb.host_modal_rdp_drive_redirection,
+                                                            |box_col| {
+                                                                box_col
+                                                                    .child(field_group(
+                                                                        "Shared Folder (Optional)",
+                                                                        div()
+                                                                            .w_full()
+                                                                            .min_w_0()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .gap(px(6.))
+                                                                            .child(
+                                                                                div()
+                                                                                    .flex_1()
+                                                                                    .min_w_0()
+                                                                                    .child(
+                                                                                        theme::styled_input(
+                                                                                            &wb.host_modal_inputs
+                                                                                                .rdp_shared_dir,
+                                                                                        ),
+                                                                                    ),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .id(
+                                                                                        "hm-rdp-browse-share",
+                                                                                    )
+                                                                                    .flex_none()
+                                                                                    .h(px(32.))
+                                                                                    .px(px(10.))
+                                                                                    .rounded(px(
+                                                                                        theme::RADIUS_SM,
+                                                                                    ))
+                                                                                    .bg(theme::btn_elevated_bg())
+                                                                                    .border_1()
+                                                                                    .border_color(
+                                                                                        theme::border_hairline(),
+                                                                                    )
+                                                                                    .flex()
+                                                                                    .items_center()
+                                                                                    .justify_center()
+                                                                                    .text_size(px(
+                                                                                        theme::TEXT_XS,
+                                                                                    ))
+                                                                                    .font_weight(
+                                                                                        gpui::FontWeight::MEDIUM,
+                                                                                    )
+                                                                                    .text_color(
+                                                                                        theme::text_primary(),
+                                                                                    )
+                                                                                    .cursor_pointer()
+                                                                                    .hover(|s| {
+                                                                                        s.bg(theme::btn_elevated_hover())
+                                                                                            .text_color(
+                                                                                                theme::text_white(),
+                                                                                            )
+                                                                                    })
+                                                                                    .on_click(cx.listener(
+                                                                                        |this,
+                                                                                         _,
+                                                                                         window,
+                                                                                         cx| {
+                                                                                            this.browse_rdp_shared_folder(
+                                                                                                window,
+                                                                                                cx,
+                                                                                            );
+                                                                                        },
+                                                                                    ))
+                                                                                    .child("Browse…"),
+                                                                            ),
+                                                                    ))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(
+                                                                                theme::TEXT_2XS,
+                                                                            ))
+                                                                            .text_color(
+                                                                                theme::text_dim(),
+                                                                            )
+                                                                            .child("Sandboxed single-folder share (opt-in, human-only; never exposes full drives or symlinks/junctions)."),
+                                                                    )
+                                                            },
                                                         ),
                                                 )
                                             })
@@ -653,6 +930,115 @@ pub fn render_host_modal(
             )
             .into_any_element(),
     )
+}
+
+fn native_transport_label(mode: NativeTransportMode) -> &'static str {
+    match mode {
+        NativeTransportMode::Auto => "Auto (QUIC + TCP)",
+        NativeTransportMode::Quic => "QUIC Only",
+        NativeTransportMode::Tcp => "TCP Only",
+    }
+}
+
+fn native_transport_pill(
+    ix: usize,
+    label: &'static str,
+    mode: NativeTransportMode,
+    current: NativeTransportMode,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement + use<> {
+    let active = mode == current;
+    div()
+        .id(("hm-transport", ix))
+        .flex_1()
+        .min_w(px(120.))
+        .px(px(6.))
+        .h(px(30.))
+        .whitespace_nowrap()
+        .rounded(px(theme::RADIUS_SM))
+        .bg(if active {
+            theme::bg_selected()
+        } else {
+            theme::bg_input()
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(theme::TEXT_XS))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(if active {
+            theme::text_white()
+        } else {
+            theme::text_muted()
+        })
+        .cursor_pointer()
+        .hover(|s| {
+            if !active {
+                s.bg(theme::bg_hover()).text_color(theme::text_white())
+            } else {
+                s
+            }
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.host_modal_transport_mode = mode;
+            cx.notify();
+        }))
+        .child(label)
+}
+
+fn rdp_layout_preset_label(preset: RdpMonitorLayoutPreset) -> &'static str {
+    match preset {
+        RdpMonitorLayoutPreset::Single => "Single",
+        RdpMonitorLayoutPreset::MatchLocal => "Match Local",
+        RdpMonitorLayoutPreset::Dual1080p => "Dual 1080p",
+        RdpMonitorLayoutPreset::Dual1440p => "Dual 1440p",
+    }
+}
+
+fn rdp_layout_pill(
+    ix: usize,
+    label: &'static str,
+    preset: RdpMonitorLayoutPreset,
+    current: RdpMonitorLayoutPreset,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement + use<> {
+    let active = preset == current;
+    div()
+        .id(("hm-rdp-layout", ix))
+        .flex_1()
+        .min_w(px(88.))
+        .h(px(30.))
+        .px(px(8.))
+        .whitespace_nowrap()
+        .rounded(px(theme::RADIUS_SM))
+        .bg(if active {
+            theme::bg_selected()
+        } else {
+            theme::bg_input()
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(theme::TEXT_XS))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(if active {
+            theme::text_white()
+        } else {
+            theme::text_muted()
+        })
+        .cursor_pointer()
+        .hover(|s| {
+            if !active {
+                s.bg(theme::bg_hover()).text_color(theme::text_white())
+            } else {
+                s
+            }
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.host_modal_rdp_monitor_layout = preset;
+            cx.notify();
+        }))
+        .child(label)
 }
 
 fn ssh_auth_pill(
@@ -1627,6 +2013,22 @@ fn render_nearby_hosts_card(
                                         .text_color(theme::text_secondary())
                                         .child(source_lbl),
                                 )
+                                .when(host.quic_enabled, |r| {
+                                    r.child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .px(px(5.))
+                                            .py(px(1.5))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .bg(theme::signal_live_bg())
+                                            .border_1()
+                                            .border_color(theme::signal_live_border())
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(theme::signal_live_text())
+                                            .child("QUIC"),
+                                    )
+                                })
                                 .when(is_ready, |r| {
                                     r.child(
                                         div()
@@ -1687,8 +2089,42 @@ fn render_nearby_hosts_card(
 
 #[cfg(test)]
 mod tests {
-    use super::{discovered_host_subtitle, discovery_source_label};
+    use super::{
+        discovered_host_subtitle, discovery_source_label, native_transport_label,
+        rdp_layout_preset_label,
+    };
     use versyxdesk_core::desktop::discovery::{DiscoveredHost, DiscoverySource};
+    use versyxdesk_core::types::{NativeTransportMode, RdpMonitorLayoutPreset};
+
+    #[test]
+    fn m16_transport_and_rdp_layout_labels_format_cleanly() {
+        assert_eq!(
+            native_transport_label(NativeTransportMode::Auto),
+            "Auto (QUIC + TCP)"
+        );
+        assert_eq!(
+            native_transport_label(NativeTransportMode::Quic),
+            "QUIC Only"
+        );
+        assert_eq!(native_transport_label(NativeTransportMode::Tcp), "TCP Only");
+
+        assert_eq!(
+            rdp_layout_preset_label(RdpMonitorLayoutPreset::Single),
+            "Single"
+        );
+        assert_eq!(
+            rdp_layout_preset_label(RdpMonitorLayoutPreset::MatchLocal),
+            "Match Local"
+        );
+        assert_eq!(
+            rdp_layout_preset_label(RdpMonitorLayoutPreset::Dual1080p),
+            "Dual 1080p"
+        );
+        assert_eq!(
+            rdp_layout_preset_label(RdpMonitorLayoutPreset::Dual1440p),
+            "Dual 1440p"
+        );
+    }
 
     #[test]
     fn discovered_host_labels_and_subtitles_format_cleanly() {
@@ -1703,6 +2139,7 @@ mod tests {
             hostname: "STUDIO-PC".into(),
             host_version: Some("V0.1.10".into()),
             cert_fp_prefix: Some("aabbccddeeff0011".into()),
+            quic_enabled: true,
             online: true,
             host_ready: true,
         };
@@ -1716,6 +2153,7 @@ mod tests {
             hostname: "lab-win11.tailnet.ts.net.".into(),
             host_version: Some("v".into()),
             cert_fp_prefix: None,
+            quic_enabled: false,
             online: true,
             host_ready: false,
         };
@@ -1732,6 +2170,7 @@ mod tests {
             hostname: "v6-peer".into(),
             host_version: None,
             cert_fp_prefix: None,
+            quic_enabled: false,
             online: false,
             host_ready: false,
         };

@@ -1240,6 +1240,12 @@ pub struct McpActivityRecord {
     pub agent_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_color: Option<String>,
+    /// Linked `AgentRunState.run_id` when invoked via a per-run Local Harness MCP grant or tagged run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Optional bounded, single-line sanitized summary of the tool result for Activity inspection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2286,6 +2292,121 @@ pub struct AgentRunState {
     /// Count of turns cleanly re-grounded due to screenshot freshness detection.
     #[serde(default)]
     pub stale_retries: u32,
+    /// Owning conversation thread ID (`ConversationThread.id`) for multi-turn task continuity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    /// User message ID inside `thread_id` that initiated this run (omitted on child co-agents).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_message_id: Option<String>,
+    /// Assistant message ID inside `thread_id` that renders this run's response and summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_message_id: Option<String>,
+    /// Optional earlier message ID quoted by the initiating user turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<String>,
+    /// Count of MCP tool calls attributed to this run (used for Local CLI Harness execution summaries).
+    #[serde(default)]
+    pub tool_call_count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadMessageRole {
+    User,
+    Assistant,
+    System,
+}
+
+/// Persisted execution summary attached to an assistant thread message so completed runs remain
+/// inspectable across restarts and link straight to the Activity view when clicked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunExecutionSummary {
+    pub run_id: String,
+    pub status: AgentRunStatus,
+    #[serde(default)]
+    pub step_count: u32,
+    #[serde(default)]
+    pub tool_call_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// A single chronological message inside a host-scoped `ConversationThread`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadMessage {
+    pub id: String,
+    pub thread_id: String,
+    pub role: ThreadMessageRole,
+    pub content: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_quote_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_agent_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_summary: Option<RunExecutionSummary>,
+}
+
+/// One ongoing conversation per task, per remote host (`host_id`).
+/// A completed `AgentRunState` does not close the thread; follow-ups append chronologically.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationThread {
+    pub id: String,
+    pub host_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub title_edited: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_title: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub messages: Vec<ThreadMessage>,
+}
+
+/// Lightweight thread metadata returned in selector lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSummary {
+    pub id: String,
+    pub host_id: String,
+    pub title: String,
+    pub title_edited: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_title: Option<String>,
+    pub archived: bool,
+    pub message_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_preview: Option<String>,
 }
 
 /// Live per-session network, frame rate, and optional remote host resource telemetry.

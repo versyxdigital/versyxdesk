@@ -1,4 +1,5 @@
-pub mod agent_tab;
+pub mod agent;
+pub use agent as agent_tab;
 pub mod controls_tab;
 pub mod dvr_tab;
 pub mod providers_tab;
@@ -135,7 +136,29 @@ fn sidebar_tab_btn(
             }
         })
         .on_click(cx.listener(move |this, _, _, cx| {
+            let prev_tab = this.sidebar_tab;
+            if prev_tab == SidebarTab::Agent && tab != SidebarTab::Agent {
+                if this.agent_sub_view == crate::theme::AgentSubView::Chat {
+                    this.save_current_thread_scroll_offset();
+                }
+                this.close_agent_popovers();
+            }
             this.sidebar_tab = tab;
+            if prev_tab != SidebarTab::Agent
+                && tab == SidebarTab::Agent
+                && this.agent_sub_view == crate::theme::AgentSubView::Chat
+            {
+                this.pending_chat_scroll_item = None;
+                if let Some(tid) = this.active_thread().map(|t| t.id.clone())
+                    && let Some(&saved) = this.thread_scroll_offsets.get(&tid)
+                {
+                    this.pending_chat_restore_offset = Some(saved);
+                    this.pending_chat_scroll_bottom = false;
+                } else {
+                    this.pending_chat_restore_offset = None;
+                    this.pending_chat_scroll_bottom = true;
+                }
+            }
             this.close_provider_dropdowns();
             if tab != SidebarTab::Controls {
                 this.hovered_overlay = None;

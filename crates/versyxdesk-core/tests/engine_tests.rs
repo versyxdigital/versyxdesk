@@ -35662,3 +35662,324 @@ async fn m16_phase3_rdp_clipboard_dib_multimonitor_and_drive_integration() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn agent_threads_rest_api_mcp_attribution_and_multiturn_context() {
+    use reqwest::StatusCode;
+    use serde_json::json;
+    use versyxdesk_core::agent::providers::harness::{
+        HarnessCoopPromptContext, build_harness_mcp_prompt_with_coop,
+    };
+    use versyxdesk_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
+    use versyxdesk_core::agent::threads::THREAD_STORE;
+    use versyxdesk_core::agent::tools::{StepTurnContext, build_turn_user_text};
+    use versyxdesk_core::desktop::coop::LeaseCursorTag;
+    use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
+    use versyxdesk_core::server::start_server;
+    use versyxdesk_core::store::config::SANDBOX_HOST_ID;
+    use versyxdesk_core::types::{AutonomyMode, ProviderId};
+
+    struct ThreadCleanupGuard(Vec<String>);
+    impl Drop for ThreadCleanupGuard {
+        fn drop(&mut self) {
+            for id in &self.0 {
+                let _ = THREAD_STORE.delete_thread(id);
+            }
+        }
+    }
+    let mut cleanup = ThreadCleanupGuard(Vec::new());
+
+    let server = start_server("127.0.0.1", 0, None)
+        .await
+        .expect("start test server");
+    let base = format!("http://127.0.0.1:{}", server.local_addr.port());
+    let client = reqwest::Client::new();
+    let host_id = format!("host-thr-test-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+
+    // 1. Invalid hostId rejected (W1) and valid thread created via POST /api/threads
+    let bad_host = client
+        .post(format!("{base}/api/threads"))
+        .json(&json!({ "hostId": "../bad-host", "title": "Nope" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_host.status(), StatusCode::BAD_REQUEST);
+
+    let resp = client
+        .post(format!("{base}/api/threads"))
+        .json(&json!({ "hostId": host_id, "title": "Repair Ubuntu on WSL" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created: serde_json::Value = resp.json().await.unwrap();
+    let tid = created["thread"]["id"].as_str().unwrap().to_string();
+    cleanup.0.push(tid.clone());
+    assert_eq!(created["thread"]["title"], "Repair Ubuntu on WSL");
+
+    // 2. Append user messages and verify GET /api/threads?hostId=... and GET /api/threads/{id}
+    let m1 = THREAD_STORE
+        .append_user_message(
+            &tid,
+            "Does the missing `ext4.vhdx` mean WSL is broken?",
+            None,
+            None,
+            Some("run-t1"),
+        )
+        .unwrap();
+    let m2 = THREAD_STORE
+        .append_user_message(
+            &tid,
+            "No backup. Keep Docker Desktop running.",
+            Some(&m1.id),
+            None,
+            Some("run-t2"),
+        )
+        .unwrap();
+    assert_eq!(m2.reply_to_message_id.as_deref(), Some(m1.id.as_str()));
+
+    let list_resp = client
+        .get(format!("{base}/api/threads?hostId={host_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: serde_json::Value = list_resp.json().await.unwrap();
+    assert_eq!(list_json["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(list_json["threads"][0]["messageCount"], 2);
+
+    // 3. Atomic rename + archive toggling via PATCH /api/threads/{id} (W3 & W4)
+    let patch_resp = client
+        .patch(format!("{base}/api/threads/{tid}"))
+        .json(&json!({ "title": "WSL Ubuntu Repair", "archived": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+    let patch_json: serde_json::Value = patch_resp.json().await.unwrap();
+    assert_eq!(patch_json["thread"]["title"], "WSL Ubuntu Repair");
+    assert_eq!(patch_json["thread"]["titleEdited"], true);
+    assert_eq!(patch_json["thread"]["archived"], true);
+
+    // Archived thread hidden by default, shown when `includeArchived=true`
+    let hidden_json: serde_json::Value = client
+        .get(format!("{base}/api/threads?hostId={host_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hidden_json["threads"].as_array().unwrap().len(), 0);
+    let shown_json: serde_json::Value = client
+        .get(format!("{base}/api/threads?hostId={host_id}&includeArchived=true"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(shown_json["threads"].as_array().unwrap().len(), 1);
+
+    // Unarchive before branching
+    let unarch_resp = client
+        .patch(format!("{base}/api/threads/{tid}"))
+        .json(&json!({ "archived": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unarch_resp.status(), StatusCode::OK);
+
+    // 4. Branch via POST /api/threads/{id}/branch
+    let branch_resp = client
+        .post(format!("{base}/api/threads/{tid}/branch"))
+        .json(&json!({ "messageId": m1.id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(branch_resp.status(), StatusCode::CREATED);
+    let branch_json: serde_json::Value = branch_resp.json().await.unwrap();
+    let branch_id = branch_json["thread"]["id"].as_str().unwrap().to_string();
+    cleanup.0.push(branch_id.clone());
+    assert_eq!(branch_json["thread"]["parentThreadId"], tid);
+    assert_eq!(branch_json["thread"]["parentMessageId"], m1.id);
+    assert_eq!(branch_json["thread"]["messages"].as_array().unwrap().len(), 1);
+
+    // 5. Multi-turn context flows into both Vision Loop & Harness MCP prompt builders
+    let ctx_str = THREAD_STORE
+        .build_conversation_context(&tid, Some(&m2.id), Some(&m1.id))
+        .expect("context");
+    let turn_text = build_turn_user_text(&StepTurnContext {
+        goal: "No backup. Keep Docker Desktop running.".into(),
+        step_number: 1,
+        max_steps: 10,
+        conversation_context: Some(ctx_str.clone()),
+        ..Default::default()
+    });
+    assert!(turn_text.contains("<conversation_history>"));
+    assert!(turn_text.contains("<quoted_reply_target"));
+    assert!(turn_text.contains("ext4.vhdx"));
+
+    let harness_prompt = build_harness_mcp_prompt_with_coop(
+        "sess-test",
+        "DEMO-HOST",
+        1920,
+        1080,
+        "No backup. Keep Docker Desktop running.",
+        "http://127.0.0.1:4680/mcp?sessionId=sess-test",
+        false,
+        true,
+        Some(&HarnessCoopPromptContext {
+            agent_label: "Agent 1".into(),
+            agent_color: "#22c55e".into(),
+            is_child: false,
+            has_secret_goal: false,
+            can_spawn_agents: false,
+            remaining_slots: 0,
+            max_agents: 4,
+            workspace_region: None,
+            target_window: None,
+            conversation_context: Some(ctx_str),
+        }),
+    );
+    assert!(harness_prompt.contains("<conversation_history>"));
+    assert!(harness_prompt.contains("<quoted_reply_target"));
+
+    // 6. Live AgentRunner start_run: cross-host rejection, secret-goal non-persistence (B6),
+    //    real `increment_run_tool_calls` attribution, and `mcp:` pseudo-run ID filtering (W5).
+    let sb = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, None, None)
+        .expect("create sandbox session");
+    let sb_sid = sb.id.clone();
+
+    // Cross-host thread rejected
+    let cross_host_err = AGENT_RUNNER.start_run(StartAgentRunInput {
+        session_id: sb_sid.clone(),
+        goal: "Check".into(),
+        provider: Some(ProviderId::Ollama),
+        autonomy_mode: Some(AutonomyMode::Ask),
+        thread_id: Some(tid.clone()),
+        ..Default::default()
+    });
+    assert!(cross_host_err.is_err());
+
+    // Secret playbook run with whitespace display_goal NEVER leaks raw secret or attaches to thread
+    let secret_run = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sb_sid.clone(),
+            goal: "Login with ULTRA_SECRET_TOKEN_XYZ".into(),
+            display_goal: Some("   ".into()),
+            provider: Some(ProviderId::Ollama),
+            autonomy_mode: Some(AutonomyMode::Ask),
+            ..Default::default()
+        })
+        .expect("start secret run");
+    assert_eq!(secret_run.goal, "[Secret prompt]");
+    assert!(secret_run.thread_id.is_none());
+    AGENT_RUNNER.stop_run_by_id(&secret_run.run_id);
+
+    // Real thread-attached run increments `tool_call_count` on tagged MCP calls & errors,
+    // while `mcp:<label>` external client tags keep `activity.run_id == None`.
+    let sb_thr = THREAD_STORE
+        .create_thread(SANDBOX_HOST_ID, Some("Sandbox attribution test"))
+        .unwrap();
+    cleanup.0.push(sb_thr.id.clone());
+    let live_run = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sb_sid.clone(),
+            goal: "Inspect desktop".into(),
+            provider: Some(ProviderId::Ollama),
+            autonomy_mode: Some(AutonomyMode::Ask),
+            thread_id: Some(sb_thr.id.clone()),
+            ..Default::default()
+        })
+        .expect("start live run");
+    assert_eq!(live_run.thread_id.as_deref(), Some(sb_thr.id.as_str()));
+
+    let live_tag = LeaseCursorTag {
+        run_id: live_run.run_id.clone(),
+        agent_label: "Agent 1".into(),
+        agent_color: "#22c55e".into(),
+    };
+    sb.track_mcp_call_tagged(
+        "desktop_screenshot",
+        "Capture",
+        "{}",
+        None,
+        false,
+        Some(&live_tag),
+        || async { Ok::<_, String>(()) },
+    )
+    .await
+    .unwrap();
+    sb.record_mcp_error_tagged(
+        "desktop_click",
+        "Click (invalid args)",
+        "{}",
+        "bad coords",
+        Some(&live_tag),
+    );
+    let ext_tag = LeaseCursorTag {
+        run_id: "mcp:ExternalBot".into(),
+        agent_label: "ExternalBot".into(),
+        agent_color: "#38bdf8".into(),
+    };
+    sb.track_mcp_call_tagged(
+        "desktop_screenshot",
+        "External capture",
+        "{}",
+        None,
+        false,
+        Some(&ext_tag),
+        || async { Ok::<_, String>(()) },
+    )
+    .await
+    .unwrap();
+
+    let acts = sb.mcp_activities();
+    assert_eq!(acts.len(), 3);
+    assert_eq!(acts[0].run_id.as_deref(), Some(live_run.run_id.as_str()));
+    assert_eq!(acts[1].run_id.as_deref(), Some(live_run.run_id.as_str()));
+    assert!(
+        acts[2].run_id.is_none(),
+        "external mcp:* tags must not populate AgentRunState run_id"
+    );
+
+    let after_tools = AGENT_RUNNER
+        .get_run_by_id(&live_run.run_id)
+        .expect("run present");
+    assert_eq!(after_tools.tool_call_count, 2);
+
+    AGENT_RUNNER.stop_run_by_id(&live_run.run_id);
+    SESSION_MANAGER.delete_session(&sb_sid);
+
+    // 7. Invalid thread ID fails cleanly with 400 and explicit DELETE removes threads
+    let bad_resp = client
+        .get(format!("{base}/api/threads/bad!id"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    for del_id in [&tid, &branch_id, &sb_thr.id] {
+        let del = client
+            .delete(format!("{base}/api/threads/{del_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+    }
+
+    // 8. External /mcp remains strictly at 25 tools (zero thread exposure)
+    let mcp_tools_resp = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_tools_resp.status(), StatusCode::OK);
+    let mcp_json: serde_json::Value = mcp_tools_resp.json().await.unwrap();
+    assert_eq!(mcp_json["result"]["tools"].as_array().unwrap().len(), 25);
+
+    server.shutdown();
+}

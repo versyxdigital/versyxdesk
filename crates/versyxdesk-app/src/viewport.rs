@@ -7751,6 +7751,8 @@ mod tests {
             action_meta: Some(oob_meta),
             agent_label: None,
             agent_color: None,
+            run_id: None,
+            result_summary: None,
         };
         let preview_mcp =
             resolve_ghost_action_preview(None, Some(&mcp_rec), &guardrails, 1920, 1080)
@@ -7794,6 +7796,8 @@ mod tests {
             action_meta: Some(prep_meta),
             agent_label: None,
             agent_color: None,
+            run_id: None,
+            result_summary: None,
         };
         let preview_long =
             resolve_ghost_action_preview(None, Some(&mcp_long), &guardrails, 1920, 1080)
@@ -7838,6 +7842,11 @@ mod tests {
             workspace_region_name: None,
             target_window: None,
             stale_retries: 0,
+            thread_id: None,
+            user_message_id: None,
+            assistant_message_id: None,
+            reply_to_message_id: None,
+            tool_call_count: 0,
             steps: vec![AgentStepRecord {
                 id: "step-1".into(),
                 step_number: 1,
@@ -7932,6 +7941,8 @@ mod tests {
             action_meta: None,
             agent_label: None,
             agent_color: None,
+            run_id: None,
+            result_summary: None,
         };
         let file_preview =
             resolve_ghost_action_preview(None, Some(&mcp_file_rec), &guardrails, 1920, 1080)
@@ -8021,6 +8032,8 @@ mod tests {
             action_meta: Some(meta_click),
             agent_label: None,
             agent_color: None,
+            run_id: None,
+            result_summary: None,
         };
         let preview =
             resolve_ghost_action_preview(None, Some(&rec), &guardrails, 1920, 1080).unwrap();
@@ -8088,6 +8101,8 @@ mod tests {
             action_meta: Some(meta_pwd),
             agent_label: None,
             agent_color: None,
+            run_id: None,
+            result_summary: None,
         };
         let pwd_preview =
             resolve_ghost_action_preview(None, Some(&pwd_rec), &guardrails, 1920, 1080).unwrap();
@@ -8167,6 +8182,11 @@ mod tests {
                 workspace_region_name: None,
                 target_window: None,
                 stale_retries: 0,
+                thread_id: None,
+                user_message_id: None,
+                assistant_message_id: None,
+                reply_to_message_id: None,
+                tool_call_count: 0,
             }
         };
 

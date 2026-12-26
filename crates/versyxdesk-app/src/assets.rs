@@ -18,6 +18,17 @@ const MESSAGE_SQUARE_SVG: &[u8] = include_bytes!("../assets/icons/message-square
 const FOLDER_SVG: &[u8] = include_bytes!("../assets/icons/folder.svg");
 const FOLDER_PLUS_SVG: &[u8] = include_bytes!("../assets/icons/folder-plus.svg");
 const ARROW_UP_SVG: &[u8] = include_bytes!("../assets/icons/arrow-up.svg");
+const ACTIVITY_SVG: &[u8] = include_bytes!("../assets/icons/activity.svg");
+const BOOK_OPEN_SVG: &[u8] = include_bytes!("../assets/icons/book-open.svg");
+const GIT_BRANCH_SVG: &[u8] = include_bytes!("../assets/icons/git-branch.svg");
+const REPLY_SVG: &[u8] = include_bytes!("../assets/icons/reply.svg");
+const LAYOUT_GRID_SVG: &[u8] = include_bytes!("../assets/icons/layout-grid.svg");
+const ZAP_SVG: &[u8] = include_bytes!("../assets/icons/zap.svg");
+const ARROW_DOWN_SVG: &[u8] = include_bytes!("../assets/icons/arrow-down.svg");
+const PENCIL_SVG: &[u8] = include_bytes!("../assets/icons/pencil.svg");
+const CLOCK_SVG: &[u8] = include_bytes!("../assets/icons/clock.svg");
+const TRASH_SVG: &[u8] = include_bytes!("../assets/icons/trash.svg");
+const ELLIPSIS_SVG: &[u8] = include_bytes!("../assets/icons/ellipsis.svg");
 
 const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/circle-help.svg", CIRCLE_HELP_SVG),
@@ -36,6 +47,17 @@ const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/folder.svg", FOLDER_SVG),
     ("icons/folder-plus.svg", FOLDER_PLUS_SVG),
     ("icons/arrow-up.svg", ARROW_UP_SVG),
+    ("icons/activity.svg", ACTIVITY_SVG),
+    ("icons/book-open.svg", BOOK_OPEN_SVG),
+    ("icons/git-branch.svg", GIT_BRANCH_SVG),
+    ("icons/reply.svg", REPLY_SVG),
+    ("icons/layout-grid.svg", LAYOUT_GRID_SVG),
+    ("icons/zap.svg", ZAP_SVG),
+    ("icons/arrow-down.svg", ARROW_DOWN_SVG),
+    ("icons/pencil.svg", PENCIL_SVG),
+    ("icons/clock.svg", CLOCK_SVG),
+    ("icons/trash.svg", TRASH_SVG),
+    ("icons/ellipsis.svg", ELLIPSIS_SVG),
 ];
 
 /// Composite GPUI asset source serving VersyxDesk's bundled Lucide SVG icons
@@ -85,6 +107,17 @@ pub enum VersyxIcon {
     Folder,
     FolderPlus,
     ArrowUp,
+    Activity,
+    BookOpen,
+    GitBranch,
+    Reply,
+    LayoutGrid,
+    Zap,
+    ArrowDown,
+    Pencil,
+    Clock,
+    Trash,
+    Ellipsis,
 }
 
 impl IconNamed for VersyxIcon {
@@ -106,6 +139,17 @@ impl IconNamed for VersyxIcon {
             Self::Folder => "icons/folder.svg".into(),
             Self::FolderPlus => "icons/folder-plus.svg".into(),
             Self::ArrowUp => "icons/arrow-up.svg".into(),
+            Self::Activity => "icons/activity.svg".into(),
+            Self::BookOpen => "icons/book-open.svg".into(),
+            Self::GitBranch => "icons/git-branch.svg".into(),
+            Self::Reply => "icons/reply.svg".into(),
+            Self::LayoutGrid => "icons/layout-grid.svg".into(),
+            Self::Zap => "icons/zap.svg".into(),
+            Self::ArrowDown => "icons/arrow-down.svg".into(),
+            Self::Pencil => "icons/pencil.svg".into(),
+            Self::Clock => "icons/clock.svg".into(),
+            Self::Trash => "icons/trash.svg".into(),
+            Self::Ellipsis => "icons/ellipsis.svg".into(),
         }
     }
 }
@@ -133,6 +177,17 @@ mod tests {
             (VersyxIcon::Folder, "icons/folder.svg"),
             (VersyxIcon::FolderPlus, "icons/folder-plus.svg"),
             (VersyxIcon::ArrowUp, "icons/arrow-up.svg"),
+            (VersyxIcon::Activity, "icons/activity.svg"),
+            (VersyxIcon::BookOpen, "icons/book-open.svg"),
+            (VersyxIcon::GitBranch, "icons/git-branch.svg"),
+            (VersyxIcon::Reply, "icons/reply.svg"),
+            (VersyxIcon::LayoutGrid, "icons/layout-grid.svg"),
+            (VersyxIcon::Zap, "icons/zap.svg"),
+            (VersyxIcon::ArrowDown, "icons/arrow-down.svg"),
+            (VersyxIcon::Pencil, "icons/pencil.svg"),
+            (VersyxIcon::Clock, "icons/clock.svg"),
+            (VersyxIcon::Trash, "icons/trash.svg"),
+            (VersyxIcon::Ellipsis, "icons/ellipsis.svg"),
         ];
 
         for (icon, expected_path) in icons {
@@ -186,6 +241,8 @@ mod tests {
         assert!(listed.iter().any(|p| p.as_ref() == "icons/volume-x.svg"));
         assert!(listed.iter().any(|p| p.as_ref() == "icons/scan-search.svg"));
         assert!(listed.iter().any(|p| p.as_ref() == "icons/link-2.svg"));
+        assert!(listed.iter().any(|p| p.as_ref() == "icons/activity.svg"));
+        assert!(listed.iter().any(|p| p.as_ref() == "icons/git-branch.svg"));
         assert!(listed.iter().any(|p| p.as_ref() == "icons/info.svg"));
 
         let filtered = VersyxAssets

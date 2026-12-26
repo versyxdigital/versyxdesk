@@ -39,6 +39,24 @@ pub enum SidebarTab {
     Providers,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentSubView {
+    #[default]
+    Chat,
+    Activity,
+    Board,
+    Playbooks,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActivityFilterKind {
+    #[default]
+    All,
+    Tools,
+    Steps,
+    Errors,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProvidersSubTab {
     Anthropic,
@@ -72,6 +90,26 @@ pub fn bg_tabbar() -> Hsla {
 
 pub fn bg_composer() -> Hsla {
     rgba(0x0c0c0cff).into()
+}
+
+pub fn bg_composer_box() -> Hsla {
+    rgba(0x121212ff).into()
+}
+
+pub fn bg_user_bubble() -> Hsla {
+    rgba(0x1b1b1bff).into()
+}
+
+pub fn border_user_bubble() -> Hsla {
+    rgba(0x2a2a2aff).into()
+}
+
+pub fn bg_send_cta() -> Hsla {
+    rgba(0x2f5f47ff).into()
+}
+
+pub fn bg_send_cta_hover() -> Hsla {
+    rgba(0x3a7759ff).into()
 }
 
 pub fn bg_card() -> Hsla {
@@ -529,6 +567,36 @@ pub fn styled_textarea(
                 .appearance(false)
                 .h_full()
                 .px(px(10.))
+                .py(px(0.))
+                .overflow_hidden()
+                .text_size(px(TEXT_SM)),
+        )
+}
+
+/// Borderless, strictly clipped multiline textarea designed to sit inside the unified
+/// Agent Chat composer box (preserves double `overflow_hidden()` + `.appearance(false)`).
+pub fn styled_composer_textarea(
+    state: &Entity<TextareaState>,
+    height: f32,
+) -> impl IntoElement {
+    let focus_state = state.clone();
+    div()
+        .w_full()
+        .h(px(height))
+        .pt(px(8.))
+        .pb(px(2.))
+        .overflow_hidden()
+        .cursor_text()
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            if !focus_state.read(cx).focus_handle(cx).is_focused(window) {
+                focus_state.update(cx, |s, cx| s.focus(window, cx));
+            }
+        })
+        .child(
+            Textarea::new(state)
+                .appearance(false)
+                .h_full()
+                .px(px(11.))
                 .py(px(0.))
                 .overflow_hidden()
                 .text_size(px(TEXT_SM)),

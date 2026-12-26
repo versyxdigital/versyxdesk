@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.30**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.31**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -237,7 +237,15 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 17. Windows Installer, Code Signing & Distribution *(Backlog)*
+## 17. Conversational Agent Threads & 4-View Agent Workbench *(Shipped in v0.1.31)*
+
+- `[x]` **Per-Host Conversation Threads, Multi-Turn Context, Replies, Branching & 4-View Agent Panel (`Chat | Activity | Board | Playbooks`)** *(v0.1.31)*
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Redesigned the Agent sidebar around **one conversation thread per task, per remote host** persisted atomically in `<data_dir>/agent-threads.json` (owner-only ACLs, Vault-gated `/api/threads*`, strictly excluded from `/mcp` and secret-parameter playbooks), with auto-generated editable titles, chronological message order (`oldest → newest`), quoted message **Reply** + scroll jump, **Branch** from any message with parent provenance, bounded multi-turn conversation context across all 6 AI providers and Local CLI Harnesses, per-run MCP tool attribution (`McpActivityRecord.run_id`), borderless assistant responses with clickable `✓ N steps/tools · Xs ›` summaries opening **Activity** filtered to that execution, independent scrolling views (**Chat**, **Activity**, **Board**, **Playbooks**) with cross-view pinned Approvals & Emergency Stop, sticky-bottom scroll with floating **`↓ New messages`** pill, per-thread drafts & scroll restoration, and anchored composer shortcuts (`Ctrl+Enter`, `Ctrl+Shift+N`, `/` Playbooks, `@` Co-Agent steering, `Esc`).
+
+---
+
+## 18. Windows Installer, Code Signing & Distribution *(Backlog)*
 
 - `[ ]` **Unified Windows Installer (`VersyxDesk-Setup.exe`) & OS Integration**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`, `.github/workflows/`
@@ -251,7 +259,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 18. Cross-Platform Reach *(Backlog)*
+## 19. Cross-Platform Reach *(Backlog)*
 
 - `[ ]` **macOS & Linux Desktop Client (`versyxdesk`)**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `.github/workflows/`

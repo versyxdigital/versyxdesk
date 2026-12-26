@@ -41,7 +41,12 @@ actions!(versyxdesk_viewport, [ViewportTab, ViewportShiftTab]);
 actions!(versyxdesk_shell, [ShellTab, ShellShiftTab]);
 actions!(
     versyxdesk_agent_chat,
-    [AgentChatCopyContextRun, AgentChatCopyConversation]
+    [
+        AgentChatCopyContextRun,
+        AgentChatCopyConversation,
+        AgentChatReplyContextMessage,
+        AgentChatBranchContextMessage
+    ]
 );
 
 impl Render for VersyxDeskWorkbench {

@@ -47,13 +47,14 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   │   │                          # dvr_export (WebP/GIF/MP4/Markdown), session_recorder (MP4/MKV muxer),
     │   │   │                          # keysyms, protocol, visual_diff,
     │   │   │                          # watchers (Region Watchers & linear-time OCR alerts), guardrails, session_manager
-    │   │   ├── agent/                 # runner, tools, providers/{anthropic,openai_sub,gemini,openai_compat,ollama,harness}
+    │   │   ├── agent/                 # runner, threads (per-host conversation threads, replies & branching), tools,
+    │   │   │                          # providers/{anthropic,openai_sub,gemini,openai_compat,ollama,harness}
     │   │   ├── diagnostics.rs         # Zero-secret Markdown diagnostics builder, MCP setup snippets, local probe
     │   │   ├── fleet.rs               # Multi-host Fleet Playbook dispatcher (Prompt & ActionSequence fan-out, human-only)
     │   │   ├── playbooks.rs           # Reusable Prompt & ActionSequence workflows (up to 24 steps), {{param}} interpolation, built-ins
     │   │   ├── recorder.rs            # Pure-Rust Record-to-Playbook workflow recorder, UIA snap & password masking compiler
     │   │   ├── mcp/                   # mod.rs (25 MCP tools, Prompts, Resources) + sse.rs (Streamable HTTP SSE registry)
-    │   │   ├── server/                # Axum HTTP/WS/SSE router (/api/*, /api/backup/*, /api/vault/*, /mcp) + security_guard_middleware
+    │   │   ├── server/                # Axum HTTP/WS/SSE router (/api/*, /api/threads/*, /api/backup/*, /api/vault/*, /mcp) + security_guard_middleware
     │   │   ├── store/                 # config.rs (atomic JSON, masking, ACLs), vault.rs (DPAPI, Hello, Argon2id+XChaCha20),
     │   │   │                          # backup.rs (.vxdbackup encrypted export/preview/import)
     │   │   ├── types.rs               # Shared domain types
@@ -79,7 +80,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
                                        # shell_drawer (focus-isolated ConPTY remote shell drawer),
                                        # state, theme, topbar, viewport, launcher, host_modal, vault_modal,
                                        # help_drawer, update_modal, color_picker, markdown, mermaid,
-                                       # sidebar/{agent_tab,dvr_tab,controls_tab,providers_tab}
+                                       # sidebar/{agent/{mod,chat_view,activity_view,board_view,playbooks_view},dvr_tab,controls_tab,providers_tab}
 ```
 
 ---

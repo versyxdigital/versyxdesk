@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use versyxdesk_core::desktop::native_proto::{SupportChatSender, TokenPermissions, TokenRole};
+use versyxdesk_core::types::ActiveTransportKind;
 use versyxdesk_core::updater::{
     self, DEFAULT_RELEASES_PAGE_URL, DownloadProgress, DownloadStage, InstallEligibility, SemVer,
     UpdateCheckOutcome, UpdateReleaseInfo, UpdateTarget,
@@ -6833,11 +6834,22 @@ impl HostCardView {
                                                                 .child(
                                                                     div()
                                                                         .w_full()
-                                                                        .truncate()
-                                                                        .text_size(px(12.))
-                                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                                        .text_color(text_white())
-                                                                        .child(c.client_name),
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(5.))
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_1()
+                                                                                .min_w_0()
+                                                                                .truncate()
+                                                                                .text_size(px(12.))
+                                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                                .text_color(text_white())
+                                                                                .child(c.client_name),
+                                                                        )
+                                                                        .when_some(c.transport, |row, tr| {
+                                                                            row.child(render_transport_pill(tr))
+                                                                        }),
                                                                 )
                                                                 .child(
                                                                     div()
@@ -7268,11 +7280,22 @@ impl HostCardView {
                                 .child(
                                     div()
                                         .w_full()
-                                        .truncate()
-                                        .font_family(MONO_FONT)
-                                        .text_size(px(11.5))
-                                        .text_color(text_muted())
-                                        .child(peer_ip_display(&client.peer).to_string()),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(11.5))
+                                                .text_color(text_muted())
+                                                .child(peer_ip_display(&client.peer).to_string()),
+                                        )
+                                        .when_some(client.transport, |row, tr| {
+                                            row.child(render_transport_pill(tr))
+                                        }),
                                 ),
                         ),
                 )
@@ -7393,12 +7416,21 @@ impl HostCardView {
                                 ),
                         )
                         .when(!unreachable, |col| {
+                            let m16_supported = !self.service_lacks_m16_ipc();
                             col.child(
                                 div()
                                     .font_family(MONO_FONT)
                                     .text_size(px(11.))
-                                    .text_color(text_dim())
-                                    .child("TLS 1.3"),
+                                    .text_color(if self.snapshot.quic_active && m16_supported {
+                                        text_secondary()
+                                    } else {
+                                        text_dim()
+                                    })
+                                    .child(format_transport_security_label(
+                                        self.snapshot.allow_quic,
+                                        self.snapshot.quic_active,
+                                        m16_supported,
+                                    )),
                             )
                         }),
                 )
@@ -8168,6 +8200,79 @@ impl HostCardView {
                     .child(toggle_switch(
                         allow_browser && !m15_ipc_unsupported,
                         m15_ipc_unsupported,
+                        unreachable,
+                    ))
+            })
+            // Row 2c7: QUIC UDP + TLS 1.3 transport (default On; falls back to TCP)
+            .child({
+                let m16_ipc_unsupported = self.service_lacks_m16_ipc();
+                let allow_quic = self.snapshot.allow_quic;
+                let quic_active = self.snapshot.quic_active;
+                let disabled = unreachable || m16_ipc_unsupported;
+                let (subtitle, sub_color) = if m16_ipc_unsupported {
+                    ("Update SYSTEM service".to_string(), amber_text())
+                } else if allow_quic && quic_active && !unreachable {
+                    (
+                        format!(
+                            "Active on UDP {} · automatic TCP fallback",
+                            self.snapshot.listen_port
+                        ),
+                        live_text(),
+                    )
+                } else if allow_quic && !unreachable {
+                    (
+                        "Enabled · UDP port unavailable (TCP only)".to_string(),
+                        amber_text(),
+                    )
+                } else if allow_quic {
+                    ("Enabled · service offline".to_string(), text_dim())
+                } else {
+                    ("Disabled · TCP TLS 1.3 only".to_string(), text_dim())
+                };
+                div()
+                    .id("settings-allow-quic")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .when(!unreachable, |row| {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(bg_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_permission(PermissionKind::Quic, cx);
+                            }))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if disabled { text_dim() } else { text_primary() })
+                                    .child("QUIC UDP transport"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(sub_color)
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(toggle_switch(
+                        allow_quic && !m16_ipc_unsupported,
+                        m16_ipc_unsupported,
                         unreachable,
                     ))
             })
@@ -9160,16 +9265,26 @@ fn render_audit_entry_card(
                 .child(
                     div()
                         .flex_none()
-                        .px(px(6.))
-                        .py(px(1.5))
-                        .rounded(px(RADIUS_XS))
-                        .bg(badge_bg)
-                        .border_1()
-                        .border_color(badge_border)
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(badge_fg)
-                        .child(outcome_label),
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .when_some(entry.transport, |row, tr| {
+                            row.child(render_transport_pill(tr))
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .py(px(1.5))
+                                .rounded(px(RADIUS_XS))
+                                .bg(badge_bg)
+                                .border_1()
+                                .border_color(badge_border)
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(badge_fg)
+                                .child(outcome_label),
+                        ),
                 ),
         )
         // Row 2: Peer IP · timestamp + elapsed duration / attempts
@@ -9649,17 +9764,63 @@ fn run_host_gui_inner(
     tray_for_cleanup.shutdown();
 }
 
+fn format_transport_security_label(
+    allow_quic: bool,
+    quic_active: bool,
+    m16_supported: bool,
+) -> &'static str {
+    if !m16_supported {
+        "TLS 1.3"
+    } else if quic_active {
+        "TLS 1.3 · QUIC + TCP"
+    } else if allow_quic {
+        "TLS 1.3 · UDP busy"
+    } else {
+        "TLS 1.3 · TCP only"
+    }
+}
+
+fn transport_pill_label(transport: ActiveTransportKind) -> &'static str {
+    match transport {
+        ActiveTransportKind::Quic => "QUIC",
+        ActiveTransportKind::Tcp => "TCP",
+        ActiveTransportKind::SshTcp => "SSH",
+    }
+}
+
+fn render_transport_pill(transport: ActiveTransportKind) -> impl IntoElement {
+    let (bg, border, fg) = match transport {
+        ActiveTransportKind::Quic => (live_bg(), live_border(), live_text()),
+        ActiveTransportKind::Tcp => (bg_elevated(), border_hairline(), text_muted()),
+        ActiveTransportKind::SshTcp => (bg_elevated(), border_hairline(), text_secondary()),
+    };
+    div()
+        .flex_none()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(RADIUS_XS))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .font_family(MONO_FONT)
+        .text_size(px(9.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .child(transport_pill_label(transport))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         IPC_SNAPSHOT_SOURCE_NOTE, PrivilegeInlineAction, ServiceBusyOp,
         classify_remote_log_open_error, format_display_summary, format_idle_subtitle,
-        format_install_service_args, format_service_log_snapshot, resolve_privilege_inline_action,
-        snapshot_direct_service_log_in_dir, write_service_log_snapshot_in_dir_with_note,
+        format_install_service_args, format_service_log_snapshot, format_transport_security_label,
+        resolve_privilege_inline_action, snapshot_direct_service_log_in_dir, transport_pill_label,
+        write_service_log_snapshot_in_dir_with_note,
     };
     use crate::service::ServiceState;
     use std::path::Path;
-    use versyxdesk_core::types::MonitorInfo;
+    use versyxdesk_core::types::{ActiveTransportKind, MonitorInfo};
 
     #[test]
     fn service_log_snapshot_formats_empty_and_truncated_states() {
@@ -9916,5 +10077,33 @@ mod tests {
             PrivilegeInlineAction::Busy("Uninstalling...")
         );
         assert_eq!(ServiceBusyOp::Upgrading.label(), "Upgrading service...");
+    }
+
+    #[test]
+    fn transport_security_label_and_pills_format_cleanly() {
+        assert_eq!(
+            format_transport_security_label(true, true, true),
+            "TLS 1.3 · QUIC + TCP"
+        );
+        assert_eq!(
+            format_transport_security_label(true, false, true),
+            "TLS 1.3 · UDP busy"
+        );
+        assert_eq!(
+            format_transport_security_label(false, false, true),
+            "TLS 1.3 · TCP only"
+        );
+        // Pre-v0.1.29 SYSTEM service lacking M16 IPC fields must not show bogus "UDP busy".
+        assert_eq!(
+            format_transport_security_label(true, false, false),
+            "TLS 1.3"
+        );
+        assert_eq!(
+            format_transport_security_label(true, true, false),
+            "TLS 1.3"
+        );
+        assert_eq!(transport_pill_label(ActiveTransportKind::Quic), "QUIC");
+        assert_eq!(transport_pill_label(ActiveTransportKind::Tcp), "TCP");
+        assert_eq!(transport_pill_label(ActiveTransportKind::SshTcp), "SSH");
     }
 }

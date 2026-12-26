@@ -724,6 +724,7 @@ pub struct DesktopSession {
     timeline_notify: Arc<Notify>,
     timeline_gen: AtomicU64,
     dvr_cache: Arc<DvrSessionCache>,
+    rdp_drive_activity_rev: AtomicU64,
     has_frame: AtomicBool,
     width_atomic: AtomicU32,
     height_atomic: AtomicU32,
@@ -1075,6 +1076,7 @@ impl DesktopSession {
             timeline_notify: Arc::new(Notify::new()),
             timeline_gen: AtomicU64::new(0),
             dvr_cache,
+            rdp_drive_activity_rev: AtomicU64::new(0),
             has_frame: AtomicBool::new(is_sandbox),
             width_atomic: AtomicU32::new(w),
             height_atomic: AtomicU32::new(h),
@@ -1907,7 +1909,7 @@ impl DesktopSession {
             st.rdp_drive_enabled = false;
             st.rdp_drive_read_only = false;
             st.rdp_shared_dir = None;
-            st.rdp_drive_activity.clear();
+            self.clear_rdp_drive_activity_locked(&mut st);
             st.remote_update_supported = false;
             st.remote_update_allowed = false;
             st.host_install_mode = None;
@@ -2029,7 +2031,7 @@ impl DesktopSession {
                 st.rdp_drive_enabled = false;
                 st.rdp_drive_read_only = false;
                 st.rdp_shared_dir = None;
-                st.rdp_drive_activity.clear();
+                self.clear_rdp_drive_activity_locked(&mut st);
                 st.remote_update_supported = false;
                 st.remote_update_allowed = false;
                 st.host_install_mode = None;
@@ -2490,18 +2492,26 @@ impl DesktopSession {
             .unwrap_or(false);
         if sent {
             let label = match preset {
-                RdpMonitorLayoutPreset::Single => "Single display",
-                RdpMonitorLayoutPreset::MatchLocal => "Match local monitors",
+                RdpMonitorLayoutPreset::Single => "Single",
+                RdpMonitorLayoutPreset::MatchLocal => "Match Local",
                 RdpMonitorLayoutPreset::Dual1080p => "Dual 1080p",
                 RdpMonitorLayoutPreset::Dual1440p => "Dual 1440p",
             };
             self.broadcast_event(SessionStreamEvent::AgentHud {
-                text: format!("Requesting RDP display layout: {label}…"),
+                text: format!(
+                    "Requested {label} RDP layout (requires server Display Control)…"
+                ),
                 kind: "info".into(),
                 timestamp: Utc::now().timestamp_millis(),
             });
         }
         sent
+    }
+
+    /// Monotonic revision counter bumped whenever `rdp_drive_activity` changes so UI ticks can
+    /// detect live remote RDP Shared Drive reads/writes in O(1) without locking `state`.
+    pub fn rdp_drive_activity_revision(&self) -> u64 {
+        self.rdp_drive_activity_rev.load(Ordering::Acquire)
     }
 
     /// Returns recent Direct RDP Shared Drive (`\\tsclient\VersyxDesk`) file operations
@@ -2514,6 +2524,22 @@ impl DesktopSession {
             .iter()
             .cloned()
             .collect()
+    }
+
+    fn push_rdp_drive_activity(
+        &self,
+        st: &mut SessionMutableState,
+        entry: RdpDriveActivityEntry,
+    ) {
+        Self::push_rdp_drive_activity_locked(st, entry);
+        self.rdp_drive_activity_rev.fetch_add(1, Ordering::Release);
+    }
+
+    fn clear_rdp_drive_activity_locked(&self, st: &mut SessionMutableState) {
+        if !st.rdp_drive_activity.is_empty() {
+            st.rdp_drive_activity.clear();
+            self.rdp_drive_activity_rev.fetch_add(1, Ordering::Release);
+        }
     }
 
     fn push_rdp_drive_activity_locked(
@@ -4073,7 +4099,7 @@ impl DesktopSession {
                         {
                             break;
                         }
-                        Self::push_rdp_drive_activity_locked(&mut st, entry);
+                        sess.push_rdp_drive_activity(&mut st, entry);
                     }
                     DirectRdpEvent::AudioStatus {
                         supported,
@@ -4153,7 +4179,7 @@ impl DesktopSession {
                             st.rdp_drive_enabled = false;
                             st.rdp_drive_read_only = false;
                             st.rdp_shared_dir = None;
-                            st.rdp_drive_activity.clear();
+                            sess.clear_rdp_drive_activity_locked(&mut st);
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -9838,7 +9864,7 @@ impl DesktopSession {
         };
         {
             let mut st = self.state.lock().unwrap();
-            Self::push_rdp_drive_activity_locked(
+            self.push_rdp_drive_activity(
                 &mut st,
                 RdpDriveActivityEntry {
                     action: "local_copy".to_string(),
@@ -13311,7 +13337,7 @@ impl DesktopSession {
             st.rdp_drive_enabled = false;
             st.rdp_drive_read_only = false;
             st.rdp_shared_dir = None;
-            st.rdp_drive_activity.clear();
+            self.clear_rdp_drive_activity_locked(&mut st);
             st.cursor_shape_supported = false;
             st.multi_monitor_supported = false;
             st.file_transfer_v2_supported = false;
@@ -15014,12 +15040,14 @@ mod tests {
             Some(r"\\tsclient\VersyxDesk\notes (1).txt")
         );
 
-        // 2. Activity ring captures local copies and enforces MAX_RDP_DRIVE_ACTIVITY cap.
+        // 2. Activity ring captures local copies, bumps monotonic revision, and enforces cap.
         assert_eq!(sess.rdp_drive_activity().len(), 2);
+        let rev_after_copies = sess.rdp_drive_activity_revision();
+        assert_eq!(rev_after_copies, 2);
         {
             let mut st = sess.state.lock().unwrap();
             for i in 0..80u64 {
-                DesktopSession::push_rdp_drive_activity_locked(
+                sess.push_rdp_drive_activity(
                     &mut st,
                     RdpDriveActivityEntry {
                         action: "read".into(),
@@ -15030,6 +15058,7 @@ mod tests {
                 );
             }
         }
+        assert_eq!(sess.rdp_drive_activity_revision(), rev_after_copies + 80);
         let act = sess.rdp_drive_activity();
         assert_eq!(act.len(), MAX_RDP_DRIVE_ACTIVITY);
         assert_eq!(act.last().unwrap().path, "\\file-79.bin");
@@ -15063,8 +15092,10 @@ mod tests {
             "RDP Shared Drive copy must not pollute st.remote_file_paths for isolated staging files!"
         );
 
+        let rev_before_dispose = sess.rdp_drive_activity_revision();
         sess.dispose();
         assert!(sess.rdp_drive_activity().is_empty());
+        assert!(sess.rdp_drive_activity_revision() > rev_before_dispose);
         assert!(!sess.set_rdp_monitor_layout(RdpMonitorLayoutPreset::Dual1080p));
         let _ = fs::remove_dir_all(&base);
     }

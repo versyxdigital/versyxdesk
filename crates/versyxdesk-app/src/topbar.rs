@@ -4,8 +4,8 @@ use crate::state::{UpdateUiState, VersyxDeskWorkbench, ViewportDrawTarget};
 use crate::theme::{self, ScaleMode, SidebarTab};
 use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
 use versyxdesk_core::types::{
-    ControlMode, HostProtocol, KeyboardGrabEscapeChord, PinchGestureMode, SessionInfo,
-    VaultLockMode,
+    ActiveTransportKind, ControlMode, HostProtocol, KeyboardGrabEscapeChord, PinchGestureMode,
+    RdpMonitorLayoutPreset, SessionInfo, VaultLockMode,
 };
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
@@ -1005,21 +1005,65 @@ pub fn render_topbar(
                             .into_any_element()
                     })
                 })
-                // Compact SSH Jump-Host badge when the active session is tunneled over SSH
+                // Compact active transport badge: SSH Jump-Host, QUIC (UDP + TLS 1.3), or Native TCP
                 .when_some(
-                    active_info.and_then(|i| i.ssh_jump_via.clone()),
-                    |left, via| {
-                        let tip = format!("Tunneled via SSH jump host: {via} (zero local ports)");
+                    active_info.and_then(|i| {
+                        if let Some(ref via) = i.ssh_jump_via {
+                            Some((
+                                "SSH",
+                                true,
+                                format!(
+                                    "Tunneled via SSH jump host: {via} (zero local ports)"
+                                ),
+                            ))
+                        } else if !i.connected {
+                            None
+                        } else {
+                            match i.active_transport {
+                                Some(ActiveTransportKind::SshTcp) => Some((
+                                    "SSH",
+                                    true,
+                                    "Tunneled via SSH jump host (zero local ports)".to_string(),
+                                )),
+                                Some(ActiveTransportKind::Quic) if !ultra_tight_bar => Some((
+                                    "QUIC",
+                                    true,
+                                    "QUIC (UDP + TLS 1.3) multiplexed transport — zero head-of-line blocking"
+                                        .to_string(),
+                                )),
+                                Some(ActiveTransportKind::Tcp)
+                                    if !ultra_tight_bar && i.protocol == HostProtocol::Native =>
+                                {
+                                    Some((
+                                        "TCP",
+                                        false,
+                                        "TCP TLS 1.3 transport (QUIC disabled or fallback)"
+                                            .to_string(),
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        }
+                    }),
+                    |left, (badge_lbl, is_live, tip)| {
                         left.child(toolbar_sep(ultra_tight_bar)).child(
                             div()
-                                .id("tb-ssh-tunnel")
+                                .id("tb-active-transport")
                                 .flex_none()
                                 .h(px(CTRL_HEIGHT))
                                 .px(px(6.))
                                 .rounded(px(theme::RADIUS_SM))
-                                .bg(theme::signal_live_bg())
+                                .bg(if is_live {
+                                    theme::signal_live_bg()
+                                } else {
+                                    theme::bg_pill()
+                                })
                                 .border_1()
-                                .border_color(theme::border_subtle())
+                                .border_color(if is_live {
+                                    theme::signal_live_border()
+                                } else {
+                                    theme::border_subtle()
+                                })
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
@@ -1031,8 +1075,12 @@ pub fn render_topbar(
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(theme::TEXT_XS))
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme::signal_live_text())
-                                        .child("SSH"),
+                                        .text_color(if is_live {
+                                            theme::signal_live_text()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .child(badge_lbl),
                                 ),
                         )
                     },
@@ -3317,12 +3365,12 @@ pub fn render_topbar_popovers(
         && let Some(info) = active_info
     {
         let tel = info.telemetry.unwrap_or_default();
-        let proto_label = match info.protocol {
-            HostProtocol::Native => "TLS 1.3 · Native",
-            HostProtocol::Rdp => "Direct RDP",
-            HostProtocol::Vnc => "Direct VNC",
-            HostProtocol::Sandbox => "Sandbox",
-        };
+        let effective_transport = info.active_transport.or_else(|| {
+            info.ssh_jump_via
+                .as_ref()
+                .map(|_| ActiveTransportKind::SshTcp)
+        });
+        let proto_label = telemetry_protocol_badge(info.protocol, effective_transport);
         let rtt_str = tel
             .rtt_ms
             .map(|ms| format!("{ms} ms"))
@@ -3449,6 +3497,77 @@ pub fn render_topbar_popovers(
                                     format_bandwidth(video_bps),
                                     format_bandwidth(tel.audio_bytes_per_sec)
                                 )),
+                        )
+                    },
+                )
+                // QUIC UDP transport metrics (cumulative lost packets & congestion window)
+                .when(
+                    info.active_transport == Some(ActiveTransportKind::Quic)
+                        || tel.quic_lost_packets.is_some()
+                        || tel.quic_cwnd_bytes.is_some(),
+                    |col| {
+                        let lost_str = tel
+                            .quic_lost_packets
+                            .map(|n| format!("{n} pkt{}", if n == 1 { "" } else { "s" }))
+                            .unwrap_or_else(|| "0 pkts".to_string());
+                        let lost_col = match tel.quic_lost_packets {
+                            Some(0) | None => theme::signal_live_text(),
+                            Some(_) => theme::text_secondary(),
+                        };
+                        let cwnd_str = tel
+                            .quic_cwnd_bytes
+                            .map(format_cwnd_bytes)
+                            .unwrap_or_else(|| "—".to_string());
+                        col.child(
+                            div()
+                                .id("tel-quic-metrics")
+                                .w_full()
+                                .px(px(8.))
+                                .py(px(5.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::bg_input())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new(
+                                        "Cumulative QUIC lost packets & congestion window since connect",
+                                    )
+                                    .build(window, cx)
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .text_color(theme::text_dim())
+                                                .child("QUIC LOST"),
+                                        )
+                                        .child(div().text_color(lost_col).child(lost_str)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .text_color(theme::text_dim())
+                                                .child("CWND"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(theme::text_primary())
+                                                .child(cwnd_str),
+                                        ),
+                                ),
                         )
                     },
                 )
@@ -4882,6 +5001,96 @@ pub fn render_topbar_popovers(
                             }),
                     )
                 })
+                .when_some(
+                    active_info.filter(|i| i.protocol == HostProtocol::Rdp && i.connected),
+                    |col, rdp_info| {
+                        let tracked = wb
+                            .rdp_monitor_layout_by_session
+                            .get(&rdp_info.id)
+                            .copied();
+                        let host_preset = wb
+                            .hosts
+                            .iter()
+                            .find(|h| h.id == rdp_info.host_id)
+                            .and_then(|h| h.rdp_monitor_layout);
+                        let active_preset = infer_active_rdp_layout_preset(
+                            tracked,
+                            host_preset,
+                            &rdp_info.remote_monitors,
+                        );
+                        let layout_presets: [(&str, RdpMonitorLayoutPreset); 4] = [
+                            ("Single", RdpMonitorLayoutPreset::Single),
+                            ("Match Local", RdpMonitorLayoutPreset::MatchLocal),
+                            ("Dual 1080p", RdpMonitorLayoutPreset::Dual1080p),
+                            ("Dual 1440p", RdpMonitorLayoutPreset::Dual1440p),
+                        ];
+                        col.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::text_muted())
+                                        .child("RDP MULTI-MONITOR LAYOUT (LIVE)"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(6.))
+                                        .children(layout_presets.into_iter().enumerate().map(
+                                            |(ix, (lbl, preset))| {
+                                                let is_active = active_preset == Some(preset);
+                                                div()
+                                                    .id(("disp-rdp-layout", ix))
+                                                    .px(px(8.))
+                                                    .py(px(5.))
+                                                    .rounded(px(theme::RADIUS_SM))
+                                                    .bg(if is_active {
+                                                        theme::bg_selected()
+                                                    } else {
+                                                        theme::bg_pill()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if is_active {
+                                                        theme::border_strong()
+                                                    } else {
+                                                        rgba(0x00000000).into()
+                                                    })
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(theme::TEXT_XS))
+                                                    .text_color(if is_active {
+                                                        theme::text_white()
+                                                    } else {
+                                                        theme::text_secondary()
+                                                    })
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        if is_active {
+                                                            s
+                                                        } else {
+                                                            s.bg(theme::bg_pill_hover())
+                                                                .text_color(theme::text_white())
+                                                        }
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.set_active_rdp_monitor_layout(
+                                                                preset, window, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(lbl)
+                                            },
+                                        )),
+                                ),
+                        )
+                    },
+                )
                 .when(!is_native_sess, |col| {
                     col.child(
                         div()
@@ -4917,14 +5126,9 @@ pub fn render_topbar_popovers(
                                                     .text_color(theme::text_white())
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                if let Some(ref s) = this.active_session {
-                                                    let (nw, nh) = s.request_resize(w, h);
-                                                    this.resize_w_input.update(cx, |st, cx| {
-                                                        st.set_value(nw.to_string(), window, cx)
-                                                    });
-                                                    this.resize_h_input.update(cx, |st, cx| {
-                                                        st.set_value(nh.to_string(), window, cx)
-                                                    });
+                                                if let Some((nw, nh)) = this
+                                                    .request_active_session_resize(w, h, window, cx)
+                                                {
                                                     this.display_popover_open = false;
                                                     this.show_toast(
                                                         format!("Requested {nw}×{nh} display resize"),
@@ -5000,14 +5204,9 @@ pub fn render_topbar_popovers(
                                             .parse::<u32>()
                                             .unwrap_or(720)
                                             .clamp(240, 2160);
-                                        if let Some(ref s) = this.active_session {
-                                            let (nw, nh) = s.request_resize(w, h);
-                                            this.resize_w_input.update(cx, |st, cx| {
-                                                st.set_value(nw.to_string(), window, cx)
-                                            });
-                                            this.resize_h_input.update(cx, |st, cx| {
-                                                st.set_value(nh.to_string(), window, cx)
-                                            });
+                                        if let Some((nw, nh)) =
+                                            this.request_active_session_resize(w, h, window, cx)
+                                        {
                                             this.display_popover_open = false;
                                             this.show_toast(
                                                 format!("Requested {nw}×{nh} display resize"),
@@ -6049,14 +6248,77 @@ pub fn render_topbar_popovers(
     Some(layer.into_any_element())
 }
 
+fn telemetry_protocol_badge(
+    protocol: HostProtocol,
+    active_transport: Option<ActiveTransportKind>,
+) -> &'static str {
+    match (protocol, active_transport) {
+        (HostProtocol::Native, Some(ActiveTransportKind::Quic)) => "TLS 1.3 · QUIC",
+        (HostProtocol::Native, Some(ActiveTransportKind::SshTcp)) => "TLS 1.3 · SSH",
+        (HostProtocol::Native, Some(ActiveTransportKind::Tcp)) => "TLS 1.3 · TCP",
+        (HostProtocol::Native, None) => "TLS 1.3 · Native",
+        (HostProtocol::Rdp, Some(ActiveTransportKind::SshTcp)) => "Direct RDP · SSH",
+        (HostProtocol::Rdp, _) => "Direct RDP",
+        (HostProtocol::Vnc, Some(ActiveTransportKind::SshTcp)) => "Direct VNC · SSH",
+        (HostProtocol::Vnc, _) => "Direct VNC",
+        (HostProtocol::Sandbox, _) => "Sandbox",
+    }
+}
+
+fn infer_active_rdp_layout_preset(
+    tracked: Option<RdpMonitorLayoutPreset>,
+    host_configured: Option<RdpMonitorLayoutPreset>,
+    monitors: &[versyxdesk_core::types::MonitorInfo],
+) -> Option<RdpMonitorLayoutPreset> {
+    if let Some(p) = tracked {
+        return Some(p);
+    }
+    if monitors.len() == 1 {
+        return Some(RdpMonitorLayoutPreset::Single);
+    }
+    if monitors.len() == 2 {
+        if monitors.iter().all(|m| m.width == 1920 && m.height == 1080) {
+            return Some(if host_configured == Some(RdpMonitorLayoutPreset::MatchLocal) {
+                RdpMonitorLayoutPreset::MatchLocal
+            } else {
+                RdpMonitorLayoutPreset::Dual1080p
+            });
+        }
+        if monitors.iter().all(|m| m.width == 2560 && m.height == 1440) {
+            return Some(if host_configured == Some(RdpMonitorLayoutPreset::MatchLocal) {
+                RdpMonitorLayoutPreset::MatchLocal
+            } else {
+                RdpMonitorLayoutPreset::Dual1440p
+            });
+        }
+        return Some(RdpMonitorLayoutPreset::MatchLocal);
+    }
+    if monitors.len() > 2 {
+        return Some(RdpMonitorLayoutPreset::MatchLocal);
+    }
+    Some(host_configured.unwrap_or(RdpMonitorLayoutPreset::Single))
+}
+
+fn format_cwnd_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{} KB", bytes / 1024)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         AudioUiTone, audio_popover_controls_enabled, audio_topbar_button_presentation,
-        audio_ui_status,
+        audio_ui_status, format_cwnd_bytes, infer_active_rdp_layout_preset,
+        telemetry_protocol_badge,
     };
     use versyxdesk_core::types::{
-        ControlMode, HostProtocol, McpApprovalMode, MonitorPreset, SessionInfo,
+        ActiveTransportKind, ControlMode, HostProtocol, McpApprovalMode, MonitorInfo,
+        MonitorPreset, RdpMonitorLayoutPreset, SessionInfo,
     };
 
     fn make_native_session_info() -> SessionInfo {
@@ -6374,5 +6636,77 @@ mod tests {
         let mut sb = make_native_session_info();
         sb.protocol = HostProtocol::Sandbox;
         assert_eq!(format_telemetry_strip(&sb, TelemetryStripDensity::Full), None);
+
+        assert_eq!(
+            telemetry_protocol_badge(HostProtocol::Native, Some(ActiveTransportKind::Quic)),
+            "TLS 1.3 · QUIC"
+        );
+        assert_eq!(
+            telemetry_protocol_badge(HostProtocol::Native, Some(ActiveTransportKind::Tcp)),
+            "TLS 1.3 · TCP"
+        );
+        assert_eq!(
+            telemetry_protocol_badge(HostProtocol::Native, Some(ActiveTransportKind::SshTcp)),
+            "TLS 1.3 · SSH"
+        );
+        assert_eq!(
+            telemetry_protocol_badge(HostProtocol::Rdp, Some(ActiveTransportKind::SshTcp)),
+            "Direct RDP · SSH"
+        );
+        assert_eq!(
+            telemetry_protocol_badge(HostProtocol::Rdp, Some(ActiveTransportKind::Tcp)),
+            "Direct RDP"
+        );
+        assert_eq!(
+            telemetry_protocol_badge(HostProtocol::Vnc, Some(ActiveTransportKind::SshTcp)),
+            "Direct VNC · SSH"
+        );
+        assert_eq!(
+            telemetry_protocol_badge(HostProtocol::Vnc, None),
+            "Direct VNC"
+        );
+
+        let mk_mon = |idx: u32, w: u32, h: u32| MonitorInfo {
+            index: idx,
+            name: format!("Display {}", idx + 1),
+            x: (idx * w) as i32,
+            y: 0,
+            width: w,
+            height: h,
+            primary: idx == 0,
+            hdr: false,
+        };
+        assert_eq!(
+            infer_active_rdp_layout_preset(None, None, &[mk_mon(0, 1920, 1080)]),
+            Some(RdpMonitorLayoutPreset::Single)
+        );
+        assert_eq!(
+            infer_active_rdp_layout_preset(
+                None,
+                None,
+                &[mk_mon(0, 1920, 1080), mk_mon(1, 1920, 1080)]
+            ),
+            Some(RdpMonitorLayoutPreset::Dual1080p)
+        );
+        assert_eq!(
+            infer_active_rdp_layout_preset(
+                None,
+                None,
+                &[mk_mon(0, 2560, 1440), mk_mon(1, 2560, 1440)]
+            ),
+            Some(RdpMonitorLayoutPreset::Dual1440p)
+        );
+        assert_eq!(
+            infer_active_rdp_layout_preset(
+                Some(RdpMonitorLayoutPreset::Dual1440p),
+                Some(RdpMonitorLayoutPreset::Single),
+                &[mk_mon(0, 1920, 1080)]
+            ),
+            Some(RdpMonitorLayoutPreset::Dual1440p)
+        );
+
+        assert_eq!(format_cwnd_bytes(512), "512 B");
+        assert_eq!(format_cwnd_bytes(131_072), "128 KB");
+        assert_eq!(format_cwnd_bytes(2 * 1024 * 1024), "2.0 MB");
     }
 }

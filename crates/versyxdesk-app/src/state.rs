@@ -89,7 +89,9 @@ use versyxdesk_core::store::backup::{
     BackupExportOptions, BackupImportMode, BackupPreviewSummary, decrypt_and_preview_backup,
     export_backup_bytes, read_backup_file_safe, write_backup_file_safe,
 };
-use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput, normalize_ollama_base_url};
+use versyxdesk_core::store::config::{
+    CONFIG_STORE, UpsertHostInput, normalize_ollama_base_url, sanitize_optional_rdp_shared_dir,
+};
 use versyxdesk_core::store::vault::{
     check_windows_hello_availability, validate_new_passphrase, verify_windows_hello,
 };
@@ -100,9 +102,9 @@ use versyxdesk_core::types::{
     HarnessMode, HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig,
     HostReachabilityInfo, KeyDeckEntry,
     KeyboardGrabEscapeChord, McpActivityRecord, MonitorInfo, MouseButton as CoreMouseButton,
-    NewlineMode, OcrFallbackMode, OcrMatchMode, OpenAISubMode, PendingApprovalItem,
-    PendingApprovalKind, PinchGestureMode, Playbook, PlaybookKind, PlaybookParam, ProtectedZone,
-    ProviderId,
+    NativeTransportMode, NewlineMode, OcrFallbackMode, OcrMatchMode, OpenAISubMode,
+    PendingApprovalItem, PendingApprovalKind, PinchGestureMode, Playbook, PlaybookKind,
+    PlaybookParam, ProtectedZone, ProviderId, RdpDriveActivityEntry, RdpMonitorLayoutPreset,
     RdpSecurity, RecordedAction, RegionWatcherAlert, RegionWatcherInfo, RegionWatcherTrigger,
     RemoteWindowInfo, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion,
     SessionCoopSnapshot, SessionInfo, SessionRecordingFormat, SessionRecordingOptions,
@@ -1225,6 +1227,7 @@ pub struct HostModalInputs {
     pub ssh_key_passphrase: Entity<InputState>,
     pub ssh_password: Entity<InputState>,
     pub ssh_pinned_host_key: Entity<InputState>,
+    pub rdp_shared_dir: Entity<InputState>,
 }
 
 pub struct ControlInputs {
@@ -1842,6 +1845,7 @@ pub struct VersyxDeskWorkbench {
 
     // Host modal state
     pub host_modal_open: bool,
+    host_modal_open_gen: u64,
     pub host_modal_edit_id: Option<String>,
     /// Original saved hostname when editing an existing host, plus flag set when a pairing link
     /// or Nearby Hosts selection repoints an edited host to a different target without supplying
@@ -1858,6 +1862,18 @@ pub struct VersyxDeskWorkbench {
     pub host_modal_wallpaper: bool,
     pub host_modal_font_smoothing: bool,
     pub host_modal_audio: bool,
+    pub host_modal_transport_mode: NativeTransportMode,
+    pub host_modal_rdp_monitor_layout: RdpMonitorLayoutPreset,
+    pub host_modal_rdp_drive_redirection: bool,
+    pub host_modal_rdp_drive_read_only: bool,
+    /// Cached Direct RDP Shared Drive activity for the active session (refreshed in `on_tick`
+    /// via lock-free `rdp_drive_activity_revision()` so remote reads/writes update live without
+    /// locking or cloning inside GPUI `render`).
+    pub rdp_drive_activity: Vec<RdpDriveActivityEntry>,
+    last_seen_rdp_drive_rev: u64,
+    rdp_drive_activity_sid: Option<String>,
+    /// Last live Direct RDP multi-monitor layout preset requested per session.
+    pub rdp_monitor_layout_by_session: HashMap<String, RdpMonitorLayoutPreset>,
     pub host_modal_ssh_expanded: bool,
     pub host_modal_ssh_enabled: bool,
     pub host_modal_ssh_auth_method: SshAuthMethod,
@@ -2182,6 +2198,13 @@ impl VersyxDeskWorkbench {
             ssh_key_passphrase: single_input("Optional key passphrase", "", true, window, cx),
             ssh_password: single_input("SSH password", "", true, window, cx),
             ssh_pinned_host_key: single_input("SHA256:… (click Probe & Pin)", "", false, window, cx),
+            rdp_shared_dir: single_input(
+                "Default (Downloads\\VersyxDesk RDP Share)",
+                "",
+                false,
+                window,
+                cx,
+            ),
         };
 
         let control_inputs = ControlInputs {
@@ -2762,6 +2785,7 @@ impl VersyxDeskWorkbench {
             update_check_generation: 0,
             update_download_generation: 0,
             host_modal_open: false,
+            host_modal_open_gen: 0,
             host_modal_edit_id: None,
             host_modal_orig_hostname: None,
             host_modal_require_new_password: false,
@@ -2775,6 +2799,14 @@ impl VersyxDeskWorkbench {
             host_modal_wallpaper: true,
             host_modal_font_smoothing: true,
             host_modal_audio: false,
+            host_modal_transport_mode: NativeTransportMode::Auto,
+            host_modal_rdp_monitor_layout: RdpMonitorLayoutPreset::Single,
+            host_modal_rdp_drive_redirection: false,
+            host_modal_rdp_drive_read_only: false,
+            rdp_drive_activity: Vec::new(),
+            last_seen_rdp_drive_rev: 0,
+            rdp_drive_activity_sid: None,
+            rdp_monitor_layout_by_session: HashMap::new(),
             host_modal_ssh_expanded: false,
             host_modal_ssh_enabled: false,
             host_modal_ssh_auth_method: SshAuthMethod::PrivateKey,
@@ -5155,7 +5187,7 @@ impl VersyxDeskWorkbench {
         let info = sess.get_info();
         if !info.multi_monitor_supported {
             self.show_toast(
-                "Side-by-Side requires VersyxDesk-Host v0.1.14+",
+                "Side-by-Side requires Versyx Native v0.1.14+ or Direct RDP multi-monitor",
                 "warning",
                 cx,
             );
@@ -5237,7 +5269,7 @@ impl VersyxDeskWorkbench {
         let info = sess.get_info();
         if !info.multi_monitor_supported {
             self.show_toast(
-                "Pop-out monitor windows require VersyxDesk-Host v0.1.14+",
+                "Pop-out monitor windows require Versyx Native v0.1.14+ or Direct RDP multi-monitor",
                 "warning",
                 cx,
             );
@@ -5968,6 +6000,10 @@ impl VersyxDeskWorkbench {
                             || a.remote_shell_allowed != b.remote_shell_allowed
                             || a.file_browser_supported != b.file_browser_supported
                             || a.file_browser_allowed != b.file_browser_allowed
+                            || a.active_transport != b.active_transport
+                            || a.rdp_drive_enabled != b.rdp_drive_enabled
+                            || a.rdp_drive_read_only != b.rdp_drive_read_only
+                            || a.rdp_shared_dir != b.rdp_shared_dir
                     })
             {
                 let prev_active_rec = self.active_session_id.as_ref().is_some_and(|sid| {
@@ -6030,6 +6066,8 @@ impl VersyxDeskWorkbench {
                 self.remote_shells
                     .retain(|sid, _| live_sids.contains(sid.as_str()));
                 self.shell_watcher_tasks
+                    .retain(|sid, _| live_sids.contains(sid.as_str()));
+                self.rdp_monitor_layout_by_session
                     .retain(|sid, _| live_sids.contains(sid.as_str()));
                 let fb_orphaned = self
                     .file_browser_session_id
@@ -6742,6 +6780,22 @@ impl VersyxDeskWorkbench {
         }
         // O(1) lock-free revision checks avoid cloning active runs (which include base64 step
         // screenshots) or fleet history on unchanged 20 Hz ticks.
+        if let Some(ref s) = self.active_session {
+            let cur_rdp_rev = s.rdp_drive_activity_revision();
+            if self.rdp_drive_activity_sid.as_deref() != Some(s.id.as_str())
+                || cur_rdp_rev != self.last_seen_rdp_drive_rev
+            {
+                self.rdp_drive_activity_sid = Some(s.id.clone());
+                self.last_seen_rdp_drive_rev = cur_rdp_rev;
+                self.rdp_drive_activity = s.rdp_drive_activity();
+                changed = true;
+            }
+        } else if !self.rdp_drive_activity.is_empty() || self.rdp_drive_activity_sid.is_some() {
+            self.rdp_drive_activity.clear();
+            self.last_seen_rdp_drive_rev = 0;
+            self.rdp_drive_activity_sid = None;
+            changed = true;
+        }
         let cur_agent_rev = AGENT_RUNNER.revision();
         let cur_approvals_rev = SESSION_MANAGER.approvals_revision();
         let cur_fleet_rev = FLEET_DISPATCHER.revision();
@@ -7406,10 +7460,16 @@ impl VersyxDeskWorkbench {
             self.timeline_frames = s.timeline_frames();
             self.recorded_actions = s.recorded_actions();
             self.active_transfers = s.list_transfers();
+            self.last_seen_rdp_drive_rev = s.rdp_drive_activity_revision();
+            self.rdp_drive_activity = s.rdp_drive_activity();
+            self.rdp_drive_activity_sid = Some(s.id.clone());
             self.refresh_transferred_files_async(cx);
         } else {
             self.last_seen_coop_rev = 0;
             self.session_coop_snapshot = None;
+            self.rdp_drive_activity.clear();
+            self.last_seen_rdp_drive_rev = 0;
+            self.rdp_drive_activity_sid = None;
         }
         cx.notify();
     }
@@ -7600,6 +7660,9 @@ impl VersyxDeskWorkbench {
         self.timeline_frames = sess.timeline_frames();
         self.recorded_actions = sess.recorded_actions();
         self.active_transfers = sess.list_transfers();
+        self.last_seen_rdp_drive_rev = sess.rdp_drive_activity_revision();
+        self.rdp_drive_activity = sess.rdp_drive_activity();
+        self.rdp_drive_activity_sid = Some(sess.id.clone());
         self.remote_files.clear();
         self.remote_transfers_dir = None;
         self.remote_files_loading = false;
@@ -7671,6 +7734,7 @@ impl VersyxDeskWorkbench {
             self.pending_display_confirm = None;
         }
         self.session_video_configs.remove(sid);
+        self.rdp_monitor_layout_by_session.remove(sid);
         if self
             .privacy_curtain_in_flight
             .as_ref()
@@ -7679,6 +7743,9 @@ impl VersyxDeskWorkbench {
             self.privacy_curtain_in_flight = None;
         }
         if self.active_session_id.as_deref() == Some(sid) {
+            self.rdp_drive_activity.clear();
+            self.last_seen_rdp_drive_rev = 0;
+            self.rdp_drive_activity_sid = None;
             self.session_windows_req_gen = self.session_windows_req_gen.wrapping_add(1);
             self.session_windows_cache.clear();
             self.session_windows_loading = false;
@@ -7951,18 +8018,38 @@ impl VersyxDeskWorkbench {
         }
     }
 
+    pub fn request_active_session_resize(
+        &mut self,
+        width: u32,
+        height: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(u32, u32)> {
+        let s = self.active_session.clone()?;
+        let (nw, nh) = s.request_resize(width, height);
+        if s.host.protocol == HostProtocol::Rdp {
+            self.rdp_monitor_layout_by_session
+                .insert(s.id.clone(), RdpMonitorLayoutPreset::Single);
+        }
+        self.resize_w_input
+            .update(cx, |st, cx| st.set_value(nw.to_string(), window, cx));
+        self.resize_h_input
+            .update(cx, |st, cx| st.set_value(nh.to_string(), window, cx));
+        Some((nw, nh))
+    }
+
     pub fn match_viewport_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let (Some(b), Some(s)) = (self.viewport_bounds.get(), self.active_session.clone()) {
+        if let Some(b) = self.viewport_bounds.get() {
             let vw: f32 = b.size.width.into();
             let vh: f32 = b.size.height.into();
             let target_w = ((vw.round() as u32).saturating_sub(20)).clamp(800, 2560);
             let target_h = ((vh.round() as u32).saturating_sub(20)).clamp(600, 1600);
-            let (nw, nh) = s.request_resize(target_w, target_h);
-            self.resize_w_input
-                .update(cx, |st, cx| st.set_value(nw.to_string(), window, cx));
-            self.resize_h_input
-                .update(cx, |st, cx| st.set_value(nh.to_string(), window, cx));
-            self.refresh_all_snapshots(cx);
+            if self
+                .request_active_session_resize(target_w, target_h, window, cx)
+                .is_some()
+            {
+                self.refresh_all_snapshots(cx);
+            }
         }
     }
 
@@ -8024,6 +8111,9 @@ impl VersyxDeskWorkbench {
         self.mcp_activities.clear();
         self.transferred_files.clear();
         self.active_transfers.clear();
+        self.rdp_drive_activity.clear();
+        self.last_seen_rdp_drive_rev = 0;
+        self.rdp_drive_activity_sid = None;
         self.remote_files.clear();
         self.remote_transfers_dir = None;
         self.remote_files_loading = false;
@@ -8079,6 +8169,7 @@ impl VersyxDeskWorkbench {
         self.display_mode_in_flight.remove(session_id);
         self.session_curtain_lock_prefs.remove(session_id);
         self.session_video_configs.remove(session_id);
+        self.rdp_monitor_layout_by_session.remove(session_id);
         self.support_chat_messages.remove(session_id);
         self.support_chat_unread.remove(session_id);
         self.support_chat_seen_ids.remove(session_id);
@@ -10135,6 +10226,92 @@ impl VersyxDeskWorkbench {
         self.host_modal_ssh_probing = false;
     }
 
+    pub fn browse_rdp_shared_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let expected_gen = self.host_modal_open_gen;
+        let prompt_rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select RDP Shared Folder".into()),
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(Ok(Some(paths))) = prompt_rx.await else {
+                return;
+            };
+            let Some(first) = paths.into_iter().next() else {
+                return;
+            };
+            let path_str = first.to_string_lossy().to_string();
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if !this.host_modal_open
+                    || this.host_modal_open_gen != expected_gen
+                    || this.host_modal_protocol != HostProtocol::Rdp
+                {
+                    return;
+                }
+                this.host_modal_error = None;
+                this.host_modal_inputs
+                    .rdp_shared_dir
+                    .update(cx, |s, cx| s.set_value(path_str, window, cx));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Requests a live Direct RDP multi-monitor layout transition (`MS-RDPEDISP`) without reconnecting.
+    pub fn set_active_rdp_monitor_layout(
+        &mut self,
+        preset: RdpMonitorLayoutPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        if sess.set_rdp_monitor_layout(preset) {
+            self.rdp_monitor_layout_by_session
+                .insert(sess.id.clone(), preset);
+            self.display_popover_open = false;
+            self.restore_viewport_focus_if_unblocked(window, cx);
+            let label = match preset {
+                RdpMonitorLayoutPreset::Single => "Single",
+                RdpMonitorLayoutPreset::MatchLocal => "Match Local",
+                RdpMonitorLayoutPreset::Dual1080p => "Dual 1080p",
+                RdpMonitorLayoutPreset::Dual1440p => "Dual 1440p",
+            };
+            self.show_toast(
+                format!("Requested {label} RDP layout (requires server Display Control)…"),
+                "info",
+                cx,
+            );
+        } else {
+            self.show_toast(
+                "RDP multi-monitor layout change requires an active Direct RDP session",
+                "warning",
+                cx,
+            );
+        }
+    }
+
+    /// Opens the active Direct RDP session's local shared folder (`\\tsclient\VersyxDesk`) in
+    /// Windows Explorer on a background thread (`CREATE_NO_WINDOW`).
+    pub fn open_active_rdp_shared_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(ref sess) = self.active_session else {
+            return;
+        };
+        let info = sess.get_info();
+        if !info.rdp_drive_enabled {
+            self.show_toast("RDP Shared Drive is not active on this session", "warning", cx);
+            return;
+        }
+        let Some(dir) = info.rdp_shared_dir.filter(|s| !s.trim().is_empty()) else {
+            self.show_toast("RDP shared folder path is unavailable", "warning", cx);
+            return;
+        };
+        self.open_local_path_in_explorer(std::path::PathBuf::from(dir), false, cx);
+    }
+
     pub fn browse_ssh_private_key_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prompt_rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
@@ -10243,11 +10420,16 @@ impl VersyxDeskWorkbench {
 
     fn reset_and_close_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.host_modal_open = false;
+        self.host_modal_open_gen = self.host_modal_open_gen.wrapping_add(1);
         self.host_modal_orig_hostname = None;
         self.host_modal_require_new_password = false;
         self.host_modal_error = None;
         self.host_modal_pairing_error = None;
         self.host_modal_pinned_cert = None;
+        self.host_modal_transport_mode = NativeTransportMode::Auto;
+        self.host_modal_rdp_monitor_layout = RdpMonitorLayoutPreset::Single;
+        self.host_modal_rdp_drive_redirection = false;
+        self.host_modal_rdp_drive_read_only = false;
         self.host_modal_ssh_expanded = false;
         self.host_modal_ssh_enabled = false;
         self.host_modal_ssh_auth_method = SshAuthMethod::PrivateKey;
@@ -10277,6 +10459,9 @@ impl VersyxDeskWorkbench {
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         self.host_modal_inputs
             .ssh_password
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.host_modal_inputs
+            .rdp_shared_dir
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
     }
 
@@ -10549,6 +10734,7 @@ impl VersyxDeskWorkbench {
 
     pub fn open_new_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_host_discovery();
+        self.host_modal_open_gen = self.host_modal_open_gen.wrapping_add(1);
         self.host_modal_edit_id = None;
         self.host_modal_orig_hostname = None;
         self.host_modal_require_new_password = false;
@@ -10564,6 +10750,10 @@ impl VersyxDeskWorkbench {
         self.host_modal_wallpaper = true;
         self.host_modal_font_smoothing = true;
         self.host_modal_audio = true;
+        self.host_modal_transport_mode = NativeTransportMode::Auto;
+        self.host_modal_rdp_monitor_layout = RdpMonitorLayoutPreset::Single;
+        self.host_modal_rdp_drive_redirection = false;
+        self.host_modal_rdp_drive_read_only = false;
         self.host_modal_ssh_expanded = false;
         self.host_modal_ssh_enabled = false;
         self.host_modal_ssh_auth_method = SshAuthMethod::PrivateKey;
@@ -10606,6 +10796,7 @@ impl VersyxDeskWorkbench {
             s.set_placeholder("SSH password", window, cx);
         });
         set(&self.host_modal_inputs.ssh_pinned_host_key, "", window, cx);
+        set(&self.host_modal_inputs.rdp_shared_dir, "", window, cx);
 
         self.release_held_modifiers(cx);
         self.close_topbar_popovers();
@@ -10626,6 +10817,7 @@ impl VersyxDeskWorkbench {
             return;
         };
         self.cancel_host_discovery();
+        self.host_modal_open_gen = self.host_modal_open_gen.wrapping_add(1);
         self.host_modal_edit_id = Some(h.id.clone());
         self.host_modal_orig_hostname = Some(h.hostname.clone());
         self.host_modal_require_new_password = false;
@@ -10643,6 +10835,12 @@ impl VersyxDeskWorkbench {
         self.host_modal_audio = h
             .enable_audio
             .unwrap_or(Self::protocol_supports_audio(h.protocol));
+        self.host_modal_transport_mode = h.transport_mode.unwrap_or(NativeTransportMode::Auto);
+        self.host_modal_rdp_monitor_layout = h
+            .rdp_monitor_layout
+            .unwrap_or(RdpMonitorLayoutPreset::Single);
+        self.host_modal_rdp_drive_redirection = h.rdp_drive_redirection.unwrap_or(false);
+        self.host_modal_rdp_drive_read_only = h.rdp_drive_read_only.unwrap_or(false);
 
         let set = |ent: &Entity<InputState>, v: String, w: &mut Window, cx: &mut Context<Self>| {
             ent.update(cx, |s, cx| s.set_value(v, w, cx));
@@ -10711,6 +10909,12 @@ impl VersyxDeskWorkbench {
         set(
             &self.host_modal_inputs.wol_broadcast,
             h.wol_broadcast.unwrap_or_default(),
+            window,
+            cx,
+        );
+        set(
+            &self.host_modal_inputs.rdp_shared_dir,
+            h.rdp_shared_dir.unwrap_or_default(),
             window,
             cx,
         );
@@ -11082,6 +11286,67 @@ impl VersyxDeskWorkbench {
             Some(parse_host_tags_csv(&get(&self.host_modal_inputs.tags, cx)))
         };
 
+        let ssh_active = ssh_tunnel.as_ref().is_some_and(|s| s.enabled);
+        let transport_mode = if self.host_modal_protocol == HostProtocol::Native {
+            if self.host_modal_transport_mode == NativeTransportMode::Quic && ssh_active {
+                let err = "QUIC (UDP) transport cannot be used over an SSH jump host. Select Auto or TCP, or disable SSH tunneling.";
+                self.host_modal_error = Some(err.into());
+                self.show_toast(err, "warning", cx);
+                cx.notify();
+                return;
+            }
+            Some(self.host_modal_transport_mode)
+        } else {
+            None
+        };
+
+        let (rdp_monitor_layout, rdp_drive_redirection, rdp_shared_dir, rdp_drive_read_only) =
+            if self.host_modal_protocol == HostProtocol::Rdp {
+                let raw_dir = get(&self.host_modal_inputs.rdp_shared_dir, cx)
+                    .trim()
+                    .to_string();
+                let dir_opt = if raw_dir.is_empty() {
+                    if self.host_modal_edit_id.is_some() {
+                        Some(String::new())
+                    } else {
+                        None
+                    }
+                } else {
+                    match sanitize_optional_rdp_shared_dir(&raw_dir) {
+                        Some(clean) => Some(clean),
+                        None if self.host_modal_rdp_drive_redirection => {
+                            let err = "Invalid RDP Shared Folder path (must be a non-root local folder without traversal, UNC prefix, or reserved names).";
+                            self.host_modal_error = Some(err.into());
+                            self.show_toast(err, "warning", cx);
+                            cx.notify();
+                            return;
+                        }
+                        None => {
+                            // Drive redirection is unchecked (input hidden); clear invalid hidden
+                            // text instead of blocking unrelated edits.
+                            if self.host_modal_edit_id.is_some() {
+                                Some(String::new())
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                };
+                (
+                    Some(self.host_modal_rdp_monitor_layout),
+                    Some(self.host_modal_rdp_drive_redirection),
+                    dir_opt,
+                    Some(self.host_modal_rdp_drive_read_only),
+                )
+            } else {
+                (None, None, None, None)
+            };
+
+        let prev_host = self
+            .host_modal_edit_id
+            .as_deref()
+            .and_then(|id| CONFIG_STORE.get_host(id));
+
         let saved = CONFIG_STORE.upsert_host(UpsertHostInput {
             id: self.host_modal_edit_id.clone(),
             name,
@@ -11109,7 +11374,11 @@ impl VersyxDeskWorkbench {
             mac_address,
             wol_broadcast,
             ssh_tunnel,
-            ..Default::default()
+            transport_mode,
+            rdp_monitor_layout,
+            rdp_drive_redirection,
+            rdp_shared_dir,
+            rdp_drive_read_only,
         });
         if self.probe_host_reachability && self.active_session.is_none() {
             self.refresh_host_reachability_async(false, cx);
@@ -11140,20 +11409,26 @@ impl VersyxDeskWorkbench {
             self.end_session(&sid, window, cx);
         }
 
-        // If the edited host is currently active on a live Native or RDP session, sync its audio preference.
+        // If the edited host is currently active on a live Native or RDP session, sync its audio preference
+        // and surface a reconnect hint when transport or RDP drive settings changed.
         let mut rdp_audio_reconnect_hint = false;
+        let mut channel_reconnect_hint = false;
         if let Some(ref active) = self.active_session
             && active.host.id == saved.id
             && Self::protocol_supports_audio(active.host.protocol)
         {
+            let cur_info = active.get_info();
+            if host_edit_needs_channel_reconnect(prev_host.as_ref(), &saved, &cur_info) {
+                channel_reconnect_hint = true;
+            }
             let wants = saved.enable_audio.unwrap_or(true)
                 && !self.audio_muted
                 && self.audio_volume_percent > 0;
             if active.host.protocol == HostProtocol::Rdp
                 && saved.enable_audio.unwrap_or(true)
-                && active.get_info().connected
-                && active.get_info().audio_supported
-                && !active.get_info().audio_allowed
+                && cur_info.connected
+                && cur_info.audio_supported
+                && !cur_info.audio_allowed
             {
                 rdp_audio_reconnect_hint = true;
             }
@@ -11170,6 +11445,11 @@ impl VersyxDeskWorkbench {
         self.refresh_all_snapshots(cx);
         let save_msg = if rdp_audio_reconnect_hint {
             format!("Saved \"{}\" — reconnect to open RDP audio channel", saved.name)
+        } else if channel_reconnect_hint {
+            format!(
+                "Saved \"{}\" — reconnect to apply transport / RDP drive changes",
+                saved.name
+            )
         } else {
             format!("Saved target \"{}\"", saved.name)
         };
@@ -14847,7 +15127,8 @@ impl VersyxDeskWorkbench {
             self.show_toast("Connect to a Windows target first", "warning", cx);
             return;
         };
-        if !sess.get_info().files_allowed {
+        let sess_info = sess.get_info();
+        if !sess_info.files_allowed {
             self.show_toast(
                 "File transfers are disabled for this access token",
                 "warning",
@@ -14857,13 +15138,24 @@ impl VersyxDeskWorkbench {
         }
         let expected_sid = sess.id.clone();
         let is_native = sess.host.protocol == HostProtocol::Native;
+        let is_rdp_drive =
+            sess.host.protocol == HostProtocol::Rdp && sess_info.rdp_drive_enabled;
         // Use GPUI's built-in native Windows STA IFileOpenDialog (running rfd on MTA
         // background_executor silently failed with COM RPC_E_CHANGED_MODE on Windows!).
         let prompt_rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some(if is_native { "Send to PC" } else { "Upload" }.into()),
+            prompt: Some(
+                if is_native {
+                    "Send to PC"
+                } else if is_rdp_drive {
+                    "Copy to RDP Drive"
+                } else {
+                    "Upload"
+                }
+                .into(),
+            ),
         });
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -14977,6 +15269,7 @@ impl VersyxDeskWorkbench {
             return;
         }
         let v2_supported = info.file_transfer_v2_supported;
+        let is_rdp_drive = sess.host.protocol == HostProtocol::Rdp && info.rdp_drive_enabled;
         let folder_sync_supported = is_native && v2_supported && info.file_browser_supported;
         let max_label = if v2_supported {
             let max_bytes = if info.max_chunked_file_bytes > 0 {
@@ -14985,6 +15278,8 @@ impl VersyxDeskWorkbench {
                 MAX_CHUNKED_FILE_BYTES
             };
             format_transfer_byte_limit(max_bytes)
+        } else if is_rdp_drive {
+            "2 GB".to_string()
         } else {
             "25 MB".to_string()
         };
@@ -15171,6 +15466,14 @@ impl VersyxDeskWorkbench {
                     if folders_started > 0 {
                         this.show_toast(
                             format!("Started recursive upload for {folders_started} folder(s)"),
+                            "info",
+                            cx,
+                        );
+                    } else if is_rdp_drive && legacy_uploaded > 0 {
+                        this.show_toast(
+                            format!(
+                                "Copied {legacy_uploaded} file(s) to RDP Shared Drive (\\\\tsclient\\VersyxDesk)"
+                            ),
                             "info",
                             cx,
                         );
@@ -19095,6 +19398,10 @@ impl VersyxDeskWorkbench {
         self.shell_surface_bounds.set(None);
         self.remote_shells.clear();
         self.shell_watcher_tasks.clear();
+        self.rdp_drive_activity.clear();
+        self.last_seen_rdp_drive_rev = 0;
+        self.rdp_drive_activity_sid = None;
+        self.rdp_monitor_layout_by_session.clear();
         self.reset_file_browser_state();
         self.pending_clear_file_browser_inputs = true;
         self.desktop_notifier.clear_last_session();
@@ -20066,6 +20373,53 @@ fn open_path_in_explorer_sync(path: &std::path::Path, select_file: bool) -> Resu
     }
 }
 
+fn host_edit_needs_channel_reconnect(
+    prev_host: Option<&versyxdesk_core::types::HostConfig>,
+    saved: &versyxdesk_core::types::HostConfig,
+    cur_info: &SessionInfo,
+) -> bool {
+    use versyxdesk_core::types::ActiveTransportKind;
+    if !cur_info.connected {
+        return false;
+    }
+    match saved.protocol {
+        HostProtocol::Native => {
+            let prev_mode = prev_host
+                .and_then(|h| h.transport_mode)
+                .unwrap_or_default();
+            let next_mode = saved.transport_mode.unwrap_or_default();
+            match cur_info.active_transport {
+                Some(ActiveTransportKind::Quic) => next_mode == NativeTransportMode::Tcp,
+                Some(ActiveTransportKind::Tcp) => {
+                    next_mode != NativeTransportMode::Tcp && prev_mode != next_mode
+                }
+                Some(ActiveTransportKind::SshTcp) => false,
+                None => prev_mode != next_mode,
+            }
+        }
+        HostProtocol::Rdp => {
+            let next_enabled = saved.rdp_drive_redirection.unwrap_or(false);
+            if cur_info.rdp_drive_enabled != next_enabled {
+                return true;
+            }
+            if !next_enabled {
+                return false;
+            }
+            let next_ro = saved.rdp_drive_read_only.unwrap_or(false);
+            if cur_info.rdp_drive_read_only != next_ro {
+                return true;
+            }
+            fn norm_dir(opt: Option<&str>) -> Option<&str> {
+                opt.map(str::trim).filter(|s| !s.is_empty())
+            }
+            let prev_dir = prev_host.and_then(|h| norm_dir(h.rdp_shared_dir.as_deref()));
+            let next_dir = norm_dir(saved.rdp_shared_dir.as_deref());
+            prev_dir != next_dir
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod cursor_tests {
     use super::standard_cursor_to_gpui;
@@ -20433,5 +20787,242 @@ mod cursor_tests {
         // Support Chat sits cleanly above the shell drawer without overlapping it or top edge
         assert!(chat.3 <= shell.1, "chat bottom {} must sit above shell top {}", chat.3, shell.1);
         assert!(chat.1 >= 40.0, "chat top {} must stay inside stage", chat.1);
+    }
+
+    #[test]
+    fn host_edit_needs_channel_reconnect_handles_legacy_defaults_and_post_reconnect_toggles() {
+        use super::host_edit_needs_channel_reconnect;
+        use versyxdesk_core::types::{
+            ActiveTransportKind, ControlMode, HostConfig, HostProtocol, McpApprovalMode,
+            MonitorPreset, NativeTransportMode, SessionInfo,
+        };
+
+        let mk_host = |protocol: HostProtocol| HostConfig {
+            id: "h1".into(),
+            name: "Host".into(),
+            description: None,
+            protocol,
+            hostname: "198.51.100.10".into(),
+            port: if protocol == HostProtocol::Native { 4685 } else { 3389 },
+            username: None,
+            password: None,
+            domain: None,
+            security: None,
+            ignore_cert: Some(true),
+            pinned_cert_sha256: None,
+            width: None,
+            height: None,
+            dpi: None,
+            resize_method: None,
+            monitor_preset: None,
+            enable_wallpaper: None,
+            enable_font_smoothing: None,
+            enable_desktop_composition: None,
+            enable_audio: None,
+            color_depth: None,
+            tags: None,
+            mac_address: None,
+            wol_broadcast: None,
+            ssh_tunnel: None,
+            transport_mode: None,
+            rdp_monitor_layout: None,
+            rdp_drive_redirection: None,
+            rdp_shared_dir: None,
+            rdp_drive_read_only: None,
+            saved_regions: None,
+            guardrails: None,
+            key_deck: None,
+            created_at: "2026-12-26T00:00:00Z".into(),
+            updated_at: "2026-12-26T00:00:00Z".into(),
+        };
+
+        let mk_info = |protocol: HostProtocol| SessionInfo {
+            id: "s1".into(),
+            host_id: "h1".into(),
+            host_name: "Host".into(),
+            host_version: None,
+            protocol,
+            control_mode: ControlMode::Human,
+            mcp_approval_mode: McpApprovalMode::Auto,
+            width: 1920,
+            height: 1080,
+            monitor_preset: MonitorPreset::Primary,
+            remote_monitors: vec![],
+            active_monitor_index: 0,
+            connected: true,
+            browser_attached: false,
+            headless_ready: true,
+            created_at: "2026-12-26T00:00:00Z".into(),
+            last_activity_at: "2026-12-26T00:00:00Z".into(),
+            clipboard_text: String::new(),
+            recorded_action_count: 0,
+            timeline_count: 0,
+            audio_supported: false,
+            audio_allowed: false,
+            audio_active: false,
+            audio_streaming: false,
+            audio_status_message: None,
+            clipboard_image_supported: false,
+            clipboard_image: None,
+            telemetry_supported: false,
+            telemetry: None,
+            ui_automation_supported: false,
+            ui_automation_allowed: false,
+            window_control_supported: false,
+            relative_mouse_supported: false,
+            pen_input_supported: false,
+            precision_gesture_supported: false,
+            annotations_supported: false,
+            annotations_allowed: false,
+            annotations_active: false,
+            annotations_captured_in_video: false,
+            support_chat_supported: false,
+            support_chat_allowed: false,
+            support_chat_count: 0,
+            support_chat_last_id: 0,
+            remote_shell_supported: false,
+            remote_shell_allowed: false,
+            file_browser_supported: false,
+            file_browser_allowed: false,
+            ssh_jump_via: None,
+            active_transport: None,
+            rdp_drive_enabled: false,
+            rdp_drive_read_only: false,
+            rdp_shared_dir: None,
+            remote_update_supported: false,
+            remote_update_allowed: false,
+            host_install_mode: None,
+            cursor_shape_supported: false,
+            multi_monitor_supported: false,
+            subscribed_monitors: vec![],
+            file_transfer_v2_supported: false,
+            max_chunked_file_bytes: 0,
+            power_actions_supported: false,
+            power_actions_allowed: false,
+            host_mac_address: None,
+            display_resize_supported: false,
+            display_resize_allowed: false,
+            headless_display: None,
+            display_mode_modified: false,
+            privacy_curtain_supported: false,
+            privacy_curtain_allowed: false,
+            privacy_curtain_active: false,
+            privacy_curtain_local_input_locked: false,
+            approval_pending: None,
+            video_codec_supported: false,
+            video_codec: None,
+            video_decoder_diag: None,
+            token_label: None,
+            token_role: None,
+            token_expires_at: None,
+            input_allowed: true,
+            clipboard_allowed: true,
+            files_allowed: true,
+            remote_update: None,
+            reconnect: None,
+            video_recording: None,
+        };
+
+        // 1. Legacy Native host (None -> Some(Auto)) editing only Name does NOT trigger hint.
+        let prev_native = mk_host(HostProtocol::Native);
+        let mut saved_native = prev_native.clone();
+        saved_native.transport_mode = Some(NativeTransportMode::Auto);
+        let mut info_native = mk_info(HostProtocol::Native);
+        info_native.active_transport = Some(ActiveTransportKind::Quic);
+        assert!(!host_edit_needs_channel_reconnect(
+            Some(&prev_native),
+            &saved_native,
+            &info_native
+        ));
+
+        // 2. Live QUIC session changed to Tcp triggers hint; Auto->Quic while already QUIC does not.
+        let mut saved_tcp = saved_native.clone();
+        saved_tcp.transport_mode = Some(NativeTransportMode::Tcp);
+        assert!(host_edit_needs_channel_reconnect(
+            Some(&saved_native),
+            &saved_tcp,
+            &info_native
+        ));
+        let mut saved_quic = saved_native.clone();
+        saved_quic.transport_mode = Some(NativeTransportMode::Quic);
+        assert!(!host_edit_needs_channel_reconnect(
+            Some(&saved_native),
+            &saved_quic,
+            &info_native
+        ));
+
+        // 3. Live TCP session (after reconnect with Tcp) editing Name does not trigger;
+        //    switching back Tcp -> Auto triggers.
+        info_native.active_transport = Some(ActiveTransportKind::Tcp);
+        assert!(!host_edit_needs_channel_reconnect(
+            Some(&saved_tcp),
+            &saved_tcp,
+            &info_native
+        ));
+        assert!(host_edit_needs_channel_reconnect(
+            Some(&saved_tcp),
+            &saved_native,
+            &info_native
+        ));
+
+        // 4. Legacy RDP host (None -> Some(false)) editing only Name does NOT trigger hint.
+        let prev_rdp = mk_host(HostProtocol::Rdp);
+        let mut saved_rdp = prev_rdp.clone();
+        saved_rdp.rdp_drive_redirection = Some(false);
+        saved_rdp.rdp_drive_read_only = Some(false);
+        let mut info_rdp = mk_info(HostProtocol::Rdp);
+        assert!(!host_edit_needs_channel_reconnect(
+            Some(&prev_rdp),
+            &saved_rdp,
+            &info_rdp
+        ));
+
+        // 5. Changing hidden rdp_shared_dir / read_only while drive stays disabled does NOT trigger.
+        let mut saved_rdp_hidden = saved_rdp.clone();
+        saved_rdp_hidden.rdp_drive_read_only = Some(true);
+        saved_rdp_hidden.rdp_shared_dir = Some(r"C:\Share".into());
+        assert!(!host_edit_needs_channel_reconnect(
+            Some(&saved_rdp),
+            &saved_rdp_hidden,
+            &info_rdp
+        ));
+
+        // 6. Enabling drive while live session has it off triggers hint.
+        let mut saved_rdp_on = saved_rdp.clone();
+        saved_rdp_on.rdp_drive_redirection = Some(true);
+        assert!(host_edit_needs_channel_reconnect(
+            Some(&saved_rdp),
+            &saved_rdp_on,
+            &info_rdp
+        ));
+
+        // 7. After reconnecting with drive ON: editing Name does NOT trigger, turning drive OFF
+        //    DOES trigger, toggling read-only DOES trigger, changing folder DOES trigger.
+        info_rdp.rdp_drive_enabled = true;
+        info_rdp.rdp_drive_read_only = false;
+        assert!(!host_edit_needs_channel_reconnect(
+            Some(&saved_rdp_on),
+            &saved_rdp_on,
+            &info_rdp
+        ));
+        assert!(host_edit_needs_channel_reconnect(
+            Some(&saved_rdp_on),
+            &saved_rdp,
+            &info_rdp
+        ));
+        let mut saved_rdp_ro = saved_rdp_on.clone();
+        saved_rdp_ro.rdp_drive_read_only = Some(true);
+        assert!(host_edit_needs_channel_reconnect(
+            Some(&saved_rdp_on),
+            &saved_rdp_ro,
+            &info_rdp
+        ));
+        let mut saved_rdp_dir = saved_rdp_on.clone();
+        saved_rdp_dir.rdp_shared_dir = Some(r"C:\CustomShare".into());
+        assert!(host_edit_needs_channel_reconnect(
+            Some(&saved_rdp_on),
+            &saved_rdp_dir,
+            &info_rdp
+        ));
     }
 }

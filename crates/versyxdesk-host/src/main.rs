@@ -20338,13 +20338,25 @@ mod tests {
 
     /// Allocates a loopback port guaranteed free and non-excluded on BOTH TCP and UDP (Windows
     /// maintains separate Hyper-V/WSL excluded port ranges for TCP vs UDP, so `TcpListener::bind(":0")`
-    /// alone can return a port that fails UDP bind with `WSAEACCES`).
+    /// alone can return a port that fails UDP bind with `WSAEACCES`, and sequential ephemeral probes
+    /// can stall inside a 100-port TCP exclusion block).
     async fn bind_loopback_tcp_with_free_udp() -> (tokio::net::TcpListener, std::net::SocketAddr) {
-        for _ in 0..64 {
-            let Ok(udp_probe) = std::net::UdpSocket::bind("127.0.0.1:0") else {
-                continue;
-            };
-            let Ok(addr) = udp_probe.local_addr() else {
+        // Fast path: try an OS ephemeral TCP port if its paired UDP port is also free.
+        for _ in 0..8 {
+            if let Ok(tcp) = tokio::net::TcpListener::bind("127.0.0.1:0").await
+                && let Ok(addr) = tcp.local_addr()
+                && let Ok(udp_probe) = std::net::UdpSocket::bind(addr)
+            {
+                drop(udp_probe);
+                return (tcp, addr);
+            }
+        }
+        // Fallback: probe random unprivileged ports outside Windows's 49152-65535 dynamic range
+        // where Hyper-V/WSL place excluded port blocks.
+        for _ in 0..256 {
+            let port: u16 = 20_000 + (rand::random::<u16>() % 29_000);
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            let Ok(udp_probe) = std::net::UdpSocket::bind(addr) else {
                 continue;
             };
             if let Ok(tcp) = tokio::net::TcpListener::bind(addr).await {

@@ -15,6 +15,9 @@ const PIN_OFF_SVG: &[u8] = include_bytes!("../assets/icons/pin-off.svg");
 const LOCK_SVG: &[u8] = include_bytes!("../assets/icons/lock.svg");
 const SHIELD_CHECK_SVG: &[u8] = include_bytes!("../assets/icons/shield-check.svg");
 const MESSAGE_SQUARE_SVG: &[u8] = include_bytes!("../assets/icons/message-square.svg");
+const FOLDER_SVG: &[u8] = include_bytes!("../assets/icons/folder.svg");
+const FOLDER_PLUS_SVG: &[u8] = include_bytes!("../assets/icons/folder-plus.svg");
+const ARROW_UP_SVG: &[u8] = include_bytes!("../assets/icons/arrow-up.svg");
 
 const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/circle-help.svg", CIRCLE_HELP_SVG),
@@ -30,6 +33,9 @@ const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/lock.svg", LOCK_SVG),
     ("icons/shield-check.svg", SHIELD_CHECK_SVG),
     ("icons/message-square.svg", MESSAGE_SQUARE_SVG),
+    ("icons/folder.svg", FOLDER_SVG),
+    ("icons/folder-plus.svg", FOLDER_PLUS_SVG),
+    ("icons/arrow-up.svg", ARROW_UP_SVG),
 ];
 
 /// Composite GPUI asset source serving VersyxDesk's bundled Lucide SVG icons
@@ -76,6 +82,9 @@ pub enum VersyxIcon {
     Lock,
     ShieldCheck,
     MessageSquare,
+    Folder,
+    FolderPlus,
+    ArrowUp,
 }
 
 impl IconNamed for VersyxIcon {
@@ -94,6 +103,9 @@ impl IconNamed for VersyxIcon {
             Self::Lock => "icons/lock.svg".into(),
             Self::ShieldCheck => "icons/shield-check.svg".into(),
             Self::MessageSquare => "icons/message-square.svg".into(),
+            Self::Folder => "icons/folder.svg".into(),
+            Self::FolderPlus => "icons/folder-plus.svg".into(),
+            Self::ArrowUp => "icons/arrow-up.svg".into(),
         }
     }
 }
@@ -118,6 +130,9 @@ mod tests {
             (VersyxIcon::Lock, "icons/lock.svg"),
             (VersyxIcon::ShieldCheck, "icons/shield-check.svg"),
             (VersyxIcon::MessageSquare, "icons/message-square.svg"),
+            (VersyxIcon::Folder, "icons/folder.svg"),
+            (VersyxIcon::FolderPlus, "icons/folder-plus.svg"),
+            (VersyxIcon::ArrowUp, "icons/arrow-up.svg"),
         ];
 
         for (icon, expected_path) in icons {

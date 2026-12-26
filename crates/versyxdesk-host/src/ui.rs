@@ -1790,6 +1790,30 @@ impl HostCardView {
                     false,
                 )
             }
+            PermissionKind::RemoteShell => {
+                let next = !self.snapshot.allow_remote_shell;
+                (
+                    next,
+                    if next {
+                        "Integrated Remote Shell (ConPTY) enabled"
+                    } else {
+                        "Integrated Remote Shell disabled (active shells terminated)"
+                    },
+                    !next,
+                )
+            }
+            PermissionKind::FileBrowser => {
+                let next = !self.snapshot.allow_file_browser;
+                (
+                    next,
+                    if next {
+                        "Remote File Browser enabled"
+                    } else {
+                        "Remote File Browser disabled (Transfers folder only)"
+                    },
+                    false,
+                )
+            }
             PermissionKind::PauseScreen => {
                 let next = !self.snapshot.pause_screen;
                 (
@@ -1956,6 +1980,62 @@ impl HostCardView {
                         })
                         .detach();
                     }
+                    PermissionKind::RemoteShell => {
+                        shared.allow_remote_shell.store(next, Ordering::SeqCst);
+                        let shared_bg = shared.clone();
+                        let weak = cx.entity().downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    shared_bg.sync_remote_shell_policy_from_atomic()
+                                })
+                                .await;
+                            let _ = weak.update(cx, |this, cx| {
+                                this.sync_local_state(cx);
+                                if let Err(err) = res {
+                                    tracing::warn!(
+                                        "Failed persisting allowRemoteShell={next}: {err}"
+                                    );
+                                    this.open_menu = None;
+                                    this.show_toast(
+                                        format!("Failed saving setting: {err}"),
+                                        true,
+                                        cx,
+                                    );
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                    PermissionKind::FileBrowser => {
+                        shared.allow_file_browser.store(next, Ordering::SeqCst);
+                        let shared_bg = shared.clone();
+                        let weak = cx.entity().downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    shared_bg.sync_file_browser_policy_from_atomic()
+                                })
+                                .await;
+                            let _ = weak.update(cx, |this, cx| {
+                                this.sync_local_state(cx);
+                                if let Err(err) = res {
+                                    tracing::warn!(
+                                        "Failed persisting allowFileBrowser={next}: {err}"
+                                    );
+                                    this.open_menu = None;
+                                    this.show_toast(
+                                        format!("Failed saving setting: {err}"),
+                                        true,
+                                        cx,
+                                    );
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                     PermissionKind::PauseScreen => shared.set_pause_screen(next),
                 }
                 self.sync_local_state(cx);
@@ -2021,6 +2101,17 @@ impl HostCardView {
                     self.open_menu = None;
                     self.show_toast(
                         "Update the SYSTEM service to toggle Attended Support",
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+                if matches!(kind, PermissionKind::RemoteShell | PermissionKind::FileBrowser)
+                    && self.service_lacks_m15_ipc()
+                {
+                    self.open_menu = None;
+                    self.show_toast(
+                        "Update the SYSTEM service to change this setting",
                         true,
                         cx,
                     );
@@ -2882,6 +2973,15 @@ impl HostCardView {
 
     pub(crate) fn service_lacks_attended_support_ipc(&self) -> bool {
         update_ui::service_lacks_attended_support_ipc(
+            self.backend.is_remote(),
+            !self.backend.is_unreachable(),
+            &self.snapshot.host_version,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
+    pub(crate) fn service_lacks_m15_ipc(&self) -> bool {
+        update_ui::service_lacks_m15_ipc(
             self.backend.is_remote(),
             !self.backend.is_unreachable(),
             &self.snapshot.host_version,
@@ -7891,6 +7991,131 @@ impl HostCardView {
                         unreachable,
                     ))
             })
+            // Row 2c5: Opt-in Integrated Remote Shell (ConPTY over TLS 1.3; default Off)
+            .child({
+                let m15_ipc_unsupported = self.service_lacks_m15_ipc();
+                let allow_shell = self.snapshot.allow_remote_shell;
+                let active_shells = self.snapshot.active_shells;
+                let disabled = unreachable || m15_ipc_unsupported;
+                div()
+                    .id("settings-allow-remote-shell")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .when(!unreachable, |row| {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(bg_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_permission(PermissionKind::RemoteShell, cx);
+                            }))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if disabled { text_dim() } else { text_primary() })
+                                    .child("Remote shell (ConPTY)"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(if m15_ipc_unsupported {
+                                        amber_text()
+                                    } else if active_shells > 0 {
+                                        live_text()
+                                    } else {
+                                        text_dim()
+                                    })
+                                    .child(if m15_ipc_unsupported {
+                                        "Update SYSTEM service".to_string()
+                                    } else if active_shells > 0 {
+                                        format!("{active_shells} active · Owner only (opt-in)")
+                                    } else {
+                                        "PowerShell & CMD · Owner only (opt-in)".to_string()
+                                    }),
+                            ),
+                    )
+                    .child(toggle_switch(
+                        allow_shell && !m15_ipc_unsupported,
+                        m15_ipc_unsupported,
+                        unreachable,
+                    ))
+            })
+            // Row 2c6: Opt-in Remote File Browser (navigate host directories; default Off)
+            .child({
+                let m15_ipc_unsupported = self.service_lacks_m15_ipc();
+                let allow_browser = self.snapshot.allow_file_browser;
+                let disabled = unreachable || m15_ipc_unsupported;
+                div()
+                    .id("settings-allow-file-browser")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .when(!unreachable, |row| {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(bg_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_permission(PermissionKind::FileBrowser, cx);
+                            }))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if disabled { text_dim() } else { text_primary() })
+                                    .child("Remote file browser"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(if m15_ipc_unsupported {
+                                        amber_text()
+                                    } else {
+                                        text_dim()
+                                    })
+                                    .child(if m15_ipc_unsupported {
+                                        "Update SYSTEM service"
+                                    } else {
+                                        "Browse host folders · Owner only (opt-in)"
+                                    }),
+                            ),
+                    )
+                    .child(toggle_switch(
+                        allow_browser && !m15_ipc_unsupported,
+                        m15_ipc_unsupported,
+                        unreachable,
+                    ))
+            })
             // Row 2d: Headless / Windows Virtual Display Driver (VDD) status & quick-setup hint
             .child(
                 div()
@@ -8676,7 +8901,9 @@ fn render_audit_entry_card(
         || !entry.files_sent.is_empty()
         || entry.extra_files_sent > 0
         || !entry.power_actions.is_empty()
-        || entry.extra_power_actions > 0;
+        || entry.extra_power_actions > 0
+        || !entry.shell_sessions.is_empty()
+        || entry.extra_shell_sessions > 0;
 
     let mut tags: Vec<AnyElement> = Vec::new();
     if has_tags {
@@ -8803,6 +9030,35 @@ fn render_audit_entry_card(
                     amber_bg(),
                     amber_border(),
                     amber_text(),
+                )
+                .into_any_element(),
+            );
+        }
+
+        const MAX_INLINE_SHELLS: usize = 3;
+        for sh in entry.shell_sessions.iter().take(MAX_INLINE_SHELLS) {
+            tags.push(
+                audit_tag_pill(
+                    format!(">_ {sh}"),
+                    bg_elevated(),
+                    border_subtle(),
+                    text_secondary(),
+                )
+                .into_any_element(),
+            );
+        }
+        let hidden_shells = entry
+            .shell_sessions
+            .len()
+            .saturating_sub(MAX_INLINE_SHELLS)
+            .saturating_add(entry.extra_shell_sessions as usize);
+        if hidden_shells > 0 {
+            tags.push(
+                audit_tag_pill(
+                    format!(">_ +{hidden_shells} more"),
+                    bg_elevated(),
+                    border_subtle(),
+                    text_muted(),
                 )
                 .into_any_element(),
             );

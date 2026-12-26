@@ -800,6 +800,17 @@ pub fn render_controls_tab(
                     let is_connected = active_info.is_some_and(|i| i.connected);
                     let v2_supported = is_native_session
                         && active_info.is_some_and(|i| i.file_transfer_v2_supported);
+                    let folder_sync_supported = is_native_session
+                        && active_info.is_some_and(|i| i.file_browser_supported);
+                    let file_browser_allowed = is_native_session
+                        && active_info.is_some_and(|i| i.file_browser_allowed);
+                    let is_owner_token = active_info.is_none_or(|i| {
+                        !matches!(
+                            i.token_role,
+                            Some(role)
+                                if role != versyxdesk_core::desktop::native_proto::TokenRole::Owner
+                        )
+                    });
                     let max_file_label = if v2_supported {
                         let limit = active_info
                             .map(|i| i.max_chunked_file_bytes)
@@ -888,6 +899,43 @@ pub fn render_controls_tab(
                                                 .child("Downloads"),
                                         )
                                     })
+                                    .when(
+                                        is_native_session
+                                            && is_connected
+                                            && v2_supported
+                                            && folder_sync_supported
+                                            && active_info.is_none_or(|i| i.files_allowed),
+                                        |row| {
+                                            row.child(
+                                                div()
+                                                    .id("ctrl-upload-folder")
+                                                    .flex_none()
+                                                    .px(px(7.))
+                                                    .py(px(3.))
+                                                    .rounded(px(theme::RADIUS_SM))
+                                                    .text_size(px(theme::TEXT_XS))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::text_secondary())
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme::bg_hover())
+                                                            .text_color(theme::text_white())
+                                                    })
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new(
+                                                            "Recursively send a local folder to the remote PC",
+                                                        )
+                                                        .build(window, cx)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.pick_and_upload_folder_to_dir(
+                                                            None, cx,
+                                                        );
+                                                    }))
+                                                    .child("+ Folder"),
+                                            )
+                                        },
+                                    )
                                     .child({
                                         let upload_ok = has_session
                                             && active_info.is_none_or(|i| i.files_allowed);
@@ -998,18 +1046,143 @@ pub fn render_controls_tab(
                                             }),
                                     )
                                 })
+                                // Opt-in Remote File Browser launcher (Native v0.1.28+ Owner)
+                                .when(
+                                    is_native_session
+                                        && is_connected
+                                        && folder_sync_supported
+                                        && is_owner_token,
+                                    |col| {
+                                        col.child(
+                                            div()
+                                                .id("ctrl-open-file-browser")
+                                                .w_full()
+                                                .px(px(9.))
+                                                .py(px(6.))
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .bg(theme::bg_elevated())
+                                                .border_1()
+                                                .border_color(theme::border_subtle())
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.))
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(theme::bg_hover())
+                                                        .border_color(theme::border_strong())
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_remote_file_browser(window, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .child(
+                                                            Icon::new(VersyxIcon::Folder)
+                                                                .size(px(13.))
+                                                                .text_color(if file_browser_allowed {
+                                                                    theme::text_white()
+                                                                } else {
+                                                                    theme::text_muted()
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_size(px(theme::TEXT_XS))
+                                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                                .text_color(theme::text_primary())
+                                                                .child("Browse Remote PC Folders"),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px(px(5.))
+                                                        .py(px(1.5))
+                                                        .rounded(px(theme::RADIUS_XS))
+                                                        .bg(if file_browser_allowed {
+                                                            theme::signal_live_bg()
+                                                        } else {
+                                                            theme::bg_card()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if file_browser_allowed {
+                                                            theme::signal_live_border()
+                                                        } else {
+                                                            theme::border_subtle()
+                                                        })
+                                                        .font_family(theme::MONO_FONT)
+                                                        .text_size(px(9.5))
+                                                        .text_color(if file_browser_allowed {
+                                                            theme::signal_live_text()
+                                                        } else {
+                                                            theme::text_dim()
+                                                        })
+                                                        .child(if file_browser_allowed {
+                                                            "OPEN"
+                                                        } else {
+                                                            "OPT-IN"
+                                                        }),
+                                                ),
+                                        )
+                                    },
+                                )
                                 // Active & Recent Chunked Bidirectional Transfers (always prioritize
-                                // in-flight transfers ahead of completed/failed rows so concurrent
-                                // progress never gets pushed off the top-6 list).
+                                // in-flight & paused resumable transfers ahead of terminal rows).
                                 .when(!wb.active_transfers.is_empty(), |col| {
+                                    // Summarize distinct active/paused folder batches so operators can
+                                    // track recursive folder progress and cancel the whole batch in 1 click.
+                                    let mut active_batches: Vec<(String, String, FileTransferDirection, u32, u32)> =
+                                        Vec::new();
+                                    for t in &wb.active_transfers {
+                                        if !(t.status.is_active() || t.status.is_paused()) {
+                                            continue;
+                                        }
+                                        let Some(ref bid) = t.batch_id else {
+                                            continue;
+                                        };
+                                        if active_batches.iter().any(|(id, ..)| id == bid) {
+                                            continue;
+                                        }
+                                        let label = t
+                                            .batch_label
+                                            .clone()
+                                            .unwrap_or_else(|| "Folder transfer".into());
+                                        let done = wb
+                                            .active_transfers
+                                            .iter()
+                                            .filter(|x| x.batch_id.as_deref() == Some(bid.as_str()))
+                                            .map(|x| x.batch_files_done)
+                                            .max()
+                                            .unwrap_or(t.batch_files_done);
+                                        let total = t.batch_files_total.max(done);
+                                        active_batches.push((
+                                            bid.clone(),
+                                            label,
+                                            t.direction,
+                                            done,
+                                            total,
+                                        ));
+                                    }
+
                                     let prioritized_transfers: Vec<_> = wb
                                         .active_transfers
                                         .iter()
-                                        .filter(|t| t.status.is_active())
+                                        .filter(|t| t.status.is_active() || t.status.is_paused())
                                         .chain(
                                             wb.active_transfers
                                                 .iter()
-                                                .filter(|t| !t.status.is_active()),
+                                                .filter(|t| {
+                                                    !t.status.is_active() && !t.status.is_paused()
+                                                }),
                                         )
                                         .take(6)
                                         .collect();
@@ -1018,11 +1191,92 @@ pub fn render_controls_tab(
                                             .flex()
                                             .flex_col()
                                             .gap(px(5.))
+                                            .children(active_batches.into_iter().enumerate().map(
+                                                |(bix, (bid, label, dir, done, total))| {
+                                                    let dir_glyph =
+                                                        if dir == FileTransferDirection::Upload {
+                                                            "↑"
+                                                        } else {
+                                                            "↓"
+                                                        };
+                                                    let cancel_bid = bid.clone();
+                                                    div()
+                                                        .px(px(8.))
+                                                        .py(px(5.))
+                                                        .rounded(px(theme::RADIUS_SM))
+                                                        .bg(theme::sky_bg_dark())
+                                                        .border_1()
+                                                        .border_color(theme::sky_border())
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(6.))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(5.))
+                                                                .child(
+                                                                    Icon::new(VersyxIcon::Folder)
+                                                                        .size(px(12.))
+                                                                        .text_color(theme::sky_300()),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .truncate()
+                                                                        .font_family(theme::MONO_FONT)
+                                                                        .text_size(px(theme::TEXT_2XS))
+                                                                        .text_color(theme::sky_200())
+                                                                        .child(format!(
+                                                                            "{dir_glyph} {label} · {done}/{total} files"
+                                                                        )),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id(("xfer-cancel-batch", bix))
+                                                                .flex_none()
+                                                                .px(px(6.))
+                                                                .py(px(2.))
+                                                                .rounded(px(theme::RADIUS_XS))
+                                                                .bg(theme::rose_bg())
+                                                                .border_1()
+                                                                .border_color(theme::rose_border())
+                                                                .text_size(px(theme::TEXT_2XS))
+                                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                                .text_color(theme::rose_200())
+                                                                .cursor_pointer()
+                                                                .hover(|s| s.bg(theme::rose_500()))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.cancel_transfer_batch(
+                                                                            cancel_bid.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child("Cancel Batch"),
+                                                        )
+                                                },
+                                            ))
                                             .children(prioritized_transfers.into_iter().map(|t| {
                                                 let tid = t.transfer_id;
                                                 let is_active = t.status.is_active();
+                                                let is_paused = t.status.is_paused();
+                                                let can_manual_resume =
+                                                    is_paused && t.can_resume && is_connected;
                                                 let is_upload = t.direction == FileTransferDirection::Upload;
                                                 let dir_glyph = if is_upload { "↑" } else { "↓" };
+                                                let display_name = t
+                                                    .relative_path
+                                                    .as_deref()
+                                                    .filter(|s| !s.is_empty())
+                                                    .unwrap_or(&t.filename)
+                                                    .to_string();
                                                 let frac = if t.total_bytes > 0 {
                                                     (t.bytes_transferred as f64 / t.total_bytes as f64)
                                                         .clamp(0.0, 1.0) as f32
@@ -1055,6 +1309,20 @@ pub fn render_controls_tab(
                                                             )
                                                         }
                                                     }
+                                                    FileTransferState::Paused => {
+                                                        let detail = t.error.clone().unwrap_or_else(|| {
+                                                            if is_connected {
+                                                                "Paused · ready to resume".into()
+                                                            } else {
+                                                                "Paused · will auto-resume on reconnect".into()
+                                                            }
+                                                        });
+                                                        format!(
+                                                            "{} / {} ({pct}%) · {detail}",
+                                                            format_update_bytes(t.bytes_transferred),
+                                                            format_update_bytes(t.total_bytes),
+                                                        )
+                                                    }
                                                     FileTransferState::Completed => {
                                                         if is_upload {
                                                             format!(
@@ -1081,16 +1349,24 @@ pub fn render_controls_tab(
                                                     .flatten();
                                                 let bar_color = match t.status {
                                                     FileTransferState::Completed => theme::signal_live(),
+                                                    FileTransferState::Paused => theme::amber_400(),
                                                     FileTransferState::Failed => theme::rose_300(),
                                                     FileTransferState::Cancelled => theme::text_muted(),
                                                     _ => theme::sky_200(),
                                                 };
                                                 let text_accent = match t.status {
                                                     FileTransferState::Completed => theme::signal_live_text(),
+                                                    FileTransferState::Paused => theme::amber_200(),
                                                     FileTransferState::Failed => theme::rose_300(),
                                                     FileTransferState::Cancelled => theme::text_muted(),
                                                     _ => theme::text_secondary(),
                                                 };
+                                                let resumed_badge = (t.resumed_from_bytes > 0).then(|| {
+                                                    format!(
+                                                        "Resumed from {}",
+                                                        format_update_bytes(t.resumed_from_bytes)
+                                                    )
+                                                });
                                                 div()
                                                     .px(px(8.))
                                                     .py(px(6.))
@@ -1130,7 +1406,7 @@ pub fn render_controls_tab(
                                                                             .font_family(theme::MONO_FONT)
                                                                             .text_size(px(theme::TEXT_XS))
                                                                             .text_color(theme::text_primary())
-                                                                            .child(t.filename.clone()),
+                                                                            .child(display_name),
                                                                     ),
                                                             )
                                                             .child(
@@ -1139,7 +1415,28 @@ pub fn render_controls_tab(
                                                                     .flex()
                                                                     .items_center()
                                                                     .gap(px(4.))
-                                                                    .when(is_active, |row| {
+                                                                    .when(can_manual_resume, |row| {
+                                                                        row.child(
+                                                                            div()
+                                                                                .id(("xfer-resume", tid as usize))
+                                                                                .px(px(6.))
+                                                                                .py(px(2.))
+                                                                                .rounded_sm()
+                                                                                .bg(theme::amber_bg())
+                                                                                .border_1()
+                                                                                .border_color(theme::amber_border())
+                                                                                .text_size(px(theme::TEXT_2XS))
+                                                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                                                .text_color(theme::amber_200())
+                                                                                .cursor_pointer()
+                                                                                .hover(|s| s.bg(theme::amber_hover_bg()))
+                                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                    this.resume_file_transfer(tid, cx);
+                                                                                }))
+                                                                                .child("Resume"),
+                                                                        )
+                                                                    })
+                                                                    .when(is_active || is_paused, |row| {
                                                                         row.child(
                                                                             div()
                                                                                 .id(("xfer-cancel", tid as usize))
@@ -1147,9 +1444,13 @@ pub fn render_controls_tab(
                                                                                 .rounded_sm()
                                                                                 .cursor_pointer()
                                                                                 .hover(|s| s.bg(theme::rose_bg()))
-                                                                                .tooltip(|window, cx| {
-                                                                                    Tooltip::new("Cancel transfer")
-                                                                                        .build(window, cx)
+                                                                                .tooltip(move |window, cx| {
+                                                                                    Tooltip::new(if is_paused {
+                                                                                        "Cancel paused transfer & remove partial file"
+                                                                                    } else {
+                                                                                        "Cancel transfer"
+                                                                                    })
+                                                                                    .build(window, cx)
                                                                                 })
                                                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                                                     this.cancel_file_transfer(tid, cx);
@@ -1186,21 +1487,37 @@ pub fn render_controls_tab(
                                                                     }),
                                                             ),
                                                     )
-                                                    .when(is_active || t.status == FileTransferState::Completed, |card| {
+                                                    .when(
+                                                        is_active
+                                                            || is_paused
+                                                            || t.status == FileTransferState::Completed,
+                                                        |card| {
+                                                            card.child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .h(px(3.))
+                                                                    .rounded(px(2.))
+                                                                    .bg(theme::bg_white_06())
+                                                                    .overflow_hidden()
+                                                                    .child(
+                                                                        div()
+                                                                            .h_full()
+                                                                            .w(relative(frac))
+                                                                            .rounded(px(2.))
+                                                                            .bg(bar_color),
+                                                                    ),
+                                                            )
+                                                        },
+                                                    )
+                                                    .when_some(resumed_badge, |card, badge| {
                                                         card.child(
                                                             div()
                                                                 .w_full()
-                                                                .h(px(3.))
-                                                                .rounded(px(2.))
-                                                                .bg(theme::bg_white_06())
-                                                                .overflow_hidden()
-                                                                .child(
-                                                                    div()
-                                                                        .h_full()
-                                                                        .w(relative(frac))
-                                                                        .rounded(px(2.))
-                                                                        .bg(bar_color),
-                                                                ),
+                                                                .truncate()
+                                                                .font_family(theme::MONO_FONT)
+                                                                .text_size(px(9.5))
+                                                                .text_color(theme::sky_300())
+                                                                .child(badge),
                                                         )
                                                     })
                                                     .child(
@@ -1417,9 +1734,15 @@ pub fn render_controls_tab(
                                                 .text_size(px(theme::TEXT_XS))
                                                 .text_color(theme::text_dim())
                                                 .child(if has_session {
-                                                    format!(
-                                                        "Drop files here or on the desktop, or click + Upload ({max_file_label} max)."
-                                                    )
+                                                    if v2_supported && folder_sync_supported {
+                                                        format!(
+                                                            "Drop files or folders here or on the desktop, or click + Upload / + Folder ({max_file_label} max)."
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "Drop files here or on the desktop, or click + Upload ({max_file_label} max)."
+                                                        )
+                                                    }
                                                 } else {
                                                     "Connect to a session to transfer or stage files.".to_string()
                                                 }),
@@ -6974,6 +7297,10 @@ mod tests {
             support_chat_allowed: false,
             support_chat_count: 0,
             support_chat_last_id: 0,
+            remote_shell_supported: false,
+            remote_shell_allowed: false,
+            file_browser_supported: false,
+            file_browser_allowed: false,
             remote_update: None,
             reconnect: None,
         };
@@ -7360,6 +7687,10 @@ mod tests {
             support_chat_allowed: false,
             support_chat_count: 0,
             support_chat_last_id: 0,
+            remote_shell_supported: false,
+            remote_shell_allowed: false,
+            file_browser_supported: false,
+            file_browser_allowed: false,
             remote_update: None,
             reconnect: None,
         };
@@ -7689,6 +8020,10 @@ mod tests {
             support_chat_allowed: false,
             support_chat_count: 0,
             support_chat_last_id: 0,
+            remote_shell_supported: false,
+            remote_shell_allowed: false,
+            file_browser_supported: false,
+            file_browser_allowed: false,
             remote_update: None,
             reconnect: None,
         };
@@ -7840,6 +8175,10 @@ mod tests {
             support_chat_allowed: false,
             support_chat_count: 0,
             support_chat_last_id: 0,
+            remote_shell_supported: false,
+            remote_shell_allowed: false,
+            file_browser_supported: false,
+            file_browser_allowed: false,
             remote_update: None,
             reconnect: None,
         };
@@ -7949,6 +8288,10 @@ mod tests {
             support_chat_allowed: false,
             support_chat_count: 0,
             support_chat_last_id: 0,
+            remote_shell_supported: false,
+            remote_shell_allowed: false,
+            file_browser_supported: false,
+            file_browser_allowed: false,
             remote_update: None,
             reconnect: None,
         };

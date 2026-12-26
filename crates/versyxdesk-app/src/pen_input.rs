@@ -73,7 +73,7 @@ pub struct PenCanvasTarget {
     pub clip_min_y: f32,
     pub clip_max_x: f32,
     pub clip_max_y: f32,
-    pub exclude_rects: [Option<(f32, f32, f32, f32)>; 4],
+    pub exclude_rects: [Option<(f32, f32, f32, f32)>; 5],
     pub remote_w: u32,
     pub remote_h: u32,
 }
@@ -83,7 +83,7 @@ impl PenCanvasTarget {
         monitor_index: u32,
         bounds: Bounds<Pixels>,
         clip_bounds: Option<Bounds<Pixels>>,
-        exclude_rects: [Option<(f32, f32, f32, f32)>; 4],
+        exclude_rects: [Option<(f32, f32, f32, f32)>; 5],
         remote_w: u32,
         remote_h: u32,
     ) -> Option<Self> {
@@ -491,7 +491,7 @@ impl PenInputHandle {
         monitor_index: u32,
         bounds: Bounds<Pixels>,
         clip_bounds: Option<Bounds<Pixels>>,
-        exclude_rects: [Option<(f32, f32, f32, f32)>; 4],
+        exclude_rects: [Option<(f32, f32, f32, f32)>; 5],
         remote_w: u32,
         remote_h: u32,
         scale_factor: f32,
@@ -1113,7 +1113,7 @@ mod win32_impl {
         monitor_index: u32,
         bounds: Bounds<Pixels>,
         clip_bounds: Option<Bounds<Pixels>>,
-        exclude_rects: [Option<(f32, f32, f32, f32)>; 4],
+        exclude_rects: [Option<(f32, f32, f32, f32)>; 5],
         remote_w: u32,
         remote_h: u32,
         scale_factor: f32,
@@ -1234,7 +1234,7 @@ mod tests {
                 clip_min_y: 80.0,
                 clip_max_x: 900.0,
                 clip_max_y: 530.0,
-                exclude_rects: [None; 4],
+                exclude_rects: [None; 5],
                 remote_w: 1920,
                 remote_h: 1080,
             },
@@ -1248,7 +1248,7 @@ mod tests {
                 clip_min_y: 80.0,
                 clip_max_x: 1720.0,
                 clip_max_y: 530.0,
-                exclude_rects: [None; 4],
+                exclude_rects: [None; 5],
                 remote_w: 2560,
                 remote_h: 1440,
             },
@@ -1357,6 +1357,7 @@ mod tests {
                 Some((200.0, 560.0, 600.0, 640.0)),
                 Some((466.0, 266.0, 786.0, 626.0)),
                 None,
+                Some((12.0, 364.0, 788.0, 628.0)),
             ],
             1920,
             1080,
@@ -1367,10 +1368,11 @@ mod tests {
         // visible stage clip -> must return None so GPUI receives the stylus click natively!
         assert_eq!(hit_test_pen_targets(300.0, 20.0, &[target], None), None);
         assert_eq!(hit_test_pen_targets(950.0, 250.0, &[target], None), None);
-        // Fullscreen pill tap, bottom-center HUD banner tap & bottom-right Support Chat drawer tap -> excluded.
+        // Fullscreen pill, bottom HUD, Support Chat drawer & bottom Remote Shell drawer -> excluded.
         assert_eq!(hit_test_pen_targets(400.0, 60.0, &[target], None), None);
         assert_eq!(hit_test_pen_targets(400.0, 600.0, &[target], None), None);
         assert_eq!(hit_test_pen_targets(620.0, 400.0, &[target], None), None);
+        assert_eq!(hit_test_pen_targets(120.0, 500.0, &[target], None), None);
         // Visible canvas tap at (200, 140) maps against unclipped origin (-200, -100) -> ~(400, 240).
         let (mon, rx, ry) = hit_test_pen_targets(200.0, 140.0, &[target], None).expect("visible hit");
         assert_eq!(mon, 0);

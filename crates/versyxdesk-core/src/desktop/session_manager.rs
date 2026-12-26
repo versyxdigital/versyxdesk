@@ -7,7 +7,7 @@ use crate::desktop::coop::{
 };
 use crate::desktop::direct_native::{
     AudioSinkSlot, CursorSinkSlot, DirectNativeEvent, DirectNativeHandle, FileTransferWireMessage,
-    connect_direct_native_with_taps,
+    RemoteShellUpdate, ShellSinkSlot, connect_direct_native_full,
 };
 use crate::desktop::session_recorder::{
     ActiveSessionRecorder, RecordingTapSlot, resolve_default_recordings_dir,
@@ -15,14 +15,22 @@ use crate::desktop::session_recorder::{
 };
 use crate::desktop::native_proto::{
     AnnotationEventPayload, DisplayModeErrorCode, DisplayModeOp, DisplayModeResponsePayload,
-    FILE_CHUNK_SIZE, FileChunkPayload, FileListResponsePayload, FileTransferBeginPayload,
-    FileTransferDirection, FileTransferPhase, HeadlessDisplayStatus, HostInstallMode,
-    HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload,
-    MAX_CONCURRENT_FILE_TRANSFERS, MAX_SUPPORT_CHAT_HISTORY, NativeClipboardImage, PowerActionKind,
-    PowerActionResultPayload, RemoteCursorShape, SupportChatEventPayload,
-    SupportChatMessagePayload, WindowControlAction, WindowControlRequestPayload,
-    cleanup_stale_part_files, is_disallowed_reparse_path, move_file_no_replace,
-    sanitize_native_filename, validate_dir_chain_no_disallowed_reparse,
+    FILE_CHUNK_SIZE, FileBrowserOp, FileBrowserResponsePayload, FileChunkPayload,
+    FileListResponsePayload, FileTransferBeginPayload, FileTransferDirection, FileTransferPhase,
+    HeadlessDisplayStatus, HostInstallMode, HostUpdatePhase, HostUpdateRequestPayload,
+    HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS,
+    MAX_RELATIVE_PATH_DEPTH, MAX_SUPPORT_CHAT_HISTORY, MAX_WALK_FOLDER_FILES,
+    MAX_WALK_FOLDER_PAGE_ENTRIES, MAX_WALK_FOLDER_TOTAL_BYTES, NativeClipboardImage,
+    PowerActionKind, PowerActionResultPayload, RESUME_PART_FILE_PREFIX, RESUME_PART_FILE_SUFFIX,
+    RemoteCursorShape, RemoteShellKind, RemoteWalkFileEntry, ShellControlPayload,
+    SupportChatEventPayload, SupportChatMessagePayload, TokenRole, WindowControlAction,
+    WindowControlRequestPayload, align_resume_offset, cleanup_stale_files_with_affix,
+    cleanup_stale_part_files, compute_download_resume_key, compute_upload_resume_key,
+    constant_time_hex_eq, is_disallowed_reparse_path, is_reserved_transfer_temp_name,
+    move_file_no_replace, resume_part_filename,
+    sanitize_native_filename, sanitize_native_relative_path, sanitize_remote_browse_path,
+    validate_dir_chain_no_disallowed_reparse, validate_opened_regular_file_under_base_dir,
+    validate_strict_windows_segment,
 };
 use crate::desktop::ocr::run_local_windows_ocr;
 use crate::desktop::direct_rdp::{
@@ -70,7 +78,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -80,7 +88,101 @@ use std::time::{Duration, Instant};
 static MCP_APPROVALS_REVISION: AtomicU64 = AtomicU64::new(1);
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc, oneshot, watch};
+
+const MAX_AUTO_RESUME_ATTEMPTS: u32 = 5;
+const MAX_WALK_FOLDER_PAGES: usize = 64;
+const MAX_LOCAL_WALK_DIRS: usize = 4_096;
+const MAX_RESUMABLE_TRANSFERS: usize = 64;
+
+/// Aggregated result of a paginated recursive `WalkFolder` query (`0x3D` / `0x4B`).
+#[derive(Debug, Clone)]
+pub struct RemoteFolderWalkResult {
+    pub base_dir: String,
+    pub files: Vec<RemoteWalkFileEntry>,
+    pub empty_dirs: Vec<String>,
+    pub total_bytes: u64,
+    pub truncated: bool,
+}
+
+/// Summary returned immediately when starting a recursive folder upload or download batch.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderBatchStartInfo {
+    pub batch_id: String,
+    pub label: String,
+    pub direction: FileTransferDirection,
+    pub files_total: u32,
+    pub empty_dirs_total: u32,
+    pub total_bytes: u64,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum ResumableTransferKind {
+    Upload {
+        source_path: PathBuf,
+        relative_path: Option<String>,
+        remote_dir: Option<String>,
+    },
+    Download {
+        filename: String,
+        relative_path: Option<String>,
+        local_relative_path: Option<String>,
+        remote_dir: Option<String>,
+        dest_dir: PathBuf,
+        part_path: PathBuf,
+        collision_safe: bool,
+        resume_key: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ResumableTransferSpec {
+    transfer_id: u64,
+    kind: ResumableTransferKind,
+    batch_id: Option<String>,
+    batch_label: Option<String>,
+    batch_done: Option<Arc<AtomicU32>>,
+    batch_failed: Option<Arc<AtomicU32>>,
+    batch_files_total: u32,
+    auto_resume_attempts: u32,
+    paused: bool,
+}
+
+#[derive(Clone)]
+struct TransferBatchContext {
+    batch_id: String,
+    batch_label: String,
+    files_done: Arc<AtomicU32>,
+    files_failed: Arc<AtomicU32>,
+    files_total: u32,
+}
+
+enum TransferTaskOutcome {
+    Completed,
+    Paused,
+    Cancelled,
+    Failed(String),
+}
+
+enum TransferStartError {
+    SlotFull,
+    Other(String),
+}
+
+impl TransferStartError {
+    fn into_message(self) -> String {
+        match self {
+            Self::SlotFull => format!(
+                "At most {MAX_CONCURRENT_FILE_TRANSFERS} concurrent file transfers are allowed per session."
+            ),
+            Self::Other(msg) => msg,
+        }
+    }
+}
 
 const MAX_TIMELINE_FRAMES: usize = 120;
 const MAX_TRANSFER_BYTES: usize = 25 * 1024 * 1024;
@@ -215,7 +317,7 @@ type PendingScreenshotMap = Mutex<HashMap<String, oneshot::Sender<Result<Vec<u8>
 
 #[derive(Clone)]
 enum TransportHandle {
-    Native(DirectNativeHandle),
+    Native(Box<DirectNativeHandle>),
     Vnc(DirectVncHandle),
     Rdp(DirectRdpHandle),
 }
@@ -561,7 +663,14 @@ pub struct DesktopSession {
     pending_screenshots: PendingScreenshotMap,
     pending_mcp_approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     next_transfer_id: AtomicU64,
-    transfer_cancels: Mutex<HashMap<u64, watch::Sender<bool>>>,
+    /// Maps UI `transfer_id` -> `(wire_transfer_id, cancel_tx)`.
+    transfer_cancels: Mutex<HashMap<u64, (u64, watch::Sender<bool>)>>,
+    transfer_slot_notify: Arc<Notify>,
+    resumable_transfers: Mutex<HashMap<u64, ResumableTransferSpec>>,
+    batch_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
+    next_shell_id: AtomicU32,
+    shell_events_tx: broadcast::Sender<RemoteShellUpdate>,
+    shell_sink: ShellSinkSlot,
 
     browser_stream_tx: Mutex<Option<(u64, mpsc::Sender<String>)>>,
     next_tunnel_id: AtomicU64,
@@ -707,6 +816,10 @@ struct SessionMutableState {
     pub support_chat_supported: bool,
     pub support_chat_allowed: bool,
     pub support_chat_messages: VecDeque<SupportChatEventPayload>,
+    pub remote_shell_supported: bool,
+    pub remote_shell_allowed: bool,
+    pub file_browser_supported: bool,
+    pub file_browser_allowed: bool,
     pub remote_update_supported: bool,
     pub remote_update_allowed: bool,
     pub host_install_mode: Option<HostInstallMode>,
@@ -790,6 +903,8 @@ impl DesktopSession {
         let (frame_tx, _) = watch::channel(initial_frame);
         let (cursor_tx, _) = watch::channel::<Option<Arc<RemoteCursorShape>>>(None);
         let cursor_sink = CursorSinkSlot::new(cursor_tx.clone());
+        let (shell_events_tx, _) = broadcast::channel(1024);
+        let shell_sink = ShellSinkSlot::new(shell_events_tx.clone());
 
         let dvr_cache = Arc::new(DvrSessionCache::new(id.clone()));
         let session = Arc::new(Self {
@@ -833,6 +948,10 @@ impl DesktopSession {
                 support_chat_supported: false,
                 support_chat_allowed: false,
                 support_chat_messages: VecDeque::new(),
+                remote_shell_supported: false,
+                remote_shell_allowed: false,
+                file_browser_supported: false,
+                file_browser_allowed: false,
                 remote_update_supported: false,
                 remote_update_allowed: false,
                 host_install_mode: None,
@@ -888,6 +1007,12 @@ impl DesktopSession {
             pending_mcp_approvals: Mutex::new(HashMap::new()),
             next_transfer_id: AtomicU64::new(1),
             transfer_cancels: Mutex::new(HashMap::new()),
+            transfer_slot_notify: Arc::new(Notify::new()),
+            resumable_transfers: Mutex::new(HashMap::new()),
+            batch_cancels: Mutex::new(HashMap::new()),
+            next_shell_id: AtomicU32::new(1),
+            shell_events_tx,
+            shell_sink,
             browser_stream_tx: Mutex::new(None),
             next_tunnel_id: AtomicU64::new(0),
             browser_attached_count: AtomicUsize::new(0),
@@ -1276,6 +1401,10 @@ impl DesktopSession {
                 .find(|m| m.id != 0)
                 .map(|m| m.id)
                 .unwrap_or(0),
+            remote_shell_supported: st.remote_shell_supported,
+            remote_shell_allowed: st.remote_shell_allowed,
+            file_browser_supported: st.file_browser_supported,
+            file_browser_allowed: st.file_browser_allowed,
             created_at: self.created_at.clone(),
             last_activity_at,
             clipboard_text: st.clipboard_text.clone(),
@@ -1309,7 +1438,7 @@ impl DesktopSession {
         let native_handle = {
             let th = self.transport_handle.lock().unwrap();
             match th.as_ref().map(|(_, h)| h) {
-                Some(TransportHandle::Native(h)) => Some(h.clone()),
+                Some(TransportHandle::Native(h)) => Some((**h).clone()),
                 _ => None,
             }
         };
@@ -1359,7 +1488,7 @@ impl DesktopSession {
         let native_handle = {
             let th = self.transport_handle.lock().unwrap();
             match th.as_ref().map(|(_, h)| h) {
-                Some(TransportHandle::Native(h)) => Some(h.clone()),
+                Some(TransportHandle::Native(h)) => Some((**h).clone()),
                 _ => None,
             }
         };
@@ -1666,7 +1795,7 @@ impl DesktopSession {
             return;
         }
         let is_auto = expected_auto_gen.is_some();
-        let (conn_id, info, cleared_chat) = {
+        let (conn_id, info, cleared_chat, was_connected) = {
             let mut st = self.state.lock().unwrap();
             if self.disposed.load(Ordering::Acquire) {
                 return;
@@ -1684,6 +1813,7 @@ impl DesktopSession {
             }
             // Invalidate the previous connection ID under `state.lock()` BEFORE resetting state
             // so no late Ready/Error/Closed/Frame from the old transport can race past this point.
+            let was_connected = st.connected;
             let conn_id = self.active_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
             self.has_frame.store(false, Ordering::SeqCst);
             self.connected_atomic.store(false, Ordering::Release);
@@ -1723,6 +1853,10 @@ impl DesktopSession {
             st.support_chat_allowed = false;
             let cleared_chat = !st.support_chat_messages.is_empty();
             st.support_chat_messages.clear();
+            st.remote_shell_supported = false;
+            st.remote_shell_allowed = false;
+            st.file_browser_supported = false;
+            st.file_browser_allowed = false;
             st.remote_update_supported = false;
             st.remote_update_allowed = false;
             st.host_install_mode = None;
@@ -1764,10 +1898,15 @@ impl DesktopSession {
             st.fps_window_start = Instant::now();
             st.fps_window_frames = 0;
             st.last_frame_at = None;
-            (conn_id, self.build_session_info_locked(&st), cleared_chat)
+            (conn_id, self.build_session_info_locked(&st), cleared_chat, was_connected)
         };
         if !is_auto {
             self.reconnect_notify.notify_waiters();
+        }
+        if was_connected {
+            let _ = self.shell_events_tx.send(RemoteShellUpdate::SessionDisconnected {
+                reason: "Reconnecting remote session.".into(),
+            });
         }
         // Finalize any active recording strictly AFTER invalidating `active_conn_id` and clearing
         // `connected_atomic` (and BEFORE opening the replacement transport) so a concurrent
@@ -1831,6 +1970,10 @@ impl DesktopSession {
                 st.support_chat_allowed = false;
                 let cleared_chat = !st.support_chat_messages.is_empty();
                 st.support_chat_messages.clear();
+                st.remote_shell_supported = false;
+                st.remote_shell_allowed = false;
+                st.file_browser_supported = false;
+                st.file_browser_allowed = false;
                 st.remote_update_supported = false;
                 st.remote_update_allowed = false;
                 st.host_install_mode = None;
@@ -1922,6 +2065,10 @@ impl DesktopSession {
         // Finalize any active recording strictly AFTER `active_conn_id` was incremented and
         // `connected_atomic` was cleared above so no concurrent `start_video_recording()` can win.
         self.finalize_video_recording_async();
+        let _ = self.shell_events_tx.send(RemoteShellUpdate::SessionDisconnected {
+            reason: "Remote session disconnected.".into(),
+        });
+        self.transfer_slot_notify.notify_waiters();
         self.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
 
         if let Some((delay, expected_gen)) = schedule {
@@ -2531,14 +2678,16 @@ impl DesktopSession {
             let scoped_sink = self.audio_sink.scoped(self.active_conn_id.clone(), conn_id);
             let scoped_cursor = self.cursor_sink.scoped(self.active_conn_id.clone(), conn_id);
             let scoped_rec = self.recording_tap.scoped(self.active_conn_id.clone(), conn_id);
-            let (handle, ev_rx) = connect_direct_native_with_taps(
+            let scoped_shell = self.shell_sink.scoped(self.active_conn_id.clone(), conn_id);
+            let (handle, ev_rx) = connect_direct_native_full(
                 latest_host,
                 initial_audio,
                 Some(scoped_sink),
                 Some(scoped_cursor),
                 Some(scoped_rec),
+                Some(scoped_shell),
             );
-            *th = Some((conn_id, TransportHandle::Native(handle)));
+            *th = Some((conn_id, TransportHandle::Native(Box::new(handle))));
             (ev_rx, prev)
         };
         if let Some((_, prev)) = prev_handle {
@@ -2625,6 +2774,10 @@ impl DesktopSession {
                         annotations_allowed,
                         support_chat_supported,
                         support_chat_allowed,
+                        remote_shell_supported,
+                        remote_shell_allowed,
+                        file_browser_supported,
+                        file_browser_allowed,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
@@ -2670,6 +2823,14 @@ impl DesktopSession {
                                 st.support_chat_supported = support_chat_supported;
                                 st.support_chat_allowed =
                                     support_chat_supported && support_chat_allowed;
+                                let is_owner_token =
+                                    !matches!(token_role, Some(role) if role != TokenRole::Owner);
+                                st.remote_shell_supported = remote_shell_supported;
+                                st.remote_shell_allowed =
+                                    remote_shell_supported && remote_shell_allowed && is_owner_token;
+                                st.file_browser_supported = file_browser_supported;
+                                st.file_browser_allowed =
+                                    file_browser_supported && file_browser_allowed && is_owner_token;
                                 st.remote_update_supported = remote_update_supported;
                                 st.remote_update_allowed =
                                     remote_update_supported && remote_update_allowed;
@@ -2775,7 +2936,9 @@ impl DesktopSession {
                             }
                         }
                         sess.reconnect_notify.notify_waiters();
+                        sess.transfer_slot_notify.notify_waiters();
                         sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
+                        sess.trigger_auto_resume_paused_transfers();
                     }
                     DirectNativeEvent::Frame(frame) => {
                         sess.ingest_direct_frame(frame);
@@ -3133,6 +3296,61 @@ impl DesktopSession {
                             });
                         }
                     }
+                    DirectNativeEvent::RemoteShellPolicy { allowed, message } => {
+                        let info_opt = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                                || !st.remote_shell_supported
+                            {
+                                None
+                            } else {
+                                let is_owner = !matches!(
+                                    st.token_role,
+                                    Some(role) if role != TokenRole::Owner
+                                );
+                                st.remote_shell_allowed = allowed && is_owner;
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if let Some(info) = info_opt {
+                            if let Some(msg) = message
+                                && !msg.is_empty()
+                            {
+                                sess.broadcast_event(SessionStreamEvent::AgentHud {
+                                    text: msg,
+                                    kind: if info.remote_shell_allowed { "info" } else { "warning" }.into(),
+                                    timestamp: Utc::now().timestamp_millis(),
+                                });
+                            }
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: Box::new(info),
+                            });
+                        }
+                    }
+                    DirectNativeEvent::FileBrowserPolicy(allowed) => {
+                        let info_opt = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                                || !st.file_browser_supported
+                            {
+                                None
+                            } else {
+                                let is_owner = !matches!(
+                                    st.token_role,
+                                    Some(role) if role != TokenRole::Owner
+                                );
+                                st.file_browser_allowed = allowed && is_owner;
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if let Some(info) = info_opt {
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: Box::new(info),
+                            });
+                        }
+                    }
                     DirectNativeEvent::VideoCodecStatus(status) => {
                         let info_opt = {
                             let mut st = sess.state.lock().unwrap();
@@ -3218,6 +3436,10 @@ impl DesktopSession {
                             st.support_chat_allowed = false;
                             let cleared_chat = !st.support_chat_messages.is_empty();
                             st.support_chat_messages.clear();
+                            st.remote_shell_supported = false;
+                            st.remote_shell_allowed = false;
+                            st.file_browser_supported = false;
+                            st.file_browser_allowed = false;
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -3422,6 +3644,10 @@ impl DesktopSession {
                             st.annotations_captured_in_video = false;
                             st.support_chat_supported = false;
                             st.support_chat_allowed = false;
+                            st.remote_shell_supported = false;
+                            st.remote_shell_allowed = false;
+                            st.file_browser_supported = false;
+                            st.file_browser_allowed = false;
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -3630,6 +3856,10 @@ impl DesktopSession {
                             st.annotations_captured_in_video = false;
                             st.support_chat_supported = false;
                             st.support_chat_allowed = false;
+                            st.remote_shell_supported = false;
+                            st.remote_shell_allowed = false;
+                            st.file_browser_supported = false;
+                            st.file_browser_allowed = false;
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -4491,7 +4721,7 @@ impl DesktopSession {
                 .unwrap()
                 .as_ref()
                 .and_then(|(cid, h)| match h {
-                    TransportHandle::Native(nh) => Some((*cid, nh.clone())),
+                    TransportHandle::Native(nh) => Some((*cid, (**nh).clone())),
                     _ => None,
                 });
             let (connected, supported) = {
@@ -7763,7 +7993,7 @@ impl DesktopSession {
         let (handle_conn_id, handle) = {
             let th = self.transport_handle.lock().unwrap();
             match th.as_ref() {
-                Some((cid, TransportHandle::Native(h))) => (*cid, h.clone()),
+                Some((cid, TransportHandle::Native(h))) => (*cid, (**h).clone()),
                 _ => return Err(TriggerPowerActionError::NotConnected),
             }
         };
@@ -7872,7 +8102,7 @@ impl DesktopSession {
         let (handle_conn_id, handle) = {
             let th = self.transport_handle.lock().unwrap();
             match th.as_ref() {
-                Some((cid, TransportHandle::Native(h))) => (*cid, h.clone()),
+                Some((cid, TransportHandle::Native(h))) => (*cid, (**h).clone()),
                 _ => return Err("Session is not currently connected to a remote host.".into()),
             }
         };
@@ -8035,7 +8265,7 @@ impl DesktopSession {
         let (handle_conn_id, handle) = {
             let th = self.transport_handle.lock().unwrap();
             match th.as_ref() {
-                Some((cid, TransportHandle::Native(h))) => (*cid, h.clone()),
+                Some((cid, TransportHandle::Native(h))) => (*cid, (**h).clone()),
                 _ => return Err("Session is not currently connected to a remote host.".into()),
             }
         };
@@ -8081,7 +8311,7 @@ impl DesktopSession {
         let (handle_conn_id, handle) = {
             let th = self.transport_handle.lock().unwrap();
             match th.as_ref() {
-                Some((cid, TransportHandle::Native(h))) => (*cid, h.clone()),
+                Some((cid, TransportHandle::Native(h))) => (*cid, (**h).clone()),
                 _ => return Err("Session is not currently connected to a remote host.".into()),
             }
         };
@@ -8143,7 +8373,7 @@ impl DesktopSession {
         let (handle_conn_id, handle) = {
             let th = self.transport_handle.lock().unwrap();
             match th.as_ref() {
-                Some((cid, TransportHandle::Native(h))) => (*cid, h.clone()),
+                Some((cid, TransportHandle::Native(h))) => (*cid, (**h).clone()),
                 _ => {
                     return Err(SessionRecordingError::Conflict(
                         "Session is not currently connected to a remote host.".into(),
@@ -8398,7 +8628,7 @@ impl DesktopSession {
         let handle = {
             let th = self.transport_handle.lock().unwrap();
             match th.as_ref() {
-                Some((_, TransportHandle::Native(h))) => h.clone(),
+                Some((_, TransportHandle::Native(h))) => (**h).clone(),
                 _ => return Err("Session is not currently connected.".into()),
             }
         };
@@ -8439,7 +8669,7 @@ impl DesktopSession {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match th.as_ref() {
-                Some((_, TransportHandle::Native(h))) => h.clone(),
+                Some((_, TransportHandle::Native(h))) => (**h).clone(),
                 _ => return,
             }
         };
@@ -8507,7 +8737,7 @@ impl DesktopSession {
         let handle = {
             let th = self.transport_handle.lock().unwrap();
             match th.as_ref() {
-                Some((_, TransportHandle::Native(h))) => h.clone(),
+                Some((_, TransportHandle::Native(h))) => (**h).clone(),
                 _ => {
                     return Err(SupportChatError::Conflict(
                         "Session is not currently connected.".into(),
@@ -8594,56 +8824,523 @@ impl DesktopSession {
         });
     }
 
-    /// Cancels an active chunked upload or download and notifies the remote host (`0x30`).
+    /// Cancels an active or `Paused` chunked upload/download, notifies the remote host (`0x30`)
+    /// when live, and cleans up any local `.vxd-resume-*.part` file for paused downloads.
     pub fn cancel_transfer(&self, transfer_id: u64) -> bool {
-        let signalled = {
-            let map = self.transfer_cancels.lock().unwrap();
-            if let Some(tx) = map.get(&transfer_id) {
+        // Strict lock order: `resumable_transfers` -> `transfer_cancels` so there is zero race
+        // window between inspecting `transfer_cancels` and removing `resumable_transfers`.
+        let (active_wire, removed_resumable) = {
+            let mut resumables = self.resumable_transfers.lock().unwrap();
+            let cancels = self.transfer_cancels.lock().unwrap();
+            let active_wire = cancels.get(&transfer_id).map(|(wire_id, tx)| {
                 let _ = tx.send(true);
-                true
-            } else {
-                false
+                *wire_id
+            });
+            let removed = resumables.remove(&transfer_id);
+            (active_wire, removed)
+        };
+
+        if let Some(wire_id) = active_wire {
+            if let Some(handle) = self.native_handle() {
+                let _ = handle.send_file_transfer_cancel(
+                    wire_id,
+                    Some("Cancelled by user.".into()),
+                );
+            }
+            return true;
+        }
+
+        if let Some(spec) = removed_resumable {
+            if let ResumableTransferKind::Download { part_path, .. } = &spec.kind {
+                remove_part_file_async(part_path.clone());
+            }
+            let updated_opt = {
+                let mut st = self.state.lock().unwrap();
+                st.transfers
+                    .iter_mut()
+                    .find(|t| t.transfer_id == transfer_id)
+                    .map(|t| {
+                        t.status = FileTransferState::Cancelled;
+                        t.can_resume = false;
+                        t.error = Some("Cancelled by user.".into());
+                        t.updated_at_ms = Utc::now().timestamp_millis();
+                        t.clone()
+                    })
+            };
+            if let Some(updated) = updated_opt {
+                let label = updated.filename.clone();
+                self.broadcast_event(SessionStreamEvent::FileTransferProgress {
+                    transfer: Box::new(updated),
+                });
+                self.broadcast_event(SessionStreamEvent::AgentHud {
+                    text: format!("Transfer cancelled: {label}"),
+                    kind: "warning".into(),
+                    timestamp: Utc::now().timestamp_millis(),
+                });
+            }
+            self.transfer_slot_notify.notify_waiters();
+            return true;
+        }
+
+        false
+    }
+
+    /// Cancels an active recursive folder transfer batch and every active or paused file belonging
+    /// to `batch_id`.
+    pub fn cancel_transfer_batch(&self, batch_id: &str) -> bool {
+        let mut any = false;
+        if let Some(tx) = self.batch_cancels.lock().unwrap().get(batch_id) {
+            let _ = tx.send(true);
+            any = true;
+        }
+        let mut ids: Vec<u64> = Vec::new();
+        {
+            let map = self.resumable_transfers.lock().unwrap();
+            for (&tid, spec) in map.iter() {
+                if spec.batch_id.as_deref() == Some(batch_id) {
+                    ids.push(tid);
+                }
+            }
+        }
+        {
+            let st = self.state.lock().unwrap();
+            for t in &st.transfers {
+                if t.batch_id.as_deref() == Some(batch_id)
+                    && !t.status.is_terminal()
+                    && !ids.contains(&t.transfer_id)
+                {
+                    ids.push(t.transfer_id);
+                }
+            }
+        }
+        for tid in ids {
+            if self.cancel_transfer(tid) {
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Subscribes to this session's dedicated low-latency ConPTY Remote Shell event stream
+    /// (`Opened -> Output* -> Exited`, `PolicyChanged`, `Error`, `SessionDisconnected`).
+    /// Strictly separate from `/ws/events` JSON and never exposed via MCP.
+    pub fn subscribe_shell_events(&self) -> broadcast::Receiver<RemoteShellUpdate> {
+        self.shell_events_tx.subscribe()
+    }
+
+    /// Opens an opt-in interactive Windows ConPTY shell (`0x3B ShellControl::Open`) on a
+    /// Versyx Native `v0.1.28+` host. Strictly human-only and Owner-scoped; never exposed via MCP.
+    pub fn open_remote_shell(
+        &self,
+        kind: RemoteShellKind,
+        cols: u16,
+        rows: u16,
+        initial_cwd: Option<String>,
+    ) -> Result<u32, String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is closed.".into());
+        }
+        if self.host.protocol != HostProtocol::Native {
+            return Err("Remote shell is only supported on Versyx Native sessions.".into());
+        }
+        // Respect lock ordering invariant: read `transport_handle` BEFORE `state`.
+        let (handle_conn_id, handle) = {
+            let th = self.transport_handle.lock().unwrap();
+            match th.as_ref() {
+                Some((cid, TransportHandle::Native(h))) => (*cid, (**h).clone()),
+                _ => return Err("Session is not currently connected.".into()),
             }
         };
-        if signalled
-            && let Some(handle) = self.native_handle()
         {
-            let _ = handle.send_file_transfer_cancel(
-                transfer_id,
-                Some("Cancelled by user.".into()),
+            let st = self.state.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire)
+                || !st.connected
+                || self.active_conn_id.load(Ordering::SeqCst) != handle_conn_id
+            {
+                return Err("Session is not currently connected.".into());
+            }
+            if !st.remote_shell_supported {
+                return Err(
+                    "Remote host does not support Integrated Remote Shell (upgrade VersyxDesk Host to v0.1.28+)."
+                        .into(),
+                );
+            }
+            if matches!(st.token_role, Some(role) if role != TokenRole::Owner) {
+                return Err("Remote shell requires the primary Owner access token.".into());
+            }
+            if !st.remote_shell_allowed {
+                return Err(
+                    "Remote shell is disabled on this host. Enable \"Allow remote shell\" in Host Card Settings."
+                        .into(),
+                );
+            }
+        }
+        let mut shell_id = self.next_shell_id.fetch_add(1, Ordering::Relaxed);
+        if shell_id == 0 {
+            shell_id = self.next_shell_id.fetch_add(1, Ordering::Relaxed).max(1);
+        }
+        handle.send_shell_control(ShellControlPayload::Open {
+            shell_id,
+            kind,
+            cols,
+            rows,
+            initial_cwd,
+        })?;
+        Ok(shell_id)
+    }
+
+    /// Sends interactive VT/UTF-8 stdin bytes (`0x3C ShellInput`) to an open remote ConPTY shell.
+    pub fn send_shell_input(&self, shell_id: u32, data: Vec<u8>) -> Result<(), String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is closed.".into());
+        }
+        let handle = self
+            .native_handle()
+            .ok_or_else(|| "Session is not currently connected.".to_string())?;
+        handle.send_shell_input(shell_id, data)
+    }
+
+    /// Sends multi-chunk clipboard paste bytes (`0x3C ShellInput`) with async backpressure.
+    pub async fn send_shell_input_async(&self, shell_id: u32, data: Vec<u8>) -> Result<(), String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is closed.".into());
+        }
+        let handle = self
+            .native_handle()
+            .ok_or_else(|| "Session is not currently connected.".to_string())?;
+        handle.send_shell_input_async(shell_id, data).await
+    }
+
+    /// Resizes an open remote ConPTY shell (`0x3B ShellControl::Resize`).
+    pub fn resize_remote_shell(&self, shell_id: u32, cols: u16, rows: u16) -> Result<(), String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is closed.".into());
+        }
+        let handle = self
+            .native_handle()
+            .ok_or_else(|| "Session is not currently connected.".to_string())?;
+        handle.send_shell_control(ShellControlPayload::Resize {
+            shell_id,
+            cols,
+            rows,
+        })
+    }
+
+    /// Terminates an open remote ConPTY shell (`0x3B ShellControl::Close`).
+    pub fn close_remote_shell(&self, shell_id: u32) -> Result<(), String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is closed.".into());
+        }
+        let handle = self
+            .native_handle()
+            .ok_or_else(|| "Session is not currently connected.".to_string())?;
+        handle.send_shell_control(ShellControlPayload::Close { shell_id })
+    }
+
+    fn require_file_browser_handle(&self, require_policy_enabled: bool) -> Result<DirectNativeHandle, String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is closed.".into());
+        }
+        if self.host.protocol != HostProtocol::Native {
+            return Err("Remote File Browser is only supported on Versyx Native sessions.".into());
+        }
+        // Respect lock ordering invariant: read `transport_handle` BEFORE `state`.
+        let (handle_conn_id, handle) = {
+            let th = self.transport_handle.lock().unwrap();
+            match th.as_ref() {
+                Some((cid, TransportHandle::Native(h))) => (*cid, (**h).clone()),
+                _ => return Err("Session is not currently connected.".into()),
+            }
+        };
+        let st = self.state.lock().unwrap();
+        if self.disposed.load(Ordering::Acquire)
+            || !st.connected
+            || self.active_conn_id.load(Ordering::SeqCst) != handle_conn_id
+        {
+            return Err("Session is not currently connected.".into());
+        }
+        if !st.file_browser_supported || !handle.file_browser_supported() {
+            return Err(
+                "Remote host does not support Remote File Browser / recursive folders (upgrade VersyxDesk Host to v0.1.28+)."
+                    .into(),
             );
         }
-        signalled
+        if require_policy_enabled {
+            if matches!(st.token_role, Some(role) if role != TokenRole::Owner) {
+                return Err("Remote File Browser requires the primary Owner access token.".into());
+            }
+            if !st.file_browser_allowed {
+                return Err(
+                    "Remote File Browser is disabled on this host. Enable \"Allow remote file browser\" in Host Card Settings."
+                        .into(),
+                );
+            }
+        }
+        Ok(handle)
+    }
+
+    /// Lists interactive-user quick places and local drives on a `v0.1.28+` host (`0x3D`/`0x4B`).
+    /// Strictly human-only and opt-in; never exposed via MCP.
+    pub async fn browse_remote_roots(&self) -> Result<FileBrowserResponsePayload, String> {
+        let handle = self.require_file_browser_handle(true)?;
+        let resp = handle
+            .request_file_browser(FileBrowserOp::ListRoots, Duration::from_secs(10))
+            .await?;
+        if !resp.ok {
+            return Err(resp
+                .error
+                .unwrap_or_else(|| "Remote host rejected file browser request.".into()));
+        }
+        Ok(resp)
+    }
+
+    /// Lists entries inside a validated Windows directory on a `v0.1.28+` host (`0x3D`/`0x4B`).
+    pub async fn browse_remote_dir(&self, path: &str) -> Result<FileBrowserResponsePayload, String> {
+        let clean = sanitize_remote_browse_path(path)?;
+        let handle = self.require_file_browser_handle(true)?;
+        let resp = handle
+            .request_file_browser(
+                FileBrowserOp::ListDir { path: clean },
+                Duration::from_secs(12),
+            )
+            .await?;
+        if !resp.ok {
+            return Err(resp
+                .error
+                .unwrap_or_else(|| "Remote host rejected directory listing.".into()));
+        }
+        Ok(resp)
+    }
+
+    /// Creates a new subdirectory inside a browsed remote folder (`0x3D`/`0x4B`).
+    pub async fn create_remote_dir(
+        &self,
+        parent_path: &str,
+        name: &str,
+    ) -> Result<FileBrowserResponsePayload, String> {
+        let clean_parent = sanitize_remote_browse_path(parent_path)?;
+        let clean_name = validate_strict_windows_segment(name)?;
+        let handle = self.require_file_browser_handle(true)?;
+        let resp = handle
+            .request_file_browser(
+                FileBrowserOp::CreateDir {
+                    parent_path: clean_parent,
+                    name: clean_name,
+                },
+                Duration::from_secs(10),
+            )
+            .await?;
+        if !resp.ok {
+            return Err(resp
+                .error
+                .unwrap_or_else(|| "Remote host rejected folder creation.".into()));
+        }
+        Ok(resp)
+    }
+
+    /// Renames a remote file or folder (`0x3D`/`0x4B`).
+    pub async fn rename_remote_entry(
+        &self,
+        path: &str,
+        new_name: &str,
+    ) -> Result<FileBrowserResponsePayload, String> {
+        let clean_path = sanitize_remote_browse_path(path)?;
+        let clean_name = validate_strict_windows_segment(new_name)?;
+        let handle = self.require_file_browser_handle(true)?;
+        let resp = handle
+            .request_file_browser(
+                FileBrowserOp::Rename {
+                    path: clean_path,
+                    new_name: clean_name,
+                },
+                Duration::from_secs(10),
+            )
+            .await?;
+        if !resp.ok {
+            return Err(resp
+                .error
+                .unwrap_or_else(|| "Remote host rejected rename request.".into()));
+        }
+        Ok(resp)
+    }
+
+    /// Deletes a remote regular file or empty folder (`0x3D`/`0x4B`, non-recursive).
+    pub async fn delete_remote_entry(
+        &self,
+        path: &str,
+    ) -> Result<FileBrowserResponsePayload, String> {
+        let clean_path = sanitize_remote_browse_path(path)?;
+        let handle = self.require_file_browser_handle(true)?;
+        let resp = handle
+            .request_file_browser(
+                FileBrowserOp::Delete { path: clean_path },
+                Duration::from_secs(10),
+            )
+            .await?;
+        if !resp.ok {
+            return Err(resp
+                .error
+                .unwrap_or_else(|| "Remote host rejected delete request.".into()));
+        }
+        Ok(resp)
+    }
+
+    /// Paginates `FileBrowserOp::WalkFolder` across up to `MAX_WALK_FOLDER_PAGES` pages with
+    /// strict monotonic-cursor anti-loop validation.
+    pub async fn walk_remote_folder_all(
+        &self,
+        base_dir: Option<String>,
+        folder_name: &str,
+    ) -> Result<RemoteFolderWalkResult, String> {
+        let clean_base = match base_dir {
+            Some(ref s) if !s.trim().is_empty() => Some(sanitize_remote_browse_path(s)?),
+            _ => None,
+        };
+        let clean_folder = validate_strict_windows_segment(folder_name)?;
+        let handle = self.require_file_browser_handle(clean_base.is_some())?;
+
+        let mut files: Vec<RemoteWalkFileEntry> = Vec::new();
+        let mut empty_dirs: Vec<String> = Vec::new();
+        let mut seen_files: HashSet<String> = HashSet::new();
+        let mut seen_dirs: HashSet<String> = HashSet::new();
+        let mut total_bytes: u64 = 0;
+        let mut truncated = false;
+        let mut resolved_base_dir = clean_base.clone().unwrap_or_default();
+        let mut cursor: u32 = 0;
+
+        for page in 0..MAX_WALK_FOLDER_PAGES {
+            let resp = handle
+                .request_file_browser(
+                    FileBrowserOp::WalkFolder {
+                        base_dir: clean_base.clone(),
+                        folder_name: clean_folder.clone(),
+                        cursor,
+                        max_entries: MAX_WALK_FOLDER_PAGE_ENTRIES as u16,
+                    },
+                    Duration::from_secs(15),
+                )
+                .await?;
+            if !resp.ok {
+                return Err(resp
+                    .error
+                    .unwrap_or_else(|| "Remote host rejected folder scan.".into()));
+            }
+            if let Some(ref cur) = resp.current_path
+                && !cur.is_empty()
+            {
+                resolved_base_dir = cur.clone();
+            }
+            if resp.truncated {
+                truncated = true;
+            }
+            for wf in resp.walk_files {
+                let Ok(segs) = sanitize_native_relative_path(&wf.relative_path) else {
+                    continue;
+                };
+                if segs.len() < 2
+                    || segs.first().map(String::as_str) != Some(clean_folder.as_str())
+                    || segs.iter().any(|s| is_reserved_transfer_temp_segment(s))
+                {
+                    continue;
+                }
+                let norm = segs.join("/");
+                let lower = norm.to_ascii_lowercase();
+                if !seen_files.insert(lower) {
+                    continue;
+                }
+                if files.len() >= MAX_WALK_FOLDER_FILES
+                    || total_bytes.saturating_add(wf.size) > MAX_WALK_FOLDER_TOTAL_BYTES
+                {
+                    truncated = true;
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(wf.size);
+                files.push(RemoteWalkFileEntry {
+                    relative_path: norm,
+                    size: wf.size,
+                    modified_ms: wf.modified_ms,
+                });
+            }
+            for dir in resp.walk_empty_dirs {
+                let Ok(segs) = sanitize_native_relative_path(&dir) else {
+                    continue;
+                };
+                if segs.first().map(String::as_str) != Some(clean_folder.as_str())
+                    || segs.iter().any(|s| is_reserved_transfer_temp_segment(s))
+                {
+                    continue;
+                }
+                let norm = segs.join("/");
+                let lower = norm.to_ascii_lowercase();
+                if seen_dirs.insert(lower) && empty_dirs.len() < MAX_WALK_FOLDER_FILES {
+                    empty_dirs.push(norm);
+                }
+            }
+
+            match resp.next_cursor {
+                None => break,
+                Some(next) => {
+                    if next <= cursor {
+                        return Err(
+                            "Remote host returned a non-monotonic folder scan cursor.".into(),
+                        );
+                    }
+                    if page + 1 >= MAX_WALK_FOLDER_PAGES
+                        || files.len() >= MAX_WALK_FOLDER_FILES
+                        || total_bytes >= MAX_WALK_FOLDER_TOTAL_BYTES
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    cursor = next;
+                }
+            }
+        }
+
+        Ok(RemoteFolderWalkResult {
+            base_dir: resolved_base_dir,
+            files,
+            empty_dirs,
+            total_bytes,
+            truncated,
+        })
     }
 
     fn native_handle(&self) -> Option<DirectNativeHandle> {
         let guard = self.transport_handle.lock().unwrap();
         match guard.as_ref() {
-            Some((_, TransportHandle::Native(h))) => Some(h.clone()),
+            Some((_, TransportHandle::Native(h))) => Some((**h).clone()),
             _ => None,
         }
     }
 
-    fn upsert_transfer_progress(&self, info: FileTransferProgressInfo, broadcast: bool) {
-        const MAX_TRACKED_TRANSFERS: usize = 24;
+    fn upsert_transfer_progress_locked(
+        st: &mut SessionMutableState,
+        info: FileTransferProgressInfo,
+    ) {
+        const MAX_TRACKED_TRANSFERS: usize = 32;
+        if let Some(existing) = st
+            .transfers
+            .iter_mut()
+            .find(|t| t.transfer_id == info.transfer_id)
         {
-            let mut st = self.state.lock().unwrap();
-            if let Some(existing) = st
-                .transfers
-                .iter_mut()
-                .find(|t| t.transfer_id == info.transfer_id)
-            {
-                *existing = info.clone();
-            } else {
-                st.transfers.insert(0, info.clone());
-                while st.transfers.len() > MAX_TRACKED_TRANSFERS {
-                    if let Some(pos) = st.transfers.iter().rposition(|t| !t.status.is_active()) {
-                        st.transfers.remove(pos);
-                    } else {
-                        break;
-                    }
+            *existing = info;
+        } else {
+            st.transfers.insert(0, info);
+            while st.transfers.len() > MAX_TRACKED_TRANSFERS {
+                if let Some(pos) = st.transfers.iter().rposition(|t| t.status.is_terminal()) {
+                    st.transfers.remove(pos);
+                } else {
+                    break;
                 }
             }
+        }
+    }
+
+    fn upsert_transfer_progress(&self, info: FileTransferProgressInfo, broadcast: bool) {
+        {
+            let mut st = self.state.lock().unwrap();
+            Self::upsert_transfer_progress_locked(&mut st, info.clone());
         }
         if broadcast {
             self.broadcast_event(SessionStreamEvent::FileTransferProgress {
@@ -8667,17 +9364,183 @@ impl DesktopSession {
         self: &Arc<Self>,
         source_path: PathBuf,
     ) -> Result<UploadPathOutcome, String> {
+        self.upload_file_from_path_to_dir(source_path, None).await
+    }
+
+    fn insert_resumable_spec_locked(
+        map: &mut HashMap<u64, ResumableTransferSpec>,
+        spec: ResumableTransferSpec,
+    ) -> (Vec<u64>, Vec<PathBuf>) {
+        let mut evicted_ids: Vec<u64> = Vec::new();
+        let mut evicted_parts: Vec<PathBuf> = Vec::new();
+        map.insert(spec.transfer_id, spec);
+        while map.len() > MAX_RESUMABLE_TRANSFERS {
+            let oldest_paused = map
+                .iter()
+                .filter(|(_, v)| v.paused)
+                .map(|(&k, _)| k)
+                .min();
+            let Some(evict_id) = oldest_paused else {
+                break;
+            };
+            if let Some(evicted) = map.remove(&evict_id) {
+                evicted_ids.push(evict_id);
+                if let Some(ref bf) = evicted.batch_failed {
+                    bf.fetch_add(1, Ordering::AcqRel);
+                }
+                if let ResumableTransferKind::Download { part_path, .. } = evicted.kind {
+                    evicted_parts.push(part_path);
+                }
+            }
+        }
+        (evicted_ids, evicted_parts)
+    }
+
+    fn finalize_evicted_resumables(&self, evicted_ids: Vec<u64>, evicted_parts: Vec<PathBuf>) {
+        for part_path in evicted_parts {
+            remove_part_file_async(part_path);
+        }
+        if evicted_ids.is_empty() {
+            return;
+        }
+        let updated: Vec<FileTransferProgressInfo> = {
+            let mut st = self.state.lock().unwrap();
+            let mut out = Vec::new();
+            let now = Utc::now().timestamp_millis();
+            for tid in evicted_ids {
+                if let Some(t) = st.transfers.iter_mut().find(|t| t.transfer_id == tid)
+                    && !t.status.is_terminal()
+                {
+                    t.status = FileTransferState::Failed;
+                    t.can_resume = false;
+                    t.error = Some("Paused transfer evicted after queue limit.".into());
+                    t.updated_at_ms = now;
+                    out.push(t.clone());
+                }
+            }
+            out
+        };
+        for info in updated {
+            self.broadcast_event(SessionStreamEvent::FileTransferProgress {
+                transfer: Box::new(info),
+            });
+        }
+        self.transfer_slot_notify.notify_waiters();
+    }
+
+    fn seed_resume_progress_from_existing(&self, existing_ui_id: Option<u64>) -> (u64, u64, u64) {
+        let Some(tid) = existing_ui_id else {
+            return (0, 0, 0);
+        };
+        self.state
+            .lock()
+            .unwrap()
+            .transfers
+            .iter()
+            .find(|t| t.transfer_id == tid)
+            .map(|t| (t.bytes_transferred, t.total_bytes, t.resumed_from_bytes))
+            .unwrap_or((0, 0, 0))
+    }
+
+    async fn wait_for_batch_paused_settlement(
+        &self,
+        batch_id: &str,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> u32 {
+        loop {
+            if *cancel_rx.borrow() || self.disposed.load(Ordering::Acquire) {
+                break;
+            }
+            let notified = self.transfer_slot_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let (paused_or_active_in_batch, can_still_progress) = {
+                let st = self.state.lock().unwrap();
+                let count = st
+                    .transfers
+                    .iter()
+                    .filter(|t| {
+                        t.batch_id.as_deref() == Some(batch_id) && !t.status.is_terminal()
+                    })
+                    .count() as u32;
+                let can_prog = st.connected || st.connecting || st.reconnect.is_some();
+                (count, can_prog)
+            };
+            if paused_or_active_in_batch == 0 || !can_still_progress {
+                return paused_or_active_in_batch;
+            }
+            // Also exit if every remaining batch transfer is paused with exhausted auto-resume.
+            let any_auto_resuming = {
+                let resumables = self.resumable_transfers.lock().unwrap();
+                let cancels = self.transfer_cancels.lock().unwrap();
+                resumables.values().any(|s| {
+                    s.batch_id.as_deref() == Some(batch_id)
+                        && (!s.paused
+                            || s.auto_resume_attempts < MAX_AUTO_RESUME_ATTEMPTS
+                            || cancels.contains_key(&s.transfer_id))
+                })
+            };
+            if !any_auto_resuming {
+                return paused_or_active_in_batch;
+            }
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel_rx) => break,
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        }
+        self.state
+            .lock()
+            .unwrap()
+            .transfers
+            .iter()
+            .filter(|t| t.batch_id.as_deref() == Some(batch_id) && t.status.is_paused())
+            .count() as u32
+    }
+
+    /// Uploads a local file to `VersyxDesk Transfers` (`remote_dir == None`) or to a browsed
+    /// remote folder (`remote_dir == Some(...)`, requires `v0.1.28+` host with Remote File Browser).
+    pub async fn upload_file_from_path_to_dir(
+        self: &Arc<Self>,
+        source_path: PathBuf,
+        remote_dir: Option<String>,
+    ) -> Result<UploadPathOutcome, String> {
+        let clean_remote_dir = match remote_dir {
+            Some(ref s) if !s.trim().is_empty() => Some(sanitize_remote_browse_path(s)?),
+            _ => None,
+        };
         let meta = tokio::fs::metadata(&source_path)
             .await
             .map_err(|e| format!("Failed reading file metadata: {e}"))?;
         if !meta.is_file() {
-            return Err("Folders cannot be uploaded; select individual files.".into());
+            return Err("Folders must be uploaded using Send Folder.".into());
         }
         if let Some(handle) = self.native_handle()
             && handle.file_transfer_v2_capabilities().0
         {
-            let info = self.start_chunked_upload_from_path(source_path).await?;
+            if clean_remote_dir.is_some() {
+                let _ = self.require_file_browser_handle(true)?;
+            }
+            let info = self
+                .start_chunked_upload_internal(
+                    source_path,
+                    None,
+                    clean_remote_dir,
+                    None,
+                    None,
+                    None,
+                    0,
+                )
+                .await
+                .map_err(TransferStartError::into_message)?;
             return Ok(UploadPathOutcome::Chunked(info));
+        }
+        if clean_remote_dir.is_some() {
+            return Err(
+                "Uploading to a specific remote directory requires a connected Versyx Native v0.1.28+ host."
+                    .into(),
+            );
         }
 
         let size = meta.len();
@@ -8707,65 +9570,187 @@ impl DesktopSession {
         Ok(UploadPathOutcome::Legacy(saved))
     }
 
-    /// Streams a local file to a Versyx Native v2 host in `256 KiB` chunks with SHA-256 verification
-    /// and cancellation support. Returns immediately with the initial `FileTransferProgressInfo`.
+    /// Streams a local file to a Versyx Native v2 host in `256 KiB` chunks with SHA-256 verification,
+    /// automatic reconnect resume on `v0.1.28+` hosts, and cancellation support.
     pub async fn start_chunked_upload_from_path(
         self: &Arc<Self>,
         source_path: PathBuf,
     ) -> Result<FileTransferProgressInfo, String> {
+        self.start_chunked_upload_internal(source_path, None, None, None, None, None, 0)
+            .await
+            .map_err(TransferStartError::into_message)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_chunked_upload_internal(
+        self: &Arc<Self>,
+        source_path: PathBuf,
+        relative_path: Option<String>,
+        remote_dir: Option<String>,
+        existing_ui_transfer_id: Option<u64>,
+        batch: Option<TransferBatchContext>,
+        completion_tx: Option<oneshot::Sender<TransferTaskOutcome>>,
+        auto_resume_attempts: u32,
+    ) -> Result<FileTransferProgressInfo, TransferStartError> {
         let meta = tokio::fs::metadata(&source_path)
             .await
-            .map_err(|e| format!("Failed reading source file: {e}"))?;
+            .map_err(|e| TransferStartError::Other(format!("Failed reading source file: {e}")))?;
         if !meta.is_file() {
-            return Err("Only regular files can be uploaded.".into());
+            return Err(TransferStartError::Other(
+                "Only regular files can be uploaded.".into(),
+            ));
         }
+        let clean_remote_dir = match remote_dir {
+            Some(ref s) if !s.trim().is_empty() => {
+                Some(sanitize_remote_browse_path(s).map_err(TransferStartError::Other)?)
+            }
+            _ => None,
+        };
+        let clean_relative_path = match relative_path {
+            Some(ref s) if !s.trim().is_empty() => Some(
+                sanitize_native_relative_path(s)
+                    .map_err(TransferStartError::Other)?
+                    .join("/"),
+            ),
+            _ => None,
+        };
         let raw_name = source_path
             .file_name()
             .and_then(|s| s.to_str())
-            .ok_or_else(|| "Invalid source filename.".to_string())?;
-        let clean_name = sanitize_native_filename(raw_name)?;
-        let total_bytes = meta.len();
-
-        let handle = self
-            .native_handle()
-            .ok_or_else(|| "Chunked transfers require an active Versyx Native connection.".to_string())?;
-        let (supported, max_bytes) = handle.file_transfer_v2_capabilities();
-        if !supported {
-            return Err(
-                "Remote host does not support chunked file transfers (upgrade VersyxDesk-Host to v0.1.16+)."
-                    .into(),
-            );
-        }
-        if total_bytes > max_bytes {
-            return Err(format!(
-                "File exceeds host chunked transfer limit of {} MiB.",
-                max_bytes / (1024 * 1024)
+            .ok_or_else(|| TransferStartError::Other("Invalid source filename.".to_string()))?;
+        let is_extended = clean_remote_dir.is_some() || clean_relative_path.is_some();
+        let clean_name = if is_extended {
+            validate_strict_windows_segment(raw_name).map_err(TransferStartError::Other)?
+        } else {
+            sanitize_native_filename(raw_name).map_err(TransferStartError::Other)?
+        };
+        if let Some(ref rel) = clean_relative_path
+            && rel.rsplit('/').next() != Some(clean_name.as_str())
+        {
+            return Err(TransferStartError::Other(
+                "Relative upload path leaf segment must match filename.".into(),
             ));
         }
+        let total_bytes = meta.len();
 
-        let transfer_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed);
+        let handle = self.native_handle().ok_or_else(|| {
+            TransferStartError::Other(
+                "Chunked transfers require an active Versyx Native connection.".to_string(),
+            )
+        })?;
+        let (supported, max_bytes) = handle.file_transfer_v2_capabilities();
+        if !supported {
+            return Err(TransferStartError::Other(
+                "Remote host does not support chunked file transfers (upgrade VersyxDesk-Host to v0.1.16+)."
+                    .into(),
+            ));
+        }
+        let m15_supported = handle.file_browser_supported();
+        if is_extended && !m15_supported {
+            return Err(TransferStartError::Other(
+                "Recursive folders and Remote File Browser uploads require VersyxDesk Host v0.1.28+."
+                    .into(),
+            ));
+        }
+        if clean_remote_dir.is_some() {
+            let _ = self
+                .require_file_browser_handle(true)
+                .map_err(TransferStartError::Other)?;
+        }
+        if total_bytes > max_bytes {
+            return Err(TransferStartError::Other(format!(
+                "File exceeds host chunked transfer limit of {} MiB.",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+
+        let use_resume = m15_supported && total_bytes > 0;
+        let (ui_transfer_id, wire_transfer_id) = match existing_ui_transfer_id {
+            Some(existing) => (
+                existing,
+                self.next_transfer_id.fetch_add(1, Ordering::Relaxed),
+            ),
+            None => {
+                let id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed);
+                (id, id)
+            }
+        };
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
-        {
+        // Strict lock order: `resumable_transfers` -> `transfer_cancels`. Atomically verifies
+        // resumed transfers were not concurrently cancelled across async preflight `.await`s AND
+        // registers `ResumableTransferSpec` upfront before `tokio::spawn`.
+        let (evicted_ids, evicted_parts) = {
+            let mut resumables = self.resumable_transfers.lock().unwrap();
             let mut cancels = self.transfer_cancels.lock().unwrap();
-            if cancels.len() >= MAX_CONCURRENT_FILE_TRANSFERS {
-                return Err(format!(
-                    "At most {MAX_CONCURRENT_FILE_TRANSFERS} concurrent file transfers are allowed per session."
+            if existing_ui_transfer_id.is_some() && !resumables.contains_key(&ui_transfer_id) {
+                return Err(TransferStartError::Other(
+                    "Transfer was cancelled before resume started.".into(),
                 ));
             }
-            cancels.insert(transfer_id, cancel_tx);
-        }
-        let cancel_guard = TransferCancelGuard {
+            if cancels.contains_key(&ui_transfer_id) {
+                return Err(TransferStartError::Other(
+                    "This transfer is already running.".into(),
+                ));
+            }
+            if cancels.len() >= MAX_CONCURRENT_FILE_TRANSFERS {
+                return Err(TransferStartError::SlotFull);
+            }
+            cancels.insert(ui_transfer_id, (wire_transfer_id, cancel_tx.clone()));
+            if use_resume {
+                Self::insert_resumable_spec_locked(
+                    &mut resumables,
+                    ResumableTransferSpec {
+                        transfer_id: ui_transfer_id,
+                        kind: ResumableTransferKind::Upload {
+                            source_path: source_path.clone(),
+                            relative_path: clean_relative_path.clone(),
+                            remote_dir: clean_remote_dir.clone(),
+                        },
+                        batch_id: batch.as_ref().map(|b| b.batch_id.clone()),
+                        batch_label: batch.as_ref().map(|b| b.batch_label.clone()),
+                        batch_done: batch.as_ref().map(|b| b.files_done.clone()),
+                        batch_failed: batch.as_ref().map(|b| b.files_failed.clone()),
+                        batch_files_total: batch.as_ref().map(|b| b.files_total).unwrap_or(0),
+                        auto_resume_attempts,
+                        paused: false,
+                    },
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        };
+        let mut cancel_guard = TransferCancelGuard {
             session: self.clone(),
-            transfer_id,
+            ui_transfer_id,
+            wire_transfer_id,
         };
 
-        let (mut wire_rx, sink_guard) = handle.register_transfer_sink(transfer_id)?;
+        let (mut wire_rx, mut sink_guard) = match handle.register_transfer_sink(wire_transfer_id) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if use_resume && existing_ui_transfer_id.is_none() {
+                    self.resumable_transfers
+                        .lock()
+                        .unwrap()
+                        .remove(&ui_transfer_id);
+                }
+                self.finalize_evicted_resumables(evicted_ids, evicted_parts);
+                return Err(TransferStartError::Other(err));
+            }
+        };
+        self.finalize_evicted_resumables(evicted_ids, evicted_parts);
 
+        let (seed_bytes, _, seed_resumed) =
+            self.seed_resume_progress_from_existing(existing_ui_transfer_id);
+        let batch_done_now = batch
+            .as_ref()
+            .map(|b| b.files_done.load(Ordering::Acquire))
+            .unwrap_or(0);
         let initial = FileTransferProgressInfo {
-            transfer_id,
+            transfer_id: ui_transfer_id,
             direction: FileTransferDirection::Upload,
             filename: clean_name.clone(),
-            bytes_transferred: 0,
+            bytes_transferred: seed_bytes.min(total_bytes),
             total_bytes,
             speed_bytes_per_sec: 0,
             status: FileTransferState::Pending,
@@ -8773,38 +9758,76 @@ impl DesktopSession {
             remote_path: None,
             sha256: None,
             error: None,
+            relative_path: clean_relative_path.clone(),
+            remote_dir: clean_remote_dir.clone(),
+            batch_id: batch.as_ref().map(|b| b.batch_id.clone()),
+            batch_label: batch.as_ref().map(|b| b.batch_label.clone()),
+            batch_files_done: batch_done_now,
+            batch_files_total: batch.as_ref().map(|b| b.files_total).unwrap_or(0),
+            resumed_from_bytes: seed_resumed.min(total_bytes),
+            can_resume: false,
             updated_at_ms: Utc::now().timestamp_millis(),
         };
         self.upsert_transfer_progress(initial.clone(), true);
 
         let sess = self.clone();
         let mut progress = initial.clone();
+        let quiet_hud = batch.is_some();
+
         tokio::spawn(async move {
-            let _cancel_guard = cancel_guard;
-            let _sink_guard = sink_guard;
+            let mut active_wire_id = wire_transfer_id;
+            let mut completion_tx = completion_tx;
 
             let finish = |sess: &Arc<DesktopSession>,
                           progress: &mut FileTransferProgressInfo,
                           status: FileTransferState,
                           err: Option<String>,
-                          hud: Option<(String, &str)>| {
+                          hud: Option<(String, &str)>,
+                          completion_tx: &mut Option<oneshot::Sender<TransferTaskOutcome>>| {
+                sess.resumable_transfers
+                    .lock()
+                    .unwrap()
+                    .remove(&ui_transfer_id);
                 progress.status = status;
-                progress.error = err;
+                progress.can_resume = false;
+                progress.error = err.clone();
+                if let Some(ref b) = batch {
+                    if status == FileTransferState::Completed {
+                        let done = b.files_done.fetch_add(1, Ordering::AcqRel) + 1;
+                        progress.batch_files_done = done;
+                    } else {
+                        if status == FileTransferState::Failed {
+                            b.files_failed.fetch_add(1, Ordering::AcqRel);
+                        }
+                        progress.batch_files_done = b.files_done.load(Ordering::Acquire);
+                    }
+                }
                 progress.updated_at_ms = Utc::now().timestamp_millis();
                 sess.upsert_transfer_progress(progress.clone(), true);
-                if let Some((text, kind)) = hud {
+                if !quiet_hud
+                    && let Some((text, kind)) = hud
+                {
                     sess.broadcast_event(SessionStreamEvent::AgentHud {
                         text,
                         kind: kind.into(),
                         timestamp: Utc::now().timestamp_millis(),
                     });
                 }
+                if let Some(tx) = completion_tx.take() {
+                    let outcome = match status {
+                        FileTransferState::Completed => TransferTaskOutcome::Completed,
+                        FileTransferState::Cancelled => TransferTaskOutcome::Cancelled,
+                        _ => TransferTaskOutcome::Failed(
+                            err.unwrap_or_else(|| "Transfer failed.".into()),
+                        ),
+                    };
+                    let _ = tx.send(outcome);
+                }
             };
 
             // 0. Open the local source file ONCE and pre-compute SHA-256 before `FileTransferBegin`
-            //    so the host verifies exact content integrity BEFORE committing `replace_file_atomically`
-            //    and BEFORE writing the audit log (eliminating both post-commit corruption windows
-            //    and double-open path/symlink TOCTOU).
+            //    so the host verifies exact content integrity BEFORE committing and eliminating
+            //    double-open path/symlink TOCTOU.
             let mut file = match tokio::fs::File::open(&source_path).await {
                 Ok(f) => f,
                 Err(e) => {
@@ -8814,7 +9837,10 @@ impl DesktopSession {
                         FileTransferState::Failed,
                         Some(format!("Failed opening local file: {e}")),
                         Some((format!("Upload failed ({clean_name}): {e}"), "warning")),
+                        &mut completion_tx,
                     );
+                    drop(sink_guard);
+                    drop(cancel_guard);
                     return;
                 }
             };
@@ -8830,19 +9856,25 @@ impl DesktopSession {
                             FileTransferState::Cancelled,
                             Some("Cancelled by user.".into()),
                             Some((format!("Upload cancelled: {clean_name}"), "warning")),
+                            &mut completion_tx,
                         );
+                        drop(sink_guard);
+                        drop(cancel_guard);
                         return;
                     }
                     let read_res = tokio::select! {
                         biased;
-                        _ = cancel_rx.changed() => {
+                        _ = wait_cancelled(&mut cancel_rx) => {
                             finish(
                                 &sess,
                                 &mut progress,
                                 FileTransferState::Cancelled,
                                 Some("Cancelled by user.".into()),
                                 Some((format!("Upload cancelled: {clean_name}"), "warning")),
+                                &mut completion_tx,
                             );
+                            drop(sink_guard);
+                            drop(cancel_guard);
                             return;
                         }
                         r = file.read(&mut pre_buf) => r,
@@ -8857,7 +9889,10 @@ impl DesktopSession {
                                 FileTransferState::Failed,
                                 Some(format!("Local read error while hashing: {e}")),
                                 Some((format!("Upload failed ({clean_name}): {e}"), "warning")),
+                                &mut completion_tx,
                             );
+                            drop(sink_guard);
+                            drop(cancel_guard);
                             return;
                         }
                     };
@@ -8873,7 +9908,10 @@ impl DesktopSession {
                                 format!("Upload failed ({clean_name}): local file changed"),
                                 "warning",
                             )),
+                            &mut completion_tx,
                         );
+                        drop(sink_guard);
+                        drop(cancel_guard);
                         return;
                     }
                 }
@@ -8887,140 +9925,477 @@ impl DesktopSession {
                             format!("Upload failed ({clean_name}): local file changed"),
                             "warning",
                         )),
+                        &mut completion_tx,
                     );
+                    drop(sink_guard);
+                    drop(cancel_guard);
                     return;
                 }
-                if let Err(e) = tokio::io::AsyncSeekExt::seek(&mut file, std::io::SeekFrom::Start(0)).await {
+                if let Err(e) =
+                    tokio::io::AsyncSeekExt::seek(&mut file, std::io::SeekFrom::Start(0)).await
+                {
                     finish(
                         &sess,
                         &mut progress,
                         FileTransferState::Failed,
                         Some(format!("Local seek error before upload: {e}")),
                         Some((format!("Upload failed ({clean_name}): {e}"), "warning")),
+                        &mut completion_tx,
                     );
+                    drop(sink_guard);
+                    drop(cancel_guard);
                     return;
                 }
                 hex_encode(&pre_hasher.finalize())
             };
 
-            if *cancel_rx.borrow() {
-                finish(
-                    &sess,
-                    &mut progress,
-                    FileTransferState::Cancelled,
-                    Some("Cancelled by user.".into()),
-                    Some((format!("Upload cancelled: {clean_name}"), "warning")),
-                );
-                return;
-            }
-
-            if let Err(err) = handle.send_file_transfer_begin(FileTransferBeginPayload {
-                transfer_id,
-                direction: FileTransferDirection::Upload,
-                filename: clean_name.clone(),
+            let resume_key = compute_upload_resume_key(
+                clean_remote_dir.as_deref().unwrap_or(""),
+                clean_relative_path.as_deref().unwrap_or(&clean_name),
                 total_bytes,
-                sha256: Some(expected_sha),
-            }) {
-                finish(
-                    &sess,
-                    &mut progress,
-                    FileTransferState::Failed,
-                    Some(err.clone()),
-                    Some((format!("Upload failed ({clean_name}): {err}"), "warning")),
-                );
-                return;
-            }
+                &expected_sha,
+            );
 
-            // Re-check cancellation immediately after `FileTransferBegin` in case `cancel_transfer`
-            // raced right before `FileTransferBegin` hit the wire (prevents orphaned host `.part`).
-            if *cancel_rx.borrow() {
-                let _ = handle.send_file_transfer_cancel(
-                    transfer_id,
-                    Some("Cancelled by user.".into()),
-                );
-                finish(
-                    &sess,
-                    &mut progress,
-                    FileTransferState::Cancelled,
-                    Some("Cancelled by user.".into()),
-                    Some((format!("Upload cancelled: {clean_name}"), "warning")),
-                );
-                return;
-            }
-
-            // 1. Wait for host acceptance before streaming bulk chunks.
-            let accepted = tokio::select! {
-                _ = cancel_rx.changed() => Err((FileTransferState::Cancelled, Some("Cancelled by user.".into()))),
-                res = tokio::time::timeout(Duration::from_secs(15), async {
-                    while let Some(msg) = wire_rx.recv().await {
-                        if let FileTransferWireMessage::Event(ev) = msg {
-                            match ev.phase {
-                                FileTransferPhase::Accepted => return Ok(()),
-                                FileTransferPhase::Cancelled => {
-                                    return Err((FileTransferState::Cancelled, ev.error.or_else(|| Some("Cancelled by host.".into()))));
-                                }
-                                FileTransferPhase::Failed => {
-                                    return Err((FileTransferState::Failed, ev.error.or_else(|| Some("Host rejected upload.".into()))));
-                                }
-                                _ => {}
-                            }
+            let pause_for_resume = |sess: &Arc<DesktopSession>,
+                                    progress: &mut FileTransferProgressInfo,
+                                    cancel_rx: &watch::Receiver<bool>,
+                                    wire_id: u64,
+                                    reason: String,
+                                    completion_tx: &mut Option<oneshot::Sender<TransferTaskOutcome>>|
+             -> bool {
+                // Strict lock order: `resumable_transfers` -> `transfer_cancels` -> `state`.
+                // Atomically checks cancel/dispose, marks `paused = true`, releases our slot, AND
+                // writes `Paused` into `st.transfers` before releasing locks so a concurrent
+                // `cancel_transfer` or fast reconnect auto-resume can never clobber `st.transfers`.
+                let paused_snapshot = {
+                    let mut resumables = sess.resumable_transfers.lock().unwrap();
+                    let mut cancels = sess.transfer_cancels.lock().unwrap();
+                    if sess.disposed.load(Ordering::Acquire) || *cancel_rx.borrow() {
+                        None
+                    } else if let Some(spec) = resumables.get_mut(&ui_transfer_id) {
+                        spec.paused = true;
+                        if cancels
+                            .get(&ui_transfer_id)
+                            .is_some_and(|(wid, _)| *wid == wire_id)
+                        {
+                            cancels.remove(&ui_transfer_id);
                         }
+                        progress.status = FileTransferState::Paused;
+                        progress.can_resume = true;
+                        progress.speed_bytes_per_sec = 0;
+                        progress.error = Some(reason);
+                        progress.updated_at_ms = Utc::now().timestamp_millis();
+                        let snap = progress.clone();
+                        let mut st = sess.state.lock().unwrap();
+                        DesktopSession::upsert_transfer_progress_locked(&mut st, snap.clone());
+                        Some(snap)
+                    } else {
+                        None
                     }
-                    Err((FileTransferState::Failed, Some("Connection closed before host accepted upload.".into())))
-                }) => {
-                    match res {
-                        Ok(inner) => inner,
-                        Err(_) => Err((FileTransferState::Failed, Some("Timed out waiting for host upload acceptance.".into()))),
-                    }
+                };
+                let Some(snap) = paused_snapshot else {
+                    return false;
+                };
+                sess.transfer_slot_notify.notify_waiters();
+                sess.broadcast_event(SessionStreamEvent::FileTransferProgress {
+                    transfer: Box::new(snap),
+                });
+                if let Some(tx) = completion_tx.take() {
+                    let _ = tx.send(TransferTaskOutcome::Paused);
                 }
+                true
             };
 
-            if let Err((st, err)) = accepted {
-                // Emit idempotent 0x30 on local cancel (in case an earlier `cancel_transfer()`
-                // arrived before `FileTransferBegin`) as well as on local timeout.
-                if (st == FileTransferState::Cancelled && *cancel_rx.borrow())
-                    || (st != FileTransferState::Cancelled
-                        && err.as_deref().is_some_and(|e| e.contains("Timed out")))
-                {
-                    let _ = handle.send_file_transfer_cancel(transfer_id, err.clone());
-                }
-                let hud = err
-                    .as_ref()
-                    .map(|e| (format!("Upload failed ({clean_name}): {e}"), "warning"));
-                finish(&sess, &mut progress, st, err, hud);
+            if *cancel_rx.borrow() {
+                finish(
+                    &sess,
+                    &mut progress,
+                    FileTransferState::Cancelled,
+                    Some("Cancelled by user.".into()),
+                    Some((format!("Upload cancelled: {clean_name}"), "warning")),
+                    &mut completion_tx,
+                );
+                drop(sink_guard);
+                drop(cancel_guard);
                 return;
             }
 
-            // 2. Stream the already-opened source file handle in 256 KiB chunks onto the bounded
-            //    lowest-priority bulk queue.
+            // 1. Negotiate `FileTransferBegin` -> `Accepted` (with at most 1 automatic `force_fresh`
+            //    restart if the host advertises a partial `.part` whose prefix SHA-256 does not match).
+            let mut negotiated: Option<(u64, Sha256)> = None;
+            let mut neg_error: Option<(FileTransferState, String, bool)> = None;
 
+            for attempt in 0..2u8 {
+                let force_fresh = attempt == 1;
+                if force_fresh {
+                    if *cancel_rx.borrow() {
+                        neg_error = Some((
+                            FileTransferState::Cancelled,
+                            "Cancelled by user.".into(),
+                            false,
+                        ));
+                        break;
+                    }
+                    let next_wire = sess.next_transfer_id.fetch_add(1, Ordering::Relaxed);
+                    let (new_rx, new_guard) = match handle.register_transfer_sink(next_wire) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            neg_error = Some((FileTransferState::Failed, err, false));
+                            break;
+                        }
+                    };
+                    drop(sink_guard);
+                    wire_rx = new_rx;
+                    sink_guard = new_guard;
+                    active_wire_id = next_wire;
+                    {
+                        let mut cancels = sess.transfer_cancels.lock().unwrap();
+                        if let Some(entry) = cancels.get_mut(&ui_transfer_id) {
+                            entry.0 = next_wire;
+                        }
+                    }
+                    cancel_guard.wire_transfer_id = next_wire;
+                    if let Err(e) =
+                        tokio::io::AsyncSeekExt::seek(&mut file, std::io::SeekFrom::Start(0)).await
+                    {
+                        neg_error = Some((
+                            FileTransferState::Failed,
+                            format!("Local seek error before upload retry: {e}"),
+                            false,
+                        ));
+                        break;
+                    }
+                }
+
+                if let Err(err) = handle.send_file_transfer_begin(FileTransferBeginPayload {
+                    transfer_id: active_wire_id,
+                    direction: FileTransferDirection::Upload,
+                    filename: clean_name.clone(),
+                    total_bytes,
+                    sha256: Some(expected_sha.clone()),
+                    relative_path: clean_relative_path.clone(),
+                    remote_dir: clean_remote_dir.clone(),
+                    resume_key: use_resume.then(|| resume_key.clone()),
+                    resume_offset: if use_resume && force_fresh {
+                        Some(0)
+                    } else {
+                        None
+                    },
+                    resume_prefix_sha256: None,
+                }) {
+                    let disconnected = err.contains("closed");
+                    neg_error = Some((FileTransferState::Failed, err, disconnected));
+                    break;
+                }
+
+                if *cancel_rx.borrow() {
+                    let _ = handle.send_file_transfer_cancel(
+                        active_wire_id,
+                        Some("Cancelled by user.".into()),
+                    );
+                    neg_error = Some((
+                        FileTransferState::Cancelled,
+                        "Cancelled by user.".into(),
+                        false,
+                    ));
+                    break;
+                }
+
+                let accept_timeout = if use_resume {
+                    Duration::from_secs(60)
+                } else {
+                    Duration::from_secs(15)
+                };
+                let accepted = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => Err((
+                        FileTransferState::Cancelled,
+                        "Cancelled by user.".to_string(),
+                        false,
+                    )),
+                    res = tokio::time::timeout(accept_timeout, async {
+                        while let Some(msg) = wire_rx.recv().await {
+                            if let FileTransferWireMessage::Event(ev) = msg {
+                                match ev.phase {
+                                    FileTransferPhase::Accepted => return Ok(ev),
+                                    FileTransferPhase::Cancelled => {
+                                        return Err((
+                                            FileTransferState::Cancelled,
+                                            ev.error.unwrap_or_else(|| "Cancelled by host.".into()),
+                                            false,
+                                        ));
+                                    }
+                                    FileTransferPhase::Failed => {
+                                        return Err((
+                                            FileTransferState::Failed,
+                                            ev.error.unwrap_or_else(|| "Host rejected upload.".into()),
+                                            false,
+                                        ));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Err((
+                            FileTransferState::Failed,
+                            "Connection closed before host accepted upload.".into(),
+                            true,
+                        ))
+                    }) => {
+                        match res {
+                            Ok(inner) => inner,
+                            Err(_) => Err((
+                                FileTransferState::Failed,
+                                "Timed out waiting for host upload acceptance.".into(),
+                                false,
+                            )),
+                        }
+                    }
+                };
+
+                match accepted {
+                    Err((st, err, disconnected)) => {
+                        if (st == FileTransferState::Cancelled && *cancel_rx.borrow())
+                            || (st != FileTransferState::Cancelled && err.contains("Timed out"))
+                        {
+                            let _ = handle.send_file_transfer_cancel(active_wire_id, Some(err.clone()));
+                        }
+                        neg_error = Some((st, err, disconnected));
+                        break;
+                    }
+                    Ok(ev) => {
+                        let offered_offset = ev.resume_offset.unwrap_or(0);
+                        if !use_resume || offered_offset == 0 {
+                            negotiated = Some((0, Sha256::new()));
+                            break;
+                        }
+                        if offered_offset > total_bytes
+                            || (offered_offset % FILE_CHUNK_SIZE as u64) != 0
+                        {
+                            let _ = handle.send_file_transfer_cancel(
+                                active_wire_id,
+                                Some("Invalid resume offset from host.".into()),
+                            );
+                            if !force_fresh {
+                                if !await_cancel_ack_before_fresh_retry(&mut wire_rx, &mut cancel_rx).await {
+                                    neg_error = if *cancel_rx.borrow() {
+                                        Some((FileTransferState::Cancelled, "Cancelled by user.".into(), false))
+                                    } else {
+                                        Some((FileTransferState::Failed, "Connection closed before fresh upload retry.".into(), true))
+                                    };
+                                    break;
+                                }
+                                continue;
+                            }
+                            neg_error = Some((
+                                FileTransferState::Failed,
+                                "Host returned invalid upload resume offset.".into(),
+                                false,
+                            ));
+                            break;
+                        }
+                        let Some(ref host_prefix_sha) = ev.resume_prefix_sha256 else {
+                            let _ = handle.send_file_transfer_cancel(
+                                active_wire_id,
+                                Some("Host omitted resume prefix digest.".into()),
+                            );
+                            if !force_fresh {
+                                if !await_cancel_ack_before_fresh_retry(&mut wire_rx, &mut cancel_rx).await {
+                                    neg_error = if *cancel_rx.borrow() {
+                                        Some((FileTransferState::Cancelled, "Cancelled by user.".into(), false))
+                                    } else {
+                                        Some((FileTransferState::Failed, "Connection closed before fresh upload retry.".into(), true))
+                                    };
+                                    break;
+                                }
+                                continue;
+                            }
+                            neg_error = Some((
+                                FileTransferState::Failed,
+                                "Host omitted resume prefix SHA-256.".into(),
+                                false,
+                            ));
+                            break;
+                        };
+                        // Verify local file bytes `[0..offered_offset]` match the host's partial
+                        // `.part` prefix SHA-256 while warming `resume_hasher` in a single pass.
+                        let mut resume_hasher = Sha256::new();
+                        let mut prefix_buf = vec![0u8; FILE_CHUNK_SIZE];
+                        let mut hashed: u64 = 0;
+                        let mut read_err: Option<(FileTransferState, String)> = None;
+                        while hashed < offered_offset {
+                            if *cancel_rx.borrow() {
+                                read_err = Some((
+                                    FileTransferState::Cancelled,
+                                    "Cancelled by user.".into(),
+                                ));
+                                break;
+                            }
+                            let want =
+                                (offered_offset - hashed).min(FILE_CHUNK_SIZE as u64) as usize;
+                            let r = tokio::select! {
+                                biased;
+                                _ = wait_cancelled(&mut cancel_rx) => {
+                                    read_err = Some((
+                                        FileTransferState::Cancelled,
+                                        "Cancelled by user.".into(),
+                                    ));
+                                    break;
+                                }
+                                res = file.read(&mut prefix_buf[..want]) => res,
+                            };
+                            match r {
+                                Ok(0) => {
+                                    read_err = Some((
+                                        FileTransferState::Failed,
+                                        "Local file shrank while verifying upload resume prefix."
+                                            .into(),
+                                    ));
+                                    break;
+                                }
+                                Ok(n) => {
+                                    resume_hasher.update(&prefix_buf[..n]);
+                                    hashed += n as u64;
+                                }
+                                Err(e) => {
+                                    read_err = Some((
+                                        FileTransferState::Failed,
+                                        format!("Local read error verifying resume prefix: {e}"),
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some((st, msg)) = read_err {
+                            let _ = handle.send_file_transfer_cancel(active_wire_id, Some(msg.clone()));
+                            neg_error = Some((st, msg, false));
+                            break;
+                        }
+                        let local_prefix_sha = hex_encode(&resume_hasher.clone().finalize());
+                        if constant_time_hex_eq(&local_prefix_sha, host_prefix_sha) {
+                            negotiated = Some((offered_offset, resume_hasher));
+                            break;
+                        }
+                        // Prefix mismatch: cancel stale partial upload, wait for host to release
+                        // its exclusive `.vxd-resume-*.part` handle (`Cancelled` ack), and retry
+                        // once with explicit `resume_offset: Some(0)` (`force_fresh`).
+                        let _ = handle.send_file_transfer_cancel(
+                            active_wire_id,
+                            Some("Resume prefix mismatch — restarting fresh.".into()),
+                        );
+                        if force_fresh {
+                            neg_error = Some((
+                                FileTransferState::Failed,
+                                "Upload resume prefix mismatch persisted after fresh restart.".into(),
+                                false,
+                            ));
+                            break;
+                        }
+                        if !await_cancel_ack_before_fresh_retry(&mut wire_rx, &mut cancel_rx).await {
+                            neg_error = if *cancel_rx.borrow() {
+                                Some((
+                                    FileTransferState::Cancelled,
+                                    "Cancelled by user.".into(),
+                                    false,
+                                ))
+                            } else {
+                                Some((
+                                    FileTransferState::Failed,
+                                    "Connection closed while resetting stale partial upload.".into(),
+                                    true,
+                                ))
+                            };
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some((st, err, disconnected)) = neg_error {
+                if disconnected
+                    && use_resume
+                    && st != FileTransferState::Cancelled
+                    && !*cancel_rx.borrow()
+                    && !sess.disposed.load(Ordering::Acquire)
+                {
+                    let paused_ok = pause_for_resume(
+                        &sess,
+                        &mut progress,
+                        &cancel_rx,
+                        active_wire_id,
+                        "Connection lost — paused for resume.".into(),
+                        &mut completion_tx,
+                    );
+                    if !paused_ok {
+                        finish(
+                            &sess,
+                            &mut progress,
+                            FileTransferState::Cancelled,
+                            Some("Cancelled by user.".into()),
+                            (!sess.disposed.load(Ordering::Acquire))
+                                .then(|| (format!("Upload cancelled: {clean_name}"), "warning")),
+                            &mut completion_tx,
+                        );
+                    }
+                    drop(sink_guard);
+                    drop(cancel_guard);
+                    if paused_ok
+                        && sess.connected_atomic.load(Ordering::Acquire)
+                        && !sess.disposed.load(Ordering::Acquire)
+                    {
+                        sess.trigger_auto_resume_paused_transfers();
+                    }
+                    return;
+                }
+                let hud = Some((
+                    if st == FileTransferState::Cancelled {
+                        format!("Upload cancelled: {clean_name}")
+                    } else {
+                        format!("Upload failed ({clean_name}): {err}")
+                    },
+                    "warning",
+                ));
+                finish(&sess, &mut progress, st, Some(err), hud, &mut completion_tx);
+                drop(sink_guard);
+                drop(cancel_guard);
+                return;
+            }
+
+            let (start_offset, mut hasher) = negotiated.unwrap_or((0, Sha256::new()));
+
+            // 2. Stream remaining chunks `[start_offset..total_bytes]` onto the bounded bulk queue.
             progress.status = FileTransferState::InProgress;
+            progress.resumed_from_bytes = start_offset;
+            progress.bytes_transferred = start_offset;
+            progress.can_resume = false;
+            progress.error = None;
             progress.updated_at_ms = Utc::now().timestamp_millis();
             sess.upsert_transfer_progress(progress.clone(), true);
 
             let mut buf = vec![0u8; FILE_CHUNK_SIZE];
-            let mut hasher = Sha256::new();
-            let mut offset: u64 = 0;
-            let mut seq: u32 = 0;
+            let mut offset: u64 = start_offset;
+            let mut seq: u32 = (start_offset / FILE_CHUNK_SIZE as u64) as u32;
             let started = Instant::now();
-            let mut last_emit = Instant::now();
-            let mut stream_err: Option<(FileTransferState, String, bool)> = None;
+            let mut last_emit: Option<Instant> = None;
+            // Tuple: (state, error_msg, notify_host, is_transport_disconnect)
+            let mut stream_err: Option<(FileTransferState, String, bool, bool)> = None;
 
-            if total_bytes == 0 {
+            if offset >= total_bytes {
+                // Covers both 0-byte uploads and resumed uploads where host already holds 100% of bytes.
                 let chunk = FileChunkPayload {
-                    transfer_id,
-                    seq: 0,
-                    offset: 0,
+                    transfer_id: active_wire_id,
+                    seq,
+                    offset,
                     eof: true,
                     data: Vec::new(),
                 };
                 let send_fut = handle.send_file_chunk_upload(chunk);
                 tokio::pin!(send_fut);
-                let send_res: Result<(), (FileTransferState, String, bool)> = loop {
+                let send_res: Result<(), (FileTransferState, String, bool, bool)> = loop {
                     tokio::select! {
                         biased;
-                        _ = cancel_rx.changed() => {
-                            break Err((FileTransferState::Cancelled, "Cancelled by user.".to_string(), false));
+                        _ = wait_cancelled(&mut cancel_rx) => {
+                            break Err((FileTransferState::Cancelled, "Cancelled by user.".to_string(), false, false));
                         }
                         wire_opt = wire_rx.recv() => {
                             match wire_opt {
@@ -9030,12 +10405,14 @@ impl DesktopSession {
                                             FileTransferState::Cancelled,
                                             ev.error.unwrap_or_else(|| "Cancelled by host.".into()),
                                             false,
+                                            false,
                                         ));
                                     }
                                     FileTransferPhase::Failed => {
                                         break Err((
                                             FileTransferState::Failed,
                                             ev.error.unwrap_or_else(|| "Host aborted upload.".into()),
+                                            false,
                                             false,
                                         ));
                                     }
@@ -9047,6 +10424,7 @@ impl DesktopSession {
                                         FileTransferState::Failed,
                                         "Connection closed during upload.".to_string(),
                                         false,
+                                        true,
                                     ));
                                 }
                             }
@@ -9058,7 +10436,8 @@ impl DesktopSession {
                                 } else {
                                     FileTransferState::Failed
                                 };
-                                (st, e, false)
+                                let disc = st == FileTransferState::Failed && e.contains("closed");
+                                (st, e, false, disc)
                             });
                         }
                     }
@@ -9069,10 +10448,14 @@ impl DesktopSession {
             } else {
                 while offset < total_bytes {
                     if *cancel_rx.borrow() {
-                        stream_err = Some((FileTransferState::Cancelled, "Cancelled by user.".into(), false));
+                        stream_err = Some((
+                            FileTransferState::Cancelled,
+                            "Cancelled by user.".into(),
+                            false,
+                            false,
+                        ));
                         break;
                     }
-                    // Also observe unsolicited host abort/cancel events immediately.
                     while let Ok(msg) = wire_rx.try_recv() {
                         if let FileTransferWireMessage::Event(ev) = msg {
                             match ev.phase {
@@ -9081,6 +10464,7 @@ impl DesktopSession {
                                         FileTransferState::Cancelled,
                                         ev.error.unwrap_or_else(|| "Cancelled by host.".into()),
                                         false,
+                                        false,
                                     ));
                                     break;
                                 }
@@ -9088,6 +10472,7 @@ impl DesktopSession {
                                     stream_err = Some((
                                         FileTransferState::Failed,
                                         ev.error.unwrap_or_else(|| "Host aborted upload.".into()),
+                                        false,
                                         false,
                                     ));
                                     break;
@@ -9107,6 +10492,7 @@ impl DesktopSession {
                                 FileTransferState::Failed,
                                 "Local file shrank during upload.".into(),
                                 true,
+                                false,
                             ));
                             break;
                         }
@@ -9116,6 +10502,7 @@ impl DesktopSession {
                                 FileTransferState::Failed,
                                 format!("Local read error: {e}"),
                                 true,
+                                false,
                             ));
                             break;
                         }
@@ -9123,7 +10510,6 @@ impl DesktopSession {
                     let next_offset = offset + n as u64;
                     let eof = next_offset >= total_bytes;
                     if eof {
-                        // Probe 1 extra byte to catch files that grew mid-upload before sending EOF.
                         let mut extra = [0u8; 1];
                         match file.read(&mut extra).await {
                             Ok(0) => {}
@@ -9132,6 +10518,7 @@ impl DesktopSession {
                                     FileTransferState::Failed,
                                     "Local file grew during upload.".into(),
                                     true,
+                                    false,
                                 ));
                                 break;
                             }
@@ -9140,6 +10527,7 @@ impl DesktopSession {
                                     FileTransferState::Failed,
                                     format!("Local read error at EOF: {e}"),
                                     true,
+                                    false,
                                 ));
                                 break;
                             }
@@ -9147,21 +10535,19 @@ impl DesktopSession {
                     }
                     hasher.update(&buf[..n]);
                     let chunk = FileChunkPayload {
-                        transfer_id,
+                        transfer_id: active_wire_id,
                         seq,
                         offset,
                         eof,
                         data: buf[..n].to_vec(),
                     };
-                    // Select on `wire_rx.recv()` alongside `send_file_chunk_upload` so host-side
-                    // aborts (`allow_files = false`, disk full) interrupt slow WAN uploads immediately.
                     let send_fut = handle.send_file_chunk_upload(chunk);
                     tokio::pin!(send_fut);
-                    let send_res: Result<(), (FileTransferState, String, bool)> = loop {
+                    let send_res: Result<(), (FileTransferState, String, bool, bool)> = loop {
                         tokio::select! {
                             biased;
-                            _ = cancel_rx.changed() => {
-                                break Err((FileTransferState::Cancelled, "Cancelled by user.".to_string(), false));
+                            _ = wait_cancelled(&mut cancel_rx) => {
+                                break Err((FileTransferState::Cancelled, "Cancelled by user.".to_string(), false, false));
                             }
                             wire_opt = wire_rx.recv() => {
                                 match wire_opt {
@@ -9171,12 +10557,14 @@ impl DesktopSession {
                                                 FileTransferState::Cancelled,
                                                 ev.error.unwrap_or_else(|| "Cancelled by host.".into()),
                                                 false,
+                                                false,
                                             ));
                                         }
                                         FileTransferPhase::Failed => {
                                             break Err((
                                                 FileTransferState::Failed,
                                                 ev.error.unwrap_or_else(|| "Host aborted upload.".into()),
+                                                false,
                                                 false,
                                             ));
                                         }
@@ -9188,6 +10576,7 @@ impl DesktopSession {
                                             FileTransferState::Failed,
                                             "Connection closed during upload.".to_string(),
                                             false,
+                                            true,
                                         ));
                                     }
                                 }
@@ -9199,7 +10588,8 @@ impl DesktopSession {
                                     } else {
                                         FileTransferState::Failed
                                     };
-                                    (st, e, false)
+                                    let disc = st == FileTransferState::Failed && e.contains("closed");
+                                    (st, e, false, disc)
                                 });
                             }
                         }
@@ -9212,19 +10602,56 @@ impl DesktopSession {
                     offset = next_offset;
                     seq = seq.wrapping_add(1);
                     let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                    let sent_this_attempt = offset.saturating_sub(start_offset);
                     progress.bytes_transferred = offset;
-                    progress.speed_bytes_per_sec = (offset as f64 / elapsed).round() as u64;
-                    if eof || last_emit.elapsed() >= Duration::from_millis(100) {
+                    progress.speed_bytes_per_sec =
+                        (sent_this_attempt as f64 / elapsed).round() as u64;
+                    if eof || last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(100)) {
                         progress.updated_at_ms = Utc::now().timestamp_millis();
                         sess.upsert_transfer_progress(progress.clone(), true);
-                        last_emit = Instant::now();
+                        last_emit = Some(Instant::now());
                     }
                 }
             }
 
-            if let Some((st, msg, notify_host)) = stream_err {
+            if let Some((st, msg, notify_host, disconnected)) = stream_err {
+                if disconnected
+                    && use_resume
+                    && st != FileTransferState::Cancelled
+                    && !*cancel_rx.borrow()
+                    && !sess.disposed.load(Ordering::Acquire)
+                {
+                    let paused_ok = pause_for_resume(
+                        &sess,
+                        &mut progress,
+                        &cancel_rx,
+                        active_wire_id,
+                        "Connection interrupted — paused for resume.".into(),
+                        &mut completion_tx,
+                    );
+                    if !paused_ok {
+                        finish(
+                            &sess,
+                            &mut progress,
+                            FileTransferState::Cancelled,
+                            Some("Cancelled by user.".into()),
+                            (!sess.disposed.load(Ordering::Acquire))
+                                .then(|| (format!("Upload cancelled: {clean_name}"), "warning")),
+                            &mut completion_tx,
+                        );
+                    }
+                    drop(sink_guard);
+                    drop(cancel_guard);
+                    if paused_ok
+                        && sess.connected_atomic.load(Ordering::Acquire)
+                        && !sess.disposed.load(Ordering::Acquire)
+                    {
+                        sess.trigger_auto_resume_paused_transfers();
+                    }
+                    return;
+                }
                 if notify_host {
-                    let _ = handle.send_file_transfer_cancel(transfer_id, Some(msg.clone()));
+                    let _ = handle.send_file_transfer_cancel(active_wire_id, Some(msg.clone()));
                 }
                 let hud = Some((
                     if st == FileTransferState::Cancelled {
@@ -9234,53 +10661,67 @@ impl DesktopSession {
                     },
                     "warning",
                 ));
-                finish(&sess, &mut progress, st, Some(msg), hud);
+                finish(&sess, &mut progress, st, Some(msg), hud, &mut completion_tx);
+                drop(sink_guard);
+                drop(cancel_guard);
                 return;
             }
 
             // 3. Wait for final host commit & SHA-256 verification.
             let local_sha_hex = hex_encode(&hasher.finalize());
             let final_res = if *cancel_rx.borrow() {
-                Err((FileTransferState::Cancelled, "Cancelled by user.".to_string()))
+                Err((
+                    FileTransferState::Cancelled,
+                    "Cancelled by user.".to_string(),
+                    false,
+                ))
             } else {
                 tokio::select! {
-                biased;
-                _ = cancel_rx.changed() => Err((FileTransferState::Cancelled, "Cancelled by user.".to_string())),
-                res = tokio::time::timeout(Duration::from_secs(30), async {
-                    while let Some(msg) = wire_rx.recv().await {
-                        if let FileTransferWireMessage::Event(ev) = msg {
-                            match ev.phase {
-                                FileTransferPhase::Completed => return Ok(ev),
-                                FileTransferPhase::Cancelled => {
-                                    return Err((
-                                        FileTransferState::Cancelled,
-                                        ev.error.unwrap_or_else(|| "Cancelled by host.".into()),
-                                    ));
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => Err((
+                        FileTransferState::Cancelled,
+                        "Cancelled by user.".to_string(),
+                        false,
+                    )),
+                    res = tokio::time::timeout(Duration::from_secs(30), async {
+                        while let Some(msg) = wire_rx.recv().await {
+                            if let FileTransferWireMessage::Event(ev) = msg {
+                                match ev.phase {
+                                    FileTransferPhase::Completed => return Ok(ev),
+                                    FileTransferPhase::Cancelled => {
+                                        return Err((
+                                            FileTransferState::Cancelled,
+                                            ev.error.unwrap_or_else(|| "Cancelled by host.".into()),
+                                            false,
+                                        ));
+                                    }
+                                    FileTransferPhase::Failed => {
+                                        return Err((
+                                            FileTransferState::Failed,
+                                            ev.error.unwrap_or_else(|| "Host failed to finalize upload.".into()),
+                                            false,
+                                        ));
+                                    }
+                                    _ => {}
                                 }
-                                FileTransferPhase::Failed => {
-                                    return Err((
-                                        FileTransferState::Failed,
-                                        ev.error.unwrap_or_else(|| "Host failed to finalize upload.".into()),
-                                    ));
-                                }
-                                _ => {}
                             }
                         }
-                    }
-                    Err((
-                        FileTransferState::Failed,
-                        "Connection closed before upload confirmation.".into(),
-                    ))
-                }) => {
-                    match res {
-                        Ok(inner) => inner,
-                        Err(_) => Err((
+                        Err((
                             FileTransferState::Failed,
-                            "Timed out waiting for host upload confirmation.".into(),
-                        )),
+                            "Connection closed before upload confirmation.".into(),
+                            true,
+                        ))
+                    }) => {
+                        match res {
+                            Ok(inner) => inner,
+                            Err(_) => Err((
+                                FileTransferState::Failed,
+                                "Timed out waiting for host upload confirmation.".into(),
+                                false,
+                            )),
+                        }
                     }
                 }
-            }
             };
 
             match final_res {
@@ -9291,11 +10732,11 @@ impl DesktopSession {
                             &mut progress,
                             FileTransferState::Failed,
                             Some("Remote host omitted SHA-256 checksum on upload completion.".into()),
-                            Some((
-                                format!("Upload integrity error: {clean_name}"),
-                                "warning",
-                            )),
+                            Some((format!("Upload integrity error: {clean_name}"), "warning")),
+                            &mut completion_tx,
                         );
+                        drop(sink_guard);
+                        drop(cancel_guard);
                         return;
                     };
                     let matched = host_sha.len() == local_sha_hex.len()
@@ -9306,11 +10747,11 @@ impl DesktopSession {
                             &mut progress,
                             FileTransferState::Failed,
                             Some("SHA-256 checksum mismatch reported by remote host.".into()),
-                            Some((
-                                format!("Upload integrity error: {clean_name}"),
-                                "warning",
-                            )),
+                            Some((format!("Upload integrity error: {clean_name}"), "warning")),
+                            &mut completion_tx,
                         );
+                        drop(sink_guard);
+                        drop(cancel_guard);
                         return;
                     }
                     if let Some(ref sp) = ev.saved_path
@@ -9335,12 +10776,48 @@ impl DesktopSession {
                         FileTransferState::Completed,
                         None,
                         Some((format!("Uploaded {clean_name} -> {dest}"), "info")),
+                        &mut completion_tx,
                     );
                 }
-                Err((st, err)) => {
-                    // Only emit 0x30 on timeout (not user cancel, which `cancel_transfer` already sent).
+                Err((st, err, disconnected)) => {
+                    if disconnected
+                        && use_resume
+                        && st != FileTransferState::Cancelled
+                        && !*cancel_rx.borrow()
+                        && !sess.disposed.load(Ordering::Acquire)
+                    {
+                        let paused_ok = pause_for_resume(
+                            &sess,
+                            &mut progress,
+                            &cancel_rx,
+                            active_wire_id,
+                            "Connection lost awaiting upload confirmation — paused for resume."
+                                .into(),
+                            &mut completion_tx,
+                        );
+                        if !paused_ok {
+                            finish(
+                                &sess,
+                                &mut progress,
+                                FileTransferState::Cancelled,
+                                Some("Cancelled by user.".into()),
+                                (!sess.disposed.load(Ordering::Acquire))
+                                    .then(|| (format!("Upload cancelled: {clean_name}"), "warning")),
+                                &mut completion_tx,
+                            );
+                        }
+                        drop(sink_guard);
+                        drop(cancel_guard);
+                        if paused_ok
+                            && sess.connected_atomic.load(Ordering::Acquire)
+                            && !sess.disposed.load(Ordering::Acquire)
+                        {
+                            sess.trigger_auto_resume_paused_transfers();
+                        }
+                        return;
+                    }
                     if st == FileTransferState::Failed && err.contains("Timed out") {
-                        let _ = handle.send_file_transfer_cancel(transfer_id, Some(err.clone()));
+                        let _ = handle.send_file_transfer_cancel(active_wire_id, Some(err.clone()));
                     }
                     finish(
                         &sess,
@@ -9355,126 +10832,784 @@ impl DesktopSession {
                             },
                             "warning",
                         )),
+                        &mut completion_tx,
                     );
                 }
             }
+            drop(sink_guard);
+            drop(cancel_guard);
         });
 
         Ok(initial)
     }
 
+    /// Recursively streams a local directory to a `v0.1.28+` Versyx Native host (into
+    /// `VersyxDesk Transfers` when `remote_dir` is `None`, or into a browsed folder when
+    /// `remote_dir` is `Some(...)`). Skips symlinks/NTFS junctions and respects concurrency caps.
+    pub async fn upload_folder_from_path(
+        self: &Arc<Self>,
+        source_dir: PathBuf,
+        remote_dir: Option<String>,
+    ) -> Result<FolderBatchStartInfo, String> {
+        let clean_remote_dir = match remote_dir {
+            Some(ref s) if !s.trim().is_empty() => Some(sanitize_remote_browse_path(s)?),
+            _ => None,
+        };
+        let handle = self.require_file_browser_handle(clean_remote_dir.is_some())?;
+        let (supported, max_bytes) = handle.file_transfer_v2_capabilities();
+        if !supported {
+            return Err("Remote host does not support chunked file transfers.".into());
+        }
+
+        let dir_for_walk = source_dir.clone();
+        let walk = tokio::task::spawn_blocking(move || {
+            walk_local_folder_for_upload(&dir_for_walk, max_bytes)
+        })
+        .await
+        .map_err(|e| format!("Folder scan failed: {e}"))??;
+
+        let can_create_empty = clean_remote_dir.is_some();
+        if walk.files.is_empty() && (!can_create_empty || walk.empty_dirs.is_empty()) {
+            return Err("Selected folder contains no uploadable regular files.".into());
+        }
+
+        let batch_id = format!("batch-{}", random_hex(4));
+        let (batch_cancel_tx, mut batch_cancel_rx) = watch::channel(false);
+        self.batch_cancels
+            .lock()
+            .unwrap()
+            .insert(batch_id.clone(), batch_cancel_tx);
+
+        let files_total = walk.files.len().min(u32::MAX as usize) as u32;
+        let empty_dirs_total = walk.empty_dirs.len().min(u32::MAX as usize) as u32;
+        let start_info = FolderBatchStartInfo {
+            batch_id: batch_id.clone(),
+            label: walk.root_name.clone(),
+            direction: FileTransferDirection::Upload,
+            files_total,
+            empty_dirs_total,
+            total_bytes: walk.total_bytes,
+            truncated: walk.truncated,
+            destination: clean_remote_dir.clone(),
+        };
+
+        let sess = self.clone();
+        let batch_ctx = TransferBatchContext {
+            batch_id: batch_id.clone(),
+            batch_label: walk.root_name.clone(),
+            files_done: Arc::new(AtomicU32::new(0)),
+            files_failed: Arc::new(AtomicU32::new(0)),
+            files_total,
+        };
+        tokio::spawn(async move {
+            let _batch_guard = BatchCancelGuard {
+                session: sess.clone(),
+                batch_id: batch_id.clone(),
+            };
+
+            // When uploading into a browsed remote directory, create empty leaf folders upfront
+            // while deduplicating shared ancestor paths so we never send redundant `CreateDir` RPCs.
+            if let Some(ref base_remote) = clean_remote_dir {
+                let mut created_ancestors: HashSet<String> = HashSet::new();
+                for empty_rel in &walk.empty_dirs {
+                    if *batch_cancel_rx.borrow() || sess.disposed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let mut cur_parent = base_remote.clone();
+                    for seg in empty_rel.split('/') {
+                        let next_path = join_windows_browse_path(&cur_parent, seg);
+                        let key = next_path.to_ascii_lowercase();
+                        if created_ancestors.insert(key) {
+                            let _ = sess.create_remote_dir(&cur_parent, seg).await;
+                        }
+                        cur_parent = next_path;
+                    }
+                }
+            }
+
+            let batch_sem = Arc::new(Semaphore::new(2));
+            let mut join_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+            let paused_seen = Arc::new(AtomicBool::new(false));
+
+            for item in walk.files {
+                if *batch_cancel_rx.borrow() || sess.disposed.load(Ordering::Acquire) {
+                    break;
+                }
+                let permit = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut batch_cancel_rx) => break,
+                    p = batch_sem.clone().acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
+                loop {
+                    if !sess.wait_for_transfer_slot(&mut batch_cancel_rx).await {
+                        drop(permit);
+                        break;
+                    }
+                    let (done_tx, done_rx) = oneshot::channel();
+                    match sess
+                        .start_chunked_upload_internal(
+                            item.local_path.clone(),
+                            Some(item.relative_path.clone()),
+                            clean_remote_dir.clone(),
+                            None,
+                            Some(batch_ctx.clone()),
+                            Some(done_tx),
+                            0,
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            let paused_ref = paused_seen.clone();
+                            join_handles.push(tokio::spawn(async move {
+                                match done_rx.await {
+                                    Ok(TransferTaskOutcome::Failed(err)) => {
+                                        tracing::debug!(error = %err, "Folder upload file failed");
+                                    }
+                                    Ok(TransferTaskOutcome::Paused) => {
+                                        paused_ref.store(true, Ordering::Release);
+                                    }
+                                    _ => {}
+                                }
+                                drop(permit);
+                            }));
+                            break;
+                        }
+                        Err(TransferStartError::SlotFull) => {
+                            // Another concurrent transfer or auto-resume claimed the slot; wait and retry cleanly.
+                            continue;
+                        }
+                        Err(TransferStartError::Other(err)) => {
+                            drop(permit);
+                            batch_ctx.files_failed.fetch_add(1, Ordering::AcqRel);
+                            tracing::debug!(error = %err, "Folder upload item skipped/failed to start");
+                            break;
+                        }
+                    }
+                }
+            }
+
+            for jh in join_handles {
+                let _ = jh.await;
+            }
+
+            let remaining_paused = if paused_seen.load(Ordering::Acquire) {
+                sess.wait_for_batch_paused_settlement(&batch_id, &mut batch_cancel_rx)
+                    .await
+            } else {
+                0
+            };
+
+            if !sess.disposed.load(Ordering::Acquire) {
+                let done = batch_ctx.files_done.load(Ordering::Acquire);
+                let failed = batch_ctx.files_failed.load(Ordering::Acquire);
+                let text = if *batch_cancel_rx.borrow() {
+                    format!("Folder upload cancelled: {} ({done}/{files_total})", batch_ctx.batch_label)
+                } else if remaining_paused > 0 {
+                    format!(
+                        "Folder upload paused: {} ({done}/{files_total} done, {remaining_paused} paused for resume)",
+                        batch_ctx.batch_label
+                    )
+                } else if failed > 0 {
+                    format!(
+                        "Uploaded folder {} ({done}/{files_total} files, {failed} failed)",
+                        batch_ctx.batch_label
+                    )
+                } else {
+                    format!(
+                        "Uploaded folder {} ({done}/{files_total} files)",
+                        batch_ctx.batch_label
+                    )
+                };
+                sess.broadcast_event(SessionStreamEvent::AgentHud {
+                    text,
+                    kind: if failed > 0 || remaining_paused > 0 || *batch_cancel_rx.borrow() {
+                        "warning"
+                    } else {
+                        "info"
+                    }
+                    .into(),
+                    timestamp: Utc::now().timestamp_millis(),
+                });
+            }
+        });
+
+        Ok(start_info)
+    }
+
     /// Pulls a regular file from the remote host's `VersyxDesk Transfers` directory into
     /// `%USERPROFILE%\Downloads\VersyxDesk\` (or `dest_dir_override` for tests) using collision-safe
-    /// naming, atomic `.vxd-part-*.tmp` staging, and mandatory SHA-256 verification.
+    /// naming, atomic `.vxd-resume-*.part` / `.vxd-part-*.tmp` staging, and mandatory SHA-256 verification.
     pub async fn start_remote_file_pull(
         self: &Arc<Self>,
         raw_filename: &str,
         dest_dir_override: Option<PathBuf>,
     ) -> Result<FileTransferProgressInfo, String> {
-        let clean_name = sanitize_native_filename(raw_filename)?;
-        let handle = self
-            .native_handle()
-            .ok_or_else(|| "Remote file pull requires an active Versyx Native connection.".to_string())?;
-        let (supported, max_bytes) = handle.file_transfer_v2_capabilities();
-        if !supported {
-            return Err(
-                "Remote host does not support pulling files (upgrade VersyxDesk-Host to v0.1.16+)."
-                    .into(),
-            );
+        self.start_remote_file_pull_from_dir(raw_filename, None, dest_dir_override)
+            .await
+    }
+
+    /// Pulls a regular file from `VersyxDesk Transfers` (`remote_dir == None`) or from a browsed
+    /// remote directory (`remote_dir == Some(...)`, requires `v0.1.28+` host with Remote File Browser).
+    pub async fn start_remote_file_pull_from_dir(
+        self: &Arc<Self>,
+        raw_filename: &str,
+        remote_dir: Option<String>,
+        dest_dir_override: Option<PathBuf>,
+    ) -> Result<FileTransferProgressInfo, String> {
+        let dest_dir = dest_dir_override.unwrap_or_else(resolve_default_downloads_dir);
+        self.start_remote_file_pull_internal(
+            raw_filename,
+            None,
+            None,
+            remote_dir,
+            dest_dir,
+            true,
+            None,
+            None,
+            None,
+            None,
+            0,
+        )
+        .await
+        .map_err(TransferStartError::into_message)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_remote_file_pull_internal(
+        self: &Arc<Self>,
+        raw_filename: &str,
+        relative_path: Option<String>,
+        local_relative_path: Option<String>,
+        remote_dir: Option<String>,
+        dest_dir: PathBuf,
+        collision_safe: bool,
+        existing_ui_transfer_id: Option<u64>,
+        existing_resume_key: Option<(String, PathBuf)>,
+        batch: Option<TransferBatchContext>,
+        completion_tx: Option<oneshot::Sender<TransferTaskOutcome>>,
+        auto_resume_attempts: u32,
+    ) -> Result<FileTransferProgressInfo, TransferStartError> {
+        let clean_remote_dir = match remote_dir {
+            Some(ref s) if !s.trim().is_empty() => {
+                Some(sanitize_remote_browse_path(s).map_err(TransferStartError::Other)?)
+            }
+            _ => None,
+        };
+        let clean_relative_path = match relative_path {
+            Some(ref s) if !s.trim().is_empty() => Some(
+                sanitize_native_relative_path(s)
+                    .map_err(TransferStartError::Other)?
+                    .join("/"),
+            ),
+            _ => None,
+        };
+        let clean_local_rel = match local_relative_path {
+            Some(ref s) if !s.trim().is_empty() => Some(
+                sanitize_native_relative_path(s)
+                    .map_err(TransferStartError::Other)?
+                    .join("/"),
+            ),
+            _ => None,
+        };
+        let is_extended = clean_remote_dir.is_some() || clean_relative_path.is_some();
+        let clean_name = if is_extended {
+            validate_strict_windows_segment(raw_filename).map_err(TransferStartError::Other)?
+        } else {
+            sanitize_native_filename(raw_filename).map_err(TransferStartError::Other)?
+        };
+        if let Some(ref rel) = clean_relative_path
+            && rel.rsplit('/').next() != Some(clean_name.as_str())
+        {
+            return Err(TransferStartError::Other(
+                "Relative download path leaf segment must match filename.".into(),
+            ));
         }
 
-        let dest_dir = dest_dir_override.unwrap_or_else(resolve_default_downloads_dir);
+        let handle = self.native_handle().ok_or_else(|| {
+            TransferStartError::Other(
+                "Remote file pull requires an active Versyx Native connection.".to_string(),
+            )
+        })?;
+        let (supported, max_bytes) = handle.file_transfer_v2_capabilities();
+        if !supported {
+            return Err(TransferStartError::Other(
+                "Remote host does not support pulling files (upgrade VersyxDesk-Host to v0.1.16+)."
+                    .into(),
+            ));
+        }
+        let m15_supported = handle.file_browser_supported();
+        if is_extended && !m15_supported {
+            return Err(TransferStartError::Other(
+                "Recursive folders and Remote File Browser pulls require VersyxDesk Host v0.1.28+."
+                    .into(),
+            ));
+        }
+        if clean_remote_dir.is_some() {
+            let _ = self
+                .require_file_browser_handle(true)
+                .map_err(TransferStartError::Other)?;
+        }
+
         let dir_check = dest_dir.clone();
+        let sweep_stale = batch.is_none();
         tokio::task::spawn_blocking(move || {
             ensure_safe_download_dir(&dir_check)?;
-            // Best-effort sweep of orphaned `.vxd-part-*.tmp` files older than 24h from prior crashes.
-            let _ = cleanup_stale_part_files(
-                &dir_check,
-                ".vxd-part-",
-                Duration::from_secs(24 * 60 * 60),
-            );
+            if sweep_stale {
+                // Best-effort sweep of orphaned temp & resume files older than 24h from prior crashes.
+                let _ = cleanup_stale_part_files(
+                    &dir_check,
+                    ".vxd-part-",
+                    Duration::from_secs(24 * 60 * 60),
+                );
+                let _ = cleanup_stale_files_with_affix(
+                    &dir_check,
+                    RESUME_PART_FILE_PREFIX,
+                    RESUME_PART_FILE_SUFFIX,
+                    Duration::from_secs(24 * 60 * 60),
+                );
+            }
             Ok::<(), String>(())
         })
         .await
-        .map_err(|e| format!("Download directory check failed: {e}"))??;
+        .map_err(|e| TransferStartError::Other(format!("Download directory check failed: {e}")))?
+        .map_err(TransferStartError::Other)?;
 
-        let transfer_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed);
-        let (cancel_tx, mut cancel_rx) = watch::channel(false);
-        {
-            let mut cancels = self.transfer_cancels.lock().unwrap();
-            if cancels.len() >= MAX_CONCURRENT_FILE_TRANSFERS {
-                return Err(format!(
-                    "At most {MAX_CONCURRENT_FILE_TRANSFERS} concurrent file transfers are allowed per session."
-                ));
+        let (ui_transfer_id, wire_transfer_id) = match existing_ui_transfer_id {
+            Some(existing) => (
+                existing,
+                self.next_transfer_id.fetch_add(1, Ordering::Relaxed),
+            ),
+            None => {
+                let id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed);
+                (id, id)
             }
-            cancels.insert(transfer_id, cancel_tx);
-        }
-        let cancel_guard = TransferCancelGuard {
-            session: self.clone(),
-            transfer_id,
         };
 
-        let (mut wire_rx, sink_guard) = handle.register_transfer_sink(transfer_id)?;
+        let (resume_key, part_path) = if let Some((rk, pp)) = existing_resume_key {
+            (rk, pp)
+        } else if m15_supported {
+            let scope = format!(
+                "{}|{}|{}",
+                self.host.id,
+                clean_remote_dir.as_deref().unwrap_or(""),
+                dest_dir.to_string_lossy()
+            );
+            let rk = compute_download_resume_key(
+                &scope,
+                clean_relative_path.as_deref().unwrap_or(&clean_name),
+                0,
+                0,
+            );
+            let fname = resume_part_filename(&rk).map_err(TransferStartError::Other)?;
+            (rk, dest_dir.join(fname))
+        } else {
+            (
+                String::new(),
+                dest_dir.join(format!(
+                    ".vxd-part-{wire_transfer_id}-{}.tmp",
+                    random_hex(4)
+                )),
+            )
+        };
 
-        handle.send_file_transfer_begin(FileTransferBeginPayload {
-            transfer_id,
-            direction: FileTransferDirection::Download,
-            filename: clean_name.clone(),
-            total_bytes: 0,
-            sha256: None,
-        })?;
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        // Strict lock order: `resumable_transfers` -> `transfer_cancels`. Atomically verifies
+        // resumed transfers were not cancelled across `.await`, checks duplicate download
+        // `(resume_key, part_path)` collisions, and registers `ResumableTransferSpec` upfront.
+        let (evicted_ids, evicted_parts) = {
+            let mut resumables = self.resumable_transfers.lock().unwrap();
+            let mut cancels = self.transfer_cancels.lock().unwrap();
+            if existing_ui_transfer_id.is_some() && !resumables.contains_key(&ui_transfer_id) {
+                return Err(TransferStartError::Other(
+                    "Transfer was cancelled before resume started.".into(),
+                ));
+            }
+            if m15_supported {
+                let duplicate = resumables.iter().any(|(&tid, spec)| {
+                    tid != ui_transfer_id
+                        && matches!(
+                            &spec.kind,
+                            ResumableTransferKind::Download {
+                                resume_key: rk,
+                                part_path: pp,
+                                ..
+                            } if rk == &resume_key || pp == &part_path
+                        )
+                });
+                if duplicate {
+                    return Err(TransferStartError::Other(
+                        "This file download is already in progress or paused (resume or cancel the existing transfer first)."
+                            .into(),
+                    ));
+                }
+            }
+            if cancels.contains_key(&ui_transfer_id) {
+                return Err(TransferStartError::Other(
+                    "This transfer is already running.".into(),
+                ));
+            }
+            if cancels.len() >= MAX_CONCURRENT_FILE_TRANSFERS {
+                return Err(TransferStartError::SlotFull);
+            }
+            cancels.insert(ui_transfer_id, (wire_transfer_id, cancel_tx));
+            if m15_supported {
+                Self::insert_resumable_spec_locked(
+                    &mut resumables,
+                    ResumableTransferSpec {
+                        transfer_id: ui_transfer_id,
+                        kind: ResumableTransferKind::Download {
+                            filename: clean_name.clone(),
+                            relative_path: clean_relative_path.clone(),
+                            local_relative_path: clean_local_rel.clone(),
+                            remote_dir: clean_remote_dir.clone(),
+                            dest_dir: dest_dir.clone(),
+                            part_path: part_path.clone(),
+                            collision_safe,
+                            resume_key: resume_key.clone(),
+                        },
+                        batch_id: batch.as_ref().map(|b| b.batch_id.clone()),
+                        batch_label: batch.as_ref().map(|b| b.batch_label.clone()),
+                        batch_done: batch.as_ref().map(|b| b.files_done.clone()),
+                        batch_failed: batch.as_ref().map(|b| b.files_failed.clone()),
+                        batch_files_total: batch.as_ref().map(|b| b.files_total).unwrap_or(0),
+                        auto_resume_attempts,
+                        paused: false,
+                    },
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        };
+        let cancel_guard = TransferCancelGuard {
+            session: self.clone(),
+            ui_transfer_id,
+            wire_transfer_id,
+        };
 
+        let (mut wire_rx, sink_guard) = match handle.register_transfer_sink(wire_transfer_id) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if m15_supported && existing_ui_transfer_id.is_none() {
+                    self.resumable_transfers
+                        .lock()
+                        .unwrap()
+                        .remove(&ui_transfer_id);
+                }
+                self.finalize_evicted_resumables(evicted_ids, evicted_parts);
+                return Err(TransferStartError::Other(err));
+            }
+        };
+        self.finalize_evicted_resumables(evicted_ids, evicted_parts);
+
+        let (seed_bytes, seed_total, seed_resumed) =
+            self.seed_resume_progress_from_existing(existing_ui_transfer_id);
+        let batch_done_now = batch
+            .as_ref()
+            .map(|b| b.files_done.load(Ordering::Acquire))
+            .unwrap_or(0);
         let initial = FileTransferProgressInfo {
-            transfer_id,
+            transfer_id: ui_transfer_id,
             direction: FileTransferDirection::Download,
             filename: clean_name.clone(),
-            bytes_transferred: 0,
-            total_bytes: 0,
+            bytes_transferred: seed_bytes,
+            total_bytes: seed_total,
             speed_bytes_per_sec: 0,
             status: FileTransferState::Pending,
             local_path: None,
             remote_path: None,
             sha256: None,
             error: None,
+            relative_path: clean_relative_path.clone(),
+            remote_dir: clean_remote_dir.clone(),
+            batch_id: batch.as_ref().map(|b| b.batch_id.clone()),
+            batch_label: batch.as_ref().map(|b| b.batch_label.clone()),
+            batch_files_done: batch_done_now,
+            batch_files_total: batch.as_ref().map(|b| b.files_total).unwrap_or(0),
+            resumed_from_bytes: seed_resumed,
+            can_resume: false,
             updated_at_ms: Utc::now().timestamp_millis(),
         };
         self.upsert_transfer_progress(initial.clone(), true);
 
         let sess = self.clone();
         let mut progress = initial.clone();
+        let quiet_hud = batch.is_some();
+
         tokio::spawn(async move {
-            let _cancel_guard = cancel_guard;
-            let _sink_guard = sink_guard;
+            let mut completion_tx = completion_tx;
 
             let finish = |sess: &Arc<DesktopSession>,
                           progress: &mut FileTransferProgressInfo,
                           status: FileTransferState,
                           err: Option<String>,
-                          hud: Option<(String, &str)>| {
+                          hud: Option<(String, &str)>,
+                          completion_tx: &mut Option<oneshot::Sender<TransferTaskOutcome>>| {
+                sess.resumable_transfers
+                    .lock()
+                    .unwrap()
+                    .remove(&ui_transfer_id);
                 progress.status = status;
-                progress.error = err;
+                progress.can_resume = false;
+                progress.error = err.clone();
+                if let Some(ref b) = batch {
+                    if status == FileTransferState::Completed {
+                        let done = b.files_done.fetch_add(1, Ordering::AcqRel) + 1;
+                        progress.batch_files_done = done;
+                    } else {
+                        if status == FileTransferState::Failed {
+                            b.files_failed.fetch_add(1, Ordering::AcqRel);
+                        }
+                        progress.batch_files_done = b.files_done.load(Ordering::Acquire);
+                    }
+                }
                 progress.updated_at_ms = Utc::now().timestamp_millis();
                 sess.upsert_transfer_progress(progress.clone(), true);
-                if let Some((text, kind)) = hud {
+                if !quiet_hud
+                    && let Some((text, kind)) = hud
+                {
                     sess.broadcast_event(SessionStreamEvent::AgentHud {
                         text,
                         kind: kind.into(),
                         timestamp: Utc::now().timestamp_millis(),
                     });
                 }
+                if let Some(tx) = completion_tx.take() {
+                    let outcome = match status {
+                        FileTransferState::Completed => TransferTaskOutcome::Completed,
+                        FileTransferState::Cancelled => TransferTaskOutcome::Cancelled,
+                        _ => TransferTaskOutcome::Failed(
+                            err.unwrap_or_else(|| "Download failed.".into()),
+                        ),
+                    };
+                    let _ = tx.send(outcome);
+                }
             };
 
-            // 1. Wait for host `Accepted` event carrying authoritative `total_bytes`.
-            let total_bytes = match tokio::select! {
+            let pause_for_resume = |sess: &Arc<DesktopSession>,
+                                    progress: &mut FileTransferProgressInfo,
+                                    cancel_rx: &watch::Receiver<bool>,
+                                    reason: String,
+                                    completion_tx: &mut Option<oneshot::Sender<TransferTaskOutcome>>|
+             -> bool {
+                // Strict lock order: `resumable_transfers` -> `transfer_cancels` -> `state`.
+                // Atomically checks cancel/dispose, marks `paused = true`, releases our slot, AND
+                // writes `Paused` into `st.transfers` before releasing locks so a concurrent
+                // `cancel_transfer` or fast reconnect auto-resume can never clobber `st.transfers`.
+                let paused_snapshot = {
+                    let mut resumables = sess.resumable_transfers.lock().unwrap();
+                    let mut cancels = sess.transfer_cancels.lock().unwrap();
+                    if sess.disposed.load(Ordering::Acquire) || *cancel_rx.borrow() {
+                        None
+                    } else if let Some(spec) = resumables.get_mut(&ui_transfer_id) {
+                        spec.paused = true;
+                        if cancels
+                            .get(&ui_transfer_id)
+                            .is_some_and(|(wid, _)| *wid == wire_transfer_id)
+                        {
+                            cancels.remove(&ui_transfer_id);
+                        }
+                        progress.status = FileTransferState::Paused;
+                        progress.can_resume = true;
+                        progress.speed_bytes_per_sec = 0;
+                        progress.error = Some(reason);
+                        progress.updated_at_ms = Utc::now().timestamp_millis();
+                        let snap = progress.clone();
+                        let mut st = sess.state.lock().unwrap();
+                        DesktopSession::upsert_transfer_progress_locked(&mut st, snap.clone());
+                        Some(snap)
+                    } else {
+                        None
+                    }
+                };
+                let Some(snap) = paused_snapshot else {
+                    return false;
+                };
+                sess.transfer_slot_notify.notify_waiters();
+                sess.broadcast_event(SessionStreamEvent::FileTransferProgress {
+                    transfer: Box::new(snap),
+                });
+                if let Some(tx) = completion_tx.take() {
+                    let _ = tx.send(TransferTaskOutcome::Paused);
+                }
+                true
+            };
+
+            // 0. Probe and exclusively lock any existing local `.vxd-resume-*.part` file off the
+            //    async worker, holding that exact validated handle across `FileTransferBegin -> Accepted`
+            //    so no concurrent mutation/deletion can cause silent zero-fill corruption.
+            let (probe_offset, probe_prefix_sha, probe_hasher, locked_part_file) = if m15_supported {
+                let p_probe = part_path.clone();
+                let d_probe = dest_dir.clone();
+                let c_probe = cancel_rx.clone();
+                match tokio::task::spawn_blocking(move || {
+                    probe_and_lock_local_resume_part(&d_probe, &p_probe, &c_probe)
+                })
+                .await
+                .map_err(|e| format!("Local resume probe failed: {e}"))
+                .and_then(|r| r)
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let st = if *cancel_rx.borrow() {
+                            FileTransferState::Cancelled
+                        } else {
+                            FileTransferState::Failed
+                        };
+                        if st == FileTransferState::Cancelled {
+                            remove_part_file_async(part_path.clone());
+                        }
+                        finish(
+                            &sess,
+                            &mut progress,
+                            st,
+                            Some(err.clone()),
+                            Some((
+                                if st == FileTransferState::Cancelled {
+                                    format!("Download cancelled: {clean_name}")
+                                } else {
+                                    format!("Pull failed ({clean_name}): {err}")
+                                },
+                                "warning",
+                            )),
+                            &mut completion_tx,
+                        );
+                        drop(sink_guard);
+                        drop(cancel_guard);
+                        return;
+                    }
+                }
+            } else {
+                (0u64, None, Sha256::new(), None)
+            };
+
+            if *cancel_rx.borrow() {
+                drop(locked_part_file);
+                if m15_supported {
+                    remove_part_file_async(part_path.clone());
+                }
+                finish(
+                    &sess,
+                    &mut progress,
+                    FileTransferState::Cancelled,
+                    Some("Cancelled by user.".into()),
+                    Some((format!("Download cancelled: {clean_name}"), "warning")),
+                    &mut completion_tx,
+                );
+                drop(sink_guard);
+                drop(cancel_guard);
+                return;
+            }
+
+            if let Err(err) = handle.send_file_transfer_begin(FileTransferBeginPayload {
+                transfer_id: wire_transfer_id,
+                direction: FileTransferDirection::Download,
+                filename: clean_name.clone(),
+                total_bytes: 0,
+                sha256: None,
+                relative_path: clean_relative_path.clone(),
+                remote_dir: clean_remote_dir.clone(),
+                resume_key: m15_supported.then(|| resume_key.clone()),
+                resume_offset: (probe_offset > 0).then_some(probe_offset),
+                resume_prefix_sha256: probe_prefix_sha,
+            }) {
+                drop(locked_part_file);
+                let disconnected = err.contains("closed");
+                if disconnected
+                    && m15_supported
+                    && !*cancel_rx.borrow()
+                    && !sess.disposed.load(Ordering::Acquire)
+                {
+                    let paused_ok = pause_for_resume(
+                        &sess,
+                        &mut progress,
+                        &cancel_rx,
+                        "Connection lost — paused for resume.".into(),
+                        &mut completion_tx,
+                    );
+                    if !paused_ok {
+                        remove_part_file_async(part_path.clone());
+                        finish(
+                            &sess,
+                            &mut progress,
+                            FileTransferState::Cancelled,
+                            Some("Cancelled by user.".into()),
+                            (!sess.disposed.load(Ordering::Acquire))
+                                .then(|| (format!("Download cancelled: {clean_name}"), "warning")),
+                            &mut completion_tx,
+                        );
+                    }
+                    drop(sink_guard);
+                    drop(cancel_guard);
+                    if paused_ok
+                        && sess.connected_atomic.load(Ordering::Acquire)
+                        && !sess.disposed.load(Ordering::Acquire)
+                    {
+                        sess.trigger_auto_resume_paused_transfers();
+                    }
+                    return;
+                }
+                finish(
+                    &sess,
+                    &mut progress,
+                    FileTransferState::Failed,
+                    Some(err.clone()),
+                    Some((format!("Pull failed ({clean_name}): {err}"), "warning")),
+                    &mut completion_tx,
+                );
+                drop(sink_guard);
+                drop(cancel_guard);
+                return;
+            }
+
+            // Re-check cancel immediately after `FileTransferBegin` in case `cancel_transfer`
+            // raced right before `FileTransferBegin` hit the wire (prevents host streaming into a
+            // dropped sink and holding a transfer slot).
+            if *cancel_rx.borrow() {
+                drop(locked_part_file);
+                let _ = handle.send_file_transfer_cancel(
+                    wire_transfer_id,
+                    Some("Cancelled by user.".into()),
+                );
+                if m15_supported {
+                    remove_part_file_async(part_path.clone());
+                }
+                finish(
+                    &sess,
+                    &mut progress,
+                    FileTransferState::Cancelled,
+                    Some("Cancelled by user.".into()),
+                    Some((format!("Download cancelled: {clean_name}"), "warning")),
+                    &mut completion_tx,
+                );
+                drop(sink_guard);
+                drop(cancel_guard);
+                return;
+            }
+
+            // 1. Wait for host `Accepted` event carrying authoritative `total_bytes` & `resume_offset`.
+            let accept_timeout = if probe_offset > 0 {
+                Duration::from_secs(60)
+            } else {
+                Duration::from_secs(15)
+            };
+            let accepted_ev = match tokio::select! {
                 biased;
-                _ = cancel_rx.changed() => Err((FileTransferState::Cancelled, "Cancelled by user.".to_string())),
-                res = tokio::time::timeout(Duration::from_secs(15), async {
+                _ = wait_cancelled(&mut cancel_rx) => Err((
+                    FileTransferState::Cancelled,
+                    "Cancelled by user.".to_string(),
+                    false,
+                )),
+                res = tokio::time::timeout(accept_timeout, async {
                     while let Some(msg) = wire_rx.recv().await {
                         match msg {
                             FileTransferWireMessage::Chunk(_) => {
                                 return Err((
                                     FileTransferState::Failed,
                                     "Received file data before host accepted file pull.".into(),
+                                    false,
                                 ));
                             }
                             FileTransferWireMessage::Event(ev) => match ev.phase {
@@ -9483,20 +11618,23 @@ impl DesktopSession {
                                         return Err((
                                             FileTransferState::Failed,
                                             "Remote file exceeds maximum transfer size.".into(),
+                                            false,
                                         ));
                                     }
-                                    return Ok(ev.total_bytes);
+                                    return Ok(ev);
                                 }
                                 FileTransferPhase::Cancelled => {
                                     return Err((
                                         FileTransferState::Cancelled,
                                         ev.error.unwrap_or_else(|| "Cancelled by host.".into()),
+                                        false,
                                     ));
                                 }
                                 FileTransferPhase::Failed => {
                                     return Err((
                                         FileTransferState::Failed,
                                         ev.error.unwrap_or_else(|| "Host rejected file pull.".into()),
+                                        false,
                                     ));
                                 }
                                 _ => {}
@@ -9506,6 +11644,7 @@ impl DesktopSession {
                     Err((
                         FileTransferState::Failed,
                         "Connection closed before host accepted file pull.".into(),
+                        true,
                     ))
                 }) => {
                     match res {
@@ -9513,17 +11652,59 @@ impl DesktopSession {
                         Err(_) => Err((
                             FileTransferState::Failed,
                             "Timed out waiting for host file pull acceptance.".into(),
+                            false,
                         )),
                     }
                 }
             } {
-                Ok(n) => n,
-                Err((st, err)) => {
-                    // Only notify host on protocol violation or timeout; `cancel_transfer()` already sent 0x30.
-                    if st == FileTransferState::Failed
-                        && (err.contains("Timed out") || err.contains("before host accepted") || err.contains("exceeds maximum"))
+                Ok(ev) => ev,
+                Err((st, err, disconnected)) => {
+                    drop(locked_part_file);
+                    if disconnected
+                        && m15_supported
+                        && st != FileTransferState::Cancelled
+                        && !*cancel_rx.borrow()
+                        && !sess.disposed.load(Ordering::Acquire)
                     {
-                        let _ = handle.send_file_transfer_cancel(transfer_id, Some(err.clone()));
+                        let paused_ok = pause_for_resume(
+                            &sess,
+                            &mut progress,
+                            &cancel_rx,
+                            "Connection lost — paused for resume.".into(),
+                            &mut completion_tx,
+                        );
+                        if !paused_ok {
+                            remove_part_file_async(part_path.clone());
+                            finish(
+                                &sess,
+                                &mut progress,
+                                FileTransferState::Cancelled,
+                                Some("Cancelled by user.".into()),
+                                (!sess.disposed.load(Ordering::Acquire))
+                                    .then(|| (format!("Download cancelled: {clean_name}"), "warning")),
+                                &mut completion_tx,
+                            );
+                        }
+                        drop(sink_guard);
+                        drop(cancel_guard);
+                        if paused_ok
+                            && sess.connected_atomic.load(Ordering::Acquire)
+                            && !sess.disposed.load(Ordering::Acquire)
+                        {
+                            sess.trigger_auto_resume_paused_transfers();
+                        }
+                        return;
+                    }
+                    if (st == FileTransferState::Cancelled && *cancel_rx.borrow())
+                        || (st == FileTransferState::Failed
+                            && (err.contains("Timed out")
+                                || err.contains("before host accepted")
+                                || err.contains("exceeds maximum")))
+                    {
+                        let _ = handle.send_file_transfer_cancel(wire_transfer_id, Some(err.clone()));
+                    }
+                    if st == FileTransferState::Cancelled && m15_supported {
+                        remove_part_file_async(part_path.clone());
                     }
                     finish(
                         &sess,
@@ -9538,63 +11719,128 @@ impl DesktopSession {
                             },
                             "warning",
                         )),
+                        &mut completion_tx,
                     );
+                    drop(sink_guard);
+                    drop(cancel_guard);
                     return;
                 }
             };
 
-            let part_path = dest_dir.join(format!(".vxd-part-{transfer_id}-{}.tmp", random_hex(4)));
-            let mut part_guard = TempPartFileGuard::new(part_path.clone());
-            let mut file = match tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&part_path)
-                .await
+            let total_bytes = accepted_ev.total_bytes;
+            let accepted_offset = accepted_ev.resume_offset.unwrap_or(0);
+            let (start_offset, mut hasher) = if accepted_offset == 0 {
+                (0u64, Sha256::new())
+            } else if accepted_offset == probe_offset
+                && probe_offset > 0
+                && accepted_offset <= total_bytes
+            {
+                (accepted_offset, probe_hasher)
+            } else {
+                drop(locked_part_file);
+                let err = "Host returned unexpected download resume offset.".to_string();
+                let _ = handle.send_file_transfer_cancel(wire_transfer_id, Some(err.clone()));
+                finish(
+                    &sess,
+                    &mut progress,
+                    FileTransferState::Failed,
+                    Some(err.clone()),
+                    Some((format!("Pull failed ({clean_name}): {err}"), "warning")),
+                    &mut completion_tx,
+                );
+                drop(sink_guard);
+                drop(cancel_guard);
+                return;
+            };
+
+            let open_dest = dest_dir.clone();
+            let open_part = part_path.clone();
+            let std_file = match tokio::task::spawn_blocking(move || {
+                prepare_local_resume_part_write(
+                    &open_dest,
+                    &open_part,
+                    locked_part_file,
+                    start_offset,
+                    m15_supported,
+                )
+            })
+            .await
+            .map_err(|e| format!("Local download staging worker failed: {e}"))
+            .and_then(|r| r)
             {
                 Ok(f) => f,
                 Err(e) => {
-                    let _ = handle.send_file_transfer_cancel(transfer_id, Some("Local staging error.".into()));
+                    let _ = handle.send_file_transfer_cancel(
+                        wire_transfer_id,
+                        Some("Local staging error.".into()),
+                    );
                     finish(
                         &sess,
                         &mut progress,
                         FileTransferState::Failed,
-                        Some(format!("Failed creating download temp file: {e}")),
+                        Some(e.clone()),
                         Some((format!("Pull failed ({clean_name}): {e}"), "warning")),
+                        &mut completion_tx,
                     );
+                    drop(sink_guard);
+                    drop(cancel_guard);
                     return;
                 }
             };
+            // Only arm `TempPartFileGuard` AFTER opening/locking the staging file succeeds so a
+            // failed open (e.g. sharing violation) can never delete another transfer's `.part`.
+            let mut part_guard = TempPartFileGuard::new(part_path.clone());
+            let mut file = tokio::fs::File::from_std(std_file);
 
             progress.total_bytes = total_bytes;
+            progress.remote_path = accepted_ev.saved_path.clone();
+            progress.resumed_from_bytes = start_offset;
+            progress.bytes_transferred = start_offset;
             progress.status = FileTransferState::InProgress;
+            progress.can_resume = false;
+            progress.error = None;
             progress.updated_at_ms = Utc::now().timestamp_millis();
             sess.upsert_transfer_progress(progress.clone(), true);
 
-            let mut hasher = Sha256::new();
-            let mut bytes_written: u64 = 0;
-            let mut expected_seq: u32 = 0;
+            let mut bytes_written: u64 = start_offset;
+            let mut expected_seq: u32 = (start_offset / FILE_CHUNK_SIZE as u64) as u32;
             let mut saw_eof = false;
             let started = Instant::now();
-            let mut last_emit = Instant::now();
+            let mut last_emit: Option<Instant> = None;
 
-            let completed_ev = loop {
+            let completed_ev: Result<
+                crate::desktop::native_proto::FileTransferEventPayload,
+                (FileTransferState, String, bool),
+            > = loop {
                 if *cancel_rx.borrow() {
-                    break Err((FileTransferState::Cancelled, "Cancelled by user.".to_string()));
+                    break Err((
+                        FileTransferState::Cancelled,
+                        "Cancelled by user.".to_string(),
+                        false,
+                    ));
                 }
                 let next_msg = tokio::select! {
                     biased;
-                    _ = cancel_rx.changed() => {
-                        break Err((FileTransferState::Cancelled, "Cancelled by user.".to_string()));
+                    _ = wait_cancelled(&mut cancel_rx) => {
+                        break Err((FileTransferState::Cancelled, "Cancelled by user.".to_string(), false));
                     }
                     res = tokio::time::timeout(Duration::from_secs(30), wire_rx.recv()) => {
                         match res {
                             Ok(Some(m)) => m,
                             Ok(None) => {
-                                break Err((FileTransferState::Failed, "Connection closed during file download.".into()));
+                                break Err((
+                                    FileTransferState::Failed,
+                                    "Connection closed during file download.".into(),
+                                    true,
+                                ));
                             }
                             Err(_) => {
-                                let _ = handle.send_file_transfer_cancel(transfer_id, Some("Download timed out.".into()));
-                                break Err((FileTransferState::Failed, "Timed out waiting for file data from host.".into()));
+                                let _ = handle.send_file_transfer_cancel(wire_transfer_id, Some("Download timed out.".into()));
+                                break Err((
+                                    FileTransferState::Failed,
+                                    "Timed out waiting for file data from host.".into(),
+                                    false,
+                                ));
                             }
                         }
                     }
@@ -9603,34 +11849,71 @@ impl DesktopSession {
                 match next_msg {
                     FileTransferWireMessage::Chunk(chunk) => {
                         if saw_eof {
-                            let _ = handle.send_file_transfer_cancel(transfer_id, Some("Unexpected data after EOF.".into()));
-                            break Err((FileTransferState::Failed, "Received extra file data after EOF.".into()));
+                            let _ = handle.send_file_transfer_cancel(
+                                wire_transfer_id,
+                                Some("Unexpected data after EOF.".into()),
+                            );
+                            break Err((
+                                FileTransferState::Failed,
+                                "Received extra file data after EOF.".into(),
+                                false,
+                            ));
                         }
                         if chunk.data.is_empty() && !chunk.eof {
-                            let _ = handle.send_file_transfer_cancel(transfer_id, Some("Empty non-EOF chunk.".into()));
-                            break Err((FileTransferState::Failed, "Received empty non-EOF file chunk from host.".into()));
+                            let _ = handle.send_file_transfer_cancel(
+                                wire_transfer_id,
+                                Some("Empty non-EOF chunk.".into()),
+                            );
+                            break Err((
+                                FileTransferState::Failed,
+                                "Received empty non-EOF file chunk from host.".into(),
+                                false,
+                            ));
                         }
                         if chunk.seq != expected_seq || chunk.offset != bytes_written {
-                            let _ = handle.send_file_transfer_cancel(transfer_id, Some("Out-of-order chunk.".into()));
+                            let _ = handle.send_file_transfer_cancel(
+                                wire_transfer_id,
+                                Some("Out-of-order chunk.".into()),
+                            );
                             break Err((
                                 FileTransferState::Failed,
                                 format!(
                                     "Chunk sequence/offset mismatch (expected seq {expected_seq} @ {bytes_written}, got {} @ {}).",
                                     chunk.seq, chunk.offset
                                 ),
+                                false,
                             ));
                         }
-                        let Some(next_total) = bytes_written.checked_add(chunk.data.len() as u64) else {
-                            break Err((FileTransferState::Failed, "Download size overflow.".into()));
+                        let Some(next_total) = bytes_written.checked_add(chunk.data.len() as u64)
+                        else {
+                            break Err((
+                                FileTransferState::Failed,
+                                "Download size overflow.".into(),
+                                false,
+                            ));
                         };
                         if next_total > total_bytes {
-                            let _ = handle.send_file_transfer_cancel(transfer_id, Some("Received more bytes than declared.".into()));
-                            break Err((FileTransferState::Failed, "Host sent more bytes than declared.".into()));
+                            let _ = handle.send_file_transfer_cancel(
+                                wire_transfer_id,
+                                Some("Received more bytes than declared.".into()),
+                            );
+                            break Err((
+                                FileTransferState::Failed,
+                                "Host sent more bytes than declared.".into(),
+                                false,
+                            ));
                         }
                         if !chunk.data.is_empty() {
                             if let Err(e) = file.write_all(&chunk.data).await {
-                                let _ = handle.send_file_transfer_cancel(transfer_id, Some("Local disk write failed.".into()));
-                                break Err((FileTransferState::Failed, format!("Failed writing downloaded file: {e}")));
+                                let _ = handle.send_file_transfer_cancel(
+                                    wire_transfer_id,
+                                    Some("Local disk write failed.".into()),
+                                );
+                                break Err((
+                                    FileTransferState::Failed,
+                                    format!("Failed writing downloaded file: {e}"),
+                                    false,
+                                ));
                             }
                             hasher.update(&chunk.data);
                         }
@@ -9640,12 +11923,16 @@ impl DesktopSession {
                             saw_eof = true;
                         }
                         let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                        let recvd_this_attempt = bytes_written.saturating_sub(start_offset);
                         progress.bytes_transferred = bytes_written;
-                        progress.speed_bytes_per_sec = (bytes_written as f64 / elapsed).round() as u64;
-                        if chunk.eof || last_emit.elapsed() >= Duration::from_millis(100) {
+                        progress.speed_bytes_per_sec =
+                            (recvd_this_attempt as f64 / elapsed).round() as u64;
+                        if chunk.eof
+                            || last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
+                        {
                             progress.updated_at_ms = Utc::now().timestamp_millis();
                             sess.upsert_transfer_progress(progress.clone(), true);
-                            last_emit = Instant::now();
+                            last_emit = Some(Instant::now());
                         }
                     }
                     FileTransferWireMessage::Event(ev) => match ev.phase {
@@ -9654,12 +11941,15 @@ impl DesktopSession {
                             break Err((
                                 FileTransferState::Cancelled,
                                 ev.error.unwrap_or_else(|| "Cancelled by host.".into()),
+                                false,
                             ));
                         }
                         FileTransferPhase::Failed => {
                             break Err((
                                 FileTransferState::Failed,
-                                ev.error.unwrap_or_else(|| "Host failed during file transfer.".into()),
+                                ev.error
+                                    .unwrap_or_else(|| "Host failed during file transfer.".into()),
+                                false,
                             ));
                         }
                         _ => {}
@@ -9682,7 +11972,10 @@ impl DesktopSession {
                             FileTransferState::Failed,
                             Some(format!("Failed flushing downloaded file: {e}")),
                             Some((format!("Pull failed ({clean_name}): {e}"), "warning")),
+                            &mut completion_tx,
                         );
+                        drop(sink_guard);
+                        drop(cancel_guard);
                         return;
                     }
                     if !saw_eof || bytes_written != total_bytes {
@@ -9694,7 +11987,10 @@ impl DesktopSession {
                                 "Incomplete file download ({bytes_written}/{total_bytes} bytes)."
                             )),
                             Some((format!("Pull incomplete: {clean_name}"), "warning")),
+                            &mut completion_tx,
                         );
+                        drop(sink_guard);
+                        drop(cancel_guard);
                         return;
                     }
                     let local_sha_hex = hex_encode(&hasher.finalize());
@@ -9705,7 +12001,10 @@ impl DesktopSession {
                             FileTransferState::Failed,
                             Some("Host omitted SHA-256 digest on download completion.".into()),
                             Some((format!("Pull integrity error: {clean_name}"), "warning")),
+                            &mut completion_tx,
                         );
+                        drop(sink_guard);
+                        drop(cancel_guard);
                         return;
                     };
                     let matched = host_sha.len() == local_sha_hex.len()
@@ -9717,14 +12016,32 @@ impl DesktopSession {
                             FileTransferState::Failed,
                             Some("SHA-256 checksum mismatch on downloaded file.".into()),
                             Some((format!("Pull checksum mismatch: {clean_name}"), "warning")),
+                            &mut completion_tx,
                         );
+                        drop(sink_guard);
+                        drop(cancel_guard);
                         return;
                     }
                     let dest_dir_commit = dest_dir.clone();
                     let clean_commit = clean_name.clone();
                     let part_commit = part_path.clone();
+                    let local_rel_commit = clean_local_rel.clone();
                     let commit_res = tokio::task::spawn_blocking(move || {
-                        commit_part_file_collision_safe(&part_commit, &dest_dir_commit, &clean_commit)
+                        if let Some(ref rel) = local_rel_commit {
+                            commit_part_file_to_relative_path(&part_commit, &dest_dir_commit, rel)
+                        } else if collision_safe {
+                            commit_part_file_collision_safe(
+                                &part_commit,
+                                &dest_dir_commit,
+                                &clean_commit,
+                            )
+                        } else {
+                            commit_part_file_to_relative_path(
+                                &part_commit,
+                                &dest_dir_commit,
+                                &clean_commit,
+                            )
+                        }
                     })
                     .await
                     .map_err(|e| format!("Commit task failed: {e}"))
@@ -9734,7 +12051,7 @@ impl DesktopSession {
                         Ok(final_path) => {
                             part_guard.disarm();
                             let saved_str = final_path.to_string_lossy().to_string();
-                            progress.local_path = Some(saved_str.clone());
+                            progress.local_path = Some(saved_str);
                             progress.sha256 = Some(local_sha_hex);
                             progress.bytes_transferred = total_bytes;
                             let saved_name = final_path
@@ -9746,7 +12063,11 @@ impl DesktopSession {
                                 &mut progress,
                                 FileTransferState::Completed,
                                 None,
-                                Some((format!("Downloaded {saved_name} -> Downloads\\VersyxDesk"), "info")),
+                                Some((
+                                    format!("Downloaded {saved_name} -> Downloads\\VersyxDesk"),
+                                    "info",
+                                )),
+                                &mut completion_tx,
                             );
                         }
                         Err(e) => {
@@ -9756,11 +12077,49 @@ impl DesktopSession {
                                 FileTransferState::Failed,
                                 Some(e.clone()),
                                 Some((format!("Pull save failed ({clean_name}): {e}"), "warning")),
+                                &mut completion_tx,
                             );
                         }
                     }
                 }
-                Err((st, err)) => {
+                Err((st, err, disconnected)) => {
+                    if disconnected
+                        && m15_supported
+                        && st != FileTransferState::Cancelled
+                        && !*cancel_rx.borrow()
+                        && !sess.disposed.load(Ordering::Acquire)
+                    {
+                        let paused_ok = pause_for_resume(
+                            &sess,
+                            &mut progress,
+                            &cancel_rx,
+                            "Connection interrupted — paused for resume.".into(),
+                            &mut completion_tx,
+                        );
+                        if paused_ok {
+                            // Preserve `.vxd-resume-*.part` on disk ONLY when genuinely paused.
+                            part_guard.disarm();
+                        } else {
+                            finish(
+                                &sess,
+                                &mut progress,
+                                FileTransferState::Cancelled,
+                                Some("Cancelled by user.".into()),
+                                (!sess.disposed.load(Ordering::Acquire))
+                                    .then(|| (format!("Download cancelled: {clean_name}"), "warning")),
+                                &mut completion_tx,
+                            );
+                        }
+                        drop(sink_guard);
+                        drop(cancel_guard);
+                        if paused_ok
+                            && sess.connected_atomic.load(Ordering::Acquire)
+                            && !sess.disposed.load(Ordering::Acquire)
+                        {
+                            sess.trigger_auto_resume_paused_transfers();
+                        }
+                        return;
+                    }
                     finish(
                         &sess,
                         &mut progress,
@@ -9774,12 +12133,484 @@ impl DesktopSession {
                             },
                             "warning",
                         )),
+                        &mut completion_tx,
                     );
                 }
             }
+            drop(sink_guard);
+            drop(cancel_guard);
         });
 
         Ok(initial)
+    }
+
+    /// Recursively pulls a remote folder from `VersyxDesk Transfers` (`remote_dir == None`) or
+    /// a browsed remote folder (`remote_dir == Some(...)`) into a collision-safe local directory
+    /// under `%USERPROFILE%\Downloads\VersyxDesk\` (or `dest_dir_override`).
+    pub async fn start_remote_folder_pull(
+        self: &Arc<Self>,
+        remote_dir: Option<String>,
+        folder_name: &str,
+        dest_dir_override: Option<PathBuf>,
+    ) -> Result<FolderBatchStartInfo, String> {
+        let clean_remote_dir = match remote_dir {
+            Some(ref s) if !s.trim().is_empty() => Some(sanitize_remote_browse_path(s)?),
+            _ => None,
+        };
+        let clean_folder = validate_strict_windows_segment(folder_name)?;
+        let walk = self
+            .walk_remote_folder_all(clean_remote_dir.clone(), &clean_folder)
+            .await?;
+
+        let base_dest = dest_dir_override.unwrap_or_else(resolve_default_downloads_dir);
+        let folder_for_dir = clean_folder.clone();
+        let empty_dirs_for_create = walk.empty_dirs.clone();
+        let local_root = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+            ensure_safe_download_dir(&base_dest)?;
+            let root = create_collision_safe_dir(&base_dest, &folder_for_dir)?;
+            for empty_rel in &empty_dirs_for_create {
+                if let Some(sub) = strip_leading_folder_segment(empty_rel, &folder_for_dir)
+                    && !sub.is_empty()
+                {
+                    create_relative_subdirs_safe(&root, &sub)?;
+                }
+            }
+            Ok(root)
+        })
+        .await
+        .map_err(|e| format!("Failed preparing local download folder: {e}"))??;
+
+        let batch_id = format!("batch-{}", random_hex(4));
+        let files_total = walk.files.len().min(u32::MAX as usize) as u32;
+        let empty_dirs_total = walk.empty_dirs.len().min(u32::MAX as usize) as u32;
+        let start_info = FolderBatchStartInfo {
+            batch_id: batch_id.clone(),
+            label: clean_folder.clone(),
+            direction: FileTransferDirection::Download,
+            files_total,
+            empty_dirs_total,
+            total_bytes: walk.total_bytes,
+            truncated: walk.truncated,
+            destination: Some(local_root.to_string_lossy().to_string()),
+        };
+
+        if walk.files.is_empty() {
+            self.broadcast_event(SessionStreamEvent::AgentHud {
+                text: format!(
+                    "Downloaded empty folder {} -> {}",
+                    clean_folder,
+                    local_root.display()
+                ),
+                kind: "info".into(),
+                timestamp: Utc::now().timestamp_millis(),
+            });
+            return Ok(start_info);
+        }
+
+        let (batch_cancel_tx, mut batch_cancel_rx) = watch::channel(false);
+        self.batch_cancels
+            .lock()
+            .unwrap()
+            .insert(batch_id.clone(), batch_cancel_tx);
+
+        let sess = self.clone();
+        let batch_ctx = TransferBatchContext {
+            batch_id: batch_id.clone(),
+            batch_label: clean_folder.clone(),
+            files_done: Arc::new(AtomicU32::new(0)),
+            files_failed: Arc::new(AtomicU32::new(0)),
+            files_total,
+        };
+        tokio::spawn(async move {
+            let _batch_guard = BatchCancelGuard {
+                session: sess.clone(),
+                batch_id: batch_id.clone(),
+            };
+            let batch_sem = Arc::new(Semaphore::new(2));
+            let mut join_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+            let paused_seen = Arc::new(AtomicBool::new(false));
+
+            for wf in walk.files {
+                if *batch_cancel_rx.borrow() || sess.disposed.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(local_sub_rel) =
+                    strip_leading_folder_segment(&wf.relative_path, &clean_folder)
+                else {
+                    batch_ctx.files_failed.fetch_add(1, Ordering::AcqRel);
+                    continue;
+                };
+                if local_sub_rel.is_empty() {
+                    batch_ctx.files_failed.fetch_add(1, Ordering::AcqRel);
+                    continue;
+                }
+                let leaf = wf
+                    .relative_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&wf.relative_path)
+                    .to_string();
+
+                let permit = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut batch_cancel_rx) => break,
+                    p = batch_sem.clone().acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
+                loop {
+                    if !sess.wait_for_transfer_slot(&mut batch_cancel_rx).await {
+                        drop(permit);
+                        break;
+                    }
+                    let (done_tx, done_rx) = oneshot::channel();
+                    match sess
+                        .start_remote_file_pull_internal(
+                            &leaf,
+                            Some(wf.relative_path.clone()),
+                            Some(local_sub_rel.clone()),
+                            clean_remote_dir.clone(),
+                            local_root.clone(),
+                            false,
+                            None,
+                            None,
+                            Some(batch_ctx.clone()),
+                            Some(done_tx),
+                            0,
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            let paused_ref = paused_seen.clone();
+                            join_handles.push(tokio::spawn(async move {
+                                match done_rx.await {
+                                    Ok(TransferTaskOutcome::Failed(err)) => {
+                                        tracing::debug!(error = %err, "Folder download file failed");
+                                    }
+                                    Ok(TransferTaskOutcome::Paused) => {
+                                        paused_ref.store(true, Ordering::Release);
+                                    }
+                                    _ => {}
+                                }
+                                drop(permit);
+                            }));
+                            break;
+                        }
+                        Err(TransferStartError::SlotFull) => {
+                            continue;
+                        }
+                        Err(TransferStartError::Other(err)) => {
+                            drop(permit);
+                            batch_ctx.files_failed.fetch_add(1, Ordering::AcqRel);
+                            tracing::debug!(error = %err, "Folder download item failed to start");
+                            break;
+                        }
+                    }
+                }
+            }
+
+            for jh in join_handles {
+                let _ = jh.await;
+            }
+
+            let remaining_paused = if paused_seen.load(Ordering::Acquire) {
+                sess.wait_for_batch_paused_settlement(&batch_id, &mut batch_cancel_rx)
+                    .await
+            } else {
+                0
+            };
+
+            if !sess.disposed.load(Ordering::Acquire) {
+                let done = batch_ctx.files_done.load(Ordering::Acquire);
+                let failed = batch_ctx.files_failed.load(Ordering::Acquire);
+                let text = if *batch_cancel_rx.borrow() {
+                    format!(
+                        "Folder download cancelled: {} ({done}/{files_total})",
+                        batch_ctx.batch_label
+                    )
+                } else if remaining_paused > 0 {
+                    format!(
+                        "Folder download paused: {} ({done}/{files_total} done, {remaining_paused} paused for resume)",
+                        batch_ctx.batch_label
+                    )
+                } else if failed > 0 {
+                    format!(
+                        "Downloaded folder {} ({done}/{files_total} files, {failed} failed)",
+                        batch_ctx.batch_label
+                    )
+                } else {
+                    format!(
+                        "Downloaded folder {} ({done}/{files_total} files) -> {}",
+                        batch_ctx.batch_label,
+                        local_root.display()
+                    )
+                };
+                sess.broadcast_event(SessionStreamEvent::AgentHud {
+                    text,
+                    kind: if failed > 0 || remaining_paused > 0 || *batch_cancel_rx.borrow() {
+                        "warning"
+                    } else {
+                        "info"
+                    }
+                    .into(),
+                    timestamp: Utc::now().timestamp_millis(),
+                });
+            }
+        });
+
+        Ok(start_info)
+    }
+
+    async fn wait_for_transfer_slot(&self, cancel_rx: &mut watch::Receiver<bool>) -> bool {
+        loop {
+            if *cancel_rx.borrow() || self.disposed.load(Ordering::Acquire) {
+                return false;
+            }
+            let notified = self.transfer_slot_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let ready = self.connected_atomic.load(Ordering::Acquire)
+                && self.native_handle().is_some()
+                && self.transfer_cancels.lock().unwrap().len() < MAX_CONCURRENT_FILE_TRANSFERS;
+            if ready {
+                return true;
+            }
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel_rx) => return false,
+                _ = &mut notified => {}
+            }
+        }
+    }
+
+    /// Manually resumes a `Paused` chunked upload or download (resets automatic retry counter).
+    pub async fn resume_file_transfer(
+        self: &Arc<Self>,
+        transfer_id: u64,
+    ) -> Result<FileTransferProgressInfo, String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is closed.".into());
+        }
+        let spec = {
+            let mut map = self.resumable_transfers.lock().unwrap();
+            let Some(entry) = map.get_mut(&transfer_id) else {
+                return Err("No paused resumable transfer found with that ID.".into());
+            };
+            if !entry.paused {
+                return Err("Transfer is already active.".into());
+            }
+            entry.paused = false;
+            entry.auto_resume_attempts = 0;
+            entry.clone()
+        };
+        let res = self
+            .launch_resumed_transfer(spec.clone(), 0)
+            .await
+            .map_err(TransferStartError::into_message);
+        if res.is_err()
+            && let Ok(mut map) = self.resumable_transfers.lock()
+            && let Some(entry) = map.get_mut(&transfer_id)
+        {
+            entry.paused = true;
+        }
+        res
+    }
+
+    async fn launch_resumed_transfer(
+        self: &Arc<Self>,
+        spec: ResumableTransferSpec,
+        next_auto_attempts: u32,
+    ) -> Result<FileTransferProgressInfo, TransferStartError> {
+        let batch = match (spec.batch_id, spec.batch_label, spec.batch_done, spec.batch_failed) {
+            (Some(batch_id), Some(batch_label), Some(files_done), Some(files_failed)) => {
+                Some(TransferBatchContext {
+                    batch_id,
+                    batch_label,
+                    files_done,
+                    files_failed,
+                    files_total: spec.batch_files_total,
+                })
+            }
+            _ => None,
+        };
+        match spec.kind {
+            ResumableTransferKind::Upload {
+                source_path,
+                relative_path,
+                remote_dir,
+                ..
+            } => {
+                self.start_chunked_upload_internal(
+                    source_path,
+                    relative_path,
+                    remote_dir,
+                    Some(spec.transfer_id),
+                    batch,
+                    None,
+                    next_auto_attempts,
+                )
+                .await
+            }
+            ResumableTransferKind::Download {
+                filename,
+                relative_path,
+                local_relative_path,
+                remote_dir,
+                dest_dir,
+                part_path,
+                collision_safe,
+                resume_key,
+            } => {
+                self.start_remote_file_pull_internal(
+                    &filename,
+                    relative_path,
+                    local_relative_path,
+                    remote_dir,
+                    dest_dir,
+                    collision_safe,
+                    Some(spec.transfer_id),
+                    Some((resume_key, part_path)),
+                    batch,
+                    None,
+                    next_auto_attempts,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Automatically resumes any `Paused` transfers after a Versyx Native session reconnects
+    /// (bounded to `MAX_AUTO_RESUME_ATTEMPTS = 5` retries per transfer; waits cleanly for free
+    /// concurrent slots via `transfer_slot_notify`).
+    fn trigger_auto_resume_paused_transfers(self: &Arc<Self>) {
+        if self.disposed.load(Ordering::Acquire) || !self.connected_atomic.load(Ordering::Acquire) {
+            return;
+        }
+        let mut to_resume: Vec<(ResumableTransferSpec, u32)> = Vec::new();
+        let mut exhausted_updates: Vec<FileTransferProgressInfo> = Vec::new();
+        {
+            // Strict lock order: `resumable_transfers` -> `state`.
+            let mut map = self.resumable_transfers.lock().unwrap();
+            let mut exhausted: Vec<u64> = Vec::new();
+            for spec in map.values_mut() {
+                if !spec.paused {
+                    continue;
+                }
+                if spec.auto_resume_attempts >= MAX_AUTO_RESUME_ATTEMPTS {
+                    exhausted.push(spec.transfer_id);
+                    continue;
+                }
+                spec.paused = false;
+                spec.auto_resume_attempts = spec.auto_resume_attempts.saturating_add(1);
+                to_resume.push((spec.clone(), spec.auto_resume_attempts));
+            }
+            if !exhausted.is_empty() {
+                let mut st = self.state.lock().unwrap();
+                let now = Utc::now().timestamp_millis();
+                for tid in exhausted {
+                    if let Some(t) = st
+                        .transfers
+                        .iter_mut()
+                        .find(|t| t.transfer_id == tid && t.status.is_paused())
+                    {
+                        t.can_resume = true;
+                        t.error = Some(format!(
+                            "Auto-resume paused after {MAX_AUTO_RESUME_ATTEMPTS} attempts — click Resume to retry."
+                        ));
+                        t.updated_at_ms = now;
+                        exhausted_updates.push(t.clone());
+                    }
+                }
+            }
+        }
+        for updated in exhausted_updates {
+            self.broadcast_event(SessionStreamEvent::FileTransferProgress {
+                transfer: Box::new(updated),
+            });
+        }
+        if to_resume.is_empty() {
+            return;
+        }
+
+        let sess = self.clone();
+        tokio::spawn(async move {
+            for (spec, attempt) in to_resume {
+                let tid = spec.transfer_id;
+                // Wait for a free concurrent transfer slot without spinning.
+                loop {
+                    if sess.disposed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let notified = sess.transfer_slot_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !sess.connected_atomic.load(Ordering::Acquire) || sess.native_handle().is_none() {
+                        if let Ok(mut map) = sess.resumable_transfers.lock()
+                            && let Some(entry) = map.get_mut(&tid)
+                        {
+                            entry.paused = true;
+                            entry.auto_resume_attempts = entry.auto_resume_attempts.saturating_sub(1);
+                        }
+                        break;
+                    }
+                    let has_slot = sess.transfer_cancels.lock().unwrap().len()
+                        < MAX_CONCURRENT_FILE_TRANSFERS;
+                    if has_slot {
+                        // Guard against resurrecting a transfer cancelled while queued for a slot.
+                        if !sess.resumable_transfers.lock().unwrap().contains_key(&tid) {
+                            break;
+                        }
+                        match sess.launch_resumed_transfer(spec.clone(), attempt).await {
+                            Ok(_) => break,
+                            Err(TransferStartError::SlotFull) => {
+                                // Lost the slot race to a concurrent transfer; keep waiting cleanly
+                                // without burning retry attempts or marking Paused.
+                                notified.await;
+                                continue;
+                            }
+                            Err(TransferStartError::Other(err)) => {
+                                tracing::debug!(
+                                    transfer_id = tid,
+                                    error = %err,
+                                    "Auto-resume transfer deferred"
+                                );
+                                // Strict lock order: `resumable_transfers` -> `state` so a
+                                // concurrent `cancel_transfer` cannot be overwritten back to Paused.
+                                let updated_opt = {
+                                    let mut map = sess.resumable_transfers.lock().unwrap();
+                                    if let Some(entry) = map.get_mut(&tid) {
+                                        entry.paused = true;
+                                        let mut st = sess.state.lock().unwrap();
+                                        st.transfers
+                                            .iter_mut()
+                                            .find(|t| t.transfer_id == tid && !t.status.is_terminal())
+                                            .map(|t| {
+                                                t.status = FileTransferState::Paused;
+                                                t.can_resume = true;
+                                                t.error = Some(err.clone());
+                                                t.updated_at_ms = Utc::now().timestamp_millis();
+                                                t.clone()
+                                            })
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(updated) = updated_opt {
+                                    sess.broadcast_event(
+                                        SessionStreamEvent::FileTransferProgress {
+                                            transfer: Box::new(updated),
+                                        },
+                                    );
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    notified.await;
+                }
+            }
+        });
     }
 
     fn bound_clipboard_text(text: &str) -> &str {
@@ -10010,22 +12841,38 @@ impl DesktopSession {
                 MCP_APPROVALS_REVISION.fetch_add(1, Ordering::Release);
             }
         }
-        if let Ok(mut cancels) = self.transfer_cancels.lock() {
-            for (_, tx) in cancels.drain() {
+        if let Ok(mut resumables) = self.resumable_transfers.lock() {
+            let cancels_lock = self.transfer_cancels.lock();
+            if let Ok(mut cancels) = cancels_lock {
+                for (_, (_, tx)) in cancels.drain() {
+                    let _ = tx.send(true);
+                }
+            }
+            resumables.clear();
+        }
+        if let Ok(mut batches) = self.batch_cancels.lock() {
+            for (_, tx) in batches.drain() {
                 let _ = tx.send(true);
             }
         }
+        self.transfer_slot_notify.notify_waiters();
         if let Some(ref sb) = self.sandbox
             && let Ok(mut sb_guard) = sb.lock()
         {
             sb_guard.close();
         }
+        // Invalidate `active_conn_id` and close transport BEFORE broadcasting `SessionDisconnected`
+        // so no trailing `ShellOutput` from a dying reader task can arrive after `SessionDisconnected`.
+        self.active_conn_id.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut th) = self.transport_handle.lock()
             && let Some((_, handle)) = th.take()
         {
             drop(th);
             handle.close();
         }
+        let _ = self.shell_events_tx.send(RemoteShellUpdate::SessionDisconnected {
+            reason: "Session closed.".into(),
+        });
         if let Ok(mut btx) = self.browser_stream_tx.lock() {
             *btx = None;
         }
@@ -10087,6 +12934,10 @@ impl DesktopSession {
             st.support_chat_supported = false;
             st.support_chat_allowed = false;
             st.support_chat_messages.clear();
+            st.remote_shell_supported = false;
+            st.remote_shell_allowed = false;
+            st.file_browser_supported = false;
+            st.file_browser_allowed = false;
             st.cursor_shape_supported = false;
             st.multi_monitor_supported = false;
             st.file_transfer_v2_supported = false;
@@ -11109,17 +13960,509 @@ pub fn commit_part_file_collision_safe(
     Err("Too many files with the same name in downloads folder.".into())
 }
 
+fn is_reserved_transfer_temp_segment(seg: &str) -> bool {
+    is_reserved_transfer_temp_name(seg)
+}
+
+fn remove_part_file_async(part_path: PathBuf) {
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn_blocking(move || {
+            if !is_disallowed_reparse_path(&part_path).unwrap_or(true) {
+                let _ = fs::remove_file(&part_path);
+            }
+        });
+    } else if !is_disallowed_reparse_path(&part_path).unwrap_or(true) {
+        let _ = fs::remove_file(&part_path);
+    }
+}
+
+/// Drains `wire_rx` after sending `0x30 FileTransferCancel` until the host emits `Cancelled` or
+/// `Failed` (proving it has closed its exclusive `share_mode(0)` `.vxd-resume-*.part` handle
+/// before we launch a `force_fresh` retry on the same `resume_key`). Returns `false` if cancelled
+/// by the user or if the transport closed.
+async fn await_cancel_ack_before_fresh_retry(
+    wire_rx: &mut mpsc::Receiver<FileTransferWireMessage>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_rx) => false,
+        res = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(msg) = wire_rx.recv().await {
+                if let FileTransferWireMessage::Event(ev) = msg
+                    && matches!(
+                        ev.phase,
+                        FileTransferPhase::Cancelled | FileTransferPhase::Failed
+                    )
+                {
+                    return true;
+                }
+            }
+            false
+        }) => res.unwrap_or(true),
+    }
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            // Never falsely treat sender drop during teardown as explicit user cancel.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+struct LocalWalkFile {
+    local_path: PathBuf,
+    relative_path: String,
+}
+
+struct LocalFolderWalk {
+    root_name: String,
+    files: Vec<LocalWalkFile>,
+    empty_dirs: Vec<String>,
+    total_bytes: u64,
+    truncated: bool,
+}
+
+fn walk_local_folder_for_upload(
+    source_dir: &Path,
+    max_file_bytes: u64,
+) -> Result<LocalFolderWalk, String> {
+    if is_disallowed_reparse_path(source_dir)? {
+        return Err("Refusing to upload a symlink, NTFS junction, or disallowed reparse folder.".into());
+    }
+    let meta = fs::symlink_metadata(source_dir)
+        .map_err(|e| format!("Failed reading folder metadata: {e}"))?;
+    if !meta.is_dir() {
+        return Err("Selected path is not a folder.".into());
+    }
+    let raw_root_name = source_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "Selected folder has no valid name (cannot upload drive root).".to_string())?;
+    let root_name = validate_strict_windows_segment(raw_root_name)?;
+    if is_reserved_transfer_temp_segment(&root_name) {
+        return Err("Reserved temporary folder prefix cannot be uploaded.".into());
+    }
+
+    let mut files: Vec<LocalWalkFile> = Vec::new();
+    let mut empty_dirs: Vec<String> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut truncated = false;
+    let mut visited_dirs: usize = 0;
+    let mut stack: Vec<(PathBuf, Vec<String>)> = vec![(source_dir.to_path_buf(), vec![root_name.clone()])];
+
+    'walk: while let Some((dir_path, rel_segs)) = stack.pop() {
+        if visited_dirs >= MAX_LOCAL_WALK_DIRS {
+            truncated = true;
+            break 'walk;
+        }
+        visited_dirs += 1;
+        let Ok(read_dir) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        let mut children: Vec<(String, PathBuf, fs::Metadata)> = Vec::new();
+        for entry in read_dir.flatten() {
+            let raw_name = entry.file_name().to_string_lossy().to_string();
+            if is_reserved_transfer_temp_segment(&raw_name) {
+                continue;
+            }
+            let Ok(clean) = validate_strict_windows_segment(&raw_name) else {
+                continue;
+            };
+            let child_path = entry.path();
+            if is_disallowed_reparse_path(&child_path).unwrap_or(true) {
+                continue;
+            }
+            let Ok(cmeta) = fs::symlink_metadata(&child_path) else {
+                continue;
+            };
+            children.push((clean, child_path, cmeta));
+        }
+        children.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+
+        if children.is_empty() {
+            if empty_dirs.len() < MAX_WALK_FOLDER_FILES {
+                empty_dirs.push(rel_segs.join("/"));
+            } else {
+                truncated = true;
+            }
+            continue;
+        }
+
+        let mut subdirs: Vec<(PathBuf, Vec<String>)> = Vec::new();
+        for (name, child_path, cmeta) in children {
+            let mut next_segs = rel_segs.clone();
+            next_segs.push(name);
+            if next_segs.len() > MAX_RELATIVE_PATH_DEPTH {
+                truncated = true;
+                continue;
+            }
+            if cmeta.is_dir() {
+                subdirs.push((child_path, next_segs));
+            } else if cmeta.is_file() {
+                let sz = cmeta.len();
+                if sz > max_file_bytes {
+                    truncated = true;
+                    continue;
+                }
+                if files.len() >= MAX_WALK_FOLDER_FILES
+                    || total_bytes.saturating_add(sz) > MAX_WALK_FOLDER_TOTAL_BYTES
+                {
+                    truncated = true;
+                    break 'walk;
+                }
+                let joined = next_segs.join("/");
+                if sanitize_native_relative_path(&joined).is_err() {
+                    continue;
+                }
+                total_bytes = total_bytes.saturating_add(sz);
+                files.push(LocalWalkFile {
+                    local_path: child_path,
+                    relative_path: joined,
+                });
+            }
+        }
+        for sd in subdirs.into_iter().rev() {
+            stack.push(sd);
+        }
+    }
+
+    Ok(LocalFolderWalk {
+        root_name,
+        files,
+        empty_dirs,
+        total_bytes,
+        truncated,
+    })
+}
+
+fn join_windows_browse_path(parent: &str, child: &str) -> String {
+    if parent.ends_with('\\') {
+        format!("{parent}{child}")
+    } else {
+        format!("{parent}\\{child}")
+    }
+}
+
+fn strip_leading_folder_segment(rel: &str, expected_root: &str) -> Option<String> {
+    let segs = sanitize_native_relative_path(rel).ok()?;
+    if segs.first().map(String::as_str) != Some(expected_root) {
+        return None;
+    }
+    if segs.len() <= 1 {
+        Some(String::new())
+    } else {
+        Some(segs[1..].join("/"))
+    }
+}
+
+fn create_collision_safe_dir(parent_dir: &Path, clean_name: &str) -> Result<PathBuf, String> {
+    let valid_name = validate_strict_windows_segment(clean_name)?;
+    ensure_safe_download_dir(parent_dir)?;
+    let canon_parent = fs::canonicalize(parent_dir)
+        .map_err(|e| format!("Failed resolving download folder parent: {e}"))?;
+    for idx in 0..=9999u32 {
+        let candidate_name = if idx == 0 {
+            valid_name.clone()
+        } else {
+            format!("{valid_name} ({idx})")
+        };
+        let candidate = canon_parent.join(&candidate_name);
+        if candidate.parent() != Some(canon_parent.as_path()) {
+            return Err("Resolved folder path escaped downloads directory.".into());
+        }
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(parent_dir.join(&candidate_name)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed creating local folder: {e}")),
+        }
+    }
+    Err("Too many folders with the same name in downloads directory.".into())
+}
+
+fn create_relative_subdirs_safe(root_dir: &Path, rel_dir: &str) -> Result<PathBuf, String> {
+    let segs = sanitize_native_relative_path(rel_dir)?;
+    validate_dir_chain_no_disallowed_reparse(root_dir)?;
+    let mut cur = fs::canonicalize(root_dir)
+        .map_err(|e| format!("Failed resolving local folder root: {e}"))?;
+    for seg in segs {
+        cur.push(&seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_disallowed_reparse_path(&cur)? || !meta.is_dir() {
+                    return Err("Destination subdirectory exists as a symlink or file.".into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&cur)
+                            .map_err(|me| format!("Failed verifying subdirectory: {me}"))?;
+                        if is_disallowed_reparse_path(&cur)? || !meta.is_dir() {
+                            return Err("Destination subdirectory exists as a symlink or file.".into());
+                        }
+                    }
+                    Err(ce) => return Err(format!("Failed creating local subdirectory: {ce}")),
+                }
+            }
+            Err(e) => return Err(format!("Failed inspecting subdirectory: {e}")),
+        }
+    }
+    Ok(cur)
+}
+
+fn commit_part_file_to_relative_path(
+    part_path: &Path,
+    root_dir: &Path,
+    rel_path: &str,
+) -> Result<PathBuf, String> {
+    let segs = sanitize_native_relative_path(rel_path)?;
+    let (leaf, parent_segs) = segs
+        .split_last()
+        .ok_or_else(|| "Empty relative path.".to_string())?;
+    let target_parent = if parent_segs.is_empty() {
+        ensure_safe_download_dir(root_dir)?;
+        fs::canonicalize(root_dir)
+            .map_err(|e| format!("Failed resolving download directory: {e}"))?
+    } else {
+        create_relative_subdirs_safe(root_dir, &parent_segs.join("/"))?
+    };
+    let target = target_parent.join(leaf);
+    if target.parent() != Some(target_parent.as_path()) {
+        return Err("Resolved file path escaped destination directory.".into());
+    }
+    let mut display_parent = root_dir.to_path_buf();
+    for s in parent_segs {
+        display_parent.push(s);
+    }
+    let display_path = display_parent.join(leaf);
+    if fs::symlink_metadata(&target).is_ok() {
+        return commit_part_file_collision_safe(part_path, &display_parent, leaf);
+    }
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match move_file_no_replace(part_path, &target) {
+            Ok(()) => return Ok(display_path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return commit_part_file_collision_safe(part_path, &display_parent, leaf);
+            }
+            Err(err) if err.raw_os_error() == Some(32) && attempt < 3 => {
+                std::thread::sleep(Duration::from_millis(25));
+                last_err = Some(err);
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    Err(format!(
+        "Failed committing downloaded file: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".into())
+    ))
+}
+
+fn verify_opened_part_file_exact(
+    file: &fs::File,
+    canon_dest: &Path,
+    part_path: &Path,
+) -> Result<(), String> {
+    let final_path = validate_opened_regular_file_under_base_dir(file, canon_dest)?;
+    #[cfg(target_os = "windows")]
+    {
+        let expected_parent = canon_dest.to_string_lossy().to_lowercase();
+        let expected_parent = expected_parent.trim_end_matches('\\');
+        let actual_parent = final_path
+            .parent()
+            .map(|p| p.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let actual_parent = actual_parent.trim_end_matches('\\');
+        if actual_parent != expected_parent {
+            return Err("Opened resume staging file resolved outside destination directory.".into());
+        }
+        let expected_name = part_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let actual_name = final_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if expected_name.is_empty() || actual_name != expected_name {
+            return Err(
+                "Opened resume staging file resolved to a different filename (possible symlink swap)."
+                    .into(),
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (final_path, part_path);
+    }
+    Ok(())
+}
+
+fn probe_and_lock_local_resume_part(
+    dest_dir: &Path,
+    part_path: &Path,
+    cancel_rx: &watch::Receiver<bool>,
+) -> Result<(u64, Option<String>, Sha256, Option<fs::File>), String> {
+    use std::io::Read as _;
+    ensure_safe_download_dir(dest_dir)?;
+    let canon_dest = fs::canonicalize(dest_dir)
+        .map_err(|e| format!("Failed resolving downloads directory: {e}"))?;
+    let meta = match fs::symlink_metadata(part_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((0, None, Sha256::new(), None));
+        }
+        Err(e) => return Err(format!("Failed inspecting local resume file: {e}")),
+    };
+    if is_disallowed_reparse_path(part_path)? || !meta.is_file() {
+        return Err("Local resume staging path is a symlink or non-file.".into());
+    }
+    // Open ONCE with exclusive write lock (`share_mode(0)` + `FILE_FLAG_OPEN_REPARSE_POINT` on
+    // Windows) and exact handle-level path/filename verification, then keep this exact handle open
+    // across `FileTransferBegin -> Accepted` so external deletion/symlink swaps can never cause
+    // silent zero-fill corruption or intra-directory file truncation.
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = opts
+        .open(part_path)
+        .map_err(|e| format!("Failed opening local resume file: {e}"))?;
+    verify_opened_part_file_exact(&file, &canon_dest, part_path)?;
+    let actual_len = file
+        .metadata()
+        .map_err(|e| format!("Failed reading locked resume file metadata: {e}"))?
+        .len();
+    let aligned = align_resume_offset(actual_len.min(MAX_CHUNKED_FILE_BYTES));
+    if aligned == 0 {
+        return Ok((0, None, Sha256::new(), Some(file)));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+    let mut remaining = aligned;
+    while remaining > 0 {
+        if *cancel_rx.borrow() {
+            return Err("Cancelled by user.".into());
+        }
+        let want = remaining.min(FILE_CHUNK_SIZE as u64) as usize;
+        let n = file
+            .read(&mut buf[..want])
+            .map_err(|e| format!("Failed reading local resume file: {e}"))?;
+        if n == 0 {
+            return Ok((0, None, Sha256::new(), Some(file)));
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    let prefix_hex = hex_encode(&hasher.clone().finalize());
+    Ok((aligned, Some(prefix_hex), hasher, Some(file)))
+}
+
+fn prepare_local_resume_part_write(
+    dest_dir: &Path,
+    part_path: &Path,
+    existing_locked: Option<fs::File>,
+    start_offset: u64,
+    is_resumable: bool,
+) -> Result<fs::File, String> {
+    use std::io::{Seek as _, SeekFrom};
+    let mut file = if let Some(f) = existing_locked {
+        f
+    } else {
+        ensure_safe_download_dir(dest_dir)?;
+        let canon_dest = fs::canonicalize(dest_dir)
+            .map_err(|e| format!("Failed resolving downloads directory: {e}"))?;
+        if fs::symlink_metadata(part_path).is_ok()
+            && is_disallowed_reparse_path(part_path)?
+        {
+            return Err(
+                "Refusing to open symlink or NTFS junction as download staging file.".into(),
+            );
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true);
+        if is_resumable {
+            // Never pass `truncate(true)` before exact handle-level reparse/filename validation!
+            opts.create(true);
+        } else {
+            opts.create_new(true);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let f = opts
+            .open(part_path)
+            .map_err(|e| format!("Failed opening download staging file: {e}"))?;
+        verify_opened_part_file_exact(&f, &canon_dest, part_path)?;
+        f
+    };
+    if is_resumable {
+        if start_offset > 0 {
+            let cur_len = file
+                .metadata()
+                .map_err(|e| format!("Failed verifying download staging length: {e}"))?
+                .len();
+            if cur_len < start_offset {
+                return Err("Local resume staging file shrank before download resume.".into());
+            }
+        }
+        file.set_len(start_offset)
+            .map_err(|e| format!("Failed sizing download staging file: {e}"))?;
+        file.seek(SeekFrom::Start(start_offset))
+            .map_err(|e| format!("Failed seeking download staging file: {e}"))?;
+    }
+    Ok(file)
+}
+
 /// RAII guard ensuring an active chunked transfer slot in `DesktopSession::transfer_cancels` is
 /// always released on every normal return, early error return, cancellation, or task panic.
 struct TransferCancelGuard {
     session: Arc<DesktopSession>,
-    transfer_id: u64,
+    ui_transfer_id: u64,
+    wire_transfer_id: u64,
 }
 
 impl Drop for TransferCancelGuard {
     fn drop(&mut self) {
-        if let Ok(mut cancels) = self.session.transfer_cancels.lock() {
-            cancels.remove(&self.transfer_id);
+        if let Ok(mut cancels) = self.session.transfer_cancels.lock()
+            && cancels
+                .get(&self.ui_transfer_id)
+                .is_some_and(|(wid, _)| *wid == self.wire_transfer_id)
+        {
+            cancels.remove(&self.ui_transfer_id);
+        }
+        self.session.transfer_slot_notify.notify_waiters();
+    }
+}
+
+struct BatchCancelGuard {
+    session: Arc<DesktopSession>,
+    batch_id: String,
+}
+
+impl Drop for BatchCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.session.batch_cancels.lock() {
+            map.remove(&self.batch_id);
         }
     }
 }
@@ -11141,13 +14484,7 @@ impl TempPartFileGuard {
 impl Drop for TempPartFileGuard {
     fn drop(&mut self) {
         if let Some(p) = self.path.take() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn_blocking(move || {
-                    let _ = fs::remove_file(p);
-                });
-            } else {
-                let _ = fs::remove_file(p);
-            }
+            remove_part_file_async(p);
         }
     }
 }
@@ -11165,5 +14502,61 @@ mod tests {
             lf,
             DesktopSession::secret_clipboard_hash("line1\nline2\ndifferent")
         );
+    }
+
+    #[test]
+    fn walk_local_folder_skips_ntfs_junctions_and_reserved_temp_files() {
+        let base = std::env::temp_dir().join(format!(
+            "versyxdesk-local-walk-junc-{}",
+            random_hex(6)
+        ));
+        let root = base.join("UploadRoot");
+        let secret = base.join("OutsideSecret");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(&secret).unwrap();
+        fs::write(root.join("good.txt"), b"ok").unwrap();
+        fs::write(root.join("sub").join("nested.txt"), b"nested").unwrap();
+        fs::write(root.join(".vxd-part-123.tmp"), b"temp").unwrap();
+        fs::write(
+            root.join(format!("{RESUME_PART_FILE_PREFIX}0123456789abcdef0123456789abcdef{RESUME_PART_FILE_SUFFIX}")),
+            b"resume",
+        )
+        .unwrap();
+        fs::write(secret.join("secret.txt"), b"do-not-upload").unwrap();
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let junc = root.join("evil_junction");
+            let status = std::process::Command::new("cmd.exe")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junc.to_string_lossy(),
+                    &secret.to_string_lossy(),
+                ])
+                .creation_flags(0x0800_0000)
+                .status()
+                .expect("create NTFS junction");
+            assert!(status.success(), "mklink /J must succeed");
+        }
+
+        let walk = walk_local_folder_for_upload(&root, MAX_CHUNKED_FILE_BYTES).unwrap();
+        let rels: Vec<String> = walk.files.into_iter().map(|f| f.relative_path).collect();
+        assert_eq!(rels, vec!["UploadRoot/good.txt", "UploadRoot/sub/nested.txt"]);
+
+        let reserved_root = base.join(".VXD-PART-UPLOAD");
+        fs::create_dir_all(&reserved_root).unwrap();
+        assert!(
+            walk_local_folder_for_upload(&reserved_root, MAX_CHUNKED_FILE_BYTES).is_err(),
+            "reserved staging prefix folder root must be rejected upfront"
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            let _ = fs::remove_dir(root.join("evil_junction"));
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

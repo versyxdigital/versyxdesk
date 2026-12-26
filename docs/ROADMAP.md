@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.27**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.28**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -215,14 +215,14 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 15. Integrated Remote Shell & Advanced File Management *(Planned)*
+## 15. Integrated Remote Shell & Advanced File Management *(Shipped in v0.1.28)*
 
-- `[ ]` **Opt-In Integrated Remote Shell (ConPTY over Native v2 TLS 1.3)**
+- `[x]` **Opt-In Integrated Remote Shell (ConPTY over Native v2 TLS 1.3)** *(v0.1.28)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
-  - **Scope:** Multiplex an opt-in (`allow_remote_shell`, default `false`) interactive Windows ConPTY PowerShell/CMD terminal drawer directly over the existing Versyx Native TLS 1.3 tunnel — letting operators run quick commands, check services, or tail logs without disturbing the active GUI session or configuring OpenSSH.
-- `[ ]` **Recursive Folder Transfers, Resumable Chunked Sync & Opt-In Remote File Browser**
+  - **Scope:** Multiplexed an opt-in (`allow_remote_shell`, default `false`, strictly primary Owner-only & human-only, zero MCP exposure) interactive Windows ConPTY PowerShell/CMD terminal drawer (`0x3B`/`0x3C`/`0x49`/`0x4A`, pure-Rust VT100/ANSI/CSI/OSC/UTF-8 emulator with 2,000-line scrollback, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` process-tree isolation, `WTSQueryUserToken` + `CreateEnvironmentBlock` + `CreateProcessAsUserW` interactive-user launch in `SYSTEM` service mode, `Ctrl+\`` focus-isolated drawer, `Tab`/`AltGr` key routing, dynamic resize, and live Host Card kill-all toggle) directly over Versyx Native v2 TLS 1.3.
+- `[x]` **Recursive Folder Transfers, Resumable Chunked Sync & Opt-In Remote File Browser** *(v0.1.28)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
-  - **Scope:** Extend chunked Native v2 file transfers (`<= 2 GiB`) with recursive folder streaming, automatic resume across network blips (offset + chunk SHA-256 verification), and an opt-in Remote File Browser for navigating host directories while preserving strict reparse-point/junction safety and `SYSTEM` user impersonation.
+  - **Scope:** Extended chunked Native v2 file transfers (`<= 2 GiB`) with recursive folder drag-and-drop/upload/pull batches (including empty subdirectories, symlink/junction skipping, and batch cancellation), automatic resumable sync across network drops (256 KiB chunk-aligned `.vxd-resume-*.part` retention + prefix & full-file SHA-256 verification + auto-resume on reconnect up to 5 attempts & manual Resume/Cancel controls), and an opt-in (`allow_file_browser`, default `false`, Owner-only & human-only) Remote File Browser (`0x3D`/`0x4B`: Quick Places & Drives, breadcrumbs, filter, Upload Files/Folder Here, Pull File/Folder, New Folder, Rename, two-click Delete, Open Shell Here) enforcing strict reparse-point/junction safety and `SYSTEM` active-user impersonation.
 
 ---
 

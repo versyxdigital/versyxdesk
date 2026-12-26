@@ -5,6 +5,7 @@ mod audio;
 mod clipboard;
 mod color_picker;
 mod command_palette;
+mod file_browser;
 mod help_drawer;
 mod host_modal;
 mod keyboard_grab;
@@ -15,6 +16,7 @@ mod monitor_window;
 mod notifications;
 mod pen_input;
 mod relative_mouse;
+mod shell_drawer;
 mod sidebar;
 mod state;
 mod theme;
@@ -36,6 +38,7 @@ use state::VersyxDeskWorkbench;
 use std::sync::Arc;
 
 actions!(versyxdesk_viewport, [ViewportTab, ViewportShiftTab]);
+actions!(versyxdesk_shell, [ShellTab, ShellShiftTab]);
 
 impl Render for VersyxDeskWorkbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -229,6 +232,10 @@ impl Render for VersyxDeskWorkbench {
                 |root, modal| root.child(modal),
             )
             .when_some(
+                file_browser::render_file_browser_modal(self, active_info.as_ref(), window, cx),
+                |root, modal| root.child(modal),
+            )
+            .when_some(
                 command_palette::render_command_palette(self, active_info.as_ref(), window, cx),
                 |root, palette| root.child(palette),
             )
@@ -375,6 +382,8 @@ fn main() -> anyhow::Result<()> {
             cx.bind_keys([
                 KeyBinding::new("tab", ViewportTab, Some("RemoteViewport")),
                 KeyBinding::new("shift-tab", ViewportShiftTab, Some("RemoteViewport")),
+                KeyBinding::new("tab", ShellTab, Some("RemoteShell")),
+                KeyBinding::new("shift-tab", ShellShiftTab, Some("RemoteShell")),
             ]);
 
             let bounds = Bounds::centered(None, size(px(1540.), px(940.)), cx);

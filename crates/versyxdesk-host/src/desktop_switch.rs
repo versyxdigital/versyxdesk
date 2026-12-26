@@ -548,6 +548,55 @@ impl ActiveUserImpersonationGuard {
             })
         }
     }
+
+    /// Strictly impersonates the active signed-in interactive Windows console user when running
+    /// as `NT AUTHORITY\SYSTEM`, failing closed whenever no interactive user is signed in.
+    /// Used by opt-in Remote File Browser operations and custom-directory transfers so arbitrary
+    /// host paths are NEVER browsed, read, created, renamed, or deleted as `SYSTEM`.
+    pub fn enter_for_interactive_user() -> Result<Self, String> {
+        #[cfg(target_os = "windows")]
+        {
+            if !is_running_as_system() {
+                return Ok(Self {
+                    impersonating: false,
+                    _not_send: std::marker::PhantomData,
+                });
+            }
+
+            use windows::Win32::Foundation::{CloseHandle, HANDLE};
+            use windows::Win32::Security::ImpersonateLoggedOnUser;
+            use windows::Win32::System::RemoteDesktop::{
+                WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+            };
+
+            let sid = unsafe { WTSGetActiveConsoleSessionId() };
+            if sid == 0xFFFF_FFFF {
+                return Err(
+                    "No interactive Windows user is signed in on the host. Sign in before accessing host files."
+                        .into(),
+                );
+            }
+            let mut token = HANDLE::default();
+            unsafe { WTSQueryUserToken(sid, &mut token) }.map_err(|_| {
+                "No interactive Windows user is signed in on the host. Sign in before accessing host files."
+                    .to_string()
+            })?;
+            let imp_res = unsafe { ImpersonateLoggedOnUser(token) };
+            let _ = unsafe { CloseHandle(token) };
+            imp_res.map_err(|e| format!("Failed impersonating active console user: {e}"))?;
+            Ok(Self {
+                impersonating: true,
+                _not_send: std::marker::PhantomData,
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(Self {
+                impersonating: false,
+                _not_send: std::marker::PhantomData,
+            })
+        }
+    }
 }
 
 impl Drop for ActiveUserImpersonationGuard {
@@ -621,7 +670,20 @@ fn enable_shutdown_privilege() -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_system32_dir() -> PathBuf {
+pub(crate) fn enable_token_spawn_privileges() {
+    use windows::Win32::Security::{
+        SE_ASSIGNPRIMARYTOKEN_NAME, SE_INCREASE_QUOTA_NAME, SE_TCB_NAME,
+    };
+    let _ = enable_process_privilege(SE_TCB_NAME, "SeTcbPrivilege");
+    let _ = enable_process_privilege(
+        SE_ASSIGNPRIMARYTOKEN_NAME,
+        "SeAssignPrimaryTokenPrivilege",
+    );
+    let _ = enable_process_privilege(SE_INCREASE_QUOTA_NAME, "SeIncreaseQuotaPrivilege");
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn resolve_system32_dir() -> PathBuf {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{FOLDERID_System, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 
@@ -635,6 +697,141 @@ fn resolve_system32_dir() -> PathBuf {
         }
     }
     PathBuf::from(r"C:\Windows\System32")
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn resolve_program_files_dir() -> PathBuf {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    };
+
+    unsafe {
+        if let Ok(pwstr) = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) {
+            let resolved = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
+            if let Some(dir) = resolved.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                return PathBuf::from(dir);
+            }
+        }
+    }
+    PathBuf::from(r"C:\Program Files")
+}
+
+/// Resolves the active interactive user's profile directory (`%USERPROFILE%`).
+/// Under `SYSTEM` service mode, queries `WTSQueryUserToken` + `SHGetKnownFolderPath(FOLDERID_Profile)`
+/// and returns `None` if no interactive user is signed in (fail-closed).
+pub fn resolve_interactive_user_profile_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::System::RemoteDesktop::{
+            WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+        };
+        use windows::Win32::UI::Shell::{FOLDERID_Profile, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+
+        if !is_running_as_system() {
+            return dirs::home_dir();
+        }
+        unsafe {
+            let sid = WTSGetActiveConsoleSessionId();
+            if sid == 0xFFFF_FFFF {
+                return None;
+            }
+            let mut user_token = HANDLE::default();
+            if WTSQueryUserToken(sid, &mut user_token).is_err() {
+                return None;
+            }
+            let known = SHGetKnownFolderPath(&FOLDERID_Profile, KF_FLAG_DEFAULT, Some(user_token));
+            let _ = CloseHandle(user_token);
+            let pwstr = known.ok()?;
+            let resolved = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
+            resolved
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        dirs::home_dir()
+    }
+}
+
+/// Resolves active interactive user Quick Places (`Desktop`, `Downloads`, `Documents`, `Home`).
+/// Returns empty if running as `SYSTEM` with no signed-in interactive console user.
+pub fn resolve_interactive_user_quick_places(
+) -> Vec<(String, PathBuf, versyxdesk_core::desktop::native_proto::RemoteBrowseRootKind)> {
+    use versyxdesk_core::desktop::native_proto::RemoteBrowseRootKind;
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::System::RemoteDesktop::{
+            WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+        };
+        use windows::Win32::UI::Shell::{
+            FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Profile,
+            KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+        };
+
+        let mut token_opt: Option<HANDLE> = None;
+        if is_running_as_system() {
+            let sid = unsafe { WTSGetActiveConsoleSessionId() };
+            if sid == 0xFFFF_FFFF {
+                return Vec::new();
+            }
+            let mut tok = HANDLE::default();
+            if unsafe { WTSQueryUserToken(sid, &mut tok) }.is_err() {
+                return Vec::new();
+            }
+            token_opt = Some(tok);
+        }
+
+        let specs = [
+            ("Desktop", &FOLDERID_Desktop, RemoteBrowseRootKind::Desktop),
+            ("Downloads", &FOLDERID_Downloads, RemoteBrowseRootKind::Downloads),
+            ("Documents", &FOLDERID_Documents, RemoteBrowseRootKind::Documents),
+            ("Home", &FOLDERID_Profile, RemoteBrowseRootKind::Home),
+        ];
+        let mut out = Vec::new();
+        for (label, fid, kind) in specs {
+            if let Ok(pwstr) = unsafe { SHGetKnownFolderPath(fid, KF_FLAG_DEFAULT, token_opt) } {
+                let s = unsafe { pwstr.to_string().ok() };
+                unsafe { CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void)) };
+                if let Some(dir) = s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+                    out.push((label.to_string(), PathBuf::from(dir), kind));
+                }
+            }
+        }
+        if let Some(tok) = token_opt {
+            unsafe {
+                let _ = CloseHandle(tok);
+            }
+        }
+        out
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut out = Vec::new();
+        if let Some(p) = dirs::desktop_dir() {
+            out.push(("Desktop".to_string(), p, RemoteBrowseRootKind::Desktop));
+        }
+        if let Some(p) = dirs::download_dir() {
+            out.push(("Downloads".to_string(), p, RemoteBrowseRootKind::Downloads));
+        }
+        if let Some(p) = dirs::document_dir() {
+            out.push(("Documents".to_string(), p, RemoteBrowseRootKind::Documents));
+        }
+        if let Some(p) = dirs::home_dir() {
+            out.push(("Home".to_string(), p, RemoteBrowseRootKind::Home));
+        }
+        out
+    }
 }
 
 /// Locks the active Windows desktop workstation.

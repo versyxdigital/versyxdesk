@@ -6074,15 +6074,20 @@ pub fn render_viewport(
                     .unwrap_or_default();
                 let chat_allowed = info.support_chat_allowed;
                 let host_label = info.host_name.clone();
-                let drawer_w = (stage_w - 28.0).clamp(240.0, 320.0);
-                let drawer_h = (stage_h - 92.0).clamp(180.0, 360.0);
+                let (drawer_w, drawer_h, chat_bottom) =
+                    crate::shell_drawer::support_chat_drawer_layout(
+                        stage_w,
+                        stage_h,
+                        wb.shell_drawer_open && info.protocol == HostProtocol::Native,
+                        wb.shell_drawer_expanded,
+                    );
                 stage.child(
                     div()
                         .id("vp-support-chat-drawer")
                         .occlude()
                         .cursor_default()
                         .absolute()
-                        .bottom(px(14.))
+                        .bottom(px(chat_bottom))
                         .right(px(14.))
                         .w(px(drawer_w))
                         .h(px(drawer_h))
@@ -6423,6 +6428,11 @@ pub fn render_viewport(
                         ),
                 )
             },
+        )
+        // ---------------- OCCLUDED CONPTY INTEGRATED REMOTE SHELL DRAWER (BOTTOM) ----------------
+        .when_some(
+            crate::shell_drawer::render_shell_drawer(wb, info, stage_h, window, cx),
+            |stage, drawer| stage.child(drawer),
         )
 }
 

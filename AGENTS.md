@@ -38,7 +38,8 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   │   │                          # freshness barrier & Shared Board), discovery (mDNS/Tailscale/URI),
     │   │   │                          # hdr (scRGB FP16 / PQ10 ACES & Reinhard HDR→SDR),
     │   │   │                          # native_proto, power (Wake-on-LAN MAC/Magic Packet), reachability (bounded TCP liveness),
-    │   │   │                          # ssh_tunnel (russh/ring), ui_tree (UIA/redaction), ocr (WinRT Windows.Media.Ocr),
+    │   │   │                          # ssh_tunnel (russh/ring), terminal_emu (VT100/ANSI/UTF-8 ConPTY emulator),
+    │   │   │                          # ui_tree (UIA/redaction), ocr (WinRT Windows.Media.Ocr),
     │   │   │                          # video_codec (Win MF H.264/HEVC + BT.709 NV12),
     │   │   │                          # direct_native, direct_rdp (ironrdp + RDPSND audio), direct_vnc, sandbox,
     │   │   │                          # framebuffer, canvas, dvr_cache (two-tier 1920px cache),
@@ -62,15 +63,19 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │                                  # capture (DXGI+GDI zero-copy GPU video), curtain (WDA_EXCLUDEFROMCAPTURE + LL input filter),
     │                                  # d3d11_video (IMFDXGIDeviceManager + ID3D11VideoProcessor BGRA→NV12),
     │                                  # discovery (IOCP mDNS responder), display (dynamic mode/DPI + VDD detect),
+    │                                  # file_browser (opt-in Owner-only impersonated directory browser & WalkFolder),
     │                                  # hdr_gpu (D3D11 vs_5_0/ps_5_0 HDR→SDR + DisplayConfig SDR white level),
-    │                                  # input (SendInput), ui_automation (COM MTA IUIAutomation),
+    │                                  # input (SendInput), shell (opt-in Owner-only ConPTY + Job Object remote shell),
+    │                                  # ui_automation (COM MTA IUIAutomation),
     │                                  # video_encode (Win MF H.264/HW-HEVC zero-copy + multi-monitor + ABR),
     │                                  # clipboard (text+PNG), telemetry (CPU/RAM), desktop_switch, service, ipc, tray, ui, update_ui
     └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
         └── src/                       # main, assets, audio (cpal), clipboard (auto-sync watcher), command_palette (Ctrl+K),
+                                       # file_browser (opt-in Remote File Browser modal),
                                        # keyboard_grab (WH_KEYBOARD_LL), relative_mouse (WM_INPUT + ClipCursor),
                                        # pen_input (WM_POINTER PT_PEN Windows Ink), monitor_window (pop-out GPUI windows),
                                        # notifications (Win32 STA Shell_NotifyIconW toasts),
+                                       # shell_drawer (focus-isolated ConPTY remote shell drawer),
                                        # state, theme, topbar, viewport, launcher, host_modal, vault_modal,
                                        # help_drawer, update_modal, color_picker, markdown, mermaid,
                                        # sidebar/{agent_tab,dvr_tab,controls_tab,providers_tab}
@@ -148,7 +153,7 @@ These invariants were established from real bugs discovered during live Windows 
    - Strictly enforce TLS 1.3 (never allow TLS 1.2 or plaintext downgrade).
    - Never disclose host name, monitor list, resolutions, or MAC address in `ServerHello` or `0x41 AuthPending` prior to successful HMAC-SHA256 client authentication + Knock approval (`AuthResultPayload` carries post-auth metadata only when `ok == true`).
    - Enforce `MAX_PREAUTH_PACKET_BYTES` (8 KB) before auth, constant-time HMAC verification (`subtle::ConstantTimeEq`), per-IP rate limiting / lockout, post-HMAC Knock-to-Connect gating (denying pending knocks immediately on token rotation), and filename/junction/reparse-tag sanitization + SHA-256 integrity on all file transfers (max 25 MiB legacy single-shot, max 2 GiB chunked v2, zero path traversal or `SYSTEM` junction escape).
-   - Keep destructive/host-physical capabilities strictly opt-in (default `false` in `host.json`) and strictly human-only (never exposed via MCP or autonomous AI): Remote Updates (`allow_remote_update`), Remote Power (`allow_power_actions`), Dynamic Display Resize (`allow_display_resize`, non-registry `ChangeDisplaySettingsExW` with `CDS_TEST` validation + 15s revert + disconnect auto-restore), Privacy Curtain (`allow_privacy_curtain`, fail-closed `WDA_EXCLUDEFROMCAPTURE` verified via `GetWindowDisplayAffinity` + unconditional `Ctrl+Alt+Del` & local `Ctrl+Alt+Esc` escape), and Attended Knock to Connect (`require_approval_to_connect`).
+   - Keep destructive/host-physical/filesystem/shell capabilities strictly opt-in (default `false` in `host.json`), primary `Owner`-scoped, and strictly human-only (never exposed via MCP or autonomous AI): Remote Updates (`allow_remote_update`), Remote Power (`allow_power_actions`), Dynamic Display Resize (`allow_display_resize`, non-registry `ChangeDisplaySettingsExW` with `CDS_TEST` validation + 15s revert + disconnect auto-restore), Privacy Curtain (`allow_privacy_curtain`, fail-closed `WDA_EXCLUDEFROMCAPTURE` verified via `GetWindowDisplayAffinity` + unconditional `Ctrl+Alt+Del` & local `Ctrl+Alt+Esc` escape), Attended Knock to Connect (`require_approval_to_connect`), Integrated Remote Shell (`allow_remote_shell`, ConPTY + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + fail-closed interactive user token in `SYSTEM` mode, zero command/output logging), and Remote File Browser (`allow_file_browser`, fail-closed `ActiveUserImpersonationGuard` + reparse/junction safety).
 10. **Windows Media Foundation COM drop-order, non-blocking async MFT & WinRT `FactoryCache` MTA invariants (`video_codec.rs`, `video_encode.rs`, `ocr.rs`, `vault.rs`):**
     - In any struct owning COM/Media Foundation interfaces (`IMFTransform`, `ICodecAPI`, `IMFMediaEventGenerator`) alongside `MfRuntimeGuard` (`MFShutdown()` + `CoUninitialize()`), `_mf: MfRuntimeGuard` **MUST ALWAYS be the last declared field** so Rust drops COM interfaces *before* shutting down MF/COM (otherwise teardown triggers `STATUS_ACCESS_VIOLATION`).
     - Never wrap `windows-rs` WinRT calls (`OcrEngine`, `SoftwareBitmap`, `DataWriter`, `UserConsentVerifier`) in scoped `CoInitializeEx(MTA)` + `CoUninitialize()` or `RoInitialize` + `RoUninitialize()`. `windows-core`'s `FactoryCache` leaks agile activation factories into process-global statics; uninitializing the last MTA thread tears down the apartment and turns cached factories into dangling pointers (`0xc0000005 STATUS_ACCESS_VIOLATION`). Always pin the process-wide MTA once via `ensure_winrt_mta()` (`CoIncrementMTAUsage()`).

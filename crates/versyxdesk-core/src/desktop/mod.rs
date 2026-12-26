@@ -21,6 +21,7 @@ pub mod sandbox;
 pub mod session_manager;
 pub mod session_recorder;
 pub mod ssh_tunnel;
+pub mod terminal_emu;
 pub mod ui_tree;
 pub mod video_codec;
 pub mod visual_diff;

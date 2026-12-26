@@ -43,10 +43,47 @@ pub const MAX_FILE_LIST_RESPONSE_BYTES: usize = 64 * 1024;
 pub const MAX_FILE_TRANSFER_EVENT_BYTES: usize = 4 * 1024;
 /// Maximum JSON bytes permitted in `0x2D FileListRequest`.
 pub const MAX_FILE_LIST_REQUEST_BYTES: usize = 256;
-/// Maximum JSON bytes permitted in `0x2E FileTransferBegin`.
-pub const MAX_FILE_TRANSFER_BEGIN_BYTES: usize = 2 * 1024;
+/// Maximum JSON bytes permitted in `0x2E FileTransferBegin` (v2 + optional relative_path / remote_dir / resume metadata).
+pub const MAX_FILE_TRANSFER_BEGIN_BYTES: usize = 4 * 1024;
 /// Maximum JSON bytes permitted in `0x30 FileTransferCancel`.
 pub const MAX_FILE_TRANSFER_CANCEL_BYTES: usize = 512;
+/// Maximum path depth (segments) permitted in a recursive relative transfer path (`folder/sub/file`).
+pub const MAX_RELATIVE_PATH_DEPTH: usize = 16;
+/// Maximum UTF-8 byte length permitted in a normalized recursive relative transfer path.
+pub const MAX_RELATIVE_PATH_BYTES: usize = 512;
+/// Maximum characters permitted in a remote file browser path.
+pub const MAX_REMOTE_BROWSE_PATH_CHARS: usize = 512;
+/// Maximum directory entries returned in a single `0x4B FileBrowserResponse` (`ListDir`).
+pub const MAX_BROWSE_ENTRIES: usize = 512;
+/// Maximum files permitted in a single recursive folder transfer (`WalkFolder` / upload).
+pub const MAX_WALK_FOLDER_FILES: usize = 2_000;
+/// Maximum file entries returned per paginated `WalkFolder` response page.
+pub const MAX_WALK_FOLDER_PAGE_ENTRIES: usize = 256;
+/// Maximum aggregate byte size permitted for a single recursive folder transfer (`4 GiB`).
+pub const MAX_WALK_FOLDER_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Maximum JSON bytes permitted in `0x3B ShellControl`.
+pub const MAX_SHELL_CONTROL_BYTES: usize = 1024;
+/// Maximum raw VT/UTF-8 bytes carried in a single `0x3C ShellInput` or `0x49 ShellOutput` frame.
+pub const MAX_SHELL_IO_BYTES: usize = 16 * 1024;
+/// Maximum JSON bytes permitted in `0x4A ShellEvent`.
+pub const MAX_SHELL_EVENT_BYTES: usize = 1024;
+/// Maximum JSON bytes permitted in `0x3D FileBrowserRequest`.
+pub const MAX_FILE_BROWSER_REQUEST_BYTES: usize = 4 * 1024;
+/// Maximum JSON bytes permitted in `0x4B FileBrowserResponse`.
+pub const MAX_FILE_BROWSER_RESPONSE_BYTES: usize = 128 * 1024;
+/// Clamped ConPTY terminal column bounds.
+pub const SHELL_MIN_COLS: u16 = 20;
+pub const SHELL_MAX_COLS: u16 = 300;
+/// Clamped ConPTY terminal row bounds.
+pub const SHELL_MIN_ROWS: u16 = 5;
+pub const SHELL_MAX_ROWS: u16 = 120;
+/// Maximum simultaneous remote ConPTY shells per connected client.
+pub const MAX_CONCURRENT_SHELLS_PER_CLIENT: usize = 2;
+/// Maximum simultaneous remote ConPTY shells globally across the host.
+pub const MAX_CONCURRENT_SHELLS_GLOBAL: usize = 4;
+/// Filename prefix/suffix for resumable partial transfer staging files (deterministic, non-user text).
+pub const RESUME_PART_FILE_PREFIX: &str = ".vxd-resume-";
+pub const RESUME_PART_FILE_SUFFIX: &str = ".part";
 pub const MAX_NATIVE_CLIPBOARD_BYTES: usize = 1024 * 1024;
 /// Maximum JSON bytes permitted in a single `0x18 HostTelemetry` packet.
 pub const MAX_NATIVE_TELEMETRY_BYTES: usize = 1024;
@@ -742,6 +779,9 @@ const TAG_PEN_EVENT: u8 = 0x37;
 const TAG_PINCH_GESTURE_EVENT: u8 = 0x38;
 const TAG_ANNOTATION_EVENT: u8 = 0x39;
 const TAG_SUPPORT_CHAT_MESSAGE: u8 = 0x3A;
+const TAG_SHELL_CONTROL: u8 = 0x3B;
+const TAG_SHELL_INPUT: u8 = 0x3C;
+const TAG_FILE_BROWSER_REQUEST: u8 = 0x3D;
 // Placed at 0x40..=0x5F (skipping 0x20..=0x3F client->host range) so host->client tags never collide.
 const TAG_POWER_ACTION_RESULT: u8 = 0x40;
 const TAG_AUTH_PENDING: u8 = 0x41;
@@ -752,6 +792,9 @@ const TAG_VIDEO_CODEC_STATUS: u8 = 0x45;
 const TAG_WINDOW_CONTROL_RESPONSE: u8 = 0x46;
 const TAG_ANNOTATION_STATUS: u8 = 0x47;
 const TAG_SUPPORT_CHAT_EVENT: u8 = 0x48;
+const TAG_SHELL_OUTPUT: u8 = 0x49;
+const TAG_SHELL_EVENT: u8 = 0x4A;
+const TAG_FILE_BROWSER_RESPONSE: u8 = 0x4B;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -1643,6 +1686,14 @@ pub struct ClientAuthPayload {
     /// `0x47 AnnotationStatus`, and `0x48 SupportChatEvent`. Omitted (`false`) on `<= v0.1.26`.
     #[serde(default)]
     pub attended_support_capable: bool,
+    /// True on clients that understand `0x3B ShellControl`, `0x3C ShellInput`,
+    /// `0x49 ShellOutput`, and `0x4A ShellEvent`. Omitted (`false`) on `<= v0.1.27`.
+    #[serde(default)]
+    pub remote_shell_capable: bool,
+    /// True on clients that understand `0x3D FileBrowserRequest`, `0x4B FileBrowserResponse`,
+    /// recursive folder relative paths, and resumable chunked sync fields. Omitted (`false`) on `<= v0.1.27`.
+    #[serde(default)]
+    pub file_browser_capable: bool,
 }
 
 /// Role / capability preset for a host access token (primary Owner or scoped guest/agent token).
@@ -1702,6 +1753,12 @@ pub struct TokenPermissions {
     pub allow_power_actions: bool,
     #[serde(default)]
     pub allow_remote_update: bool,
+    /// Strictly `Owner`-only unless explicitly granted; intersected with opt-in host `allow_remote_shell`.
+    #[serde(default)]
+    pub allow_remote_shell: bool,
+    /// Strictly `Owner`-only unless explicitly granted; intersected with opt-in host `allow_file_browser` & `allow_files`.
+    #[serde(default)]
+    pub allow_file_browser: bool,
     /// When `true`, forces Attended "Knock to Connect" approval for this token even if the host's
     /// global `require_approval_to_connect` toggle is off.
     #[serde(default)]
@@ -1726,6 +1783,8 @@ impl TokenPermissions {
             allow_privacy_curtain: true,
             allow_power_actions: true,
             allow_remote_update: true,
+            allow_remote_shell: true,
+            allow_file_browser: true,
             require_approval: false,
         }
     }
@@ -1741,6 +1800,8 @@ impl TokenPermissions {
             allow_privacy_curtain: false,
             allow_power_actions: false,
             allow_remote_update: false,
+            allow_remote_shell: false,
+            allow_file_browser: false,
             require_approval: false,
         }
     }
@@ -1756,6 +1817,8 @@ impl TokenPermissions {
             allow_privacy_curtain: false,
             allow_power_actions: false,
             allow_remote_update: false,
+            allow_remote_shell: false,
+            allow_file_browser: false,
             require_approval: true,
         }
     }
@@ -1771,6 +1834,8 @@ impl TokenPermissions {
             allow_privacy_curtain: false,
             allow_power_actions: false,
             allow_remote_update: false,
+            allow_remote_shell: false,
+            allow_file_browser: false,
             require_approval: false,
         }
     }
@@ -1931,6 +1996,18 @@ pub struct AuthResultPayload {
     /// Whether Host ↔ Client support chat is currently allowed for this client (false for `AiAgent` or when host disables attended support).
     #[serde(default)]
     pub support_chat_allowed: bool,
+    /// Post-auth ConPTY Integrated Remote Shell capability (`0x3B`/`0x3C`/`0x49`/`0x4A`, defaults to false on `<= v0.1.27`).
+    #[serde(default)]
+    pub remote_shell_supported: bool,
+    /// Whether ConPTY Remote Shell is currently allowed for this client (requires opt-in host policy & Owner scope; never `AiAgent`).
+    #[serde(default)]
+    pub remote_shell_allowed: bool,
+    /// Post-auth Remote File Browser, recursive folder streaming & resumable sync capability (`0x3D`/`0x4B`, defaults to false on `<= v0.1.27`).
+    #[serde(default)]
+    pub file_browser_supported: bool,
+    /// Whether arbitrary directory browsing via `0x3D`/`0x4B` is currently allowed (requires opt-in host `allow_file_browser`, `allow_files`, and Owner scope).
+    #[serde(default)]
+    pub file_browser_allowed: bool,
 }
 
 /// Client-to-host Window Control action (`0x35 WindowControlRequest`).
@@ -2147,6 +2224,23 @@ pub struct FileTransferBeginPayload {
     pub total_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// Optional forward-slash relative path for recursive folder transfers (`MyFolder/sub/file.txt`).
+    /// Never sent to legacy `<= v0.1.27` hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    /// Optional target/source remote directory for opt-in Remote File Browser transfers.
+    /// Rejected by host unless `allow_file_browser` is enabled and token is Owner-scoped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_dir: Option<String>,
+    /// Optional deterministic 32..=64 hex resume key enabling `.vxd-resume-<32hex>.part` continuity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_key: Option<String>,
+    /// Optional client-requested byte offset (multiple of `FILE_CHUNK_SIZE`) for resumable downloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_offset: Option<u64>,
+    /// Optional 64-hex SHA-256 of bytes `[0..resume_offset]` for resumable download verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_prefix_sha256: Option<String>,
 }
 
 fn sanitize_hex_sha256(raw: Option<String>) -> Option<String> {
@@ -2159,12 +2253,39 @@ fn sanitize_hex_sha256(raw: Option<String>) -> Option<String> {
     }
 }
 
+/// Validates an optional deterministic resumable transfer key (`32..=64` ASCII hex characters).
+pub fn sanitize_resume_key(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !(32..=64).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid resume key in FileTransferBegin.".into());
+    }
+    Ok(Some(trimmed.to_ascii_lowercase()))
+}
+
 impl FileTransferBeginPayload {
     pub fn validated(self) -> Result<Self, String> {
         if self.transfer_id == 0 {
             return Err("FileTransferBegin requires non-zero transfer_id.".into());
         }
-        let clean_name = sanitize_native_filename(&self.filename)?;
+        let is_extended = self
+            .remote_dir
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .relative_path
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let clean_name = if is_extended {
+            validate_strict_windows_segment(&self.filename)?
+        } else {
+            sanitize_native_filename(&self.filename)?
+        };
         if self.total_bytes > MAX_CHUNKED_FILE_BYTES {
             return Err(format!(
                 "File exceeds maximum chunked transfer size of {} MiB.",
@@ -2179,12 +2300,78 @@ impl FileTransferBeginPayload {
                     .ok_or_else(|| "Invalid SHA-256 digest in FileTransferBegin.".to_string())?,
             ),
         };
+        let clean_rel = match self.relative_path {
+            None => None,
+            Some(ref s) if s.trim().is_empty() => None,
+            Some(s) => {
+                let segs = sanitize_native_relative_path(&s)?;
+                if segs.last().map(String::as_str) != Some(clean_name.as_str()) {
+                    return Err(
+                        "FileTransferBegin relativePath leaf segment must match filename.".into(),
+                    );
+                }
+                Some(segs.join("/"))
+            }
+        };
+        let clean_remote_dir = match self.remote_dir {
+            None => None,
+            Some(ref s) if s.trim().is_empty() => None,
+            Some(s) => Some(sanitize_remote_browse_path(&s)?),
+        };
+        let clean_resume_key = sanitize_resume_key(self.resume_key)?;
+        let clean_resume_offset = match self.resume_offset {
+            None => None,
+            // Preserve explicit `Some(0)` on Upload with `resume_key` as a force-fresh reset signal
+            // (instructing host to discard any mismatched `.vxd-resume-*.part` and start from byte 0).
+            Some(0) => {
+                if self.direction == FileTransferDirection::Upload && clean_resume_key.is_some() {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
+            Some(off) => {
+                if off > MAX_CHUNKED_FILE_BYTES
+                    || (off % FILE_CHUNK_SIZE as u64) != 0
+                    || ((self.direction == FileTransferDirection::Upload || self.total_bytes > 0)
+                        && off > self.total_bytes)
+                {
+                    return Err(
+                        "Invalid resumeOffset in FileTransferBegin (must be 256 KiB aligned and <= totalBytes)."
+                            .into(),
+                    );
+                }
+                Some(off)
+            }
+        };
+        let clean_resume_prefix_sha = match self.resume_prefix_sha256 {
+            None => None,
+            Some(ref s) if s.trim().is_empty() => None,
+            Some(s) => Some(
+                sanitize_hex_sha256(Some(s))
+                    .ok_or_else(|| "Invalid resumePrefixSha256 in FileTransferBegin.".to_string())?,
+            ),
+        };
+        let has_nonzero_resume = clean_resume_offset.is_some_and(|off| off > 0);
+        if has_nonzero_resume && clean_resume_prefix_sha.is_none() {
+            return Err("FileTransferBegin resumeOffset requires resumePrefixSha256.".into());
+        }
+        if !has_nonzero_resume && clean_resume_prefix_sha.is_some() {
+            return Err(
+                "FileTransferBegin resumePrefixSha256 requires a non-zero resumeOffset.".into(),
+            );
+        }
         Ok(Self {
             transfer_id: self.transfer_id,
             direction: self.direction,
             filename: clean_name,
             total_bytes: self.total_bytes,
             sha256: clean_sha,
+            relative_path: clean_rel,
+            remote_dir: clean_remote_dir,
+            resume_key: clean_resume_key,
+            resume_offset: clean_resume_offset,
+            resume_prefix_sha256: clean_resume_prefix_sha,
         })
     }
 }
@@ -2216,6 +2403,12 @@ pub struct FileTransferEventPayload {
     pub saved_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Authoritative chunk-aligned resume offset (`0` or `Some(N)` when resuming from partial `.part` data).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_offset: Option<u64>,
+    /// Lowercase 64-hex SHA-256 of the host's existing `[0..resume_offset]` partial bytes (upload resume verification).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_prefix_sha256: Option<String>,
 }
 
 impl FileTransferEventPayload {
@@ -2228,6 +2421,16 @@ impl FileTransferEventPayload {
         };
         let safe_name = sanitize_native_filename(&self.filename)
             .unwrap_or_else(|_| sanitize_update_text(Some(self.filename), 200).unwrap_or_else(|| "file".into()));
+        let safe_resume_offset = self.resume_offset.filter(|&off| {
+            off <= MAX_CHUNKED_FILE_BYTES
+                && (off % FILE_CHUNK_SIZE as u64) == 0
+                && (total == 0 || off <= total)
+        });
+        let safe_resume_prefix_sha = if safe_resume_offset.is_some_and(|off| off > 0) {
+            sanitize_hex_sha256(self.resume_prefix_sha256)
+        } else {
+            None
+        };
         Self {
             transfer_id: self.transfer_id,
             direction: self.direction,
@@ -2238,7 +2441,560 @@ impl FileTransferEventPayload {
             sha256: sanitize_hex_sha256(self.sha256),
             saved_path: sanitize_update_text(self.saved_path, 320),
             error: sanitize_update_text(self.error, 240),
+            resume_offset: safe_resume_offset,
+            resume_prefix_sha256: safe_resume_prefix_sha,
         }
+    }
+}
+
+/// Allowlisted Windows shell flavors launchable through ConPTY (`0x3B ShellControl::Open`).
+/// Strictly enumerated so clients can never supply arbitrary executable paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteShellKind {
+    #[default]
+    PowerShell,
+    WindowsPowerShell,
+    Cmd,
+}
+
+impl RemoteShellKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PowerShell => "PowerShell",
+            Self::WindowsPowerShell => "Windows PowerShell",
+            Self::Cmd => "Command Prompt",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::PowerShell => "PowerShell",
+            Self::WindowsPowerShell => "WinPS",
+            Self::Cmd => "CMD",
+        }
+    }
+}
+
+/// Client-to-host ConPTY Remote Shell lifecycle & resize message (`0x3B`, max 1 KiB JSON).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ShellControlPayload {
+    #[serde(rename_all = "camelCase")]
+    Open {
+        shell_id: u32,
+        #[serde(default)]
+        kind: RemoteShellKind,
+        cols: u16,
+        rows: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_cwd: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Resize {
+        shell_id: u32,
+        cols: u16,
+        rows: u16,
+    },
+    #[serde(rename_all = "camelCase")]
+    Close { shell_id: u32 },
+}
+
+impl ShellControlPayload {
+    pub fn validated(self) -> Result<Self, String> {
+        match self {
+            Self::Open {
+                shell_id,
+                kind,
+                cols,
+                rows,
+                initial_cwd,
+            } => {
+                if shell_id == 0 {
+                    return Err("ShellControl Open requires non-zero shell_id.".into());
+                }
+                let clean_cwd = match initial_cwd {
+                    None => None,
+                    Some(ref s) if s.trim().is_empty() => None,
+                    Some(s) => Some(sanitize_remote_browse_path(&s)?),
+                };
+                Ok(Self::Open {
+                    shell_id,
+                    kind,
+                    cols: cols.clamp(SHELL_MIN_COLS, SHELL_MAX_COLS),
+                    rows: rows.clamp(SHELL_MIN_ROWS, SHELL_MAX_ROWS),
+                    initial_cwd: clean_cwd,
+                })
+            }
+            Self::Resize {
+                shell_id,
+                cols,
+                rows,
+            } => {
+                if shell_id == 0 {
+                    return Err("ShellControl Resize requires non-zero shell_id.".into());
+                }
+                Ok(Self::Resize {
+                    shell_id,
+                    cols: cols.clamp(SHELL_MIN_COLS, SHELL_MAX_COLS),
+                    rows: rows.clamp(SHELL_MIN_ROWS, SHELL_MAX_ROWS),
+                })
+            }
+            Self::Close { shell_id } => {
+                if shell_id == 0 {
+                    return Err("ShellControl Close requires non-zero shell_id.".into());
+                }
+                Ok(Self::Close { shell_id })
+            }
+        }
+    }
+}
+
+/// Binary shell I/O frame (`0x3C ShellInput` client->host / `0x49 ShellOutput` host->client).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellIoPayload {
+    pub shell_id: u32,
+    pub data: Vec<u8>,
+}
+
+/// Host-to-client ConPTY Remote Shell status & policy event (`0x4A`, max 1 KiB JSON).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ShellEventPayload {
+    #[serde(rename_all = "camelCase")]
+    Opened {
+        shell_id: u32,
+        shell_kind: RemoteShellKind,
+        shell_label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Exited {
+        shell_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Error { shell_id: u32, message: String },
+    #[serde(rename_all = "camelCase")]
+    PolicyChanged {
+        allowed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+}
+
+impl ShellEventPayload {
+    pub fn sanitized(self) -> Self {
+        match self {
+            Self::Opened {
+                shell_id,
+                shell_kind,
+                shell_label,
+                cwd,
+            } => Self::Opened {
+                shell_id,
+                shell_kind,
+                shell_label: sanitize_status_text_utf8(Some(shell_label), 64)
+                    .unwrap_or_else(|| shell_kind.label().to_string()),
+                cwd: sanitize_status_text_utf8(cwd, 320),
+            },
+            Self::Exited {
+                shell_id,
+                exit_code,
+                reason,
+            } => Self::Exited {
+                shell_id,
+                exit_code,
+                reason: sanitize_status_text_utf8(reason, 200),
+            },
+            Self::Error { shell_id, message } => Self::Error {
+                shell_id,
+                message: sanitize_status_text_utf8(Some(message), 240)
+                    .unwrap_or_else(|| "Remote shell error.".into()),
+            },
+            Self::PolicyChanged { allowed, message } => Self::PolicyChanged {
+                allowed,
+                message: sanitize_status_text_utf8(message, 200),
+            },
+        }
+    }
+}
+
+/// Kind of quick-place or drive root returned by the Remote File Browser (`0x4B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteBrowseRootKind {
+    Transfers,
+    Desktop,
+    Downloads,
+    Documents,
+    Home,
+    Drive,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteBrowseRoot {
+    pub label: String,
+    pub path: String,
+    pub kind: RemoteBrowseRootKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteBrowseEntry {
+    pub name: String,
+    pub is_dir: bool,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub modified_ms: i64,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default)]
+    pub is_reparse: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWalkFileEntry {
+    pub relative_path: String,
+    pub size: u64,
+    #[serde(default)]
+    pub modified_ms: i64,
+}
+
+/// Operation requested by the client over `0x3D FileBrowserRequest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum FileBrowserOp {
+    ListRoots,
+    #[serde(rename_all = "camelCase")]
+    ListDir {
+        path: String,
+    },
+    /// Paginated recursive walk of a folder. When `base_dir` is `None`, walks a subfolder inside
+    /// `VersyxDesk Transfers` (requires `allow_files` only); when `base_dir` is `Some(_)`, requires
+    /// opt-in `allow_file_browser` + Owner scope.
+    #[serde(rename_all = "camelCase")]
+    WalkFolder {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_dir: Option<String>,
+        folder_name: String,
+        #[serde(default)]
+        cursor: u32,
+        #[serde(default)]
+        max_entries: u16,
+    },
+    #[serde(rename_all = "camelCase")]
+    CreateDir {
+        parent_path: String,
+        name: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Rename {
+        path: String,
+        new_name: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Delete {
+        path: String,
+    },
+}
+
+/// Client-to-host Remote File Browser & recursive folder walk request (`0x3D`, max 4 KiB JSON).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileBrowserRequestPayload {
+    pub request_id: u64,
+    #[serde(flatten)]
+    pub op: FileBrowserOp,
+}
+
+impl FileBrowserRequestPayload {
+    pub fn validated(self) -> Result<Self, String> {
+        if self.request_id == 0 {
+            return Err("FileBrowserRequest requires non-zero request_id.".into());
+        }
+        let op = match self.op {
+            FileBrowserOp::ListRoots => FileBrowserOp::ListRoots,
+            FileBrowserOp::ListDir { path } => FileBrowserOp::ListDir {
+                path: sanitize_remote_browse_path(&path)?,
+            },
+            FileBrowserOp::WalkFolder {
+                base_dir,
+                folder_name,
+                cursor,
+                max_entries,
+            } => {
+                let clean_base = match base_dir {
+                    None => None,
+                    Some(ref s) if s.trim().is_empty() => None,
+                    Some(s) => Some(sanitize_remote_browse_path(&s)?),
+                };
+                let clean_folder = validate_strict_windows_segment(&folder_name)?;
+                let capped_entries = if max_entries == 0 {
+                    MAX_WALK_FOLDER_PAGE_ENTRIES as u16
+                } else {
+                    max_entries.min(MAX_WALK_FOLDER_PAGE_ENTRIES as u16)
+                };
+                FileBrowserOp::WalkFolder {
+                    base_dir: clean_base,
+                    folder_name: clean_folder,
+                    cursor: cursor.min(MAX_WALK_FOLDER_FILES as u32),
+                    max_entries: capped_entries,
+                }
+            }
+            FileBrowserOp::CreateDir { parent_path, name } => FileBrowserOp::CreateDir {
+                parent_path: sanitize_remote_browse_path(&parent_path)?,
+                name: validate_strict_windows_segment(&name)?,
+            },
+            FileBrowserOp::Rename { path, new_name } => {
+                let clean_path = sanitize_remote_browse_path(&path)?;
+                if clean_path.len() <= 3 {
+                    return Err("Cannot rename a Windows drive root.".into());
+                }
+                FileBrowserOp::Rename {
+                    path: clean_path,
+                    new_name: validate_strict_windows_segment(&new_name)?,
+                }
+            }
+            FileBrowserOp::Delete { path } => {
+                let clean_path = sanitize_remote_browse_path(&path)?;
+                if clean_path.len() <= 3 {
+                    return Err("Cannot delete a Windows drive root.".into());
+                }
+                FileBrowserOp::Delete { path: clean_path }
+            }
+        };
+        Ok(Self {
+            request_id: self.request_id,
+            op,
+        })
+    }
+}
+
+/// Host-to-client Remote File Browser & folder walk response (`0x4B`, max 128 KiB JSON).
+/// Unsolicited policy broadcasts use `request_id: 0`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileBrowserResponsePayload {
+    pub request_id: u64,
+    pub ok: bool,
+    #[serde(default)]
+    pub allowed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<RemoteBrowseRoot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<RemoteBrowseEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub walk_files: Vec<RemoteWalkFileEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub walk_empty_dirs: Vec<String>,
+    /// Starting `WalkFolder` page cursor echoed by host so wire-budget trimming never rewinds `next_cursor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_cursor: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<u32>,
+    #[serde(default)]
+    pub total_walk_bytes: u64,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl FileBrowserResponsePayload {
+    pub fn sanitized(self) -> Self {
+        let mut truncated = self.truncated;
+        let orig_walk_len = self.walk_files.len().min(MAX_WALK_FOLDER_FILES) as u32;
+        let walk_cursor = self
+            .walk_cursor
+            .map(|c| c.min(MAX_WALK_FOLDER_FILES as u32));
+        let next_cursor = self
+            .next_cursor
+            .map(|c| c.min(MAX_WALK_FOLDER_FILES as u32));
+        let start_cursor = walk_cursor.unwrap_or_else(|| {
+            next_cursor
+                .map(|nc| nc.saturating_sub(orig_walk_len))
+                .unwrap_or(0)
+        });
+
+        let mut roots = Vec::new();
+        if self.roots.len() > 40 {
+            truncated = true;
+        }
+        for r in self.roots.into_iter().take(40) {
+            if let Ok(path) = sanitize_remote_browse_path(&r.path) {
+                let label = sanitize_status_text_utf8(Some(r.label), 64)
+                    .unwrap_or_else(|| path.clone());
+                roots.push(RemoteBrowseRoot {
+                    label,
+                    path,
+                    kind: r.kind,
+                });
+            }
+        }
+
+        let mut entries = Vec::new();
+        if self.entries.len() > MAX_BROWSE_ENTRIES {
+            truncated = true;
+        }
+        for e in self.entries.into_iter().take(MAX_BROWSE_ENTRIES) {
+            // Require strict lossless filename validation so we never display mutated alias names.
+            if let Ok(name) = validate_strict_windows_segment(&e.name) {
+                entries.push(RemoteBrowseEntry {
+                    name,
+                    is_dir: e.is_dir,
+                    size: e.size,
+                    modified_ms: e.modified_ms.max(0),
+                    readonly: e.readonly,
+                    is_reparse: e.is_reparse,
+                });
+            }
+        }
+
+        let mut walk_files = Vec::new();
+        let mut walk_trimmed = self.walk_files.len() > MAX_WALK_FOLDER_PAGE_ENTRIES;
+        if walk_trimmed {
+            truncated = true;
+        }
+        for wf in self.walk_files.into_iter().take(MAX_WALK_FOLDER_PAGE_ENTRIES) {
+            if wf.size <= MAX_CHUNKED_FILE_BYTES
+                && let Ok(segs) = sanitize_native_relative_path(&wf.relative_path)
+            {
+                walk_files.push(RemoteWalkFileEntry {
+                    relative_path: segs.join("/"),
+                    size: wf.size,
+                    modified_ms: wf.modified_ms.max(0),
+                });
+            }
+        }
+
+        let mut walk_empty_dirs = Vec::new();
+        if self.walk_empty_dirs.len() > MAX_WALK_FOLDER_PAGE_ENTRIES {
+            truncated = true;
+        }
+        for dir in self.walk_empty_dirs.into_iter().take(MAX_WALK_FOLDER_PAGE_ENTRIES) {
+            if let Ok(segs) = sanitize_native_relative_path(&dir) {
+                walk_empty_dirs.push(segs.join("/"));
+            }
+        }
+
+        // O(N) incremental wire-size budget fitting (`<= MAX_FILE_BROWSER_RESPONSE_BYTES`) so large
+        // directory listings or long multi-byte filenames never trigger O(N^2) re-serialization
+        // or skip/rewind paginated `WalkFolder` cursors!
+        let mut out = Self {
+            request_id: self.request_id,
+            ok: self.ok,
+            allowed: self.allowed,
+            roots: Vec::new(),
+            current_path: self
+                .current_path
+                .and_then(|p| sanitize_remote_browse_path(&p).ok()),
+            parent_path: self
+                .parent_path
+                .and_then(|p| sanitize_remote_browse_path(&p).ok()),
+            entries: Vec::new(),
+            walk_files: Vec::new(),
+            walk_empty_dirs: Vec::new(),
+            walk_cursor,
+            next_cursor,
+            total_walk_bytes: self.total_walk_bytes.min(MAX_WALK_FOLDER_TOTAL_BYTES),
+            truncated,
+            message: sanitize_status_text_utf8(self.message, 200),
+            error: sanitize_status_text_utf8(self.error, 240),
+        };
+
+        // Reserve conservative overhead for JSON field keys/brackets/commas (`"roots":[],` etc.).
+        let base_bytes = serde_json::to_vec(&out)
+            .map(|b| b.len())
+            .unwrap_or(MAX_FILE_BROWSER_RESPONSE_BYTES);
+        let budget = MAX_FILE_BROWSER_RESPONSE_BYTES.saturating_sub(base_bytes.saturating_add(160));
+        let mut used = 0usize;
+
+        for r in roots {
+            let item_len = serde_json::to_vec(&r).map(|b| b.len() + 1).unwrap_or(usize::MAX);
+            if used.saturating_add(item_len) <= budget {
+                used += item_len;
+                out.roots.push(r);
+            } else {
+                out.truncated = true;
+                break;
+            }
+        }
+        for e in entries {
+            let item_len = serde_json::to_vec(&e).map(|b| b.len() + 1).unwrap_or(usize::MAX);
+            if used.saturating_add(item_len) <= budget {
+                used += item_len;
+                out.entries.push(e);
+            } else {
+                out.truncated = true;
+                break;
+            }
+        }
+        for wf in walk_files {
+            let item_len = serde_json::to_vec(&wf).map(|b| b.len() + 1).unwrap_or(usize::MAX);
+            if used.saturating_add(item_len) <= budget {
+                used += item_len;
+                out.walk_files.push(wf);
+            } else {
+                walk_trimmed = true;
+                out.truncated = true;
+                break;
+            }
+        }
+        for dir in walk_empty_dirs {
+            let item_len = serde_json::to_vec(&dir).map(|b| b.len() + 1).unwrap_or(usize::MAX);
+            if used.saturating_add(item_len) <= budget {
+                used += item_len;
+                out.walk_empty_dirs.push(dir);
+            } else {
+                out.truncated = true;
+                break;
+            }
+        }
+
+        if walk_trimmed {
+            out.next_cursor = Some(
+                start_cursor
+                    .saturating_add(out.walk_files.len() as u32)
+                    .min(MAX_WALK_FOLDER_FILES as u32),
+            );
+        }
+
+        // Final constant-time safety check with `next_cursor` already populated so the 128 KiB cap
+        // is self-evidently airtight.
+        while serde_json::to_vec(&out)
+            .map(|b| b.len() > MAX_FILE_BROWSER_RESPONSE_BYTES)
+            .unwrap_or(true)
+        {
+            if out.walk_empty_dirs.pop().is_some() || out.entries.pop().is_some() {
+                out.truncated = true;
+            } else if out.walk_files.pop().is_some() {
+                out.truncated = true;
+                out.next_cursor = Some(
+                    start_cursor
+                        .saturating_add(out.walk_files.len() as u32)
+                        .min(MAX_WALK_FOLDER_FILES as u32),
+                );
+            } else if out.roots.pop().is_some() {
+                out.truncated = true;
+            } else {
+                break;
+            }
+        }
+        out
     }
 }
 
@@ -2890,6 +3646,9 @@ pub enum NativeMessage {
     WindowControlResponse(WindowControlResponsePayload),
     AnnotationStatus(AnnotationStatusPayload),
     SupportChatEvent(SupportChatEventPayload),
+    ShellOutput(ShellIoPayload),
+    ShellEvent(ShellEventPayload),
+    FileBrowserResponse(FileBrowserResponsePayload),
     MouseEvent {
         x: i32,
         y: i32,
@@ -2942,6 +3701,9 @@ pub enum NativeMessage {
     PinchGestureEvent(NativePinchGestureEvent),
     AnnotationEvent(AnnotationEventPayload),
     SupportChatMessage(SupportChatMessagePayload),
+    ShellControl(ShellControlPayload),
+    ShellInput(ShellIoPayload),
+    FileBrowserRequest(FileBrowserRequestPayload),
 }
 
 /// Computes raw 32-byte SHA-256 digest of a DER-encoded TLS certificate for channel binding.
@@ -3053,6 +3815,18 @@ impl IncrementalSha256 {
 
     pub fn finalize_hex(self) -> String {
         let digest = self.hasher.finalize();
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    /// Computes the current lowercase 64-hex SHA-256 digest without consuming the running state,
+    /// allowing resumable chunked sync to verify a prefix digest and continue hashing the tail.
+    pub fn clone_finalize_hex(&self) -> String {
+        let digest = self.hasher.clone().finalize();
         let mut out = String::with_capacity(64);
         for b in digest {
             use std::fmt::Write as _;
@@ -3674,7 +4448,7 @@ pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), Strin
             let clean = p.clone().validated()?;
             let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
             if bytes.len() > MAX_FILE_TRANSFER_BEGIN_BYTES {
-                return Err("FileTransferBegin exceeds 2 KiB limit".into());
+                return Err("FileTransferBegin exceeds 4 KiB limit".into());
             }
             Ok((TAG_FILE_TRANSFER_BEGIN, bytes))
         }
@@ -3951,6 +4725,58 @@ pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), Strin
                 return Err("SupportChatEvent payload exceeds 4 KiB limit".into());
             }
             Ok((TAG_SUPPORT_CHAT_EVENT, bytes))
+        }
+        NativeMessage::ShellControl(ctrl) => {
+            let clean = ctrl.clone().validated()?;
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_SHELL_CONTROL_BYTES {
+                return Err("ShellControl payload exceeds 1 KiB limit".into());
+            }
+            Ok((TAG_SHELL_CONTROL, bytes))
+        }
+        NativeMessage::ShellInput(io) | NativeMessage::ShellOutput(io) => {
+            if io.shell_id == 0 {
+                return Err("Shell I/O frame requires non-zero shell_id".into());
+            }
+            if io.data.is_empty() || io.data.len() > MAX_SHELL_IO_BYTES {
+                return Err(format!(
+                    "Shell I/O payload length {} out of bounds (1..={MAX_SHELL_IO_BYTES})",
+                    io.data.len()
+                ));
+            }
+            let tag = if matches!(msg, NativeMessage::ShellInput(_)) {
+                TAG_SHELL_INPUT
+            } else {
+                TAG_SHELL_OUTPUT
+            };
+            let mut out = Vec::with_capacity(4 + io.data.len());
+            out.extend_from_slice(&io.shell_id.to_be_bytes());
+            out.extend_from_slice(&io.data);
+            Ok((tag, out))
+        }
+        NativeMessage::ShellEvent(ev) => {
+            let clean = ev.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_SHELL_EVENT_BYTES {
+                return Err("ShellEvent payload exceeds 1 KiB limit".into());
+            }
+            Ok((TAG_SHELL_EVENT, bytes))
+        }
+        NativeMessage::FileBrowserRequest(req) => {
+            let clean = req.clone().validated()?;
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_FILE_BROWSER_REQUEST_BYTES {
+                return Err("FileBrowserRequest payload exceeds 4 KiB limit".into());
+            }
+            Ok((TAG_FILE_BROWSER_REQUEST, bytes))
+        }
+        NativeMessage::FileBrowserResponse(resp) => {
+            let clean = resp.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_FILE_BROWSER_RESPONSE_BYTES {
+                return Err("FileBrowserResponse payload exceeds 128 KiB limit".into());
+            }
+            Ok((TAG_FILE_BROWSER_RESPONSE, bytes))
         }
         NativeMessage::KeyEvent { keysym, pressed } => {
             let mut out = Vec::with_capacity(5);
@@ -4528,7 +5354,7 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
         }
         TAG_FILE_TRANSFER_BEGIN => {
             if data.len() > MAX_FILE_TRANSFER_BEGIN_BYTES {
-                return Err("FileTransferBegin exceeds 2 KiB limit".into());
+                return Err("FileTransferBegin exceeds 4 KiB limit".into());
             }
             let payload: FileTransferBeginPayload = serde_json::from_slice(data)
                 .map_err(|e| format!("Invalid FileTransferBegin: {e}"))?;
@@ -4700,6 +5526,56 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
             let payload: SupportChatEventPayload = serde_json::from_slice(data)
                 .map_err(|e| format!("Invalid SupportChatEvent: {e}"))?;
             Ok(NativeMessage::SupportChatEvent(payload.sanitized()))
+        }
+        TAG_SHELL_CONTROL => {
+            if data.len() > MAX_SHELL_CONTROL_BYTES {
+                return Err("ShellControl exceeds 1 KiB limit".into());
+            }
+            let payload: ShellControlPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid ShellControl: {e}"))?;
+            Ok(NativeMessage::ShellControl(payload.validated()?))
+        }
+        TAG_SHELL_INPUT | TAG_SHELL_OUTPUT => {
+            if data.len() < 5 || data.len() > 4 + MAX_SHELL_IO_BYTES {
+                return Err(format!("Invalid Shell I/O length: {} bytes", data.len()));
+            }
+            let shell_id = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+            if shell_id == 0 {
+                return Err("Shell I/O shell_id must be non-zero".into());
+            }
+            let io = ShellIoPayload {
+                shell_id,
+                data: data[4..].to_vec(),
+            };
+            if tag == TAG_SHELL_INPUT {
+                Ok(NativeMessage::ShellInput(io))
+            } else {
+                Ok(NativeMessage::ShellOutput(io))
+            }
+        }
+        TAG_SHELL_EVENT => {
+            if data.len() > MAX_SHELL_EVENT_BYTES {
+                return Err("ShellEvent exceeds 1 KiB limit".into());
+            }
+            let payload: ShellEventPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid ShellEvent: {e}"))?;
+            Ok(NativeMessage::ShellEvent(payload.sanitized()))
+        }
+        TAG_FILE_BROWSER_REQUEST => {
+            if data.len() > MAX_FILE_BROWSER_REQUEST_BYTES {
+                return Err("FileBrowserRequest exceeds 4 KiB limit".into());
+            }
+            let payload: FileBrowserRequestPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid FileBrowserRequest: {e}"))?;
+            Ok(NativeMessage::FileBrowserRequest(payload.validated()?))
+        }
+        TAG_FILE_BROWSER_RESPONSE => {
+            if data.len() > MAX_FILE_BROWSER_RESPONSE_BYTES {
+                return Err("FileBrowserResponse exceeds 128 KiB limit".into());
+            }
+            let payload: FileBrowserResponsePayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid FileBrowserResponse: {e}"))?;
+            Ok(NativeMessage::FileBrowserResponse(payload.sanitized()))
         }
         other => Err(format!("Unknown native message tag 0x{other:02x}")),
     }
@@ -5523,13 +6399,18 @@ pub fn move_file_no_replace(
     }
 }
 
-/// Sweeps orphaned `.vxd-part-*.tmp` partial transfer files older than `max_age` directly inside
-/// `dir` (non-recursive, skipping symlinks/junctions). Safe to call on startup off the UI thread.
-pub fn cleanup_stale_part_files(
+/// Sweeps orphaned temporary transfer files matching `prefix` and `suffix` older than `max_age`
+/// directly inside `dir` (non-recursive, skipping symlinks/junctions). Safe to call on startup off
+/// the UI thread.
+pub fn cleanup_stale_files_with_affix(
     dir: &std::path::Path,
     prefix: &str,
+    suffix: &str,
     max_age: std::time::Duration,
 ) -> usize {
+    if prefix.is_empty() || suffix.is_empty() {
+        return 0;
+    }
     if !dir.exists() || validate_dir_chain_no_disallowed_reparse(dir).is_err() {
         return 0;
     }
@@ -5543,7 +6424,7 @@ pub fn cleanup_stale_part_files(
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with(prefix) || !name.ends_with(".tmp") {
+        if !name.starts_with(prefix) || !name.ends_with(suffix) {
             continue;
         }
         let path = entry.path();
@@ -5566,4 +6447,1007 @@ pub fn cleanup_stale_part_files(
         }
     }
     removed
+}
+
+/// Sweeps orphaned `.vxd-part-*.tmp` partial transfer files older than `max_age` directly inside
+/// `dir` (non-recursive, skipping symlinks/junctions). Safe to call on startup off the UI thread.
+pub fn cleanup_stale_part_files(
+    dir: &std::path::Path,
+    prefix: &str,
+    max_age: std::time::Duration,
+) -> usize {
+    cleanup_stale_files_with_affix(dir, prefix, ".tmp", max_age)
+}
+
+/// Fail-closed validator for a single Windows file or folder path component used in
+/// Remote File Browser operations and recursive relative paths.
+///
+/// Unlike legacy `sanitize_native_filename` (which strips `< > " | ? *` for flat uploads), this
+/// helper NEVER silently rewrites characters or trims spaces so `Delete` / `Rename` / `CreateDir`
+/// / recursive sync can never alias onto an unintended file or collide with a sibling name.
+pub fn validate_strict_windows_segment(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > 200 {
+        return Err("Invalid path segment length.".into());
+    }
+    if raw.starts_with(' ') || raw.ends_with(' ') || raw.ends_with('.') {
+        return Err("Leading/trailing spaces or trailing dots are not permitted in path segments.".into());
+    }
+    if raw.chars().any(|c| {
+        matches!(
+            c,
+            '<' | '>'
+                | '"'
+                | '|'
+                | '?'
+                | '*'
+                | '/'
+                | '\\'
+                | ':'
+                | '\0'
+                | '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        ) || c.is_control()
+    }) {
+        return Err("Path segment contains disallowed Windows or control characters.".into());
+    }
+    let clean = sanitize_native_filename(raw)?;
+    if clean != raw {
+        return Err("Path segment failed strict validation.".into());
+    }
+    Ok(clean)
+}
+
+/// Validates a multi-segment forward-slash relative path for recursive folder transfers
+/// (`1..=MAX_RELATIVE_PATH_DEPTH` segments, every segment validated strictly via
+/// `validate_strict_windows_segment`, blocking `..`, `.`, drive letters, colons, backslashes,
+/// wildcards, leading/trailing spaces, control/BiDi chars, and reserved Windows device names).
+pub fn sanitize_native_relative_path(raw: &str) -> Result<Vec<String>, String> {
+    if raw.is_empty() || raw.len() > MAX_RELATIVE_PATH_BYTES {
+        return Err("Invalid relative path length.".into());
+    }
+    if raw.contains('\\') || raw.contains('\0') || raw.contains(':') {
+        return Err("Relative path contains disallowed separators or drive prefix.".into());
+    }
+    if raw.starts_with('/') || raw.ends_with('/') {
+        return Err("Relative path must not start or end with '/'.".into());
+    }
+    let mut segments: Vec<String> = Vec::new();
+    for seg in raw.split('/') {
+        if segments.len() >= MAX_RELATIVE_PATH_DEPTH {
+            return Err(format!(
+                "Relative folder path exceeds maximum depth of {MAX_RELATIVE_PATH_DEPTH}."
+            ));
+        }
+        let clean = validate_strict_windows_segment(seg)?;
+        segments.push(clean);
+    }
+    if segments.is_empty() {
+        return Err("Relative path cannot be empty.".into());
+    }
+    let joined_len: usize = segments.iter().map(|s| s.len()).sum::<usize>() + segments.len() - 1;
+    if joined_len > MAX_RELATIVE_PATH_BYTES {
+        return Err("Normalized relative path exceeds maximum length.".into());
+    }
+    Ok(segments)
+}
+
+/// Validates and normalizes a Windows absolute path for opt-in Remote File Browser operations.
+/// Strictly blocks UNC paths (`\\server\share`), device namespaces (`\\.\`, `\\?\`), relative
+/// paths, `..` traversal components, wildcards (`< > " | ? *`), leading/trailing whitespace,
+/// control characters, and BiDi overrides without silent character stripping.
+pub fn sanitize_remote_browse_path(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.chars().count() > MAX_REMOTE_BROWSE_PATH_CHARS {
+        return Err("Invalid remote directory path length.".into());
+    }
+    if raw.starts_with(' ') || raw.ends_with(' ') || raw.ends_with('.') {
+        return Err("Remote path must not have leading/trailing spaces or trailing dots.".into());
+    }
+    if raw.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    }) {
+        return Err("Remote directory path contains disallowed control or BiDi characters.".into());
+    }
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return Err("UNC and Windows device paths are not permitted in Remote File Browser.".into());
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return Err("Remote directory path must begin with a Windows drive letter (e.g. C:\\).".into());
+    }
+    let drive = (bytes[0] as char).to_ascii_uppercase();
+    let rest = &raw[2..];
+    if !rest.is_empty() && !rest.starts_with('\\') && !rest.starts_with('/') {
+        return Err("Drive-relative Windows paths (e.g. C:foo) are not permitted.".into());
+    }
+    let mut normalized = format!("{drive}:\\");
+    let tail = rest.trim_start_matches(['\\', '/']);
+    let mut clean_parts: Vec<String> = Vec::new();
+    if !tail.is_empty() {
+        for part in tail.split(['\\', '/']) {
+            if part.is_empty() {
+                continue;
+            }
+            if part == "." || part == ".." {
+                return Err("Relative path traversal ('.' or '..') is not permitted.".into());
+            }
+            let clean = validate_strict_windows_segment(part)?;
+            clean_parts.push(clean);
+        }
+    }
+    if !clean_parts.is_empty() {
+        normalized.push_str(&clean_parts.join("\\"));
+    }
+    if normalized.chars().count() > MAX_REMOTE_BROWSE_PATH_CHARS {
+        return Err("Normalized remote directory path exceeds maximum length.".into());
+    }
+    Ok(normalized)
+}
+
+/// Rounds a byte length down to the largest `FILE_CHUNK_SIZE` (`256 KiB`) boundary for clean
+/// chunk-aligned resumable transfer offsets.
+pub fn align_resume_offset(byte_len: u64) -> u64 {
+    let chunk = FILE_CHUNK_SIZE as u64;
+    (byte_len / chunk) * chunk
+}
+
+/// Computes a deterministic 64-hex resume key for a client->host upload.
+pub fn compute_upload_resume_key(
+    remote_scope: &str,
+    relative_path: &str,
+    total_bytes: u64,
+    file_sha256: &str,
+) -> String {
+    let mut h = IncrementalSha256::new();
+    h.update(b"VXD-RESUME-UP-V1\0");
+    h.update(remote_scope.to_ascii_lowercase().as_bytes());
+    h.update(b"\0");
+    h.update(relative_path.to_ascii_lowercase().as_bytes());
+    h.update(b"\0");
+    h.update(&total_bytes.to_be_bytes());
+    h.update(b"\0");
+    h.update(file_sha256.to_ascii_lowercase().as_bytes());
+    h.finalize_hex()
+}
+
+/// Computes a deterministic 64-hex resume key for a host->client download.
+pub fn compute_download_resume_key(
+    remote_scope: &str,
+    relative_path: &str,
+    total_bytes: u64,
+    modified_ms: i64,
+) -> String {
+    let mut h = IncrementalSha256::new();
+    h.update(b"VXD-RESUME-DN-V1\0");
+    h.update(remote_scope.to_ascii_lowercase().as_bytes());
+    h.update(b"\0");
+    h.update(relative_path.to_ascii_lowercase().as_bytes());
+    h.update(b"\0");
+    h.update(&total_bytes.to_be_bytes());
+    h.update(b"\0");
+    h.update(&modified_ms.to_be_bytes());
+    h.finalize_hex()
+}
+
+/// Formats the deterministic staging filename `.vxd-resume-<32hex>.part` from a validated hex key.
+pub fn resume_part_filename(resume_key: &str) -> Result<String, String> {
+    let Some(clean) = sanitize_resume_key(Some(resume_key.to_string()))? else {
+        return Err("Empty resume key.".into());
+    };
+    Ok(format!(
+        "{RESUME_PART_FILE_PREFIX}{}{RESUME_PART_FILE_SUFFIX}",
+        &clean[..32]
+    ))
+}
+
+/// Returns `true` if `name` starts with a reserved VersyxDesk transfer staging prefix
+/// (`.vxd-part-` or `.vxd-resume-`), matched ASCII case-insensitively to prevent Windows NTFS
+/// case-variant bypasses.
+pub fn is_reserved_transfer_temp_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with(".vxd-part-") || lower.starts_with(RESUME_PART_FILE_PREFIX)
+}
+
+/// Validates an **already-opened** regular file handle residing at or below `canon_base_dir`
+/// (supporting recursive folder subdirectories) without any stat-then-open TOCTOU window.
+pub fn validate_opened_regular_file_under_base_dir(
+    file: &std::fs::File,
+    canon_base_dir: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed reading opened file metadata: {e}"))?;
+    if !meta.is_file() {
+        return Err("Opened transfer target is not a regular file.".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+            FILE_NAME_NORMALIZED, FileAttributeTagInfo, GETFINALPATHNAMEBYHANDLE_FLAGS,
+            GetFileInformationByHandleEx, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+        };
+
+        let raw_handle = HANDLE(file.as_raw_handle());
+        let mut tag_info = FILE_ATTRIBUTE_TAG_INFO::default();
+        unsafe {
+            GetFileInformationByHandleEx(
+                raw_handle,
+                FileAttributeTagInfo,
+                &mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO as *mut core::ffi::c_void,
+                core::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+            .map_err(|e| format!("Failed verifying opened file attributes: {e}"))?;
+        }
+        if (tag_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+            return Err("Opened transfer target is a directory.".into());
+        }
+        if (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            && !is_cloud_files_reparse_tag(tag_info.ReparseTag)
+        {
+            return Err("Refusing to read symlink, junction, or disallowed reparse point.".into());
+        }
+
+        const MAX_WIN32_FINAL_PATH_UTF16: u32 = 32_768 + 64;
+        let flags = GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0);
+        let needed = unsafe { GetFinalPathNameByHandleW(raw_handle, &mut [], flags) };
+        if needed == 0 || needed > MAX_WIN32_FINAL_PATH_UTF16 {
+            return Err("Failed resolving final handle path.".into());
+        }
+        let mut buf = vec![0u16; needed as usize + 1];
+        let written = unsafe { GetFinalPathNameByHandleW(raw_handle, &mut buf, flags) };
+        if written == 0 || (written as usize) >= buf.len() {
+            return Err("Failed reading final handle path.".into());
+        }
+        let final_path = std::path::PathBuf::from(OsString::from_wide(&buf[..written as usize]));
+        let base_str = canon_base_dir
+            .to_string_lossy()
+            .to_lowercase()
+            .trim_end_matches('\\')
+            .to_string();
+        // Fail closed unless `canon_base_dir` is a valid verbatim Windows volume path (`\\?\x:` or `\\?\x:\...`).
+        if !base_str.starts_with(r"\\?\")
+            || base_str.len() < 6
+            || !base_str.as_bytes()[4].is_ascii_alphabetic()
+            || base_str.as_bytes()[5] != b':'
+            || (base_str.len() > 6 && base_str.as_bytes()[6] != b'\\')
+        {
+            return Err("Invalid non-canonical base directory for opened file containment.".into());
+        }
+        let parent_str = final_path
+            .parent()
+            .map(|p| {
+                p.to_string_lossy()
+                    .to_lowercase()
+                    .trim_end_matches('\\')
+                    .to_string()
+            })
+            .unwrap_or_default();
+        if !parent_str.starts_with(r"\\?\") {
+            return Err("Opened file resolved to a non-local path.".into());
+        }
+        let inside = parent_str == base_str
+            || parent_str.starts_with(&format!("{base_str}\\"));
+        if !inside {
+            return Err("Opened file path escapes target base directory.".into());
+        }
+        Ok(final_path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(canon_base_dir.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+mod m15_proto_tests {
+    use super::*;
+
+    #[test]
+    fn m15_capability_defaults_and_token_permissions_are_fail_closed() {
+        let legacy_client: ClientAuthPayload = serde_json::from_value(serde_json::json!({
+            "hmacSha256": vec![1u8; 32],
+            "clientNonce": vec![2u8; 32],
+            "clientName": "Legacy",
+            "preferredQuality": 80
+        }))
+        .expect("legacy ClientAuth");
+        assert!(!legacy_client.remote_shell_capable);
+        assert!(!legacy_client.file_browser_capable);
+
+        let legacy_result: AuthResultPayload = serde_json::from_value(serde_json::json!({
+            "ok": true,
+            "message": "OK",
+            "serverHmac": vec![3u8; 32]
+        }))
+        .expect("legacy AuthResult");
+        assert!(!legacy_result.remote_shell_supported);
+        assert!(!legacy_result.remote_shell_allowed);
+        assert!(!legacy_result.file_browser_supported);
+        assert!(!legacy_result.file_browser_allowed);
+
+        // Legacy serialized TokenPermissions must fail closed (false) for shell & file browser.
+        let legacy_perms: TokenPermissions = serde_json::from_value(serde_json::json!({
+            "allowInput": true,
+            "allowFiles": true
+        }))
+        .expect("legacy TokenPermissions");
+        assert!(!legacy_perms.allow_remote_shell);
+        assert!(!legacy_perms.allow_file_browser);
+
+        assert!(TokenPermissions::owner().allow_remote_shell);
+        assert!(TokenPermissions::owner().allow_file_browser);
+        for role in [
+            TokenRole::ViewOnly,
+            TokenRole::SupportGuest,
+            TokenRole::AiAgent,
+            TokenRole::Custom,
+        ] {
+            let p = TokenPermissions::for_role(role);
+            assert!(!p.allow_remote_shell, "role {role:?} must not allow remote shell");
+            assert!(!p.allow_file_browser, "role {role:?} must not allow file browser");
+        }
+    }
+
+    #[test]
+    fn sanitize_native_relative_path_enforces_depth_reserved_names_and_traversal() {
+        assert_eq!(
+            sanitize_native_relative_path("ProjectA/src/main.rs").unwrap(),
+            vec!["ProjectA", "src", "main.rs"]
+        );
+        assert!(sanitize_native_relative_path("").is_err());
+        assert!(sanitize_native_relative_path("/leading/slash.txt").is_err());
+        assert!(sanitize_native_relative_path("trailing/slash/").is_err());
+        assert!(sanitize_native_relative_path("a/../b.txt").is_err());
+        assert!(sanitize_native_relative_path(r"a\b.txt").is_err());
+        assert!(sanitize_native_relative_path("C:/Windows/win.ini").is_err());
+        assert!(sanitize_native_relative_path("folder/CON.txt").is_err());
+        assert!(sanitize_native_relative_path("folder/NUL/a.txt").is_err());
+        assert!(sanitize_native_relative_path("folder/sub..dir/a.txt").is_err());
+        let too_deep = vec!["d"; MAX_RELATIVE_PATH_DEPTH + 1].join("/");
+        assert!(sanitize_native_relative_path(&too_deep).is_err());
+    }
+
+    #[test]
+    fn sanitize_remote_browse_path_blocks_unc_device_relative_and_traversal() {
+        assert_eq!(sanitize_remote_browse_path("c:").unwrap(), r"C:\");
+        assert_eq!(sanitize_remote_browse_path(r"d:\Projects\App\").unwrap(), r"D:\Projects\App");
+        assert_eq!(sanitize_remote_browse_path("c:/Users/Demo/Docs").unwrap(), r"C:\Users\Demo\Docs");
+
+        assert!(sanitize_remote_browse_path("").is_err());
+        assert!(sanitize_remote_browse_path(r"\\server\share").is_err());
+        assert!(sanitize_remote_browse_path(r"\\?\C:\Windows").is_err());
+        assert!(sanitize_remote_browse_path(r"\\.\PhysicalDrive0").is_err());
+        assert!(sanitize_remote_browse_path("C:relative\\path").is_err());
+        assert!(sanitize_remote_browse_path(r"C:\Users\..\Windows").is_err());
+        assert!(sanitize_remote_browse_path("C:\\Users\\Demo\u{202E}txt").is_err());
+        assert!(sanitize_remote_browse_path(r"C:\Users\CON\file").is_err());
+    }
+
+    #[test]
+    fn resume_key_alignment_and_incremental_prefix_hash_are_deterministic() {
+        assert_eq!(align_resume_offset(0), 0);
+        assert_eq!(align_resume_offset(FILE_CHUNK_SIZE as u64 - 1), 0);
+        assert_eq!(align_resume_offset(FILE_CHUNK_SIZE as u64), FILE_CHUNK_SIZE as u64);
+        assert_eq!(
+            align_resume_offset(FILE_CHUNK_SIZE as u64 * 3 + 1234),
+            FILE_CHUNK_SIZE as u64 * 3
+        );
+
+        let mut h = IncrementalSha256::new();
+        h.update(b"prefix-data");
+        let prefix = h.clone_finalize_hex();
+        h.update(b"-tail-data");
+        let full = h.finalize_hex();
+
+        let mut h_prefix = IncrementalSha256::new();
+        h_prefix.update(b"prefix-data");
+        assert!(constant_time_hex_eq(&prefix, &h_prefix.finalize_hex()));
+
+        let mut h_full = IncrementalSha256::new();
+        h_full.update(b"prefix-data-tail-data");
+        assert!(constant_time_hex_eq(&full, &h_full.finalize_hex()));
+
+        let up_k1 = compute_upload_resume_key("transfers", "Folder/A.bin", 1024, &full);
+        let up_k2 = compute_upload_resume_key("TRANSFERS", "folder/a.bin", 1024, &full);
+        assert_eq!(up_k1, up_k2);
+        assert_eq!(up_k1.len(), 64);
+        let part_name = resume_part_filename(&up_k1).unwrap();
+        assert!(part_name.starts_with(RESUME_PART_FILE_PREFIX));
+        assert!(part_name.ends_with(RESUME_PART_FILE_SUFFIX));
+        assert!(is_reserved_transfer_temp_name(&part_name));
+        assert!(is_reserved_transfer_temp_name(&part_name.to_ascii_uppercase()));
+        assert!(is_reserved_transfer_temp_name(".vxd-part-123.tmp"));
+        assert!(is_reserved_transfer_temp_name(".VXD-PART-123.TMP"));
+        assert!(!is_reserved_transfer_temp_name("report.pdf"));
+
+        let dn_k = compute_download_resume_key("C:\\Users\\Demo", "Sub/B.bin", 2048, 1_700_000_000);
+        assert_eq!(dn_k.len(), 64);
+        assert_ne!(up_k1, dn_k);
+    }
+
+    #[tokio::test]
+    async fn m15_wire_roundtrip_shell_file_browser_and_resumable_begin() {
+        let valid_sha = "a".repeat(64);
+        let valid_resume = "b".repeat(64);
+        let msgs = vec![
+            NativeMessage::ShellControl(ShellControlPayload::Open {
+                shell_id: 1,
+                kind: RemoteShellKind::PowerShell,
+                cols: 100,
+                rows: 30,
+                initial_cwd: Some(r"C:\Users\Demo".into()),
+            }),
+            NativeMessage::ShellControl(ShellControlPayload::Resize {
+                shell_id: 1,
+                cols: 500, // clamped to SHELL_MAX_COLS
+                rows: 2,   // clamped to SHELL_MIN_ROWS
+            }),
+            NativeMessage::ShellControl(ShellControlPayload::Close { shell_id: 1 }),
+            NativeMessage::ShellInput(ShellIoPayload {
+                shell_id: 1,
+                data: b"Get-Date\r".to_vec(),
+            }),
+            NativeMessage::ShellOutput(ShellIoPayload {
+                shell_id: 1,
+                data: b"\x1b[32mOK\x1b[0m\r\n".to_vec(),
+            }),
+            NativeMessage::ShellEvent(ShellEventPayload::Opened {
+                shell_id: 1,
+                shell_kind: RemoteShellKind::PowerShell,
+                shell_label: "PowerShell 7".into(),
+                cwd: Some(r"C:\Users\Demo".into()),
+            }),
+            NativeMessage::ShellEvent(ShellEventPayload::Exited {
+                shell_id: 1,
+                exit_code: Some(0),
+                reason: Some("Exited cleanly".into()),
+            }),
+            NativeMessage::ShellEvent(ShellEventPayload::PolicyChanged {
+                allowed: false,
+                message: Some("Disabled by host".into()),
+            }),
+            NativeMessage::FileBrowserRequest(FileBrowserRequestPayload {
+                request_id: 7,
+                op: FileBrowserOp::WalkFolder {
+                    base_dir: Some(r"C:\Users\Demo\Projects".into()),
+                    folder_name: "Alpha".into(),
+                    cursor: 0,
+                    max_entries: 128,
+                },
+            }),
+            NativeMessage::FileBrowserResponse(FileBrowserResponsePayload {
+                request_id: 7,
+                ok: true,
+                allowed: true,
+                roots: vec![RemoteBrowseRoot {
+                    label: "Desktop".into(),
+                    path: r"C:\Users\Demo\Desktop".into(),
+                    kind: RemoteBrowseRootKind::Desktop,
+                }],
+                current_path: Some(r"C:\Users\Demo\Projects".into()),
+                parent_path: Some(r"C:\Users\Demo".into()),
+                entries: vec![RemoteBrowseEntry {
+                    name: "Alpha".into(),
+                    is_dir: true,
+                    size: 0,
+                    modified_ms: 1_766_000_000_000,
+                    readonly: false,
+                    is_reparse: false,
+                }],
+                walk_files: vec![RemoteWalkFileEntry {
+                    relative_path: "Alpha/src/main.rs".into(),
+                    size: 4096,
+                    modified_ms: 1_766_000_000_000,
+                }],
+                walk_empty_dirs: vec!["Alpha/empty".into()],
+                walk_cursor: Some(0),
+                next_cursor: None,
+                total_walk_bytes: 4096,
+                truncated: false,
+                message: None,
+                error: None,
+            }),
+            NativeMessage::FileTransferBegin(FileTransferBeginPayload {
+                transfer_id: 99,
+                direction: FileTransferDirection::Download,
+                filename: "big.bin".into(),
+                total_bytes: (FILE_CHUNK_SIZE * 4) as u64,
+                sha256: None,
+                relative_path: Some("Proj/sub/big.bin".into()),
+                remote_dir: Some(r"C:\Users\Demo\Projects".into()),
+                resume_key: Some(valid_resume.clone()),
+                resume_offset: Some(FILE_CHUNK_SIZE as u64),
+                resume_prefix_sha256: Some(valid_sha.clone()),
+            }),
+            NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                transfer_id: 99,
+                direction: FileTransferDirection::Upload,
+                phase: FileTransferPhase::Accepted,
+                filename: "big.bin".into(),
+                bytes_transferred: FILE_CHUNK_SIZE as u64,
+                total_bytes: (FILE_CHUNK_SIZE * 4) as u64,
+                sha256: None,
+                saved_path: None,
+                error: None,
+                resume_offset: Some(FILE_CHUNK_SIZE as u64),
+                resume_prefix_sha256: Some(valid_sha),
+            }),
+        ];
+
+        let (mut writer, mut reader) = tokio::io::duplex(256 * 1024);
+        let to_send = msgs.clone();
+        tokio::spawn(async move {
+            for m in &to_send {
+                write_native_message(&mut writer, m).await.unwrap();
+            }
+        });
+
+        let mut decoded = Vec::new();
+        for _ in 0..msgs.len() {
+            decoded.push(read_native_message(&mut reader).await.unwrap());
+        }
+        match &decoded[1] {
+            NativeMessage::ShellControl(ShellControlPayload::Resize { cols, rows, .. }) => {
+                assert_eq!(*cols, SHELL_MAX_COLS);
+                assert_eq!(*rows, SHELL_MIN_ROWS);
+            }
+            other => panic!("expected clamped Resize, got {other:?}"),
+        }
+        assert!(matches!(
+            &decoded[10],
+            NativeMessage::FileTransferBegin(b)
+                if b.relative_path.as_deref() == Some("Proj/sub/big.bin")
+                    && b.resume_offset == Some(FILE_CHUNK_SIZE as u64)
+        ));
+        assert!(matches!(
+            &decoded[11],
+            NativeMessage::FileTransferEvent(e) if e.resume_offset == Some(FILE_CHUNK_SIZE as u64)
+        ));
+
+        // Reject invalid payloads
+        assert!(encode_native_payload(&NativeMessage::ShellInput(ShellIoPayload {
+            shell_id: 0,
+            data: b"x".to_vec(),
+        }))
+        .is_err());
+        assert!(encode_native_payload(&NativeMessage::ShellOutput(ShellIoPayload {
+            shell_id: 1,
+            data: vec![b'x'; MAX_SHELL_IO_BYTES + 1],
+        }))
+        .is_err());
+        assert!(
+            FileTransferBeginPayload {
+                transfer_id: 1,
+                direction: FileTransferDirection::Download,
+                filename: "a.bin".into(),
+                total_bytes: 1024,
+                sha256: None,
+                relative_path: Some("dir/wrong.bin".into()), // leaf mismatch!
+                remote_dir: None,
+                resume_key: None,
+                resume_offset: None,
+                resume_prefix_sha256: None,
+            }
+            .validated()
+            .is_err()
+        );
+        assert!(
+            FileTransferBeginPayload {
+                transfer_id: 1,
+                direction: FileTransferDirection::Download,
+                filename: "a.bin".into(),
+                total_bytes: 1024,
+                sha256: None,
+                relative_path: None,
+                remote_dir: None,
+                resume_key: None,
+                resume_offset: Some(123), // unaligned!
+                resume_prefix_sha256: Some("c".repeat(64)),
+            }
+            .validated()
+            .is_err()
+        );
+        assert!(
+            FileTransferBeginPayload {
+                transfer_id: 1,
+                direction: FileTransferDirection::Download,
+                filename: "a.bin".into(),
+                total_bytes: 1024,
+                sha256: None,
+                relative_path: None,
+                remote_dir: None,
+                resume_key: None,
+                resume_offset: Some(FILE_CHUNK_SIZE as u64), // missing prefix hash!
+                resume_prefix_sha256: None,
+            }
+            .validated()
+            .is_err()
+        );
+        // resume_offset > total_bytes rejected, and orphan resume_prefix_sha256 rejected
+        assert!(
+            FileTransferBeginPayload {
+                transfer_id: 1,
+                direction: FileTransferDirection::Download,
+                filename: "a.bin".into(),
+                total_bytes: 1024,
+                sha256: None,
+                relative_path: None,
+                remote_dir: None,
+                resume_key: None,
+                resume_offset: Some(FILE_CHUNK_SIZE as u64),
+                resume_prefix_sha256: Some("c".repeat(64)),
+            }
+            .validated()
+            .is_err()
+        );
+        assert!(
+            FileTransferBeginPayload {
+                transfer_id: 1,
+                direction: FileTransferDirection::Download,
+                filename: "a.bin".into(),
+                total_bytes: 1024,
+                sha256: None,
+                relative_path: None,
+                remote_dir: None,
+                resume_key: None,
+                resume_offset: None,
+                resume_prefix_sha256: Some("c".repeat(64)),
+            }
+            .validated()
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn m15_strict_segments_drive_roots_browser_ops_budget_and_wire_limits() {
+        // 1. Strict segment validation rejects silent-strip wildcards & leading/trailing whitespace
+        assert!(validate_strict_windows_segment("good-file_01.txt").is_ok());
+        for bad in [
+            "",
+            " leading.txt",
+            "trailing.txt ",
+            "dot.",
+            "wild*.txt",
+            "q?.txt",
+            "pipe|name",
+            "quote\"name",
+            "lt<gt>",
+            "CON.txt",
+            "a\u{202E}b.txt",
+        ] {
+            assert!(
+                validate_strict_windows_segment(bad).is_err(),
+                "expected strict rejection for {bad:?}"
+            );
+        }
+        assert!(sanitize_remote_browse_path(r"C:\Temp\file?.txt").is_err());
+        assert!(sanitize_remote_browse_path(r"C:\Temp\ notes").is_err());
+        assert!(sanitize_remote_browse_path(r"C:\Temp\foo ").is_err());
+        assert!(sanitize_native_relative_path("dir/a*b.txt").is_err());
+
+        // 2. Drive roots rejected on Delete and Rename, allowed on ListDir
+        assert!(
+            FileBrowserRequestPayload {
+                request_id: 1,
+                op: FileBrowserOp::Delete {
+                    path: r"C:\".into()
+                }
+            }
+            .validated()
+            .is_err()
+        );
+        assert!(
+            FileBrowserRequestPayload {
+                request_id: 1,
+                op: FileBrowserOp::Rename {
+                    path: "D:".into(),
+                    new_name: "nope".into(),
+                }
+            }
+            .validated()
+            .is_err()
+        );
+        assert!(
+            FileBrowserRequestPayload {
+                request_id: 0,
+                op: FileBrowserOp::ListRoots,
+            }
+            .validated()
+            .is_err()
+        );
+
+        // 3. Round-trip every FileBrowserOp variant (`ListRoots` unit variant under flatten+tag!)
+        let ops = vec![
+            FileBrowserOp::ListRoots,
+            FileBrowserOp::ListDir {
+                path: r"C:\".into(),
+            },
+            FileBrowserOp::CreateDir {
+                parent_path: r"C:\Users\Demo".into(),
+                name: "NewFolder".into(),
+            },
+            FileBrowserOp::Rename {
+                path: r"C:\Users\Demo\old.txt".into(),
+                new_name: "new.txt".into(),
+            },
+            FileBrowserOp::Delete {
+                path: r"C:\Users\Demo\new.txt".into(),
+            },
+        ];
+        for (idx, op) in ops.into_iter().enumerate() {
+            let msg = NativeMessage::FileBrowserRequest(FileBrowserRequestPayload {
+                request_id: (idx + 1) as u64,
+                op: op.clone(),
+            });
+            let (tag, payload) = encode_native_payload(&msg).expect("encode browser op");
+            let decoded = decode_native_payload(tag, &payload).expect("decode browser op");
+            assert!(matches!(decoded, NativeMessage::FileBrowserRequest(r) if r.op == op));
+        }
+
+        // 4. Legacy v2 FileTransferBegin / FileTransferEvent JSON omits all M15 optional fields
+        let legacy_begin = serde_json::to_value(FileTransferBeginPayload {
+            transfer_id: 5,
+            direction: FileTransferDirection::Upload,
+            filename: "demo.bin".into(),
+            total_bytes: 1024,
+            sha256: None,
+            relative_path: None,
+            remote_dir: None,
+            resume_key: None,
+            resume_offset: None,
+            resume_prefix_sha256: None,
+        })
+        .unwrap();
+        for key in [
+            "relativePath",
+            "remoteDir",
+            "resumeKey",
+            "resumeOffset",
+            "resumePrefixSha256",
+        ] {
+            assert!(legacy_begin.get(key).is_none(), "unexpected field {key}");
+        }
+        let clean_ev = FileTransferEventPayload {
+            transfer_id: 5,
+            direction: FileTransferDirection::Download,
+            phase: FileTransferPhase::Accepted,
+            filename: "demo.bin".into(),
+            bytes_transferred: 0,
+            total_bytes: 1024,
+            sha256: None,
+            saved_path: None,
+            error: None,
+            resume_offset: Some(FILE_CHUNK_SIZE as u64), // > total_bytes!
+            resume_prefix_sha256: Some("d".repeat(64)),
+        }
+        .sanitized();
+        assert_eq!(clean_ev.resume_offset, None);
+        assert_eq!(clean_ev.resume_prefix_sha256, None);
+
+        // 5. FileBrowserResponsePayload::sanitized enforces 128 KiB byte budget & preserves multi-page cursor without rewinding
+        // 4 x 120-byte segments (~497 B path <= 512 B, ~560 B JSON/entry -> ~143 KiB for 256 entries)
+        let long_seg = "a".repeat(120);
+        let big_walk_256: Vec<RemoteWalkFileEntry> = (0..256)
+            .map(|i| RemoteWalkFileEntry {
+                relative_path: format!(
+                    "{long_seg}/{long_seg}/{long_seg}/{long_seg}/f{i:04}.bin"
+                ),
+                size: 4096,
+                modified_ms: 1_700_000_000_000,
+            })
+            .collect();
+        let resp = FileBrowserResponsePayload {
+            request_id: 42,
+            ok: true,
+            allowed: true,
+            walk_files: big_walk_256.clone(),
+            walk_cursor: Some(0),
+            next_cursor: Some(256),
+            ..Default::default()
+        }
+        .sanitized();
+        let encoded = serde_json::to_vec(&resp).unwrap();
+        assert!(encoded.len() <= MAX_FILE_BROWSER_RESPONSE_BYTES);
+        assert!(resp.truncated);
+        assert!(
+            resp.walk_files.len() < 256,
+            "byte budget must actually trim 256 long-path entries below 128 KiB"
+        );
+        assert_eq!(resp.next_cursor, Some(resp.walk_files.len() as u32));
+
+        // Final page starting at cursor=256 with `next_cursor: None` must advance to `256 + kept`, NEVER rewind < 256!
+        let final_page = FileBrowserResponsePayload {
+            request_id: 43,
+            ok: true,
+            allowed: true,
+            walk_files: big_walk_256.clone(),
+            walk_cursor: Some(256),
+            next_cursor: None,
+            ..Default::default()
+        }
+        .sanitized();
+        assert!(final_page.truncated);
+        assert!(final_page.walk_files.len() < 256);
+        assert_eq!(
+            final_page.next_cursor,
+            Some(256 + final_page.walk_files.len() as u32)
+        );
+
+        // Fallback when `walk_cursor` is None and `next_cursor` is Some(512): derives start=256 and never rewinds.
+        let fallback_page = FileBrowserResponsePayload {
+            request_id: 44,
+            ok: true,
+            allowed: true,
+            walk_files: big_walk_256,
+            walk_cursor: None,
+            next_cursor: Some(512),
+            ..Default::default()
+        }
+        .sanitized();
+        assert!(fallback_page.truncated);
+        assert!(fallback_page.walk_files.len() < 256);
+        assert_eq!(
+            fallback_page.next_cursor,
+            Some(256 + fallback_page.walk_files.len() as u32)
+        );
+
+        // Strict filename check when remote_dir is set + 0-byte upload rejects resume_offset > 0
+        assert!(
+            FileTransferBeginPayload {
+                transfer_id: 1,
+                direction: FileTransferDirection::Upload,
+                filename: "secret*.txt".into(),
+                total_bytes: 16,
+                sha256: None,
+                relative_path: None,
+                remote_dir: Some(r"C:\Users\Demo".into()),
+                resume_key: None,
+                resume_offset: None,
+                resume_prefix_sha256: None,
+            }
+            .validated()
+            .is_err()
+        );
+        assert!(
+            FileTransferBeginPayload {
+                transfer_id: 1,
+                direction: FileTransferDirection::Upload,
+                filename: "empty.bin".into(),
+                total_bytes: 0,
+                sha256: None,
+                relative_path: None,
+                remote_dir: None,
+                resume_key: None,
+                resume_offset: Some(FILE_CHUNK_SIZE as u64),
+                resume_prefix_sha256: Some("e".repeat(64)),
+            }
+            .validated()
+            .is_err()
+        );
+
+        // 6. Wire decode rejects malformed ShellIo & oversized frames
+        assert!(decode_native_payload(TAG_SHELL_INPUT, &[0, 0, 0, 1]).is_err());
+        assert!(decode_native_payload(TAG_SHELL_INPUT, &[0, 0, 0, 0, b'x']).is_err());
+        assert!(
+            decode_native_payload(TAG_SHELL_OUTPUT, &vec![1u8; 4 + MAX_SHELL_IO_BYTES + 1])
+                .is_err()
+        );
+        assert!(
+            decode_native_payload(TAG_SHELL_CONTROL, &vec![b' '; MAX_SHELL_CONTROL_BYTES + 1])
+                .is_err()
+        );
+        assert!(
+            decode_native_payload(TAG_SHELL_EVENT, &vec![b' '; MAX_SHELL_EVENT_BYTES + 1])
+                .is_err()
+        );
+        assert!(
+            decode_native_payload(
+                TAG_FILE_BROWSER_REQUEST,
+                &vec![b' '; MAX_FILE_BROWSER_REQUEST_BYTES + 1]
+            )
+            .is_err()
+        );
+        assert!(
+            decode_native_payload(
+                TAG_FILE_BROWSER_RESPONSE,
+                &vec![b' '; MAX_FILE_BROWSER_RESPONSE_BYTES + 1]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn cleanup_stale_resume_files_and_under_base_dir_containment() {
+        let root = std::env::temp_dir().join(format!(
+            "versyxdesk-m15-p1-containment-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let base = root.join("base");
+        let nested = base.join("sub").join("deep");
+        let sibling = root.join("base2");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        let direct_file = base.join("a.txt");
+        let nested_file = nested.join("b.txt");
+        let sibling_file = sibling.join("c.txt");
+        let stale_resume = base.join(format!("{RESUME_PART_FILE_PREFIX}0123456789abcdef0123456789abcdef{RESUME_PART_FILE_SUFFIX}"));
+        std::fs::write(&direct_file, b"direct").unwrap();
+        std::fs::write(&nested_file, b"nested").unwrap();
+        std::fs::write(&sibling_file, b"sibling").unwrap();
+        std::fs::write(&stale_resume, b"partial").unwrap();
+
+        // Empty prefix/suffix never deletes anything
+        assert_eq!(
+            cleanup_stale_files_with_affix(&base, "", RESUME_PART_FILE_SUFFIX, std::time::Duration::ZERO),
+            0
+        );
+        assert!(stale_resume.exists());
+        assert_eq!(
+            cleanup_stale_files_with_affix(
+                &base,
+                RESUME_PART_FILE_PREFIX,
+                RESUME_PART_FILE_SUFFIX,
+                std::time::Duration::ZERO
+            ),
+            1
+        );
+        assert!(!stale_resume.exists());
+        assert!(direct_file.exists());
+
+        let canon_base = std::fs::canonicalize(&base).unwrap();
+        let f_direct = std::fs::File::open(&direct_file).unwrap();
+        let f_nested = std::fs::File::open(&nested_file).unwrap();
+        let f_sibling = std::fs::File::open(&sibling_file).unwrap();
+
+        assert!(validate_opened_regular_file_under_base_dir(&f_direct, &canon_base).is_ok());
+        assert!(validate_opened_regular_file_under_base_dir(&f_nested, &canon_base).is_ok());
+        #[cfg(target_os = "windows")]
+        {
+            // Sibling prefix trap (`base` vs `base2`) and empty/non-verbatim bases MUST fail closed
+            assert!(validate_opened_regular_file_under_base_dir(&f_sibling, &canon_base).is_err());
+            assert!(
+                validate_opened_regular_file_under_base_dir(&f_direct, std::path::Path::new(""))
+                    .is_err()
+            );
+            assert!(
+                validate_opened_regular_file_under_base_dir(&f_direct, std::path::Path::new(r"\"))
+                    .is_err()
+            );
+            assert!(
+                validate_opened_regular_file_under_base_dir(&f_direct, std::path::Path::new(r"C:\"))
+                    .is_err()
+            );
+            // Canonical drive root (`\\?\C:\`) allows files on that volume
+            let canon_root = std::fs::canonicalize(
+                canon_base
+                    .components()
+                    .take(2)
+                    .collect::<std::path::PathBuf>(),
+            )
+            .unwrap();
+            assert!(validate_opened_regular_file_under_base_dir(&f_direct, &canon_root).is_ok());
+        }
+
+        drop(f_direct);
+        drop(f_nested);
+        drop(f_sibling);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

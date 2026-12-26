@@ -24,6 +24,7 @@ use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, IconName};
 use versyxdesk_core::desktop::keysyms::format_key_deck_combo;
+use versyxdesk_core::desktop::native_proto::{RemoteShellKind, TokenRole};
 use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
 use versyxdesk_core::types::{
     ControlMode, HostProtocol, HostReachabilityState, Playbook, SessionInfo,
@@ -66,6 +67,10 @@ pub enum PaletteAction {
     ExitAnnotation,
     ClearAnnotations,
     ToggleSupportChat,
+    ToggleRemoteShell,
+    OpenRemoteShell(RemoteShellKind),
+    OpenRemoteFileBrowser,
+    UploadFolderToRemote,
     TogglePrivacyCurtain,
     ToggleGridOverlay,
     ToggleKeyboardGrab,
@@ -359,6 +364,8 @@ pub fn build_palette_items(
                 action: PaletteAction::ToggleSupportChat,
             });
         }
+
+        items.extend(build_m15_session_palette_items(info, wb.shell_drawer_open));
 
         if is_native
             && info.connected
@@ -802,6 +809,101 @@ pub fn build_palette_items(
     items
 }
 
+/// Builds Milestone 15 session commands (ConPTY Remote Shell, Remote File Browser, Recursive
+/// Folder Upload) strictly gated by Native protocol, connection state, capability flags, and
+/// primary Owner token role.
+pub fn build_m15_session_palette_items(
+    info: &SessionInfo,
+    shell_drawer_open: bool,
+) -> Vec<PaletteItem> {
+    let mut items = Vec::new();
+    let is_native = info.protocol == HostProtocol::Native;
+    if !is_native || !info.connected {
+        return items;
+    }
+    let is_owner = !matches!(info.token_role, Some(role) if role != TokenRole::Owner);
+    if info.remote_shell_supported && is_owner {
+        items.push(PaletteItem {
+            id: "ctrl:shell-toggle".into(),
+            category: PaletteCategory::Control,
+            title: if shell_drawer_open {
+                "Hide Integrated Remote Shell Drawer".into()
+            } else {
+                "Toggle Integrated Remote Shell Drawer".into()
+            },
+            subtitle: if info.remote_shell_allowed {
+                "Interactive ConPTY terminal over Native v2 TLS 1.3".into()
+            } else {
+                "Opt-in disabled on host — open drawer for Host Card instructions".into()
+            },
+            keywords: "shell terminal conpty powershell cmd console cli".into(),
+            shortcut_hint: Some("Ctrl+`".into()),
+            badge_override: None,
+            reachability: None,
+            action: PaletteAction::ToggleRemoteShell,
+        });
+        if info.remote_shell_allowed {
+            items.push(PaletteItem {
+                id: "ctrl:shell-ps".into(),
+                category: PaletteCategory::Control,
+                title: "Open Remote Shell (PowerShell)".into(),
+                subtitle: "Launch a new interactive PowerShell ConPTY tab on the remote PC".into(),
+                keywords: "shell powershell pwsh terminal conpty new tab".into(),
+                shortcut_hint: None,
+                badge_override: None,
+                reachability: None,
+                action: PaletteAction::OpenRemoteShell(RemoteShellKind::PowerShell),
+            });
+            items.push(PaletteItem {
+                id: "ctrl:shell-cmd".into(),
+                category: PaletteCategory::Control,
+                title: "Open Remote Shell (Command Prompt)".into(),
+                subtitle: "Launch a new interactive CMD ConPTY tab on the remote PC".into(),
+                keywords: "shell cmd command prompt terminal conpty new tab".into(),
+                shortcut_hint: None,
+                badge_override: None,
+                reachability: None,
+                action: PaletteAction::OpenRemoteShell(RemoteShellKind::Cmd),
+            });
+        }
+    }
+
+    if info.file_browser_supported && is_owner {
+        items.push(PaletteItem {
+            id: "ctrl:file-browser".into(),
+            category: PaletteCategory::Control,
+            title: "Open Remote File Browser".into(),
+            subtitle: if info.file_browser_allowed {
+                "Browse remote folders, pull files/directories, upload, rename & delete".into()
+            } else {
+                "Opt-in disabled on host — open browser for Host Card instructions".into()
+            },
+            keywords: "file browser explorer folder directory pull upload remote files".into(),
+            shortcut_hint: None,
+            badge_override: None,
+            reachability: None,
+            action: PaletteAction::OpenRemoteFileBrowser,
+        });
+    }
+
+    if info.file_transfer_v2_supported && info.file_browser_supported && info.files_allowed {
+        items.push(PaletteItem {
+            id: "ctrl:upload-folder".into(),
+            category: PaletteCategory::Control,
+            title: "Send Folder to Remote PC".into(),
+            subtitle: "Recursively upload a local folder with resumable SHA-256 chunked sync"
+                .into(),
+            keywords: "upload folder directory send recursive sync transfer".into(),
+            shortcut_hint: None,
+            badge_override: None,
+            reachability: None,
+            action: PaletteAction::UploadFolderToRemote,
+        });
+    }
+
+    items
+}
+
 /// Executes a selected `PaletteAction` on the workbench after dismissing the Command Palette.
 pub fn execute_palette_action(
     wb: &mut VersyxDeskWorkbench,
@@ -855,6 +957,21 @@ pub fn execute_palette_action(
         PaletteAction::ToggleSupportChat => {
             wb.toggle_support_chat(window, cx);
             deferred_restore_focus = false;
+        }
+        PaletteAction::ToggleRemoteShell => {
+            wb.toggle_remote_shell_drawer(window, cx);
+            deferred_restore_focus = false;
+        }
+        PaletteAction::OpenRemoteShell(kind) => {
+            wb.open_remote_shell_tab(kind, None, window, cx);
+            deferred_restore_focus = false;
+        }
+        PaletteAction::OpenRemoteFileBrowser => {
+            wb.open_remote_file_browser(window, cx);
+            deferred_restore_focus = false;
+        }
+        PaletteAction::UploadFolderToRemote => {
+            wb.pick_and_upload_folder_to_dir(None, cx);
         }
         PaletteAction::TogglePrivacyCurtain => {
             wb.toggle_privacy_curtain(cx);
@@ -1487,5 +1604,77 @@ mod tests {
         let by_subseq = filter_palette_items(items, "lsrptr");
         assert_eq!(by_subseq.len(), 1);
         assert_eq!(by_subseq[0].id, "3");
+    }
+
+    #[test]
+    fn m15_palette_commands_enforce_owner_role_and_opt_in_policies() {
+        let mut info: SessionInfo = serde_json::from_value(serde_json::json!({
+            "id": "s1",
+            "hostId": "h1",
+            "hostName": "Lab-PC",
+            "protocol": "native",
+            "width": 1920,
+            "height": 1080,
+            "connected": true,
+            "browserAttached": false,
+            "headlessReady": true,
+            "controlMode": "human",
+            "mcpApprovalMode": "auto",
+            "monitorPreset": "primary",
+            "createdAt": "2026-12-25T00:00:00Z",
+            "lastActivityAt": "2026-12-25T00:00:00Z",
+            "clipboardText": "",
+            "recordedActionCount": 0,
+            "timelineCount": 0,
+            "fileTransferV2Supported": true,
+            "filesAllowed": true,
+            "remoteShellSupported": true,
+            "remoteShellAllowed": true,
+            "fileBrowserSupported": true,
+            "fileBrowserAllowed": true,
+            "tokenRole": "owner"
+        }))
+        .expect("valid SessionInfo");
+
+        let owner_ids: Vec<_> = build_m15_session_palette_items(&info, false)
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(
+            owner_ids,
+            vec![
+                "ctrl:shell-toggle",
+                "ctrl:shell-ps",
+                "ctrl:shell-cmd",
+                "ctrl:file-browser",
+                "ctrl:upload-folder"
+            ]
+        );
+
+        // Opt-in disabled on host keeps drawer/browser guidance toggles but hides PS/CMD launchers
+        info.remote_shell_allowed = false;
+        info.file_browser_allowed = false;
+        let optin_ids: Vec<_> = build_m15_session_palette_items(&info, true)
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(
+            optin_ids,
+            vec!["ctrl:shell-toggle", "ctrl:file-browser", "ctrl:upload-folder"]
+        );
+
+        // Non-owner tokens (SupportGuest / AiAgent / ViewOnly) MUST NOT expose Shell or File Browser
+        info.remote_shell_allowed = true;
+        info.file_browser_allowed = true;
+        info.token_role = Some(TokenRole::SupportGuest);
+        let guest_ids: Vec<_> = build_m15_session_palette_items(&info, false)
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(guest_ids, vec!["ctrl:upload-folder"]);
+
+        // Disconnected or non-Native yields zero M15 commands
+        info.connected = false;
+        assert!(build_m15_session_palette_items(&info, false).is_empty());
     }
 }

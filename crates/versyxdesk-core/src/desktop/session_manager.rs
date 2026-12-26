@@ -537,6 +537,18 @@ impl TransportHandle {
             TransportHandle::Rdp(h) => h.close(),
         }
     }
+
+    fn wait_closed_blocking(&self, timeout: Duration) {
+        if let TransportHandle::Native(h) = self {
+            let _ = h.wait_closed_blocking(timeout);
+        }
+    }
+
+    async fn wait_closed_async(&self, timeout: Duration) {
+        if let TransportHandle::Native(h) = self {
+            let _ = h.wait_closed_async(timeout).await;
+        }
+    }
 }
 
 fn extract_action_highlight(action: &DesktopAction) -> Option<TimelineActionHighlight> {
@@ -13274,7 +13286,7 @@ impl DesktopSession {
         self.dispose_inner(false);
     }
 
-    fn dispose_inner(&self, sync_cleanup: bool) {
+    fn dispose_inner(&self, sync_cleanup: bool) -> Option<TransportHandle> {
         self.disposed.store(true, Ordering::SeqCst);
         self.timeline_gen.fetch_add(1, Ordering::SeqCst);
         self.dvr_cache.mark_closed();
@@ -13323,12 +13335,15 @@ impl DesktopSession {
         // Invalidate `active_conn_id` and close transport BEFORE broadcasting `SessionDisconnected`
         // so no trailing `ShellOutput` from a dying reader task can arrive after `SessionDisconnected`.
         self.active_conn_id.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut th) = self.transport_handle.lock()
+        let closed_handle = if let Ok(mut th) = self.transport_handle.lock()
             && let Some((_, handle)) = th.take()
         {
             drop(th);
             handle.close();
-        }
+            Some(handle)
+        } else {
+            None
+        };
         let _ = self.shell_events_tx.send(RemoteShellUpdate::SessionDisconnected {
             reason: "Session closed.".into(),
         });
@@ -13440,6 +13455,7 @@ impl DesktopSession {
         } else {
             drop_dvr_files_off_thread(released_dvr_files, Some(self.dvr_cache.clone()));
         }
+        closed_handle
     }
 }
 
@@ -14136,10 +14152,71 @@ impl SessionManager {
             reg.sessions.drain().map(|(_, s)| s).collect()
         };
         let had_any = !all.is_empty();
+        let mut closed_handles: Vec<TransportHandle> = Vec::with_capacity(all.len());
         for sess in all {
-            sess.dispose_inner(true);
+            if let Some(handle) = sess.dispose_inner(true) {
+                closed_handles.push(handle);
+            }
+        }
+        // Allow active Native transports to flush TLS `close_notify` / QUIC `CONNECTION_CLOSE`
+        // concurrently within a shared bounded budget before process teardown drops Tokio.
+        // Skip blocking wait on single-threaded Tokio runtimes (e.g. `#[tokio::test]`) to avoid
+        // starving the task being awaited.
+        let is_current_thread_rt = tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread);
+        if !closed_handles.is_empty() && !is_current_thread_rt {
+            let deadline = Instant::now() + Duration::from_millis(350);
+            for handle in &closed_handles {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                handle.wait_closed_blocking(remaining);
+            }
         }
         wait_for_pending_recording_finalizers();
+        if had_any {
+            self.bump_sessions_revision();
+        }
+    }
+
+    /// Async shutdown variant of `dispose_all` for Tokio tasks (e.g. `versyxdesk-server` Ctrl+C):
+    /// flushes TLS `close_notify` / QUIC `CONNECTION_CLOSE` without blocking Tokio worker threads.
+    pub async fn dispose_all_async(&self) {
+        crate::desktop::watchers::REGION_WATCHER_MANAGER.clear_all();
+        crate::fleet::FLEET_DISPATCHER.cancel_all();
+        crate::agent::runner::AGENT_RUNNER.stop_all_runs();
+        let all: Vec<Arc<DesktopSession>> = {
+            let mut reg = self.registry.write().unwrap();
+            reg.latest_session_id = None;
+            reg.sessions.drain().map(|(_, s)| s).collect()
+        };
+        let had_any = !all.is_empty();
+        let mut closed_handles: Vec<TransportHandle> = Vec::with_capacity(all.len());
+        let mut dvr_caches: Vec<Arc<DvrSessionCache>> = Vec::with_capacity(all.len());
+        for sess in all {
+            dvr_caches.push(sess.dvr_cache.clone());
+            if let Some(handle) = sess.dispose_inner(false) {
+                closed_handles.push(handle);
+            }
+        }
+        if !closed_handles.is_empty() {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+            for handle in &closed_handles {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                handle.wait_closed_async(remaining).await;
+            }
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            for cache in dvr_caches {
+                cache.close();
+            }
+            wait_for_pending_recording_finalizers();
+        })
+        .await;
         if had_any {
             self.bump_sessions_revision();
         }

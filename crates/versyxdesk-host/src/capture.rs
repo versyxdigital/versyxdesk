@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use versyxdesk_core::desktop::hdr::{
     HdrDisplayMetadata, HdrSurfaceKind, HdrToneMapOperator, tonemap_r10g10b10a2_rect_to_bgra8,
@@ -28,10 +31,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
-    DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIAdapter, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
-    IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_MORE_DATA,
+    DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIAdapter, IDXGIFactory1,
+    IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Gdi::{
@@ -77,6 +80,26 @@ pub struct EnumeratedMonitor {
 pub enum CaptureError {
     ReinitRequired(String),
     FallbackToGdi(String),
+    /// Shared DXGI owner departed or output geometry changed; follower should immediately drop
+    /// its shared lease, resync monitors/desktop, and promote to direct DXGI (or re-follow).
+    PromoteToDxgi,
+}
+
+/// Collapses multi-line Windows HRESULT descriptions (e.g. `...\r\nEnable the D3D debug layer...`)
+/// into a clean single-line diagnostic string so `host.log` stays line-oriented and parseable.
+fn collapse_multiline_error(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(target_os = "windows")]
+fn format_dxgi_acquire_error(err: &windows::core::Error) -> String {
+    if err.code() == DXGI_ERROR_ACCESS_LOST {
+        "DXGI_ERROR_ACCESS_LOST".to_string()
+    } else if err.code() == DXGI_ERROR_INVALID_CALL {
+        "DXGI_ERROR_INVALID_CALL".to_string()
+    } else {
+        format!("AcquireNextFrame: {}", collapse_multiline_error(&err.to_string()))
+    }
 }
 
 impl std::fmt::Display for CaptureError {
@@ -84,6 +107,371 @@ impl std::fmt::Display for CaptureError {
         match self {
             CaptureError::ReinitRequired(s) => write!(f, "Capture reinit required: {s}"),
             CaptureError::FallbackToGdi(s) => write!(f, "Switching to GDI capture: {s}"),
+            CaptureError::PromoteToDxgi => write!(f, "Promoting shared DXGI follower to direct DXGI"),
+        }
+    }
+}
+
+/// Process-wide epoch for lock-free millisecond timestamps inside [`SharedOutputSlot`].
+static SHARED_DXGI_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn shared_dxgi_now_ms() -> u64 {
+    let epoch = *SHARED_DXGI_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+/// Process-wide per-output DXGI sharing hub so multiple concurrent viewers on the same monitor
+/// never collide on Windows' single-`IDXGIOutputDuplication`-per-output limit (`E_INVALIDARG`).
+static SHARED_DXGI_HUB: OnceLock<SharedDxgiHub> = OnceLock::new();
+
+fn shared_dxgi_hub() -> &'static SharedDxgiHub {
+    SHARED_DXGI_HUB.get_or_init(SharedDxgiHub::new)
+}
+
+/// Immutable SDR/tone-mapped BGRA8888 frame published by the active DXGI owner and shared across
+/// all concurrent followers on the same `(adapter_index, output_index)` via `Arc`.
+struct SharedDxgiFrame {
+    seq: u64,
+    width: u32,
+    height: u32,
+    hdr_active: bool,
+    bgra: Vec<u8>,
+    recycle_pool: Weak<Mutex<Vec<Vec<u8>>>>,
+    follower_count_ref: Weak<AtomicUsize>,
+}
+
+impl Drop for SharedDxgiFrame {
+    fn drop(&mut self) {
+        if self.bgra.is_empty() {
+            return;
+        }
+        // Only recycle while followers remain attached; once the last follower leaves, release
+        // the 8–33 MiB buffer back to the OS immediately.
+        let has_followers = self
+            .follower_count_ref
+            .upgrade()
+            .is_some_and(|c| c.load(Ordering::Relaxed) > 0);
+        if !has_followers {
+            return;
+        }
+        if let Some(pool) = self.recycle_pool.upgrade()
+            && let Ok(mut guard) = pool.lock()
+            && guard.len() < 2
+        {
+            guard.push(std::mem::take(&mut self.bgra));
+        }
+    }
+}
+
+#[derive(Default)]
+struct SharedOutputState {
+    has_owner: bool,
+    owner_epoch: u64,
+    follower_count: usize,
+    next_seq: u64,
+    latest_frame: Option<Arc<SharedDxgiFrame>>,
+}
+
+struct SharedOutputSlot {
+    state: Mutex<SharedOutputState>,
+    cvar: Condvar,
+    /// Fast-path atomic mirror of `state.follower_count` so single-client DXGI owners pay only
+    /// a single relaxed atomic load per frame (zero mutex locks, zero VRAM readbacks).
+    follower_count_atomic: Arc<AtomicUsize>,
+    /// Set when a follower needs an immediate initial frame on an idle desktop.
+    snapshot_requested: AtomicBool,
+    /// Milliseconds since [`SHARED_DXGI_EPOCH`] of the owner's last capture tick or publish.
+    owner_last_tick_ms: AtomicU64,
+    /// Up to 2 recycled full-frame BGRA buffers while followers are attached (prevents 60 FPS
+    /// `VirtualAlloc`/`VirtualFree` page-fault churn). Never locked while holding `state`.
+    recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl SharedOutputSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SharedOutputState::default()),
+            cvar: Condvar::new(),
+            follower_count_atomic: Arc::new(AtomicUsize::new(0)),
+            snapshot_requested: AtomicBool::new(false),
+            owner_last_tick_ms: AtomicU64::new(0),
+            recycle_pool: Arc::new(Mutex::new(Vec::with_capacity(2))),
+        }
+    }
+
+    fn take_recycled_buffer(&self, expected_len: usize) -> Vec<u8> {
+        if let Ok(mut pool) = self.recycle_pool.lock()
+            && let Some(mut buf) = pool.pop()
+        {
+            if buf.capacity() > expected_len.saturating_mul(2) {
+                return vec![0u8; expected_len];
+            }
+            buf.resize(expected_len, 0);
+            return buf;
+        }
+        vec![0u8; expected_len]
+    }
+
+    fn clear_recycle_pool(&self) {
+        if let Ok(mut pool) = self.recycle_pool.lock() {
+            pool.clear();
+            pool.shrink_to_fit();
+        }
+    }
+}
+
+struct SharedDxgiHub {
+    slots: Mutex<HashMap<(u32, u32), Arc<SharedOutputSlot>>>,
+}
+
+enum SlotAcquisition {
+    Owner(DxgiOwnerLease),
+    Follower(DxgiFollowerLease),
+}
+
+enum WaitFrameOutcome {
+    Frame(Arc<SharedDxgiFrame>),
+    Timeout,
+    OwnerDeparted,
+}
+
+impl SharedDxgiHub {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn acquire_or_follow(&self, key: (u32, u32)) -> SlotAcquisition {
+        let slot = {
+            let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(key)
+                    .or_insert_with(|| Arc::new(SharedOutputSlot::new())),
+            )
+        };
+
+        let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.has_owner {
+            state.has_owner = true;
+            state.owner_epoch = state.owner_epoch.wrapping_add(1).max(1);
+            state.next_seq = 0;
+            let old = state.latest_frame.take();
+            let owner_epoch = state.owner_epoch;
+            slot.owner_last_tick_ms
+                .store(shared_dxgi_now_ms(), Ordering::Relaxed);
+            if state.follower_count > 0 {
+                slot.snapshot_requested.store(true, Ordering::Release);
+            }
+            drop(state);
+            drop(old);
+            SlotAcquisition::Owner(DxgiOwnerLease { slot, owner_epoch })
+        } else {
+            state.follower_count = state.follower_count.saturating_add(1);
+            slot.follower_count_atomic
+                .store(state.follower_count, Ordering::Release);
+            if state.latest_frame.is_none() {
+                slot.snapshot_requested.store(true, Ordering::Release);
+            }
+            let owner_epoch = state.owner_epoch;
+            drop(state);
+            SlotAcquisition::Follower(DxgiFollowerLease { slot, owner_epoch })
+        }
+    }
+}
+
+/// Exclusive ownership lease for a `(adapter_index, output_index)` DXGI duplication slot.
+///
+/// **DROP-ORDER INVARIANT:** Must ALWAYS be the **last declared field** of [`DxgiCapturer`] so
+/// `IDXGIOutputDuplication` and all D3D11 COM interfaces call `Release()` *before* `Drop` clears
+/// `has_owner = false` and wakes waiting followers to promote!
+struct DxgiOwnerLease {
+    slot: Arc<SharedOutputSlot>,
+    owner_epoch: u64,
+}
+
+impl DxgiOwnerLease {
+    #[inline]
+    fn has_followers(&self) -> bool {
+        self.slot.follower_count_atomic.load(Ordering::Relaxed) > 0
+    }
+
+    #[inline]
+    fn touch_tick(&self) {
+        self.slot
+            .owner_last_tick_ms
+            .store(shared_dxgi_now_ms(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn needs_snapshot(&self) -> bool {
+        self.has_followers() && self.slot.snapshot_requested.load(Ordering::Acquire)
+    }
+
+    fn publish_bgra(&self, bgra: &[u8], row_pitch: usize, width: u32, height: u32, hdr_active: bool) {
+        self.touch_tick();
+        if !self.has_followers() {
+            return;
+        }
+        let Some(compact_stride) = (width as usize).checked_mul(4) else {
+            return;
+        };
+        let Some(expected) = compact_stride.checked_mul(height as usize) else {
+            return;
+        };
+        if width == 0 || height == 0 || row_pitch < compact_stride {
+            return;
+        }
+        let Some(src_need) = (height as usize - 1)
+            .checked_mul(row_pitch)
+            .and_then(|v| v.checked_add(compact_stride))
+        else {
+            return;
+        };
+        if bgra.len() < src_need {
+            return;
+        }
+
+        // Allocate/copy outside `slot.state` lock so followers never stall behind memcpy.
+        let mut compact = self.slot.take_recycled_buffer(expected);
+        if row_pitch == compact_stride {
+            compact.copy_from_slice(&bgra[..expected]);
+        } else {
+            for y in 0..height as usize {
+                let so = y * row_pitch;
+                let doff = y * compact_stride;
+                compact[doff..doff + compact_stride].copy_from_slice(&bgra[so..so + compact_stride]);
+            }
+        }
+
+        let old_frame = {
+            let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.has_owner || state.owner_epoch != self.owner_epoch || state.follower_count == 0
+            {
+                drop(state);
+                return;
+            }
+            state.next_seq = state.next_seq.wrapping_add(1).max(1);
+            let seq = state.next_seq;
+            let frame = Arc::new(SharedDxgiFrame {
+                seq,
+                width,
+                height,
+                hdr_active,
+                bgra: compact,
+                recycle_pool: Arc::downgrade(&self.slot.recycle_pool),
+                follower_count_ref: Arc::downgrade(&self.slot.follower_count_atomic),
+            });
+            self.slot.snapshot_requested.store(false, Ordering::Release);
+            let prev = state.latest_frame.replace(frame);
+            self.slot.cvar.notify_all();
+            prev
+        };
+        // Drop previous frame AFTER releasing `slot.state` so recycling never nests locks.
+        drop(old_frame);
+    }
+}
+
+impl Drop for DxgiOwnerLease {
+    fn drop(&mut self) {
+        let old_frame = {
+            let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.has_owner && state.owner_epoch == self.owner_epoch {
+                state.has_owner = false;
+                self.slot.snapshot_requested.store(false, Ordering::Release);
+                let prev = state.latest_frame.take();
+                self.slot.cvar.notify_all();
+                prev
+            } else {
+                None
+            }
+        };
+        drop(old_frame);
+        self.slot.clear_recycle_pool();
+    }
+}
+
+struct DxgiFollowerLease {
+    slot: Arc<SharedOutputSlot>,
+    owner_epoch: u64,
+}
+
+impl DxgiFollowerLease {
+    fn request_snapshot(&self) {
+        self.slot.snapshot_requested.store(true, Ordering::Release);
+    }
+
+    fn owner_idle_duration(&self) -> Duration {
+        let last = self.slot.owner_last_tick_ms.load(Ordering::Relaxed);
+        let now = shared_dxgi_now_ms();
+        Duration::from_millis(now.saturating_sub(last))
+    }
+
+    fn peek_latest_frame(&self) -> Result<Option<Arc<SharedDxgiFrame>>, ()> {
+        let state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.has_owner || state.owner_epoch != self.owner_epoch {
+            return Err(());
+        }
+        Ok(state.latest_frame.as_ref().map(Arc::clone))
+    }
+
+    fn wait_for_frame(&self, after_seq: u64, timeout: Duration) -> WaitFrameOutcome {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if !state.has_owner || state.owner_epoch != self.owner_epoch {
+                return WaitFrameOutcome::OwnerDeparted;
+            }
+            if let Some(ref frame) = state.latest_frame
+                && frame.seq > after_seq
+            {
+                return WaitFrameOutcome::Frame(Arc::clone(frame));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return WaitFrameOutcome::Timeout;
+            }
+            let remaining = deadline - now;
+            let (next_state, wait_res) = self
+                .slot
+                .cvar
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next_state;
+            if wait_res.timed_out() {
+                if !state.has_owner || state.owner_epoch != self.owner_epoch {
+                    return WaitFrameOutcome::OwnerDeparted;
+                }
+                if let Some(ref frame) = state.latest_frame
+                    && frame.seq > after_seq
+                {
+                    return WaitFrameOutcome::Frame(Arc::clone(frame));
+                }
+                return WaitFrameOutcome::Timeout;
+            }
+        }
+    }
+}
+
+impl Drop for DxgiFollowerLease {
+    fn drop(&mut self) {
+        let (old_frame, became_zero) = {
+            let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.follower_count = state.follower_count.saturating_sub(1);
+            let remaining = state.follower_count;
+            self.slot
+                .follower_count_atomic
+                .store(remaining, Ordering::Release);
+            if remaining == 0 {
+                self.slot.snapshot_requested.store(false, Ordering::Release);
+                (state.latest_frame.take(), true)
+            } else {
+                (None, false)
+            }
+        };
+        drop(old_frame);
+        if became_zero {
+            self.slot.clear_recycle_pool();
         }
     }
 }
@@ -207,6 +595,7 @@ pub fn enumerate_monitors() -> Vec<EnumeratedMonitor> {
 pub enum DesktopCapturer {
     #[cfg(target_os = "windows")]
     Dxgi(Box<DxgiCapturer>),
+    SharedDxgi(Box<SharedDxgiCapturer>),
     Gdi(Box<GdiCapturer>),
 }
 
@@ -226,36 +615,54 @@ impl DesktopCapturer {
     fn open_inner(target: &EnumeratedMonitor, log_events: bool) -> Self {
         #[cfg(target_os = "windows")]
         {
-            match DxgiCapturer::new(target) {
-                Ok(dxgi) => {
-                    if log_events {
-                        if dxgi.is_hdr_active() {
-                            tracing::info!(
-                                "DXGI Desktop Duplication active on {} ({}×{}, HDR→SDR enabled; SDR white={:.0} nits, peak={:.0} nits)",
-                                target.info.name,
-                                target.info.width,
-                                target.info.height,
-                                dxgi.hdr_meta.sdr_white_nits,
-                                dxgi.hdr_meta.max_luminance_nits,
-                            );
-                        } else {
-                            tracing::info!(
-                                "DXGI Desktop Duplication active on {} ({}×{})",
-                                target.info.name,
-                                target.info.width,
-                                target.info.height
-                            );
+            match shared_dxgi_hub().acquire_or_follow((target.adapter_index, target.output_index)) {
+                SlotAcquisition::Owner(owner_lease) => {
+                    match DxgiCapturer::new(target, owner_lease) {
+                        Ok(dxgi) => {
+                            if log_events {
+                                if dxgi.is_hdr_active() {
+                                    tracing::info!(
+                                        "DXGI Desktop Duplication active on {} ({}×{}, HDR→SDR enabled; SDR white={:.0} nits, peak={:.0} nits)",
+                                        target.info.name,
+                                        target.info.width,
+                                        target.info.height,
+                                        dxgi.hdr_meta.sdr_white_nits,
+                                        dxgi.hdr_meta.max_luminance_nits,
+                                    );
+                                } else {
+                                    tracing::info!(
+                                        "DXGI Desktop Duplication active on {} ({}×{})",
+                                        target.info.name,
+                                        target.info.width,
+                                        target.info.height
+                                    );
+                                }
+                            }
+                            return DesktopCapturer::Dxgi(Box::new(dxgi));
+                        }
+                        Err(err) => {
+                            if log_events {
+                                tracing::warn!(
+                                    "DXGI Desktop Duplication unavailable on {} ({err}); using GDI BitBlt fallback",
+                                    target.info.name
+                                );
+                            }
                         }
                     }
-                    return DesktopCapturer::Dxgi(Box::new(dxgi));
                 }
-                Err(err) => {
+                SlotAcquisition::Follower(follower_lease) => {
                     if log_events {
-                        tracing::warn!(
-                            "DXGI Desktop Duplication unavailable on {} ({err}); using GDI BitBlt fallback",
-                            target.info.name
+                        tracing::info!(
+                            "Shared DXGI capture active on {} ({}×{}) — sharing active DXGI duplication",
+                            target.info.name,
+                            target.info.width,
+                            target.info.height
                         );
                     }
+                    return DesktopCapturer::SharedDxgi(Box::new(SharedDxgiCapturer::new(
+                        target.info.clone(),
+                        follower_lease,
+                    )));
                 }
             }
         }
@@ -266,7 +673,17 @@ impl DesktopCapturer {
         match self {
             #[cfg(target_os = "windows")]
             DesktopCapturer::Dxgi(_) => "DXGI",
+            DesktopCapturer::SharedDxgi(_) => "DXGI (Shared)",
             DesktopCapturer::Gdi(_) => "GDI",
+        }
+    }
+
+    pub fn is_dxgi(&self) -> bool {
+        match self {
+            #[cfg(target_os = "windows")]
+            DesktopCapturer::Dxgi(_) => true,
+            DesktopCapturer::SharedDxgi(_) => true,
+            DesktopCapturer::Gdi(_) => false,
         }
     }
 
@@ -274,7 +691,7 @@ impl DesktopCapturer {
     pub fn d3d11_device(&self) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
         match self {
             DesktopCapturer::Dxgi(d) => d.d3d11_device(),
-            DesktopCapturer::Gdi(_) => None,
+            DesktopCapturer::SharedDxgi(_) | DesktopCapturer::Gdi(_) => None,
         }
     }
 
@@ -282,6 +699,7 @@ impl DesktopCapturer {
         match self {
             #[cfg(target_os = "windows")]
             DesktopCapturer::Dxgi(d) => d.is_hdr_active(),
+            DesktopCapturer::SharedDxgi(s) => s.is_hdr_active(),
             DesktopCapturer::Gdi(_) => false,
         }
     }
@@ -292,7 +710,7 @@ impl DesktopCapturer {
         match self {
             #[cfg(target_os = "windows")]
             DesktopCapturer::Dxgi(d) => d.set_hdr_tone_map(op),
-            DesktopCapturer::Gdi(_) => false,
+            DesktopCapturer::SharedDxgi(_) | DesktopCapturer::Gdi(_) => false,
         }
     }
 
@@ -300,6 +718,7 @@ impl DesktopCapturer {
         match self {
             #[cfg(target_os = "windows")]
             DesktopCapturer::Dxgi(d) => d.cursor_tracker.invalidate(),
+            DesktopCapturer::SharedDxgi(s) => s.cursor_tracker.invalidate(),
             DesktopCapturer::Gdi(g) => g.cursor_tracker.invalidate(),
         }
     }
@@ -316,6 +735,9 @@ impl DesktopCapturer {
             #[cfg(target_os = "windows")]
             DesktopCapturer::Dxgi(d) => {
                 d.capture_frame(seq, timeout_ms, quality, force_keyframe, want_cursor)
+            }
+            DesktopCapturer::SharedDxgi(s) => {
+                s.capture_frame(seq, timeout_ms, quality, force_keyframe, want_cursor)
             }
             DesktopCapturer::Gdi(g) => {
                 g.capture_frame(seq, timeout_ms, quality, force_keyframe, want_cursor)
@@ -349,6 +771,14 @@ impl DesktopCapturer {
         match self {
             #[cfg(target_os = "windows")]
             DesktopCapturer::Dxgi(d) => d.capture_for_video(
+                timeout_ms,
+                force_keyframe,
+                want_cursor,
+                lossless_dirty_seq,
+                track_hybrid_baseline,
+                on_bgra,
+            ),
+            DesktopCapturer::SharedDxgi(s) => s.capture_for_video(
                 timeout_ms,
                 force_keyframe,
                 want_cursor,
@@ -398,6 +828,16 @@ impl DesktopCapturer {
                 try_zero_copy_gpu,
                 on_frame,
             ),
+            DesktopCapturer::SharedDxgi(s) => s.capture_for_video(
+                timeout_ms,
+                force_keyframe,
+                want_cursor,
+                lossless_dirty_seq,
+                track_hybrid_baseline,
+                |bgra, row_pitch, w, h, is_kf| {
+                    let _ = on_frame(VideoCaptureFrame::CpuBgra { bgra, row_pitch }, w, h, is_kf);
+                },
+            ),
             DesktopCapturer::Gdi(g) => g.capture_for_video(
                 timeout_ms,
                 force_keyframe,
@@ -417,6 +857,7 @@ impl DesktopCapturer {
         match self {
             #[cfg(target_os = "windows")]
             DesktopCapturer::Dxgi(d) => d.encode_last_frame_lossless_lz4(seq),
+            DesktopCapturer::SharedDxgi(s) => s.encode_last_frame_lossless_lz4(seq),
             DesktopCapturer::Gdi(g) => g.encode_last_frame_lossless_lz4(seq),
         }
     }
@@ -1162,11 +1603,15 @@ pub struct DxgiCapturer {
     hybrid_diff_cooldown_until: Option<Instant>,
     need_keyframe: bool,
     empty_present_skips: u32,
+    /// **MUST REMAIN THE LAST FIELD** so `duplication`, `device`, `context`, `staging`,
+    /// `last_gpu_video_tex`, `gpu_hdr`, and `cpu_hdr_staging` all call `IUnknown::Release()`
+    /// *before* `owner_lease` drops and wakes waiting followers to promote!
+    owner_lease: DxgiOwnerLease,
 }
 
 #[cfg(target_os = "windows")]
 impl DxgiCapturer {
-    pub fn new(target: &EnumeratedMonitor) -> Result<Self, String> {
+    fn new(target: &EnumeratedMonitor, owner_lease: DxgiOwnerLease) -> Result<Self, String> {
         unsafe {
             let factory = CreateDXGIFactory1::<IDXGIFactory1>()
                 .map_err(|e| format!("CreateDXGIFactory1 failed: {e}"))?;
@@ -1307,7 +1752,201 @@ impl DxgiCapturer {
                 hybrid_diff_cooldown_until: None,
                 need_keyframe: true,
                 empty_present_skips: 0,
+                owner_lease,
             })
+        }
+    }
+
+    #[inline]
+    fn maybe_publish_bgra_slice_to_followers(
+        &self,
+        bgra: &[u8],
+        row_pitch: usize,
+        w: u32,
+        h: u32,
+    ) {
+        self.owner_lease
+            .publish_bgra(bgra, row_pitch, w, h, self.hdr_active);
+    }
+
+    /// Copies a VRAM BGRA8 texture into `self.staging` and publishes it to attached shared-DXGI
+    /// followers. Returns `true` if copied & published (meaning `self.staging` now holds a full
+    /// up-to-date frame); returns `false` on the zero-overhead single-client path (`has_followers == false`).
+    fn maybe_publish_gpu_tex_to_followers(
+        &mut self,
+        gpu_tex: &ID3D11Texture2D,
+        w: u32,
+        h: u32,
+    ) -> bool {
+        self.owner_lease.touch_tick();
+        if !self.owner_lease.has_followers() {
+            return false;
+        }
+        unsafe {
+            self.context.CopyResource(&self.staging, gpu_tex);
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        if unsafe {
+            self.context
+                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }
+        .is_err()
+        {
+            return false;
+        }
+        let _unmap = StagingUnmapGuard {
+            ctx: &self.context,
+            tex: &self.staging,
+        };
+        let compact_stride = (w as usize).saturating_mul(4);
+        let row_pitch = mapped.RowPitch as usize;
+        if mapped.pData.is_null() || row_pitch < compact_stride {
+            return false;
+        }
+        let Some(total_mapped) = row_pitch.checked_mul(h as usize) else {
+            return false;
+        };
+        let bgra_slice =
+            unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_mapped) };
+        self.owner_lease
+            .publish_bgra(bgra_slice, row_pitch, w, h, self.hdr_active);
+        true
+    }
+
+    /// Fulfills a newly attached follower's snapshot request while the desktop is completely idle
+    /// (zero DXGI Presents or cursor-only frames). Costs one relaxed atomic store + one relaxed
+    /// atomic load on single-client ticks (zero mutex locks, zero GPU work).
+    fn maybe_fulfill_follower_snapshot_on_idle(&mut self) {
+        self.owner_lease.touch_tick();
+        if !self.owner_lease.needs_snapshot() {
+            return;
+        }
+        let w = self.monitor.width;
+        let h = self.monitor.height;
+        let compact_stride = (w as usize).saturating_mul(4);
+        let expected_len = compact_stride.saturating_mul(h as usize);
+
+        if self.has_full_staging {
+            match self.staging_source {
+                StagingSource::CpuHdrBuffer => {
+                    if self.cpu_hdr_bgra.len() >= expected_len {
+                        self.owner_lease.publish_bgra(
+                            &self.cpu_hdr_bgra,
+                            compact_stride,
+                            w,
+                            h,
+                            self.hdr_active,
+                        );
+                        return;
+                    }
+                }
+                StagingSource::GpuVideoTexture => {
+                    if let Some(gpu_tex) = self.last_gpu_video_tex.clone()
+                        && self.maybe_publish_gpu_tex_to_followers(&gpu_tex, w, h)
+                    {
+                        self.staging_source = StagingSource::DxgiStaging;
+                        return;
+                    }
+                }
+                StagingSource::DxgiStaging => {
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    if unsafe {
+                        self.context
+                            .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    }
+                    .is_ok()
+                    {
+                        let _unmap = StagingUnmapGuard {
+                            ctx: &self.context,
+                            tex: &self.staging,
+                        };
+                        let rp = mapped.RowPitch as usize;
+                        if !mapped.pData.is_null()
+                            && rp >= compact_stride
+                            && let Some(total) = rp.checked_mul(h as usize)
+                        {
+                            let bgra_slice = unsafe {
+                                std::slice::from_raw_parts(mapped.pData as *const u8, total)
+                            };
+                            self.owner_lease.publish_bgra(
+                                bgra_slice,
+                                rp,
+                                w,
+                                h,
+                                self.hdr_active,
+                            );
+                            return;
+                        }
+                    }
+                }
+                StagingSource::None => {}
+            }
+        }
+
+        if let Some(ref bgra) = self.last_gdi_bootstrap_bgra
+            && bgra.len() >= expected_len
+        {
+            self.owner_lease
+                .publish_bgra(bgra, compact_stride, w, h, self.hdr_active);
+            return;
+        }
+
+        if self.hdr_active
+            && let Some(src) = self.retonemap_cached_full_hdr()
+        {
+            match src {
+                StagingSource::CpuHdrBuffer => {
+                    if self.cpu_hdr_bgra.len() >= expected_len {
+                        self.owner_lease.publish_bgra(
+                            &self.cpu_hdr_bgra,
+                            compact_stride,
+                            w,
+                            h,
+                            self.hdr_active,
+                        );
+                        return;
+                    }
+                }
+                StagingSource::DxgiStaging => {
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    if unsafe {
+                        self.context
+                            .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    }
+                    .is_ok()
+                    {
+                        let _unmap = StagingUnmapGuard {
+                            ctx: &self.context,
+                            tex: &self.staging,
+                        };
+                        let rp = mapped.RowPitch as usize;
+                        if !mapped.pData.is_null()
+                            && rp >= compact_stride
+                            && let Some(total) = rp.checked_mul(h as usize)
+                        {
+                            let bgra_slice = unsafe {
+                                std::slice::from_raw_parts(mapped.pData as *const u8, total)
+                            };
+                            self.owner_lease.publish_bgra(
+                                bgra_slice,
+                                rp,
+                                w,
+                                h,
+                                self.hdr_active,
+                            );
+                            return;
+                        }
+                    }
+                }
+                StagingSource::GpuVideoTexture | StagingSource::None => {}
+            }
+        }
+
+        if let Ok(bgra) = capture_gdi_bgra(&self.monitor)
+            && bgra.len() >= expected_len
+        {
+            self.owner_lease
+                .publish_bgra(&bgra, compact_stride, w, h, self.hdr_active);
         }
     }
 
@@ -1885,8 +2524,9 @@ impl DxgiCapturer {
                         } else {
                             Some((self.cpu_hdr_bgra.as_slice(), compact_stride))
                         };
-                        if let Some((bgra_slice, rp)) = bgra_opt
-                            && let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
+                        if let Some((bgra_slice, rp)) = bgra_opt {
+                            self.maybe_publish_bgra_slice_to_followers(bgra_slice, rp, w, h);
+                            if let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
                                 bgra_slice,
                                 rp,
                                 w,
@@ -1897,27 +2537,28 @@ impl DxgiCapturer {
                                 h,
                                 quality,
                                 &mut self.encode_scratch,
-                            )
-                        {
-                            self.need_keyframe = false;
-                            return Ok(CaptureOutput {
-                                frame: Some((
-                                    NativeFrameUpdate {
-                                        seq,
-                                        width: w,
-                                        height: h,
-                                        monitor_index: self.monitor.index,
-                                        moves: Vec::new(),
-                                        tiles: vec![tile],
-                                    },
-                                    true,
-                                )),
-                                cursor,
-                            });
+                            ) {
+                                self.need_keyframe = false;
+                                return Ok(CaptureOutput {
+                                    frame: Some((
+                                        NativeFrameUpdate {
+                                            seq,
+                                            width: w,
+                                            height: h,
+                                            monitor_index: self.monitor.index,
+                                            moves: Vec::new(),
+                                            tiles: vec![tile],
+                                        },
+                                        true,
+                                    )),
+                                    cursor,
+                                });
+                            }
                         }
                     }
                     // No cached full HDR source yet; keep `need_keyframe = true` for next DXGI Present.
                     self.need_keyframe = true;
+                    self.maybe_fulfill_follower_snapshot_on_idle();
                     return Ok(CaptureOutput { frame: None, cursor });
                 }
                 // If we need an initial or requested keyframe on a completely static desktop, grab
@@ -1927,6 +2568,7 @@ impl DxgiCapturer {
                 {
                     let w = self.monitor.width;
                     let h = self.monitor.height;
+                    self.maybe_publish_bgra_slice_to_followers(&bgra, (w as usize) * 4, w, h);
                     let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
                         &bgra,
                         (w as usize) * 4,
@@ -1962,14 +2604,10 @@ impl DxgiCapturer {
                         cursor,
                     });
                 }
+                self.maybe_fulfill_follower_snapshot_on_idle();
                 return Ok(CaptureOutput { frame: None, cursor });
             }
-            if err.code() == DXGI_ERROR_ACCESS_LOST {
-                return Err(CaptureError::ReinitRequired("DXGI_ERROR_ACCESS_LOST".into()));
-            }
-            return Err(CaptureError::ReinitRequired(format!(
-                "AcquireNextFrame failed: {err}"
-            )));
+            return Err(CaptureError::ReinitRequired(format_dxgi_acquire_error(&err)));
         }
 
         let _release_guard = FrameReleaseGuard(self.duplication.clone());
@@ -2093,6 +2731,8 @@ impl DxgiCapturer {
                 || frame_info.AccumulatedFrames == 0
                 || frame_info.TotalMetadataBufferSize > 0)
         {
+            drop(_release_guard);
+            self.maybe_fulfill_follower_snapshot_on_idle();
             return Ok(CaptureOutput { frame: None, cursor });
         }
 
@@ -2105,7 +2745,9 @@ impl DxgiCapturer {
             self.empty_present_skips = self.empty_present_skips.saturating_add(1);
             if self.empty_present_skips >= 3
                 && let Ok(bgra) = capture_gdi_bgra(&self.monitor)
-                && let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
+            {
+                self.maybe_publish_bgra_slice_to_followers(&bgra, (w as usize) * 4, w, h);
+                if let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
                     &bgra,
                     (w as usize) * 4,
                     w,
@@ -2116,30 +2758,38 @@ impl DxgiCapturer {
                     h,
                     quality,
                     &mut self.encode_scratch,
-                )
-            {
-                self.has_captured_once = true;
-                // Keep need_keyframe=true so the first real DXGI Present refreshes cleanly
-                return Ok(CaptureOutput {
-                    frame: Some((
-                        NativeFrameUpdate {
-                            seq,
-                            width: w,
-                            height: h,
-                            monitor_index: self.monitor.index,
-                            moves: Vec::new(),
-                            tiles: vec![tile],
-                        },
-                        true,
-                    )),
-                    cursor,
-                });
+                ) {
+                    self.has_captured_once = true;
+                    // Keep need_keyframe=true so the first real DXGI Present refreshes cleanly
+                    return Ok(CaptureOutput {
+                        frame: Some((
+                            NativeFrameUpdate {
+                                seq,
+                                width: w,
+                                height: h,
+                                monitor_index: self.monitor.index,
+                                moves: Vec::new(),
+                                tiles: vec![tile],
+                            },
+                            true,
+                        )),
+                        cursor,
+                    });
+                }
             }
+            self.maybe_fulfill_follower_snapshot_on_idle();
             return Ok(CaptureOutput { frame: None, cursor });
         }
 
-        // Fast-path: pure GPU move-rect frame (e.g. smooth scrolling) requires ZERO GPU->CPU readback!
-        if !send_keyframe && dirty_rects.is_empty() && !move_rects.is_empty() {
+        // Fast-path: pure GPU move-rect frame (e.g. smooth scrolling) requires ZERO GPU->CPU
+        // readback when no shared followers are attached. When followers are attached, fall
+        // through to copy the full frame so followers receive the scrolled surface cleanly.
+        if !self.owner_lease.has_followers()
+            && !send_keyframe
+            && dirty_rects.is_empty()
+            && !move_rects.is_empty()
+        {
+            self.owner_lease.touch_tick();
             self.has_captured_once = true;
             self.has_full_staging = false;
             self.need_keyframe = false;
@@ -2195,7 +2845,9 @@ impl DxgiCapturer {
             .iter()
             .map(|&(_, _, rw, rh)| (rw as u64) * (rh as u64))
             .sum();
-        let use_partial_copy = !send_keyframe
+        let has_followers = self.owner_lease.has_followers();
+        let use_partial_copy = !has_followers
+            && !send_keyframe
             && rects_to_encode.len() <= 24
             && copy_area * 100 / screen_area < 30;
 
@@ -2253,6 +2905,11 @@ impl DxgiCapturer {
         }
         self.has_captured_once = true;
         self.need_keyframe = false;
+        if !use_partial_copy {
+            self.maybe_publish_bgra_slice_to_followers(bgra_slice, row_pitch, w, h);
+        } else {
+            self.owner_lease.touch_tick();
+        }
 
         if send_keyframe {
             let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
@@ -2402,6 +3059,7 @@ impl DxgiCapturer {
                             self.last_gdi_bootstrap_bgra = None;
                             self.hybrid_diff_cooldown_until = None;
                             self.hybrid_baseline_stale = false;
+                            self.maybe_publish_bgra_slice_to_followers(bgra_slice, rp, w, h);
                             if track_hybrid_baseline {
                                 copy_bgra_compact(&mut self.hybrid_prev_bgra, bgra_slice, rp, w, h);
                             } else {
@@ -2412,6 +3070,7 @@ impl DxgiCapturer {
                         }
                     }
                     self.need_keyframe = true;
+                    self.maybe_fulfill_follower_snapshot_on_idle();
                     return Ok((cursor, None));
                 }
                 if !self.has_captured_once || force_keyframe {
@@ -2426,6 +3085,7 @@ impl DxgiCapturer {
                         }
                         self.hybrid_diff_cooldown_until = None;
                         self.hybrid_baseline_stale = false;
+                        self.maybe_publish_bgra_slice_to_followers(&bgra, (w as usize) * 4, w, h);
                         if track_hybrid_baseline {
                             copy_bgra_compact(&mut self.hybrid_prev_bgra, &bgra, (w as usize) * 4, w, h);
                         } else {
@@ -2435,14 +3095,13 @@ impl DxgiCapturer {
                         // Staging does not hold this GDI frame; save exact snapshot for 750ms polish.
                         self.has_full_staging = false;
                         self.last_gdi_bootstrap_bgra = Some(bgra);
+                        return Ok((cursor, None));
                     }
                 }
+                self.maybe_fulfill_follower_snapshot_on_idle();
                 return Ok((cursor, None));
             }
-            if e.code() == DXGI_ERROR_ACCESS_LOST {
-                return Err(CaptureError::ReinitRequired("DXGI_ERROR_ACCESS_LOST".into()));
-            }
-            return Err(CaptureError::ReinitRequired(format!("AcquireNextFrame: {e}")));
+            return Err(CaptureError::ReinitRequired(format_dxgi_acquire_error(&e)));
         }
 
         let _release_guard = FrameReleaseGuard(self.duplication.clone());
@@ -2476,6 +3135,8 @@ impl DxgiCapturer {
         if !send_keyframe
             && (frame_info.LastPresentTime == 0 || frame_info.AccumulatedFrames == 0)
         {
+            drop(_release_guard);
+            self.maybe_fulfill_follower_snapshot_on_idle();
             return Ok((cursor, None));
         }
 
@@ -2493,6 +3154,7 @@ impl DxgiCapturer {
                 }
                 self.hybrid_diff_cooldown_until = None;
                 self.hybrid_baseline_stale = false;
+                self.maybe_publish_bgra_slice_to_followers(&bgra, (w as usize) * 4, w, h);
                 if track_hybrid_baseline {
                     copy_bgra_compact(&mut self.hybrid_prev_bgra, &bgra, (w as usize) * 4, w, h);
                 } else {
@@ -2501,7 +3163,9 @@ impl DxgiCapturer {
                 on_bgra(&bgra, (w as usize) * 4, w, h, true);
                 self.has_full_staging = false;
                 self.last_gdi_bootstrap_bgra = Some(bgra);
+                return Ok((cursor, None));
             }
+            self.maybe_fulfill_follower_snapshot_on_idle();
             return Ok((cursor, None));
         }
         if frame_info.LastPresentTime != 0 {
@@ -2605,9 +3269,15 @@ impl DxgiCapturer {
                     false,
                 ) {
                     DiffBlocksOutcome::Identical => {
+                        if self.owner_lease.needs_snapshot() {
+                            self.maybe_publish_bgra_slice_to_followers(bgra_slice, row_pitch, w, h);
+                        } else {
+                            self.owner_lease.touch_tick();
+                        }
                         return Ok((cursor, None));
                     }
                     DiffBlocksOutcome::Small(rects) => {
+                        self.maybe_publish_bgra_slice_to_followers(bgra_slice, row_pitch, w, h);
                         if let Some(update) = try_encode_small_dirty_lossless_lz4(
                             seq,
                             self.monitor.index,
@@ -2644,6 +3314,7 @@ impl DxgiCapturer {
             copy_bgra_compact(&mut self.hybrid_prev_bgra, bgra_slice, row_pitch, w, h);
         }
 
+        self.maybe_publish_bgra_slice_to_followers(bgra_slice, row_pitch, w, h);
         on_bgra(bgra_slice, row_pitch, w, h, send_keyframe);
         Ok((cursor, None))
     }
@@ -2732,7 +3403,11 @@ impl DxgiCapturer {
                         self.last_gdi_bootstrap_bgra = None;
                         self.hybrid_diff_cooldown_until = None;
                         self.hybrid_baseline_stale = false;
-                        if track_hybrid_baseline && self.copy_to_last_gpu_video_tex(&sdr_tex, None)
+                        if self.maybe_publish_gpu_tex_to_followers(&sdr_tex, w, h) {
+                            self.has_full_staging = true;
+                            self.staging_source = StagingSource::DxgiStaging;
+                        } else if track_hybrid_baseline
+                            && self.copy_to_last_gpu_video_tex(&sdr_tex, None)
                         {
                             self.has_full_staging = true;
                             self.staging_source = StagingSource::GpuVideoTexture;
@@ -2785,6 +3460,7 @@ impl DxgiCapturer {
                             self.last_gdi_bootstrap_bgra = None;
                             self.hybrid_diff_cooldown_until = None;
                             self.hybrid_baseline_stale = false;
+                            self.maybe_publish_bgra_slice_to_followers(bgra_slice, rp, w, h);
                             let _ = on_frame(
                                 VideoCaptureFrame::CpuBgra {
                                     bgra: bgra_slice,
@@ -2798,6 +3474,7 @@ impl DxgiCapturer {
                         }
                     }
                     self.need_keyframe = true;
+                    self.maybe_fulfill_follower_snapshot_on_idle();
                     return Ok((cursor, None));
                 }
                 if !self.has_captured_once || force_keyframe {
@@ -2810,6 +3487,7 @@ impl DxgiCapturer {
                         }
                         self.hybrid_diff_cooldown_until = None;
                         self.hybrid_baseline_stale = false;
+                        self.maybe_publish_bgra_slice_to_followers(&bgra, (w as usize) * 4, w, h);
                         let _ = on_frame(
                             VideoCaptureFrame::CpuBgra {
                                 bgra: &bgra,
@@ -2822,14 +3500,13 @@ impl DxgiCapturer {
                         self.has_full_staging = false;
                         self.staging_source = StagingSource::None;
                         self.last_gdi_bootstrap_bgra = Some(bgra);
+                        return Ok((cursor, None));
                     }
                 }
+                self.maybe_fulfill_follower_snapshot_on_idle();
                 return Ok((cursor, None));
             }
-            if e.code() == DXGI_ERROR_ACCESS_LOST {
-                return Err(CaptureError::ReinitRequired("DXGI_ERROR_ACCESS_LOST".into()));
-            }
-            return Err(CaptureError::ReinitRequired(format!("AcquireNextFrame: {e}")));
+            return Err(CaptureError::ReinitRequired(format_dxgi_acquire_error(&e)));
         }
 
         let _release_guard = FrameReleaseGuard(self.duplication.clone());
@@ -2863,6 +3540,8 @@ impl DxgiCapturer {
         if !send_keyframe
             && (frame_info.LastPresentTime == 0 || frame_info.AccumulatedFrames == 0)
         {
+            drop(_release_guard);
+            self.maybe_fulfill_follower_snapshot_on_idle();
             return Ok((cursor, None));
         }
 
@@ -2878,6 +3557,7 @@ impl DxgiCapturer {
                 }
                 self.hybrid_diff_cooldown_until = None;
                 self.hybrid_baseline_stale = false;
+                self.maybe_publish_bgra_slice_to_followers(&bgra, (w as usize) * 4, w, h);
                 let _ = on_frame(
                     VideoCaptureFrame::CpuBgra {
                         bgra: &bgra,
@@ -2890,7 +3570,9 @@ impl DxgiCapturer {
                 self.has_full_staging = false;
                 self.staging_source = StagingSource::None;
                 self.last_gdi_bootstrap_bgra = Some(bgra);
+                return Ok((cursor, None));
             }
+            self.maybe_fulfill_follower_snapshot_on_idle();
             return Ok((cursor, None));
         }
         if frame_info.LastPresentTime != 0 {
@@ -2960,6 +3642,8 @@ impl DxgiCapturer {
                 ) {
                     if raw_dirty.is_empty() {
                         // Pure empty-rect Present (zero pixels changed) -> zero GPU work!
+                        drop(_release_guard);
+                        self.maybe_fulfill_follower_snapshot_on_idle();
                         return Ok((cursor, None));
                     }
                     let coalesced =
@@ -3122,6 +3806,7 @@ impl DxgiCapturer {
             let kf = send_keyframe || self.need_keyframe;
             self.has_captured_once = true;
             self.need_keyframe = false;
+            self.maybe_publish_bgra_slice_to_followers(bgra_slice, row_pitch, w, h);
             let _ = on_frame(
                 VideoCaptureFrame::CpuBgra {
                     bgra: bgra_slice,
@@ -3174,11 +3859,15 @@ impl DxgiCapturer {
                     self.has_captured_once = true;
                     self.need_keyframe = false;
                     self.last_gdi_bootstrap_bgra = None;
-                    // Keep VRAM polish cache up to date in pure VRAM (< 0.05 ms) so a pending
-                    // 750 ms post-motion polish never overwrites this newer small UI edit!
-                    // If the VRAM copy fails (e.g. GPU OOM), invalidate `has_full_staging` because
-                    // `self.staging` was partially mutated by `copy_clamped_rects`.
-                    if track_hybrid_baseline && self.copy_to_last_gpu_video_tex(&gpu_tex, None) {
+                    // Publish full VRAM texture to attached followers (copies to `self.staging`
+                    // only when `has_followers()` is true), otherwise keep VRAM polish cache up
+                    // to date in pure VRAM (< 0.05 ms) so single-client zero-copy stays untouched.
+                    if self.maybe_publish_gpu_tex_to_followers(&gpu_tex, w, h) {
+                        self.has_full_staging = true;
+                        self.staging_source = StagingSource::DxgiStaging;
+                    } else if track_hybrid_baseline
+                        && self.copy_to_last_gpu_video_tex(&gpu_tex, None)
+                    {
                         self.has_full_staging = true;
                         self.staging_source = StagingSource::GpuVideoTexture;
                     } else {
@@ -3203,7 +3892,10 @@ impl DxgiCapturer {
         }
 
         if on_frame(VideoCaptureFrame::GpuTexture(&gpu_tex), w, h, kf) {
-            if track_hybrid_baseline && self.copy_to_last_gpu_video_tex(&gpu_tex, None) {
+            if self.maybe_publish_gpu_tex_to_followers(&gpu_tex, w, h) {
+                self.has_full_staging = true;
+                self.staging_source = StagingSource::DxgiStaging;
+            } else if track_hybrid_baseline && self.copy_to_last_gpu_video_tex(&gpu_tex, None) {
                 self.has_full_staging = true;
                 self.staging_source = StagingSource::GpuVideoTexture;
             } else {
@@ -3239,6 +3931,7 @@ impl DxgiCapturer {
             .ok_or_else(|| CaptureError::ReinitRequired("DXGI map overflow".into()))?;
         let bgra_slice =
             unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_mapped) };
+        self.maybe_publish_bgra_slice_to_followers(bgra_slice, row_pitch, w, h);
         if track_hybrid_baseline {
             copy_bgra_compact(&mut self.hybrid_prev_bgra, bgra_slice, row_pitch, w, h);
             self.hybrid_baseline_stale = false;
@@ -3337,6 +4030,447 @@ impl DxgiCapturer {
             self.monitor.index,
             bgra_slice,
             row_pitch,
+            w,
+            h,
+            &mut self.encode_scratch,
+        )
+    }
+}
+
+/// Follower capturer that consumes SDR/tone-mapped BGRA8888 frames published by the active
+/// [`DxgiCapturer`] owning the same `(adapter_index, output_index)` DXGI duplication slot.
+///
+/// Eliminates `E_INVALIDARG (0x80070057)` GDI fallbacks when multiple viewers watch the same
+/// monitor concurrently, and wakes immediately via [`CaptureError::PromoteToDxgi`] when the
+/// primary owner disconnects or switches monitors.
+pub struct SharedDxgiCapturer {
+    pub monitor: MonitorInfo,
+    /// **DROP-ORDER:** Declared BEFORE `last_frame` so when the final follower disconnects,
+    /// `follower_count_atomic` reaches 0 before `last_frame` drops (releasing the BGRA buffer
+    /// straight back to the OS instead of recycling it into an idle pool).
+    follower_lease: DxgiFollowerLease,
+    last_seen_seq: u64,
+    last_frame: Option<Arc<SharedDxgiFrame>>,
+    last_hdr_active: bool,
+    has_captured_once: bool,
+    need_keyframe: bool,
+    prev_bgra: Vec<u8>,
+    hybrid_baseline_stale: bool,
+    hybrid_diff_cooldown_until: Option<Instant>,
+    encode_scratch: TileEncodeScratch,
+    cursor_tracker: CursorShapeTracker,
+    last_cursor_poll: Instant,
+}
+
+impl SharedDxgiCapturer {
+    const OWNER_STALL_GDI_FALLBACK: Duration = Duration::from_millis(1500);
+
+    fn new(monitor: MonitorInfo, follower_lease: DxgiFollowerLease) -> Self {
+        let last_hdr_active = monitor.hdr;
+        Self {
+            monitor,
+            follower_lease,
+            last_seen_seq: 0,
+            last_frame: None,
+            last_hdr_active,
+            has_captured_once: false,
+            need_keyframe: true,
+            prev_bgra: Vec::new(),
+            hybrid_baseline_stale: false,
+            hybrid_diff_cooldown_until: None,
+            encode_scratch: TileEncodeScratch::default(),
+            cursor_tracker: CursorShapeTracker::new(),
+            last_cursor_poll: Instant::now() - Duration::from_secs(1),
+        }
+    }
+
+    pub fn is_hdr_active(&self) -> bool {
+        self.last_hdr_active
+    }
+
+    fn poll_cursor(&mut self, want_cursor: bool, force: bool) -> Option<NativeCursorShapeUpdate> {
+        if !want_cursor {
+            return None;
+        }
+        let due = !self.cursor_tracker.has_sent_once()
+            || force
+            || self.last_cursor_poll.elapsed() >= Duration::from_millis(80);
+        if !due {
+            return None;
+        }
+        self.last_cursor_poll = Instant::now();
+        #[cfg(target_os = "windows")]
+        {
+            self.cursor_tracker.poll_cursor_win32(
+                &self.monitor,
+                None,
+                !self.cursor_tracker.has_sent_once() || force,
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.cursor_tracker.poll_cursor_non_windows()
+        }
+    }
+
+    /// Waits for or reuses a shared DXGI frame. Returns:
+    /// - `Ok(Some((frame, from_owner)))` when a frame is ready (`from_owner == false` only for
+    ///   one-shot GDI bootstrap when the owner has been stalled > 1.5s),
+    /// - `Ok(None)` on idle timeout,
+    /// - `Err(CaptureError::PromoteToDxgi)` when the DXGI owner departed or output geometry changed.
+    fn acquire_shared_frame(
+        &mut self,
+        timeout_ms: u32,
+        force_keyframe: bool,
+    ) -> Result<Option<(Arc<SharedDxgiFrame>, bool)>, CaptureError> {
+        let timeout = Duration::from_millis(timeout_ms.clamp(8, 100) as u64);
+
+        if force_keyframe {
+            match self.follower_lease.peek_latest_frame() {
+                Err(()) => return Err(CaptureError::PromoteToDxgi),
+                Ok(Some(frame)) => {
+                    if frame.width != self.monitor.width || frame.height != self.monitor.height {
+                        return Err(CaptureError::PromoteToDxgi);
+                    }
+                    return Ok(Some((frame, true)));
+                }
+                Ok(None) => {
+                    self.follower_lease.request_snapshot();
+                }
+            }
+        }
+
+        match self.follower_lease.wait_for_frame(self.last_seen_seq, timeout) {
+            WaitFrameOutcome::OwnerDeparted => Err(CaptureError::PromoteToDxgi),
+            WaitFrameOutcome::Frame(frame) => {
+                if frame.width != self.monitor.width || frame.height != self.monitor.height {
+                    return Err(CaptureError::PromoteToDxgi);
+                }
+                Ok(Some((frame, true)))
+            }
+            WaitFrameOutcome::Timeout => {
+                // If the primary owner is stalled on slow network backpressure (> 1.5s) and we
+                // still have no initial/requested keyframe, grab a one-shot GDI snapshot so this
+                // follower never waits on a blank screen.
+                if (force_keyframe || !self.has_captured_once)
+                    && self.follower_lease.owner_idle_duration() >= Self::OWNER_STALL_GDI_FALLBACK
+                    && let Ok(bgra) = capture_gdi_bgra(&self.monitor)
+                {
+                    let w = self.monitor.width;
+                    let h = self.monitor.height;
+                    let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+                    if bgra.len() >= expected {
+                        let fallback = Arc::new(SharedDxgiFrame {
+                            seq: 0,
+                            width: w,
+                            height: h,
+                            hdr_active: self.last_hdr_active,
+                            bgra,
+                            recycle_pool: Weak::new(),
+                            follower_count_ref: Weak::new(),
+                        });
+                        return Ok(Some((fallback, false)));
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    pub fn capture_frame(
+        &mut self,
+        seq: u64,
+        timeout_ms: u32,
+        quality: u8,
+        force_keyframe: bool,
+        want_cursor: bool,
+    ) -> Result<CaptureOutput, CaptureError> {
+        self.hybrid_baseline_stale = false;
+        self.hybrid_diff_cooldown_until = None;
+        if force_keyframe {
+            self.need_keyframe = true;
+        }
+        let want_kf = self.need_keyframe || !self.has_captured_once;
+
+        let frame_opt = self.acquire_shared_frame(timeout_ms, want_kf)?;
+        let cursor = self.poll_cursor(want_cursor, want_kf);
+        let Some((frame, from_owner)) = frame_opt else {
+            return Ok(CaptureOutput { frame: None, cursor });
+        };
+
+        let w = frame.width;
+        let h = frame.height;
+        let stride = (w as usize).saturating_mul(4);
+        let expected = stride.saturating_mul(h as usize);
+        if frame.bgra.len() < expected {
+            return Ok(CaptureOutput { frame: None, cursor });
+        }
+        if from_owner {
+            self.last_seen_seq = frame.seq;
+            self.last_hdr_active = frame.hdr_active;
+        }
+        self.last_frame = Some(Arc::clone(&frame));
+
+        let bgra_slice = &frame.bgra[..expected];
+        let send_keyframe = want_kf || self.prev_bgra.len() != expected;
+        if send_keyframe {
+            let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
+                bgra_slice,
+                stride,
+                w,
+                h,
+                0,
+                0,
+                w,
+                h,
+                quality,
+                &mut self.encode_scratch,
+            ) else {
+                return Ok(CaptureOutput { frame: None, cursor });
+            };
+            self.prev_bgra.resize(expected, 0);
+            self.prev_bgra.copy_from_slice(bgra_slice);
+            self.has_captured_once = true;
+            self.need_keyframe = false;
+            return Ok(CaptureOutput {
+                frame: Some((
+                    NativeFrameUpdate {
+                        seq,
+                        width: w,
+                        height: h,
+                        monitor_index: self.monitor.index,
+                        moves: Vec::new(),
+                        tiles: vec![tile],
+                    },
+                    true,
+                )),
+                cursor,
+            });
+        }
+
+        // Diff in 64×64 blocks against `prev_bgra` so Tile-mode followers still receive compact
+        // incremental dirty rects instead of full-frame re-encodes.
+        const BLOCK: u32 = 64;
+        let mut dirty_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut by = 0u32;
+        while by < h {
+            let bh = BLOCK.min(h - by);
+            let mut run_start: Option<u32> = None;
+            let mut bx = 0u32;
+            while bx < w {
+                let bw = BLOCK.min(w - bx);
+                let mut block_changed = false;
+                for row in by..(by + bh) {
+                    let off = (row as usize) * stride + (bx as usize) * 4;
+                    let len = (bw as usize) * 4;
+                    if bgra_slice[off..off + len] != self.prev_bgra[off..off + len] {
+                        block_changed = true;
+                        break;
+                    }
+                }
+                if block_changed {
+                    for row in by..(by + bh) {
+                        let off = (row as usize) * stride + (bx as usize) * 4;
+                        let len = (bw as usize) * 4;
+                        self.prev_bgra[off..off + len]
+                            .copy_from_slice(&bgra_slice[off..off + len]);
+                    }
+                    if run_start.is_none() {
+                        run_start = Some(bx);
+                    }
+                } else if let Some(sx) = run_start.take() {
+                    push_or_extend_vertical(&mut dirty_rects, sx, by, bx - sx, bh);
+                }
+                bx += bw;
+            }
+            if let Some(sx) = run_start {
+                push_or_extend_vertical(&mut dirty_rects, sx, by, w - sx, bh);
+            }
+            by += bh;
+        }
+
+        if dirty_rects.is_empty() {
+            return Ok(CaptureOutput { frame: None, cursor });
+        }
+
+        let coalesced = coalesce_dirty_rects(dirty_rects, 24, w, h);
+        let total_area: u64 = coalesced
+            .iter()
+            .map(|&(_, _, rw, rh)| (rw as u64) * (rh as u64))
+            .sum();
+        let screen_area = (w as u64).saturating_mul(h as u64).max(1);
+        let rects_to_encode = if total_area * 100 / screen_area >= 65 {
+            vec![(0, 0, w, h)]
+        } else {
+            coalesced
+        };
+
+        let mut dirty_tiles = Vec::with_capacity(rects_to_encode.len());
+        for (rx, ry, rw, rh) in rects_to_encode {
+            if let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
+                bgra_slice,
+                stride,
+                w,
+                h,
+                rx,
+                ry,
+                rw,
+                rh,
+                quality,
+                &mut self.encode_scratch,
+            ) {
+                dirty_tiles.push(tile);
+            }
+        }
+        if dirty_tiles.is_empty() {
+            return Ok(CaptureOutput { frame: None, cursor });
+        }
+        self.has_captured_once = true;
+        Ok(CaptureOutput {
+            frame: Some((
+                NativeFrameUpdate {
+                    seq,
+                    width: w,
+                    height: h,
+                    monitor_index: self.monitor.index,
+                    moves: Vec::new(),
+                    tiles: dirty_tiles,
+                },
+                false,
+            )),
+            cursor,
+        })
+    }
+
+    pub fn capture_for_video<F>(
+        &mut self,
+        timeout_ms: u32,
+        force_keyframe: bool,
+        want_cursor: bool,
+        lossless_dirty_seq: Option<u64>,
+        track_hybrid_baseline: bool,
+        mut on_bgra: F,
+    ) -> Result<(Option<NativeCursorShapeUpdate>, Option<NativeFrameUpdate>), CaptureError>
+    where
+        F: FnMut(&[u8], usize, u32, u32, bool),
+    {
+        self.encode_scratch.shrink_for_video_mode();
+        if force_keyframe {
+            self.need_keyframe = true;
+        }
+        let want_kf = self.need_keyframe || !self.has_captured_once;
+        let frame_opt = self.acquire_shared_frame(timeout_ms, want_kf)?;
+        let cursor = self.poll_cursor(want_cursor, want_kf);
+        let Some((frame, from_owner)) = frame_opt else {
+            return Ok((cursor, None));
+        };
+
+        let w = frame.width;
+        let h = frame.height;
+        let stride = (w as usize).saturating_mul(4);
+        let expected = stride.saturating_mul(h as usize);
+        if frame.bgra.len() < expected {
+            return Ok((cursor, None));
+        }
+        if from_owner {
+            self.last_seen_seq = frame.seq;
+            self.last_hdr_active = frame.hdr_active;
+        }
+        let send_keyframe = want_kf;
+        self.has_captured_once = true;
+        self.need_keyframe = false;
+        self.last_frame = Some(Arc::clone(&frame));
+
+        let bgra_slice = &frame.bgra[..expected];
+        if !track_hybrid_baseline {
+            self.hybrid_diff_cooldown_until = None;
+            self.hybrid_baseline_stale = false;
+            if !self.prev_bgra.is_empty() {
+                self.prev_bgra = Vec::new();
+            }
+        } else if send_keyframe {
+            self.hybrid_diff_cooldown_until = None;
+            self.hybrid_baseline_stale = false;
+            copy_bgra_compact(&mut self.prev_bgra, bgra_slice, stride, w, h);
+        } else if let Some(seq) = lossless_dirty_seq {
+            let in_cooldown = self
+                .hybrid_diff_cooldown_until
+                .is_some_and(|until| Instant::now() < until);
+            if in_cooldown {
+                self.hybrid_baseline_stale = true;
+            } else if self.hybrid_baseline_stale {
+                copy_bgra_compact(&mut self.prev_bgra, bgra_slice, stride, w, h);
+                self.hybrid_baseline_stale = false;
+            } else {
+                match diff_changed_blocks_rgb_64_impl(
+                    &mut self.prev_bgra,
+                    bgra_slice,
+                    stride,
+                    w,
+                    h,
+                    false,
+                ) {
+                    DiffBlocksOutcome::Identical => {
+                        return Ok((cursor, None));
+                    }
+                    DiffBlocksOutcome::Small(rects) => {
+                        if let Some(update) = try_encode_small_dirty_lossless_lz4(
+                            seq,
+                            self.monitor.index,
+                            bgra_slice,
+                            stride,
+                            w,
+                            h,
+                            &rects,
+                            &mut self.encode_scratch,
+                        ) {
+                            return Ok((cursor, Some(update)));
+                        }
+                        self.hybrid_baseline_stale = true;
+                        self.hybrid_diff_cooldown_until =
+                            Some(Instant::now() + HYBRID_LARGE_MOTION_COOLDOWN);
+                    }
+                    DiffBlocksOutcome::Large => {
+                        self.hybrid_baseline_stale = true;
+                        self.hybrid_diff_cooldown_until =
+                            Some(Instant::now() + HYBRID_LARGE_MOTION_COOLDOWN);
+                    }
+                    DiffBlocksOutcome::BaselineInitialized => {}
+                }
+            }
+        } else {
+            self.hybrid_diff_cooldown_until = None;
+            self.hybrid_baseline_stale = false;
+            copy_bgra_compact(&mut self.prev_bgra, bgra_slice, stride, w, h);
+        }
+
+        on_bgra(bgra_slice, stride, w, h, send_keyframe);
+        Ok((cursor, None))
+    }
+
+    pub fn encode_last_frame_lossless_lz4(&mut self, seq: u64) -> Option<NativeFrameUpdate> {
+        let frame = self.last_frame.as_ref()?;
+        let w = self.monitor.width;
+        let h = self.monitor.height;
+        if frame.width != w || frame.height != h {
+            return None;
+        }
+        let stride = (w as usize).saturating_mul(4);
+        let expected = stride.saturating_mul(h as usize);
+        if frame.bgra.len() < expected || expected == 0 {
+            return None;
+        }
+        let bgra = &frame.bgra[..expected];
+        if self.hybrid_baseline_stale {
+            copy_bgra_compact(&mut self.prev_bgra, bgra, stride, w, h);
+            self.hybrid_baseline_stale = false;
+            self.hybrid_diff_cooldown_until = None;
+        }
+        encode_lossless_lz4_strips(
+            seq,
+            self.monitor.index,
+            bgra,
+            stride,
             w,
             h,
             &mut self.encode_scratch,
@@ -4482,5 +5616,225 @@ mod tests {
                 "extracted cursor should contain visible pixels"
             );
         }
+    }
+
+    #[test]
+    fn collapse_multiline_error_normalizes_win32_hresult_text_to_single_line() {
+        let raw = "The application made a call that is invalid.\r\nEnable the D3D debug layer   in order to see details. (0x887A0001)\n";
+        let collapsed = collapse_multiline_error(raw);
+        assert!(!collapsed.contains('\n') && !collapsed.contains('\r'));
+        assert_eq!(
+            collapsed,
+            "The application made a call that is invalid. Enable the D3D debug layer in order to see details. (0x887A0001)"
+        );
+        #[cfg(target_os = "windows")]
+        {
+            let access_lost = windows::core::Error::from_hresult(DXGI_ERROR_ACCESS_LOST);
+            assert_eq!(format_dxgi_acquire_error(&access_lost), "DXGI_ERROR_ACCESS_LOST");
+            let invalid_call = windows::core::Error::from_hresult(DXGI_ERROR_INVALID_CALL);
+            assert_eq!(format_dxgi_acquire_error(&invalid_call), "DXGI_ERROR_INVALID_CALL");
+        }
+    }
+
+    #[test]
+    fn shared_dxgi_hub_fans_out_single_arc_promotes_on_owner_drop_and_reclaims_memory() {
+        let hub = SharedDxgiHub::new();
+
+        // 1. First client acquires Owner lease with zero followers (single-client fast path).
+        let owner = match hub.acquire_or_follow((0, 0)) {
+            SlotAcquisition::Owner(o) => o,
+            SlotAcquisition::Follower(_) => panic!("first acquirer must become owner"),
+        };
+        assert!(!owner.has_followers());
+        assert!(!owner.needs_snapshot());
+
+        // Publishing with 0 followers is a no-op (no frame allocated or retained).
+        let w = 128u32;
+        let h = 64u32;
+        let stride = (w as usize) * 4;
+        let mut frame1 = vec![0x11u8; stride * (h as usize)];
+        owner.publish_bgra(&frame1, stride, w, h, false);
+        assert!(owner.slot.state.lock().unwrap().latest_frame.is_none());
+
+        // 2. Second & third clients on the same (adapter, output) become Followers and request a snapshot.
+        let follower_a = match hub.acquire_or_follow((0, 0)) {
+            SlotAcquisition::Follower(f) => f,
+            SlotAcquisition::Owner(_) => panic!("second acquirer must follow"),
+        };
+        let follower_b = match hub.acquire_or_follow((0, 0)) {
+            SlotAcquisition::Follower(f) => f,
+            SlotAcquisition::Owner(_) => panic!("third acquirer must follow"),
+        };
+        assert!(owner.has_followers());
+        assert!(owner.needs_snapshot());
+
+        // 3. Owner publishes a row-padded HDR frame -> both followers share the EXACT same Arc!
+        let padded_stride = stride + 32;
+        let mut padded_frame = vec![0x00u8; padded_stride * (h as usize)];
+        for y in 0..h as usize {
+            let so = y * padded_stride;
+            padded_frame[so..so + stride].fill(0x2A);
+        }
+        owner.publish_bgra(&padded_frame, padded_stride, w, h, true);
+        assert!(!owner.needs_snapshot());
+
+        let arc_a = match follower_a.wait_for_frame(0, Duration::from_millis(50)) {
+            WaitFrameOutcome::Frame(f) => f,
+            other => panic!("follower A expected frame, got {}", matches!(other, WaitFrameOutcome::OwnerDeparted)),
+        };
+        let arc_b = match follower_b.wait_for_frame(0, Duration::from_millis(50)) {
+            WaitFrameOutcome::Frame(f) => f,
+            _ => panic!("follower B expected frame"),
+        };
+        assert!(Arc::ptr_eq(&arc_a, &arc_b), "followers must share the same Arc<SharedDxgiFrame>");
+        assert_eq!(arc_a.seq, 1);
+        assert_eq!(arc_a.width, w);
+        assert_eq!(arc_a.height, h);
+        assert!(arc_a.hdr_active);
+        assert_eq!(arc_a.bgra.len(), stride * (h as usize));
+        assert!(arc_a.bgra.iter().all(|&b| b == 0x2A));
+
+        // 4. Subsequent wait at same seq times out cleanly while owner stays alive.
+        assert!(matches!(
+            follower_a.wait_for_frame(1, Duration::from_millis(15)),
+            WaitFrameOutcome::Timeout
+        ));
+
+        // 5. Dropping all followers releases cached frame & recycle pool back to OS (0 retained RAM).
+        drop(arc_a);
+        drop(arc_b);
+        let slot_ref = Arc::clone(&owner.slot);
+        drop(follower_a);
+        drop(follower_b);
+        assert!(!owner.has_followers());
+        assert!(slot_ref.state.lock().unwrap().latest_frame.is_none());
+        assert!(slot_ref.recycle_pool.lock().unwrap().is_empty());
+
+        // 6. Re-attach a follower and drop Owner -> blocking wait wakes immediately with OwnerDeparted
+        //    and the follower promotes cleanly to a new Owner epoch!
+        let follower_c = match hub.acquire_or_follow((0, 0)) {
+            SlotAcquisition::Follower(f) => f,
+            SlotAcquisition::Owner(_) => panic!("re-attached client must follow active owner"),
+        };
+        let prev_epoch = owner.owner_epoch;
+        let waiter = std::thread::spawn(move || {
+            let outcome = follower_c.wait_for_frame(0, Duration::from_secs(2));
+            (matches!(outcome, WaitFrameOutcome::OwnerDeparted), follower_c)
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        drop(owner);
+        let (departed, follower_c) = waiter.join().expect("waiter thread should not panic");
+        assert!(departed, "follower must wake immediately with OwnerDeparted when owner drops");
+        drop(follower_c);
+
+        let promoted = match hub.acquire_or_follow((0, 0)) {
+            SlotAcquisition::Owner(o) => o,
+            SlotAcquisition::Follower(_) => panic!("former follower must promote to Owner"),
+        };
+        assert_ne!(promoted.owner_epoch, prev_epoch);
+        frame1[0] = 0x55;
+        promoted.publish_bgra(&frame1, stride, w, h, false);
+        drop(promoted);
+    }
+
+    #[test]
+    fn shared_dxgi_capturer_handles_video_tile_lossless_polish_and_promotion() {
+        let hub = SharedDxgiHub::new();
+        let owner = match hub.acquire_or_follow((1, 2)) {
+            SlotAcquisition::Owner(o) => o,
+            SlotAcquisition::Follower(_) => panic!("expected owner"),
+        };
+        let follower = match hub.acquire_or_follow((1, 2)) {
+            SlotAcquisition::Follower(f) => f,
+            SlotAcquisition::Owner(_) => panic!("expected follower"),
+        };
+        let mon = MonitorInfo {
+            index: 0,
+            name: "Display 1 (Primary)".into(),
+            width: 320,
+            height: 200,
+            x: 0,
+            y: 0,
+            primary: true,
+            hdr: false,
+        };
+        let mut cap = SharedDxgiCapturer::new(mon, follower);
+        let stride = 320usize * 4;
+        let mut bgra = vec![0x20u8; stride * 200];
+
+        // A timed-out force_keyframe before the owner publishes Frame #1 must stay latched in
+        // `need_keyframe` so the subsequent non-forced tick still emits a keyframe!
+        let mut called_before_publish = false;
+        let (_, small_pre) = cap
+            .capture_for_video(10, true, false, None, true, |_, _, _, _, _| {
+                called_before_publish = true;
+            })
+            .expect("initial wait timeout before owner publishes");
+        assert!(!called_before_publish);
+        assert!(small_pre.is_none());
+
+        owner.publish_bgra(&bgra, stride, 320, 200, true);
+
+        // Next tick with force_keyframe=false still delivers the latched keyframe + HDR flag.
+        let mut got_kf = false;
+        let (_, small) = cap
+            .capture_for_video(50, false, false, None, true, |slice, rp, w, h, is_kf| {
+                assert_eq!(w, 320);
+                assert_eq!(h, 200);
+                assert_eq!(rp, stride);
+                assert!(is_kf);
+                assert_eq!(slice.len(), bgra.len());
+                got_kf = true;
+            })
+            .expect("video keyframe capture");
+        assert!(got_kf);
+        assert!(small.is_none());
+        assert!(cap.is_hdr_active());
+
+        // Small single-pixel edit (one 64×64 block = 6.4% <= 35%) takes the hybrid lossless LZ4
+        // fast path without calling on_bgra.
+        bgra[10 * stride + 10 * 4] = 0xFE;
+        owner.publish_bgra(&bgra, stride, 320, 200, true);
+        let mut called_video = false;
+        let (_, small_upd) = cap
+            .capture_for_video(50, false, false, Some(2), true, |_, _, _, _, _| {
+                called_video = true;
+            })
+            .expect("small lossless dirty update");
+        assert!(!called_video, "small UI change should use lossless LZ4 fast path");
+        assert!(small_upd.is_some());
+
+        // Lossless post-motion polish encodes cleanly from cached Arc frame.
+        let polish = cap
+            .encode_last_frame_lossless_lz4(3)
+            .expect("lossless polish from cached shared frame");
+        assert_eq!(polish.seq, 3);
+        assert!(!polish.tiles.is_empty());
+
+        // Tile mode incremental diff works cleanly.
+        bgra[20 * stride + 20 * 4] = 0x99;
+        owner.publish_bgra(&bgra, stride, 320, 200, false);
+        let out = cap
+            .capture_frame(4, 50, 80, false, false)
+            .expect("tile incremental frame");
+        let (upd, is_kf) = out.frame.expect("expected tile frame update");
+        assert!(!is_kf);
+        assert!(!upd.tiles.is_empty());
+        assert!(!cap.is_hdr_active());
+
+        // Dimension change on published frame forces PromoteToDxgi (resyncs geometry).
+        let resized = vec![0x33u8; 160 * 4 * 120];
+        owner.publish_bgra(&resized, 160 * 4, 160, 120, false);
+        assert!(matches!(
+            cap.capture_frame(5, 50, 80, false, false),
+            Err(CaptureError::PromoteToDxgi)
+        ));
+
+        // Dropping owner immediately yields PromoteToDxgi on next call.
+        drop(owner);
+        assert!(matches!(
+            cap.capture_for_video(50, true, false, None, false, |_, _, _, _, _| {}),
+            Err(CaptureError::PromoteToDxgi)
+        ));
     }
 }

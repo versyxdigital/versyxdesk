@@ -19,6 +19,48 @@ pub use quinn::{Connection, ConnectionError, Endpoint, Incoming, RecvStream, Sen
 /// Prevents cross-protocol confusion with HTTP/3 or other UDP/QUIC services.
 pub const QUIC_ALPN: &[u8] = b"versyxdesk-v2";
 
+/// Tailscale WireGuard virtual interface MTU is fixed at 1280 bytes (`net/tstun/mtu.go`).
+/// Capping QUIC DPLPMTUD probes below the interface MTU prevents synchronous `WSAEMSGSIZE`
+/// (WinSock 10040) errors every 10 minutes on Windows while still probing above 1200 bytes.
+pub const QUIC_TAILSCALE_IPV4_MTU_UPPER_BOUND: u16 = 1252; // 1280 - 20 (IPv4) - 8 (UDP)
+pub const QUIC_TAILSCALE_IPV6_MTU_UPPER_BOUND: u16 = 1232; // 1280 - 40 (IPv6) - 8 (UDP)
+/// Conservative MTU cap safe for both IPv4 and IPv6 (including dual-stack IPv4-mapped IPv6)
+/// connections traversing a 1280-MTU tunnel such as Tailscale.
+pub const QUIC_TAILSCALE_SAFE_MTU_UPPER_BOUND: u16 = QUIC_TAILSCALE_IPV6_MTU_UPPER_BOUND;
+
+/// Returns `true` if `ip` belongs to Tailscale's CGNAT IPv4 range (`100.64.0.0/10`, including
+/// IPv4-mapped IPv6 `::ffff:100.64.0.0/106`) or Tailscale's IPv6 ULA prefix (`fd7a:115c:a1e0::/48`).
+pub fn is_tailscale_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 100 && (b & 0xC0) == 64
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                let [a, b, _, _] = mapped.octets();
+                return a == 100 && (b & 0xC0) == 64;
+            }
+            let segs = v6.segments();
+            segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0
+        }
+    }
+}
+
+/// Returns an appropriate QUIC DPLPMTUD `upper_bound` for `peer_ip` when it traverses a known
+/// 1280-MTU overlay network (Tailscale), or `None` to keep Quinn's default 1452-byte discovery
+/// for standard 1500-MTU LAN/WAN links.
+pub fn quic_mtu_upper_bound_for_peer(peer_ip: IpAddr) -> Option<u16> {
+    if !is_tailscale_ip(peer_ip) {
+        return None;
+    }
+    match peer_ip {
+        IpAddr::V4(_) => Some(QUIC_TAILSCALE_IPV4_MTU_UPPER_BOUND),
+        IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => Some(QUIC_TAILSCALE_IPV4_MTU_UPPER_BOUND),
+        IpAddr::V6(_) => Some(QUIC_TAILSCALE_IPV6_MTU_UPPER_BOUND),
+    }
+}
+
 /// Application error codes passed to `Connection::close(VarInt::from_u32(...), reason)`.
 pub const QUIC_ERR_GRACEFUL_CLOSE: u32 = 0x00;
 pub const QUIC_ERR_PREAUTH_VIOLATION: u32 = 0x01;
@@ -426,6 +468,15 @@ pub fn try_send_audio_datagram(
 /// Builds a bounded `quinn::TransportConfig` tuned for host (`is_server = true`, tiny datagram
 /// receive buffer) or client (`is_server = false`, audio burst receive headroom).
 pub fn build_quic_transport_config(is_server: bool) -> Result<Arc<quinn::TransportConfig>, String> {
+    build_quic_transport_config_with_mtu_cap(is_server, None)
+}
+
+/// Builds a bounded `quinn::TransportConfig` with an optional DPLPMTUD `upper_bound` cap (used
+/// for 1280-MTU overlay networks such as Tailscale so Windows never hits `WSAEMSGSIZE` probes).
+pub fn build_quic_transport_config_with_mtu_cap(
+    is_server: bool,
+    mtu_upper_bound: Option<u16>,
+) -> Result<Arc<quinn::TransportConfig>, String> {
     let mut cfg = quinn::TransportConfig::default();
     let idle: quinn::IdleTimeout = QUIC_IDLE_TIMEOUT
         .try_into()
@@ -444,6 +495,11 @@ pub fn build_quic_transport_config(is_server: bool) -> Result<Arc<quinn::Transpo
     cfg.stream_receive_window(VarInt::from_u32(QUIC_STREAM_RECV_WINDOW_BYTES));
     cfg.receive_window(VarInt::from_u32(QUIC_CONN_RECV_WINDOW_BYTES));
     cfg.send_window(u64::from(QUIC_CONN_RECV_WINDOW_BYTES));
+    if let Some(upper_bound) = mtu_upper_bound {
+        let mut mtu_cfg = quinn::MtuDiscoveryConfig::default();
+        mtu_cfg.upper_bound(upper_bound.max(1200));
+        cfg.mtu_discovery_config(Some(mtu_cfg));
+    }
     Ok(Arc::new(cfg))
 }
 
@@ -454,11 +510,21 @@ pub fn build_quic_server_config(
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
 ) -> Result<quinn::ServerConfig, String> {
+    build_quic_server_config_with_mtu_cap(cert_der, key_der, None)
+}
+
+/// Builds a strict TLS 1.3 `quinn::ServerConfig` with an optional DPLPMTUD `upper_bound` cap
+/// (for per-peer acceptance over 1280-MTU tunnels via `Incoming::accept_with`).
+pub fn build_quic_server_config_with_mtu_cap(
+    cert_der: Vec<u8>,
+    key_der: Vec<u8>,
+    mtu_upper_bound: Option<u16>,
+) -> Result<quinn::ServerConfig, String> {
     let tls_cfg = build_server_tls_config_with_alpn(cert_der, key_der, &[QUIC_ALPN])?;
     let crypto = QuicServerConfig::try_from(tls_cfg)
         .map_err(|e| format!("Failed creating QUIC server crypto config: {e}"))?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    server_cfg.transport_config(build_quic_transport_config(true)?);
+    server_cfg.transport_config(build_quic_transport_config_with_mtu_cap(true, mtu_upper_bound)?);
     server_cfg.max_incoming(QUIC_SERVER_MAX_INCOMING);
     server_cfg.incoming_buffer_size(QUIC_SERVER_INCOMING_BUFFER_BYTES);
     server_cfg.incoming_buffer_size_total(QUIC_SERVER_INCOMING_BUFFER_TOTAL_BYTES);
@@ -469,11 +535,21 @@ pub fn build_quic_server_config(
 /// disabled session resumption, and our self-signed verifier (authenticity enforced via
 /// channel-bound mutual HMAC-SHA256 tied to the exact leaf certificate SHA-256).
 pub fn build_quic_client_config() -> Result<quinn::ClientConfig, String> {
+    build_quic_client_config_with_mtu_cap(None)
+}
+
+/// Builds a strict TLS 1.3 `quinn::ClientConfig` with an optional DPLPMTUD `upper_bound` cap.
+pub fn build_quic_client_config_with_mtu_cap(
+    mtu_upper_bound: Option<u16>,
+) -> Result<quinn::ClientConfig, String> {
     let tls_cfg = build_client_tls_config_with_alpn(&[QUIC_ALPN]);
     let crypto = QuicClientConfig::try_from(tls_cfg)
         .map_err(|e| format!("Failed creating QUIC client crypto config: {e}"))?;
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(crypto));
-    client_cfg.transport_config(build_quic_transport_config(false)?);
+    client_cfg.transport_config(build_quic_transport_config_with_mtu_cap(
+        false,
+        mtu_upper_bound,
+    )?);
     Ok(client_cfg)
 }
 
@@ -604,7 +680,7 @@ pub async fn connect_quic_peer(
     } else {
         "versyxdesk.local".to_string()
     };
-    let client_cfg = build_quic_client_config()?;
+    let default_client_cfg = build_quic_client_config()?;
     let total_addrs = ordered_addrs.len();
     let mut last_err = String::from("QUIC connection failed");
 
@@ -636,7 +712,11 @@ pub async fn connect_quic_peer(
                 continue;
             }
         };
-        endpoint.set_default_client_config(client_cfg.clone());
+        let addr_client_cfg = match quic_mtu_upper_bound_for_peer(addr.ip()) {
+            Some(cap) => build_quic_client_config_with_mtu_cap(Some(cap))?,
+            None => default_client_cfg.clone(),
+        };
+        endpoint.set_default_client_config(addr_client_cfg);
         let ep_guard = QuicEndpointCancelGuard::new(endpoint);
         let connecting = match ep_guard.as_ref().expect("endpoint present").connect(addr, &sni) {
             Ok(c) => c,
@@ -1314,5 +1394,48 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tailscale_ip_detection_and_mtu_cap_cover_cgnat_ula_and_lan_boundaries() {
+        // Tailscale IPv4 CGNAT (100.64.0.0/10)
+        assert!(is_tailscale_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(is_tailscale_ip(IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254))));
+        assert_eq!(
+            quic_mtu_upper_bound_for_peer(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10))),
+            Some(QUIC_TAILSCALE_IPV4_MTU_UPPER_BOUND)
+        );
+        // Outside 100.64.0.0/10
+        assert!(!is_tailscale_ip(IpAddr::V4(Ipv4Addr::new(100, 63, 255, 255))));
+        assert!(!is_tailscale_ip(IpAddr::V4(Ipv4Addr::new(100, 128, 0, 0))));
+        assert!(!is_tailscale_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))));
+        assert_eq!(
+            quic_mtu_upper_bound_for_peer(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
+            None
+        );
+        // IPv4-mapped IPv6 CGNAT (dual-stack listener)
+        let mapped_ts = IpAddr::V6(Ipv4Addr::new(100, 99, 1, 2).to_ipv6_mapped());
+        assert!(is_tailscale_ip(mapped_ts));
+        assert_eq!(
+            quic_mtu_upper_bound_for_peer(mapped_ts),
+            Some(QUIC_TAILSCALE_IPV4_MTU_UPPER_BOUND)
+        );
+        let mapped_lan = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 20).to_ipv6_mapped());
+        assert!(!is_tailscale_ip(mapped_lan));
+        assert_eq!(quic_mtu_upper_bound_for_peer(mapped_lan), None);
+        // Tailscale IPv6 ULA (fd7a:115c:a1e0::/48)
+        let ts_v6: IpAddr = "fd7a:115c:a1e0::1234".parse().unwrap();
+        assert!(is_tailscale_ip(ts_v6));
+        assert_eq!(
+            quic_mtu_upper_bound_for_peer(ts_v6),
+            Some(QUIC_TAILSCALE_IPV6_MTU_UPPER_BOUND)
+        );
+        let other_v6: IpAddr = "2001:db8::1".parse().unwrap();
+        assert!(!is_tailscale_ip(other_v6));
+        assert_eq!(quic_mtu_upper_bound_for_peer(other_v6), None);
+
+        // MTU-capped configs build cleanly
+        assert!(build_quic_transport_config_with_mtu_cap(true, Some(QUIC_TAILSCALE_SAFE_MTU_UPPER_BOUND)).is_ok());
+        assert!(build_quic_client_config_with_mtu_cap(Some(QUIC_TAILSCALE_IPV4_MTU_UPPER_BOUND)).is_ok());
     }
 }

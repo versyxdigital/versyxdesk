@@ -29,6 +29,23 @@ pub const ABR_EVAL_INTERVAL: Duration = Duration::from_millis(500);
 /// 300–500 ms Wi-Fi hiccup cannot collapse 15 Mbps straight down to the 1.5 Mbps floor.
 pub const ABR_DROP_BACKOFF_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Bounded non-blocking wait for an async GPU MFT (`METransformNeedInput`) before treating the
+/// pipeline as stalled (high enough to ride out brief GPU/driver spikes without freezing capture).
+pub const ASYNC_MFT_NEED_INPUT_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Maximum in-place resets of the active hardware encoder candidate before stepping down the
+/// fallback chain (`HEVC HW → H.264 HW → H.264 SW → Tiles`).
+const MAX_TRANSIENT_HW_RETRIES: u8 = 1;
+
+/// Sustained healthy encode duration after which transient hardware retry credits reset.
+const TRANSIENT_HW_HEALTHY_WINDOW: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeFallbackAction {
+    RetrySameCandidate,
+    StepDown,
+}
+
 /// Pure-Rust Adaptive Bitrate controller responding smoothly to flush/network RTT EWMA and
 /// outbound queue drops without recreating the active Media Foundation encoder.
 #[derive(Debug, Clone)]
@@ -348,6 +365,9 @@ pub struct HostVideoSession {
     pending_keyframe: bool,
     status_dirty: bool,
     last_fallback_note: Option<String>,
+    transient_hw_retries: u8,
+    healthy_encode_since: Option<Instant>,
+    runtime_fallback_active: bool,
 }
 
 impl HostVideoSession {
@@ -387,6 +407,9 @@ impl HostVideoSession {
             pending_keyframe: true,
             status_dirty: true,
             last_fallback_note: None,
+            transient_hw_retries: 0,
+            healthy_encode_since: None,
+            runtime_fallback_active: false,
         }
     }
 
@@ -446,6 +469,10 @@ impl HostVideoSession {
         self.current_candidate() != VideoEncoderCandidate::Tiles
     }
 
+    pub fn has_pending_keyframe(&self) -> bool {
+        self.pending_keyframe
+    }
+
     pub fn lossless_text_refinement_enabled(&self) -> bool {
         self.config.lossless_text_refinement
     }
@@ -479,6 +506,9 @@ impl HostVideoSession {
             self.lossless_tracker.reset();
             self.last_fallback_note = None;
             self.pending_keyframe = true;
+            self.transient_hw_retries = 0;
+            self.healthy_encode_since = None;
+            self.runtime_fallback_active = false;
             self.plan = negotiate_video_codec_plan(
                 self.config.mode,
                 &self.host_caps,
@@ -514,11 +544,54 @@ impl HostVideoSession {
     }
 
     /// Drops the current encoder (e.g. on monitor switch or desktop switch) so the next frame
-    /// initializes cleanly at the new resolution with an IDR keyframe.
+    /// initializes cleanly at the new resolution with an IDR keyframe. If the session previously
+    /// stepped down only because of a transient runtime stall (not an init failure), restore the
+    /// preferred primary candidate so hardware/zero-copy encoding recovers automatically.
     pub fn reset_encoder(&mut self) {
         self.encoder = None;
         self.lossless_tracker.reset();
         self.pending_keyframe = true;
+        self.transient_hw_retries = 0;
+        self.healthy_encode_since = None;
+        if self.runtime_fallback_active && self.plan_idx > 0 {
+            self.plan_idx = 0;
+            self.runtime_fallback_active = false;
+            self.status_dirty = true;
+        }
+    }
+
+    fn record_encode_success(&mut self, now: Instant) {
+        match self.healthy_encode_since {
+            Some(since) => {
+                if self.transient_hw_retries > 0
+                    && now.saturating_duration_since(since) >= TRANSIENT_HW_HEALTHY_WINDOW
+                {
+                    self.transient_hw_retries = 0;
+                }
+            }
+            None => {
+                self.healthy_encode_since = Some(now);
+            }
+        }
+    }
+
+    /// Evaluates whether a runtime hardware encode failure should first attempt a clean in-place
+    /// reset of the current candidate or immediately step down the fallback chain.
+    fn record_runtime_encode_failure(&mut self, note: String) -> RuntimeFallbackAction {
+        self.encoder = None;
+        self.lossless_tracker.reset();
+        self.pending_keyframe = true;
+        self.healthy_encode_since = None;
+        if self.current_candidate().is_hardware()
+            && self.transient_hw_retries < MAX_TRANSIENT_HW_RETRIES
+        {
+            self.transient_hw_retries = self.transient_hw_retries.saturating_add(1);
+            return RuntimeFallbackAction::RetrySameCandidate;
+        }
+        self.transient_hw_retries = 0;
+        self.runtime_fallback_active = true;
+        self.step_down_fallback(note);
+        RuntimeFallbackAction::StepDown
     }
 
     /// Non-blocking poll for any delayed async GPU MFT frames that became ready while the desktop
@@ -631,15 +704,33 @@ impl HostVideoSession {
 
             match encode_res {
                 Ok(units) if !units.is_empty() => {
-                    self.lossless_tracker.on_video_frame_sent(Instant::now());
+                    let now = Instant::now();
+                    self.record_encode_success(now);
+                    self.lossless_tracker.on_video_frame_sent(now);
                     return Ok(Some((candidate.active_codec(), units)));
                 }
                 Ok(_) => return Ok(None),
                 Err(err) => {
+                    if self.transient_hw_retries < MAX_TRANSIENT_HW_RETRIES {
+                        self.transient_hw_retries = self.transient_hw_retries.saturating_add(1);
+                        self.healthy_encode_since = None;
+                        self.encoder = None;
+                        self.lossless_tracker.reset();
+                        self.pending_keyframe = true;
+                        tracing::warn!(
+                            "Media Foundation {:?} zero-copy GPU encode failed ({err}); resetting encoder (retry {}/{})",
+                            candidate,
+                            self.transient_hw_retries,
+                            MAX_TRANSIENT_HW_RETRIES
+                        );
+                        return Ok(None);
+                    }
                     tracing::warn!(
                         "Media Foundation {:?} zero-copy GPU encode failed ({err}); retrying CPU/fallback path",
                         candidate
                     );
+                    self.transient_hw_retries = 0;
+                    self.healthy_encode_since = None;
                     self.encoder = None;
                     // Try activating the same hardware candidate in CPU NV12 mode before stepping
                     // down the codec chain so a transient D3D11 surface glitch doesn't drop HW.
@@ -663,6 +754,7 @@ impl HostVideoSession {
                             return Err(());
                         }
                         Err(_) => {
+                            self.runtime_fallback_active = true;
                             self.step_down_fallback(format!(
                                 "{} runtime error — fell back automatically.",
                                 candidate.active_codec().badge_label(candidate.is_hardware())
@@ -784,20 +876,34 @@ impl HostVideoSession {
 
             match encode_res {
                 Ok(units) if !units.is_empty() => {
-                    self.lossless_tracker.on_video_frame_sent(Instant::now());
+                    let now = Instant::now();
+                    self.record_encode_success(now);
+                    self.lossless_tracker.on_video_frame_sent(now);
                     return Some((candidate.active_codec(), units));
                 }
                 Ok(_) => return None,
                 Err(err) => {
-                    tracing::warn!(
-                        "Media Foundation {:?} runtime encode failed ({err}); stepping down fallback chain",
-                        candidate
-                    );
-                    self.encoder = None;
-                    self.step_down_fallback(format!(
+                    let note = format!(
                         "{} runtime error — fell back automatically.",
                         candidate.active_codec().badge_label(candidate.is_hardware())
-                    ));
+                    );
+                    match self.record_runtime_encode_failure(note) {
+                        RuntimeFallbackAction::RetrySameCandidate => {
+                            tracing::warn!(
+                                "Media Foundation {:?} runtime encode failed ({err}); resetting encoder (retry {}/{})",
+                                candidate,
+                                self.transient_hw_retries,
+                                MAX_TRANSIENT_HW_RETRIES
+                            );
+                            return None;
+                        }
+                        RuntimeFallbackAction::StepDown => {
+                            tracing::warn!(
+                                "Media Foundation {:?} runtime encode failed ({err}); stepping down fallback chain",
+                                candidate
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -948,6 +1054,7 @@ mod win_mf_enc {
         provides_samples: bool,
         output_buf_size: u32,
         frame_index: i64,
+        faulted_or_timed_out: bool,
         // Drop order: cached samples & MFT interfaces drop first -> D3D11 VideoProcessor ->
         // IMFDXGIDeviceManager -> `_mf: MfRuntimeGuard` (MUST ALWAYS BE LAST!).
         cached_out_sample: Option<(IMFSample, IMFMediaBuffer, u32)>,
@@ -1103,6 +1210,7 @@ mod win_mf_enc {
                             provides_samples,
                             output_buf_size,
                             frame_index: 0,
+                            faulted_or_timed_out: false,
                             cached_out_sample: None,
                             event_gen,
                             codec_api,
@@ -1390,7 +1498,7 @@ mod win_mf_enc {
 
         fn log_output_color_attrs(transform: &IMFTransform, context: &str) {
             if let Ok(cur_out) = unsafe { transform.GetOutputCurrentType(0) } {
-                tracing::info!(
+                tracing::debug!(
                     "Encoder {context} OUT color: matrix={:?} range={:?} primaries={:?} transfer={:?} chroma={:?}",
                     unsafe { cur_out.GetUINT32(&MF_MT_YUV_MATRIX) }.ok(),
                     unsafe { cur_out.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.ok(),
@@ -1556,7 +1664,7 @@ mod win_mf_enc {
                 // Async MFT contract (NVENC / QSV / AMF): NEVER call ProcessInput without a
                 // matched METransformNeedInput token, and NEVER discard NeedInput tokens while
                 // draining METransformHaveOutput (pulling output immediately unblocks input slots).
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
+                let deadline = std::time::Instant::now() + super::ASYNC_MFT_NEED_INPUT_TIMEOUT;
                 while self.pending_need_input == 0 {
                     let mut progressed = false;
                     for _ in 0..32 {
@@ -1567,7 +1675,10 @@ mod win_mf_enc {
                             match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
                                 Ok(ev) => ev,
                                 Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
-                                Err(e) => return Err(format!("Async encoder GetEvent failed: {e}")),
+                                Err(e) => {
+                                    self.faulted_or_timed_out = true;
+                                    return Err(format!("Async encoder GetEvent failed: {e}"));
+                                }
                             }
                         };
                         let ty = unsafe { ev.GetType() }.unwrap_or(0);
@@ -1576,7 +1687,9 @@ mod win_mf_enc {
                             progressed = true;
                             break;
                         } else if ty == METransformHaveOutput.0 as u32 {
-                            if let Some(u) = self.pull_one_output()? {
+                            if let Some(u) = self.pull_one_output().inspect_err(|_| {
+                                self.faulted_or_timed_out = true;
+                            })? {
                                 produced.push(u);
                             }
                             progressed = true;
@@ -1586,6 +1699,7 @@ mod win_mf_enc {
                         break;
                     }
                     if std::time::Instant::now() >= deadline {
+                        self.faulted_or_timed_out = true;
                         return Err("Async encoder MFT timed out waiting for NeedInput".into());
                     }
                     if !progressed {
@@ -1599,9 +1713,10 @@ mod win_mf_enc {
             self.frame_index = self.frame_index.saturating_add(1);
 
             unsafe {
-                self.transform
-                    .ProcessInput(0, &sample, 0)
-                    .map_err(|e| format!("Encoder ProcessInput failed: {e}"))?;
+                self.transform.ProcessInput(0, &sample, 0).map_err(|e| {
+                    self.faulted_or_timed_out = true;
+                    format!("Encoder ProcessInput failed: {e}")
+                })?;
             }
 
             if self.event_gen.is_some() {
@@ -1621,6 +1736,7 @@ mod win_mf_enc {
                                 Ok(ev) => ev,
                                 Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
                                 Err(e) => {
+                                    self.faulted_or_timed_out = true;
                                     return Err(format!(
                                         "Async encoder output GetEvent failed: {e}"
                                     ));
@@ -1632,7 +1748,9 @@ mod win_mf_enc {
                         if ty == METransformNeedInput.0 as u32 {
                             self.pending_need_input = self.pending_need_input.saturating_add(1);
                         } else if ty == METransformHaveOutput.0 as u32
-                            && let Some(u) = self.pull_one_output()?
+                            && let Some(u) = self.pull_one_output().inspect_err(|_| {
+                                self.faulted_or_timed_out = true;
+                            })?
                         {
                             produced.push(u);
                         }
@@ -1669,14 +1787,19 @@ mod win_mf_enc {
                         match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
                             Ok(ev) => ev,
                             Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
-                            Err(e) => return Err(format!("Async encoder drain GetEvent failed: {e}")),
+                            Err(e) => {
+                                self.faulted_or_timed_out = true;
+                                return Err(format!("Async encoder drain GetEvent failed: {e}"));
+                            }
                         }
                     };
                     let ty = unsafe { ev.GetType() }.unwrap_or(0);
                     if ty == METransformNeedInput.0 as u32 {
                         self.pending_need_input = self.pending_need_input.saturating_add(1);
                     } else if ty == METransformHaveOutput.0 as u32
-                        && let Some(u) = self.pull_one_output()?
+                        && let Some(u) = self.pull_one_output().inspect_err(|_| {
+                            self.faulted_or_timed_out = true;
+                        })?
                     {
                         produced.push(u);
                     }
@@ -1802,7 +1925,11 @@ mod win_mf_enc {
     impl Drop for WinMfVideoEncoder {
         fn drop(&mut self) {
             unsafe {
-                let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                // Skip END_OF_STREAM drain on a timed-out/faulted async GPU MFT so teardown
+                // doesn't stall 5-6s waiting for a wedged driver pipeline to drain.
+                if !self.faulted_or_timed_out {
+                    let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                }
                 let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
                 if self.dxgi_manager.is_some() {
                     let _ = self.transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
@@ -2211,5 +2338,55 @@ mod tests {
                 && a == 0xFF,
             "Zero-copy GPU decoded center pixel ({r},{g},{b},{a}) drifted too far from (32,176,208,255)"
         );
+    }
+
+    #[test]
+    fn host_video_session_retries_transient_hw_stall_once_and_recovers_on_reset() {
+        let caps = HostVideoCapabilities {
+            h264_hw: true,
+            h264_sw: true,
+            hevc_hw: true,
+            h264_hw_name: Some("Mock H.264 HW".into()),
+            h264_sw_name: Some("Mock H.264 SW".into()),
+            hevc_hw_name: Some("Mock HEVC HW".into()),
+        };
+        let mut sess = HostVideoSession::new(caps, true, true, 60);
+        assert_eq!(sess.current_candidate(), VideoEncoderCandidate::HevcHw);
+
+        // 1. First transient HW stall resets in-place without stepping down.
+        assert_eq!(
+            sess.record_runtime_encode_failure("HEVC runtime error".into()),
+            RuntimeFallbackAction::RetrySameCandidate
+        );
+        assert_eq!(sess.current_candidate(), VideoEncoderCandidate::HevcHw);
+
+        // 2. Sustained healthy encoding (>= 5s) replenishes transient retry credit.
+        let t0 = Instant::now();
+        sess.record_encode_success(t0);
+        sess.record_encode_success(t0 + TRANSIENT_HW_HEALTHY_WINDOW + Duration::from_millis(50));
+        assert_eq!(
+            sess.record_runtime_encode_failure("HEVC runtime error 2".into()),
+            RuntimeFallbackAction::RetrySameCandidate
+        );
+        assert_eq!(sess.current_candidate(), VideoEncoderCandidate::HevcHw);
+
+        // 3. Immediate second consecutive stall steps down to H264Hw and marks runtime fallback.
+        assert_eq!(
+            sess.record_runtime_encode_failure("HEVC persistent runtime error".into()),
+            RuntimeFallbackAction::StepDown
+        );
+        assert_eq!(sess.current_candidate(), VideoEncoderCandidate::H264Hw);
+        assert!(sess.runtime_fallback_active);
+
+        // 4. Full reset_encoder() (e.g. desktop switch / mode change) recovers back to HevcHw.
+        sess.reset_encoder();
+        assert_eq!(sess.current_candidate(), VideoEncoderCandidate::HevcHw);
+        assert!(!sess.runtime_fallback_active);
+
+        // 5. Init-time fallback (not runtime_fallback_active) stays sticky across reset_encoder().
+        sess.step_down_fallback("HEVC init unavailable".into());
+        assert_eq!(sess.current_candidate(), VideoEncoderCandidate::H264Hw);
+        sess.reset_encoder();
+        assert_eq!(sess.current_candidate(), VideoEncoderCandidate::H264Hw);
     }
 }

@@ -20336,6 +20336,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// Allocates a loopback port guaranteed free and non-excluded on BOTH TCP and UDP (Windows
+    /// maintains separate Hyper-V/WSL excluded port ranges for TCP vs UDP, so `TcpListener::bind(":0")`
+    /// alone can return a port that fails UDP bind with `WSAEACCES`).
+    async fn bind_loopback_tcp_with_free_udp() -> (tokio::net::TcpListener, std::net::SocketAddr) {
+        for _ in 0..64 {
+            let Ok(udp_probe) = std::net::UdpSocket::bind("127.0.0.1:0") else {
+                continue;
+            };
+            let Ok(addr) = udp_probe.local_addr() else {
+                continue;
+            };
+            if let Ok(tcp) = tokio::net::TcpListener::bind(addr).await {
+                drop(udp_probe);
+                return (tcp, addr);
+            }
+        }
+        panic!("failed to allocate a loopback port available on both TCP and UDP");
+    }
+
     #[tokio::test]
     async fn m16_phase2_quic_host_e2e_auth_pin_knock_lanes_audio_shell_files_and_toggle() {
         use super::*;
@@ -20404,8 +20423,7 @@ mod tests {
             build_server_tls_config(cert_der.clone(), key_der.clone()).unwrap(),
         );
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let local_addr = listener.local_addr().unwrap();
+        let (listener, local_addr) = bind_loopback_tcp_with_free_udp().await;
         let port = local_addr.port();
 
         let mut shared_val = SharedHostState::new_test_fixture();
@@ -20982,8 +21000,7 @@ mod tests {
         let acceptor = TlsAcceptor::from(
             build_server_tls_config(cert_der.clone(), key_der.clone()).unwrap(),
         );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let local_addr = listener.local_addr().unwrap();
+        let (listener, local_addr) = bind_loopback_tcp_with_free_udp().await;
         let port = local_addr.port();
 
         let mut shared_val = SharedHostState::new_test_fixture();

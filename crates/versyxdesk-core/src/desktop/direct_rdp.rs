@@ -2,13 +2,25 @@ use crate::desktop::audio::{
     AUDIO_SAMPLE_RATE, LinearStereoResampler, SessionAudioPacket, decode_pcm_bytes_to_f32,
     mix_to_stereo_f32,
 };
+use crate::desktop::clipboard_image::{
+    MAX_CLIPBOARD_IMAGE_RGBA_BYTES, MAX_NATIVE_CLIPBOARD_IMAGE_BYTES, decode_dib_to_clipboard_png,
+    decode_raw_png_to_clipboard_image, encode_clipboard_png_to_dib,
+};
 use crate::desktop::direct_native::AudioSinkSlot;
+use crate::desktop::native_proto::{MAX_SUBSCRIBED_MONITORS, NativeClipboardImage};
+use crate::desktop::rdp_drive::{
+    BoundedRdpdrSvc, RDP_DRIVE_DEVICE_ID, RDP_DRIVE_SHARE_NAME, VersyxRdpdrBackend,
+    display_rdp_shared_dir, resolve_and_prepare_rdp_shared_dir,
+};
 use crate::desktop::ssh_tunnel::connect_host_transport;
-use crate::types::{HostConfig, RdpSecurity, RgbaFrame};
+use crate::types::{
+    ActiveTransportKind, HostConfig, MonitorInfo, RdpDriveActivityEntry, RdpMonitorLayoutPreset,
+    RdpSecurity, RgbaFrame,
+};
 use ironrdp_cliprdr::backend::CliprdrBackend;
 use ironrdp_cliprdr::pdu::{
-    ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest,
-    FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
+    ClipboardFormat, ClipboardFormatId, ClipboardFormatName, ClipboardGeneralCapabilityFlags,
+    FileContentsRequest, FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
     OwnedFormatDataResponse,
 };
 use ironrdp_cliprdr::CliprdrClient;
@@ -18,21 +30,34 @@ use ironrdp_connector::{
     AudioPlaybackMode, ClientConnector, Config, ConnectorError, ConnectorErrorExt as _,
     ConnectorResult, Credentials, DesktopSize, Sequence, ServerName,
 };
-use ironrdp_pdu::ironrdp_core::{AsAny, WriteBuf, impl_as_any};
 use ironrdp_displaycontrol::client::DisplayControlClient;
+use ironrdp_displaycontrol::pdu::{
+    DisplayControlMonitorLayout, MonitorLayoutEntry, MonitorOrientation as DispMonitorOrientation,
+};
 use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp_graphics::image_processing::PixelFormat;
-use ironrdp_input::{Database as InputDatabase, MouseButton as RdpMouseButton, MousePosition, Operation, Scancode, WheelRotations};
-use ironrdp_pdu::gcc::{ChannelName, ConnectionType, KeyboardType, RdpVersion};
+use ironrdp_input::{
+    Database as InputDatabase, MouseButton as RdpMouseButton, MousePosition, Operation, Scancode,
+    WheelRotations,
+};
+use ironrdp_pdu::gcc::{
+    ChannelName, ChannelOptions, ClientMonitorData, ClientMonitorExtendedData, ConnectionType,
+    ExtendedMonitorInfo, KeyboardType, Monitor as GccMonitor, MonitorFlags as GccMonitorFlags,
+    MonitorOrientation as GccMonitorOrientation, RdpVersion,
+};
+use ironrdp_pdu::ironrdp_core::{AsAny, WriteBuf, impl_as_any};
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
 use ironrdp_pdu::PduResult;
+use ironrdp_rdpdr::Rdpdr;
 use ironrdp_rdpsnd::client::{Rdpsnd, RdpsndClientHandler, RdpsndDvc, RdpsndDvcState};
 use ironrdp_rdpsnd::codec::AudioDecoder as RdpsndAudioDecoder;
 use ironrdp_rdpsnd::pdu::{AudioFormat, PitchPdu, QualityMode, VolumePdu, WaveFormat};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput};
-use ironrdp_svc::{CompressionCondition, SvcClientProcessor, SvcMessage, SvcProcessor};
+use ironrdp_svc::{
+    CompressionCondition, SvcClientProcessor, SvcMessage, SvcProcessor, SvcProcessorMessages,
+};
 use ironrdp_tls::CertificateValidation;
 use ironrdp_tokio::{FramedWrite as _, NetworkClient, TokioFramed, single_sequence_step};
 use std::borrow::Cow;
@@ -40,15 +65,21 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 
-const RDP_EVENT_CHANNEL_CAPACITY: usize = 4;
+const RDP_EVENT_CHANNEL_CAPACITY: usize = 8;
 const RDP_FRAME_MIN_INTERVAL: Duration = Duration::from_millis(16);
 const MAX_DRAIN_PDUS_PER_TICK: usize = 64;
 const MAX_RDP_WIDTH: u16 = 7680;
 const MAX_RDP_HEIGHT: u16 = 4320;
 const MAX_RDP_CLIPBOARD_RAW_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RDP_CLIPBOARD_UTF8_BYTES: usize = 1024 * 1024;
+/// Hard cap on reassembled CLIPRDR SVC messages (64 MiB uncompressed 8K DIB + 1 MiB header headroom).
+pub const MAX_RDP_CLIPRDR_MSG_BYTES: usize = MAX_CLIPBOARD_IMAGE_RGBA_BYTES + 1024 * 1024;
+/// Registered private-range CLIPRDR format ID advertised for `"PNG"` image transfers.
+const RDP_CLIP_FMT_PNG_ID: ClipboardFormatId = ClipboardFormatId(0xC100);
+/// Maximum concurrent Direct RDP monitors (matches Versyx Native `MAX_SUBSCRIBED_MONITORS`).
+pub const MAX_RDP_MONITORS: usize = MAX_SUBSCRIBED_MONITORS;
 /// Hard cap on any single incoming RDPSND wave payload (prevents OOM from malformed servers).
 pub const MAX_RDP_AUDIO_WAVE_BYTES: usize = 256 * 1024;
 /// Hard cap on reassembled RDPSND SVC/DVC channel messages (256 KiB wave + MS-RDPEA headers).
@@ -74,15 +105,35 @@ pub enum DirectRdpEvent {
         width: u32,
         height: u32,
         name: String,
+        monitors: Vec<MonitorInfo>,
+        active_monitor: u32,
+        multi_monitor_supported: bool,
         audio_supported: bool,
         audio_allowed: bool,
+        clipboard_image_supported: bool,
+        rdp_drive_enabled: bool,
+        rdp_drive_read_only: bool,
+        rdp_shared_dir: Option<String>,
+        active_transport: ActiveTransportKind,
     },
     Frame(Arc<RgbaFrame>),
+    MonitorFrame {
+        monitor_index: u32,
+        frame: Arc<RgbaFrame>,
+    },
+    MonitorsChanged {
+        monitors: Vec<MonitorInfo>,
+        active_monitor: u32,
+        width: u32,
+        height: u32,
+    },
     Resize {
         width: u32,
         height: u32,
     },
     Clipboard(String),
+    ClipboardImage(NativeClipboardImage),
+    DriveActivity(RdpDriveActivityEntry),
     AudioStatus {
         supported: bool,
         allowed: bool,
@@ -95,10 +146,32 @@ pub enum DirectRdpEvent {
 
 #[derive(Debug)]
 enum RdpOutbound {
-    Mouse { x: u16, y: u16, mask: u32 },
-    Key { pressed: bool, keysym: u32 },
+    Mouse {
+        x: i32,
+        y: i32,
+        mask: u32,
+    },
+    MonitorMouse {
+        monitor_index: u32,
+        x: i32,
+        y: i32,
+        mask: u32,
+        delta_y: i16,
+        delta_x: i16,
+    },
+    Key {
+        pressed: bool,
+        keysym: u32,
+    },
     Clipboard(String),
-    Resize { width: u32, height: u32 },
+    ClipboardImage(Arc<NativeClipboardImage>),
+    Resize {
+        width: u32,
+        height: u32,
+    },
+    SelectMonitor(u32),
+    SubscribeMonitors(Vec<u32>),
+    SetMonitorLayout(RdpMonitorLayoutPreset),
     Close,
 }
 
@@ -112,10 +185,25 @@ pub struct DirectRdpHandle {
 
 impl DirectRdpHandle {
     pub fn send_mouse(&self, x: i32, y: i32, mask: u32) {
-        let _ = self.tx.send(RdpOutbound::Mouse {
-            x: x.clamp(0, u16::MAX as i32) as u16,
-            y: y.clamp(0, u16::MAX as i32) as u16,
+        let _ = self.tx.send(RdpOutbound::Mouse { x, y, mask });
+    }
+
+    pub fn send_monitor_mouse(
+        &self,
+        monitor_index: u32,
+        x: i32,
+        y: i32,
+        mask: u32,
+        delta_y: i16,
+        delta_x: i16,
+    ) {
+        let _ = self.tx.send(RdpOutbound::MonitorMouse {
+            monitor_index,
+            x,
+            y,
             mask,
+            delta_y,
+            delta_x,
         });
     }
 
@@ -127,8 +215,24 @@ impl DirectRdpHandle {
         let _ = self.tx.send(RdpOutbound::Clipboard(text.to_string()));
     }
 
+    pub fn send_clipboard_image(&self, image: Arc<NativeClipboardImage>) {
+        let _ = self.tx.send(RdpOutbound::ClipboardImage(image));
+    }
+
     pub fn send_resize(&self, width: u32, height: u32) {
         let _ = self.tx.send(RdpOutbound::Resize { width, height });
+    }
+
+    pub fn select_monitor(&self, monitor_index: u32) {
+        let _ = self.tx.send(RdpOutbound::SelectMonitor(monitor_index));
+    }
+
+    pub fn subscribe_monitors(&self, monitors: Vec<u32>) {
+        let _ = self.tx.send(RdpOutbound::SubscribeMonitors(monitors));
+    }
+
+    pub fn set_monitor_layout(&self, preset: RdpMonitorLayoutPreset) {
+        let _ = self.tx.send(RdpOutbound::SetMonitorLayout(preset));
     }
 
     /// Toggles local decoding/playback of incoming RDPSND wave blocks in O(1) without tearing down
@@ -548,12 +652,28 @@ impl SvcProcessor for BoundedRdpsndSvc {
         self.0.compression_condition()
     }
 
+    fn channel_options(&self) -> ChannelOptions {
+        self.0.channel_options()
+    }
+
     fn max_message_size(&self) -> Option<usize> {
         Some(MAX_RDP_AUDIO_CHANNEL_MSG_BYTES)
     }
 
+    fn message_context(&self) -> Option<u64> {
+        self.0.message_context()
+    }
+
+    fn start(&mut self) -> PduResult<Vec<SvcMessage>> {
+        self.0.start()
+    }
+
     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
         self.0.process(payload)
+    }
+
+    fn process_with_context(&mut self, context: u64, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+        self.0.process_with_context(context, payload)
     }
 }
 
@@ -1142,19 +1262,338 @@ impl NetworkClient for NoopNetworkClient {
     }
 }
 
+/// Bounded `SvcProcessor` wrapper enforcing `MAX_RDP_CLIPRDR_MSG_BYTES` on static `cliprdr`
+/// wire reassembly so a hostile RDP server cannot allocate unbounded clipboard buffers.
+#[derive(Debug)]
+pub struct BoundedCliprdrSvc(CliprdrClient);
+
+impl BoundedCliprdrSvc {
+    pub fn new(inner: CliprdrClient) -> Self {
+        Self(inner)
+    }
+
+    pub fn initiate_copy(
+        &mut self,
+        formats: &[ClipboardFormat],
+    ) -> PduResult<SvcProcessorMessages<Self>> {
+        let msgs = self.0.initiate_copy(formats)?;
+        Ok(SvcProcessorMessages::new(Vec::<SvcMessage>::from(msgs)))
+    }
+
+    pub fn initiate_paste_if_nonempty(
+        &mut self,
+        format: ClipboardFormatId,
+    ) -> PduResult<Option<SvcProcessorMessages<Self>>> {
+        let msgs: Vec<SvcMessage> = self.0.initiate_paste(format)?.into();
+        if msgs.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(SvcProcessorMessages::new(msgs)))
+        }
+    }
+
+    pub fn submit_format_data(
+        &mut self,
+        response: OwnedFormatDataResponse,
+    ) -> PduResult<SvcProcessorMessages<Self>> {
+        let msgs = self.0.submit_format_data(response)?;
+        Ok(SvcProcessorMessages::new(Vec::<SvcMessage>::from(msgs)))
+    }
+}
+
+impl_as_any!(BoundedCliprdrSvc);
+
+impl SvcProcessor for BoundedCliprdrSvc {
+    fn channel_name(&self) -> ChannelName {
+        self.0.channel_name()
+    }
+
+    fn compression_condition(&self) -> CompressionCondition {
+        self.0.compression_condition()
+    }
+
+    fn channel_options(&self) -> ChannelOptions {
+        self.0.channel_options()
+    }
+
+    fn max_message_size(&self) -> Option<usize> {
+        Some(MAX_RDP_CLIPRDR_MSG_BYTES)
+    }
+
+    fn message_context(&self) -> Option<u64> {
+        self.0.message_context()
+    }
+
+    fn start(&mut self) -> PduResult<Vec<SvcMessage>> {
+        self.0.start()
+    }
+
+    fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+        self.0.process(payload)
+    }
+
+    fn process_with_context(&mut self, context: u64, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+        self.0.process_with_context(context, payload)
+    }
+}
+
+impl SvcClientProcessor for BoundedCliprdrSvc {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestedClipKind {
+    UnicodeText,
+    AnsiText,
+    Png,
+    Dib,
+}
+
+#[derive(Clone, Default)]
+enum LocalRdpClipboard {
+    #[default]
+    Empty,
+    Text(String),
+    Image(Arc<NativeClipboardImage>),
+}
+
+fn build_local_clip_formats(local: &LocalRdpClipboard) -> Vec<ClipboardFormat> {
+    match local {
+        LocalRdpClipboard::Empty => Vec::new(),
+        LocalRdpClipboard::Text(s) if s.is_empty() => Vec::new(),
+        LocalRdpClipboard::Text(_) => vec![
+            ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+            ClipboardFormat::new(ClipboardFormatId::CF_TEXT),
+        ],
+        LocalRdpClipboard::Image(_) => vec![
+            ClipboardFormat::new(RDP_CLIP_FMT_PNG_ID)
+                .with_name(ClipboardFormatName::new_static("PNG")),
+            ClipboardFormat::new(ClipboardFormatId::CF_DIBV5),
+            ClipboardFormat::new(ClipboardFormatId::CF_DIB),
+        ],
+    }
+}
+
+fn is_png_format_name(name: &ClipboardFormatName) -> bool {
+    let val = name.value().trim();
+    val.eq_ignore_ascii_case("PNG") || val.eq_ignore_ascii_case("image/png")
+}
+
+const MAX_RDP_PENDING_CLIP_REQUESTS: usize = 64;
+
 #[derive(Debug)]
 enum ClipCmd {
     Ready,
     AdvertiseLocal,
-    InitiatePaste(ClipboardFormatId),
+    RemoteCopyAvailable {
+        format_id: ClipboardFormatId,
+        kind: RequestedClipKind,
+    },
+    RemoteFormatDataResponse(Option<Vec<u8>>),
     RespondFormatData(ClipboardFormatId),
-    EmitRemoteClipboard(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RemoteClipAction {
+    Text(String),
+    Image { is_png: bool, bytes: Vec<u8> },
+}
+
+fn decode_remote_clip_response(kind: RequestedClipKind, raw: &[u8]) -> Option<RemoteClipAction> {
+    if raw.is_empty() {
+        return None;
+    }
+    match kind {
+        RequestedClipKind::Png => {
+            if raw.len() <= MAX_NATIVE_CLIPBOARD_IMAGE_BYTES {
+                Some(RemoteClipAction::Image {
+                    is_png: true,
+                    bytes: raw.to_vec(),
+                })
+            } else {
+                None
+            }
+        }
+        RequestedClipKind::Dib => {
+            if raw.len() <= MAX_CLIPBOARD_IMAGE_RGBA_BYTES + 4096 {
+                Some(RemoteClipAction::Image {
+                    is_png: false,
+                    bytes: raw.to_vec(),
+                })
+            } else {
+                None
+            }
+        }
+        RequestedClipKind::AnsiText => {
+            let capped_raw = if raw.len() > MAX_RDP_CLIPBOARD_RAW_BYTES {
+                &raw[..MAX_RDP_CLIPBOARD_RAW_BYTES]
+            } else {
+                raw
+            };
+            let end = capped_raw
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(capped_raw.len());
+            let mut text = decode_windows_1252(&capped_raw[..end]).replace("\r\n", "\n");
+            if text.len() > MAX_RDP_CLIPBOARD_UTF8_BYTES {
+                let mut bound = MAX_RDP_CLIPBOARD_UTF8_BYTES;
+                while bound > 0 && !text.is_char_boundary(bound) {
+                    bound -= 1;
+                }
+                text.truncate(bound);
+            }
+            Some(RemoteClipAction::Text(text))
+        }
+        RequestedClipKind::UnicodeText => {
+            let capped_raw = if raw.len() > MAX_RDP_CLIPBOARD_RAW_BYTES {
+                &raw[..MAX_RDP_CLIPBOARD_RAW_BYTES]
+            } else {
+                raw
+            };
+            let u16s: Vec<u16> = capped_raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .take_while(|&u| u != 0)
+                .collect();
+            let mut text = String::from_utf16_lossy(&u16s).replace("\r\n", "\n");
+            if text.len() > MAX_RDP_CLIPBOARD_UTF8_BYTES {
+                let mut bound = MAX_RDP_CLIPBOARD_UTF8_BYTES;
+                while bound > 0 && !text.is_char_boundary(bound) {
+                    bound -= 1;
+                }
+                text.truncate(bound);
+            }
+            Some(RemoteClipAction::Text(text))
+        }
+    }
+}
+
+/// Strict MS-RDPECLIP FIFO state machine for both directions:
+/// - Client -> Server pastes (`in_flight_remote_pastes`): only pushes AFTER `initiate_paste`
+///   succeeds when `cliprdr_ready == true` (deferring pre-`Ready` `FormatList`s cleanly).
+/// - Server -> Client `FormatDataRequest`s (`pending_format_data_requests`): guarantees responses
+///   always go out in exact wire arrival order even when async `CF_DIB`/`CF_DIBV5` encoding is
+///   interleaved with synchronous `PNG`/text responses (`[MS-RDPECLIP] 3.1.5.4.2`).
+#[derive(Debug, Default)]
+struct RdpClipFifoState {
+    ready: bool,
+    pending_local_clipboard: bool,
+    pending_remote_paste: Option<(ClipboardFormatId, RequestedClipKind)>,
+    in_flight_remote_pastes: VecDeque<RequestedClipKind>,
+    pending_format_data_requests: VecDeque<ClipboardFormatId>,
+    format_data_encode_in_flight: bool,
+}
+
+enum FormatDataRequestStep {
+    Immediate(OwnedFormatDataResponse),
+    SpawnDibEncode {
+        image: Arc<NativeClipboardImage>,
+        v5: bool,
+    },
+}
+
+impl RdpClipFifoState {
+    fn on_remote_copy(
+        &mut self,
+        format_id: ClipboardFormatId,
+        kind: RequestedClipKind,
+    ) -> Option<(ClipboardFormatId, RequestedClipKind)> {
+        if !self.ready {
+            self.pending_remote_paste = Some((format_id, kind));
+            None
+        } else if self.in_flight_remote_pastes.len() >= MAX_RDP_PENDING_CLIP_REQUESTS {
+            None
+        } else {
+            Some((format_id, kind))
+        }
+    }
+
+    fn on_ready(&mut self) -> (bool, Option<(ClipboardFormatId, RequestedClipKind)>) {
+        self.ready = true;
+        let advertise = std::mem::take(&mut self.pending_local_clipboard);
+        let paste = if self.in_flight_remote_pastes.len() < MAX_RDP_PENDING_CLIP_REQUESTS {
+            self.pending_remote_paste.take()
+        } else {
+            None
+        };
+        (advertise, paste)
+    }
+
+    fn record_paste_sent(&mut self, kind: RequestedClipKind) {
+        self.in_flight_remote_pastes.push_back(kind);
+    }
+
+    fn on_remote_format_data_response(&mut self, raw: Option<&[u8]>) -> Option<RemoteClipAction> {
+        let kind = self.in_flight_remote_pastes.pop_front()?;
+        let bytes = raw?;
+        decode_remote_clip_response(kind, bytes)
+    }
+
+    fn enqueue_format_data_request(&mut self, fmt_id: ClipboardFormatId) {
+        if self.pending_format_data_requests.len() < MAX_RDP_PENDING_CLIP_REQUESTS {
+            self.pending_format_data_requests.push_back(fmt_id);
+        }
+    }
+
+    fn pop_next_format_data_step(
+        &mut self,
+        local: &LocalRdpClipboard,
+    ) -> Option<FormatDataRequestStep> {
+        if self.format_data_encode_in_flight {
+            return None;
+        }
+        let fmt_id = self.pending_format_data_requests.pop_front()?;
+        let step = match local {
+            LocalRdpClipboard::Text(text) => {
+                let crlf = text.replace("\r\n", "\n").replace('\n', "\r\n");
+                if fmt_id == ClipboardFormatId::CF_UNICODETEXT {
+                    let mut bytes = Vec::with_capacity((crlf.len() + 1) * 2);
+                    for u in crlf.encode_utf16() {
+                        bytes.extend_from_slice(&u.to_le_bytes());
+                    }
+                    bytes.extend_from_slice(&0u16.to_le_bytes());
+                    FormatDataRequestStep::Immediate(OwnedFormatDataResponse::new_data(bytes))
+                } else if fmt_id == ClipboardFormatId::CF_TEXT {
+                    let mut bytes = encode_windows_1252(&crlf);
+                    bytes.push(0);
+                    FormatDataRequestStep::Immediate(OwnedFormatDataResponse::new_data(bytes))
+                } else {
+                    FormatDataRequestStep::Immediate(OwnedFormatDataResponse::new_error())
+                }
+            }
+            LocalRdpClipboard::Image(img) => {
+                if fmt_id == RDP_CLIP_FMT_PNG_ID {
+                    FormatDataRequestStep::Immediate(OwnedFormatDataResponse::new_data(
+                        img.png_bytes.clone(),
+                    ))
+                } else if fmt_id == ClipboardFormatId::CF_DIBV5
+                    || fmt_id == ClipboardFormatId::CF_DIB
+                {
+                    self.format_data_encode_in_flight = true;
+                    FormatDataRequestStep::SpawnDibEncode {
+                        image: Arc::clone(img),
+                        v5: fmt_id == ClipboardFormatId::CF_DIBV5,
+                    }
+                } else {
+                    FormatDataRequestStep::Immediate(OwnedFormatDataResponse::new_error())
+                }
+            }
+            LocalRdpClipboard::Empty => {
+                FormatDataRequestStep::Immediate(OwnedFormatDataResponse::new_error())
+            }
+        };
+        Some(step)
+    }
+
+    fn finish_dib_encode(&mut self) {
+        self.format_data_encode_in_flight = false;
+    }
 }
 
 #[derive(Debug)]
 struct AgentCliprdrBackend {
     cmd_tx: mpsc::UnboundedSender<ClipCmd>,
-    pending_requested_formats: VecDeque<ClipboardFormatId>,
+    suppress_sync_paste_err: Arc<AtomicBool>,
 }
 
 impl AsAny for AgentCliprdrBackend {
@@ -1191,21 +1630,37 @@ impl CliprdrBackend for AgentCliprdrBackend {
             .iter()
             .any(|f| f.id == ClipboardFormatId::CF_UNICODETEXT)
         {
-            Some(ClipboardFormatId::CF_UNICODETEXT)
+            Some((
+                ClipboardFormatId::CF_UNICODETEXT,
+                RequestedClipKind::UnicodeText,
+            ))
         } else if available_formats
             .iter()
             .any(|f| f.id == ClipboardFormatId::CF_TEXT)
         {
-            Some(ClipboardFormatId::CF_TEXT)
+            Some((ClipboardFormatId::CF_TEXT, RequestedClipKind::AnsiText))
+        } else if let Some(png_fmt) = available_formats
+            .iter()
+            .find(|f| f.name.as_ref().is_some_and(is_png_format_name))
+        {
+            Some((png_fmt.id, RequestedClipKind::Png))
+        } else if available_formats
+            .iter()
+            .any(|f| f.id == ClipboardFormatId::CF_DIBV5)
+        {
+            Some((ClipboardFormatId::CF_DIBV5, RequestedClipKind::Dib))
+        } else if available_formats
+            .iter()
+            .any(|f| f.id == ClipboardFormatId::CF_DIB)
+        {
+            Some((ClipboardFormatId::CF_DIB, RequestedClipKind::Dib))
         } else {
             None
         };
-        if let Some(fmt) = preferred {
-            if self.pending_requested_formats.len() >= 64 {
-                self.pending_requested_formats.pop_front();
-            }
-            self.pending_requested_formats.push_back(fmt);
-            let _ = self.cmd_tx.send(ClipCmd::InitiatePaste(fmt));
+        if let Some((format_id, kind)) = preferred {
+            let _ = self
+                .cmd_tx
+                .send(ClipCmd::RemoteCopyAvailable { format_id, kind });
         }
     }
 
@@ -1214,48 +1669,20 @@ impl CliprdrBackend for AgentCliprdrBackend {
     }
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
-        // Always pop FIFO format entry first so error responses never misalign subsequent pastes!
-        let requested_fmt = self.pending_requested_formats.pop_front();
         if response.is_error() {
+            if self.suppress_sync_paste_err.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = self.cmd_tx.send(ClipCmd::RemoteFormatDataResponse(None));
             return;
         }
         let raw = response.data();
-        if raw.is_empty() {
-            return;
-        }
-        let capped_raw = if raw.len() > MAX_RDP_CLIPBOARD_RAW_BYTES {
-            &raw[..MAX_RDP_CLIPBOARD_RAW_BYTES]
+        let capped = if raw.len() > MAX_RDP_CLIPRDR_MSG_BYTES {
+            None
         } else {
-            raw
+            Some(raw.to_vec())
         };
-        let mut text = match requested_fmt {
-            Some(ClipboardFormatId::CF_TEXT) => {
-                let end = capped_raw
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(capped_raw.len());
-                decode_windows_1252(&capped_raw[..end]).replace("\r\n", "\n")
-            }
-            _ => {
-                // CF_UNICODETEXT (UTF-16LE with null terminator)
-                let u16s: Vec<u16> = capped_raw
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes(*c))
-                    .take_while(|&u| u != 0)
-                    .collect();
-                String::from_utf16_lossy(&u16s).replace("\r\n", "\n")
-            }
-        };
-        if text.len() > MAX_RDP_CLIPBOARD_UTF8_BYTES {
-            let mut end = MAX_RDP_CLIPBOARD_UTF8_BYTES;
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.truncate(end);
-        }
-        let _ = self.cmd_tx.send(ClipCmd::EmitRemoteClipboard(text));
+        let _ = self.cmd_tx.send(ClipCmd::RemoteFormatDataResponse(capped));
     }
 
     fn on_file_contents_request(&mut self, _request: FileContentsRequest) {}
@@ -1264,9 +1691,543 @@ impl CliprdrBackend for AgentCliprdrBackend {
     fn on_unlock(&mut self, _data_id: LockDataId) {}
 }
 
-fn build_rdp_config(host: &HostConfig) -> Result<Config, String> {
-    let width = host.width.unwrap_or(1920).clamp(320, 4096) as u16;
-    let height = host.height.unwrap_or(1080).clamp(240, 4096) as u16;
+/// Normalized, MS-RDPBCGR / MS-RDPEDISP-compliant multi-monitor layout plan for Direct RDP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RdpMonitorLayoutPlan {
+    pub monitors: Vec<MonitorInfo>,
+    pub virtual_width: u32,
+    pub virtual_height: u32,
+    pub virtual_origin_x: i32,
+    pub virtual_origin_y: i32,
+}
+
+impl RdpMonitorLayoutPlan {
+    pub fn single(width: u32, height: u32) -> Self {
+        let w = (width.clamp(200, 4096) & !1).max(200);
+        let h = height.clamp(200, 4096);
+        Self {
+            monitors: vec![MonitorInfo {
+                index: 0,
+                name: "Display 1".into(),
+                width: w,
+                height: h,
+                x: 0,
+                y: 0,
+                primary: true,
+                hdr: false,
+            }],
+            virtual_width: w,
+            virtual_height: h,
+            virtual_origin_x: 0,
+            virtual_origin_y: 0,
+        }
+    }
+
+    pub fn from_single_actual(width: u32, height: u32) -> Self {
+        let w = width.clamp(1, u32::from(MAX_RDP_WIDTH));
+        let h = height.clamp(1, u32::from(MAX_RDP_HEIGHT));
+        Self {
+            monitors: vec![MonitorInfo {
+                index: 0,
+                name: "Display 1".into(),
+                width: w,
+                height: h,
+                x: 0,
+                y: 0,
+                primary: true,
+                hdr: false,
+            }],
+            virtual_width: w,
+            virtual_height: h,
+            virtual_origin_x: 0,
+            virtual_origin_y: 0,
+        }
+    }
+
+    pub fn is_multi_monitor(&self) -> bool {
+        self.monitors.len() > 1
+    }
+
+    /// Returns `(fb_x, fb_y, width, height)` inside the virtual `DecodedImage` framebuffer.
+    pub fn monitor_fb_rect(&self, monitor_index: u32) -> Option<(u32, u32, u32, u32)> {
+        let m = self.monitors.iter().find(|m| m.index == monitor_index)?;
+        let fb_x = u32::try_from(i64::from(m.x) - i64::from(self.virtual_origin_x)).ok()?;
+        let fb_y = u32::try_from(i64::from(m.y) - i64::from(self.virtual_origin_y)).ok()?;
+        if fb_x.saturating_add(m.width) > self.virtual_width
+            || fb_y.saturating_add(m.height) > self.virtual_height
+        {
+            return None;
+        }
+        Some((fb_x, fb_y, m.width, m.height))
+    }
+
+    /// Converts the plan into MS-RDPBCGR `ClientMonitorData` + `ClientMonitorExtendedData`.
+    /// Note: `[MS-RDPBCGR] 2.2.1.3.6.1` specifies inclusive `right = left + width - 1` and
+    /// `bottom = top + height - 1`.
+    pub fn to_gcc_monitor_data(&self) -> (ClientMonitorData, ClientMonitorExtendedData) {
+        let mut monitors = Vec::with_capacity(self.monitors.len());
+        let mut ext = Vec::with_capacity(self.monitors.len());
+        for m in &self.monitors {
+            let right = m.x.saturating_add(m.width as i32).saturating_sub(1);
+            let bottom = m.y.saturating_add(m.height as i32).saturating_sub(1);
+            let flags = if m.primary {
+                GccMonitorFlags::PRIMARY
+            } else {
+                GccMonitorFlags::empty()
+            };
+            monitors.push(GccMonitor {
+                left: m.x,
+                top: m.y,
+                right,
+                bottom,
+                flags,
+            });
+            let orientation = if m.height > m.width {
+                GccMonitorOrientation::Portrait
+            } else {
+                GccMonitorOrientation::Landscape
+            };
+            ext.push(ExtendedMonitorInfo {
+                physical_width: (m.width.saturating_mul(254) / 960).clamp(100, 2000),
+                physical_height: (m.height.saturating_mul(254) / 960).clamp(100, 2000),
+                orientation,
+                desktop_scale_factor: 100,
+                device_scale_factor: 100,
+            });
+        }
+        (
+            ClientMonitorData { monitors },
+            ClientMonitorExtendedData {
+                extended_monitors_info: ext,
+            },
+        )
+    }
+
+    /// Converts the plan into a validated MS-RDPEDISP `DisplayControlMonitorLayout` for runtime
+    /// `SetMonitorLayout` changes without reconnecting.
+    pub fn to_display_control_layout(&self) -> Result<DisplayControlMonitorLayout, String> {
+        let mut entries = Vec::with_capacity(self.monitors.len());
+        for m in &self.monitors {
+            let entry = if m.primary {
+                MonitorLayoutEntry::new_primary(m.width, m.height)
+            } else {
+                MonitorLayoutEntry::new_secondary(m.width, m.height)
+            }
+            .map_err(|e| format!("Invalid RDP monitor dimensions: {e}"))?
+            .with_position(m.x, m.y)
+            .map_err(|e| format!("Invalid RDP monitor position: {e}"))?
+            .with_orientation(if m.height > m.width {
+                DispMonitorOrientation::Portrait
+            } else {
+                DispMonitorOrientation::Landscape
+            });
+            entries.push(entry);
+        }
+        DisplayControlMonitorLayout::new(&entries)
+            .map_err(|e| format!("Invalid RDP multi-monitor layout: {e}"))
+    }
+
+    /// Adopts an authoritative server-reported `[MS-RDPBCGR] 2.2.12.1` `MonitorLayoutPdu` monitor
+    /// list when it fits cleanly inside the active `(desktop_w, desktop_h)` framebuffer.
+    pub fn from_gcc_monitors(
+        gcc_monitors: &[GccMonitor],
+        desktop_w: u32,
+        desktop_h: u32,
+    ) -> Option<Self> {
+        if gcc_monitors.is_empty() || gcc_monitors.len() > MAX_RDP_MONITORS {
+            return None;
+        }
+        let mut parsed = Vec::with_capacity(gcc_monitors.len());
+        for (i, gm) in gcc_monitors.iter().enumerate() {
+            let w_i64 = i64::from(gm.right) - i64::from(gm.left) + 1;
+            let h_i64 = i64::from(gm.bottom) - i64::from(gm.top) + 1;
+            let w = u32::try_from(w_i64).ok()?;
+            let h = u32::try_from(h_i64).ok()?;
+            if w < 200 || h < 200 {
+                return None;
+            }
+            parsed.push(MonitorInfo {
+                index: i as u32,
+                name: format!("Display {}", i + 1),
+                width: w,
+                height: h,
+                x: gm.left,
+                y: gm.top,
+                primary: gm.flags.contains(GccMonitorFlags::PRIMARY),
+                hdr: false,
+            });
+        }
+        if !parsed.iter().any(|m| m.primary) {
+            parsed[0].primary = true;
+        }
+        let (ox, oy, vw, vh) = compute_plan_bounds(&parsed)?;
+        if vw != desktop_w || vh != desktop_h {
+            return None;
+        }
+        Some(Self {
+            monitors: parsed,
+            virtual_width: vw,
+            virtual_height: vh,
+            virtual_origin_x: ox,
+            virtual_origin_y: oy,
+        })
+    }
+
+    /// Converts a capability-fitted `DisplayControlMonitorLayout` back into an exact
+    /// `RdpMonitorLayoutPlan` so `pending_layout` matches the dimensions the server will honor.
+    pub fn from_display_control_layout(layout: &DisplayControlMonitorLayout) -> Option<Self> {
+        let entries = layout.monitors();
+        if entries.is_empty() || entries.len() > MAX_RDP_MONITORS {
+            return None;
+        }
+        let mut parsed = Vec::with_capacity(entries.len());
+        for (i, entry) in entries.iter().enumerate() {
+            let (x, y) = entry.position()?;
+            let (w, h) = entry.dimensions();
+            if w < 200 || h < 200 {
+                return None;
+            }
+            parsed.push(MonitorInfo {
+                index: i as u32,
+                name: format!("Display {}", i + 1),
+                width: w,
+                height: h,
+                x,
+                y,
+                primary: entry.is_primary(),
+                hdr: false,
+            });
+        }
+        if !parsed.iter().any(|m| m.primary) {
+            parsed[0].primary = true;
+        }
+        let (ox, oy, vw, vh) = compute_plan_bounds(&parsed)?;
+        Some(Self {
+            monitors: parsed,
+            virtual_width: vw,
+            virtual_height: vh,
+            virtual_origin_x: ox,
+            virtual_origin_y: oy,
+        })
+    }
+}
+
+fn compute_plan_bounds(monitors: &[MonitorInfo]) -> Option<(i32, i32, u32, u32)> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+    for m in monitors {
+        let x0 = i64::from(m.x);
+        let y0 = i64::from(m.y);
+        let x1 = x0.saturating_add(i64::from(m.width));
+        let y1 = y0.saturating_add(i64::from(m.height));
+        min_x = min_x.min(x0);
+        min_y = min_y.min(y0);
+        max_x = max_x.max(x1);
+        max_y = max_y.max(y1);
+    }
+    let vw = u32::try_from(max_x - min_x).ok()?;
+    let vh = u32::try_from(max_y - min_y).ok()?;
+    let ox = i32::try_from(min_x).ok()?;
+    let oy = i32::try_from(min_y).ok()?;
+    if vw == 0 || vh == 0 || vw > u32::from(MAX_RDP_WIDTH) || vh > u32::from(MAX_RDP_HEIGHT) {
+        return None;
+    }
+    Some((ox, oy, vw, vh))
+}
+
+/// Enumerates active local Windows displays (primary first) for `RdpMonitorLayoutPreset::MatchLocal`.
+pub fn enumerate_local_monitors() -> Vec<MonitorInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::{LPARAM, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+        };
+        use windows::core::BOOL;
+
+        const MONITORINFOF_PRIMARY: u32 = 1;
+
+        unsafe extern "system" fn enum_proc(
+            hmon: HMONITOR,
+            _hdc: HDC,
+            _rect: *mut RECT,
+            data: LPARAM,
+        ) -> BOOL {
+            let out = unsafe { &mut *(data.0 as *mut Vec<(i32, i32, u32, u32, bool)>) };
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(hmon, &mut info).as_bool() } {
+                let w = info.rcMonitor.right.saturating_sub(info.rcMonitor.left);
+                let h = info.rcMonitor.bottom.saturating_sub(info.rcMonitor.top);
+                if w >= 200 && h >= 200 {
+                    let is_primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
+                    out.push((info.rcMonitor.left, info.rcMonitor.top, w as u32, h as u32, is_primary));
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut raw: Vec<(i32, i32, u32, u32, bool)> = Vec::new();
+        let ptr = &mut raw as *mut Vec<(i32, i32, u32, u32, bool)> as isize;
+        let _ = unsafe { EnumDisplayMonitors(None, None, Some(enum_proc), LPARAM(ptr)) };
+        // Place primary monitor first, then left-to-right / top-to-bottom.
+        raw.sort_by_key(|(x, y, _, _, primary)| (!*primary, *x, *y));
+        raw.into_iter()
+            .take(MAX_RDP_MONITORS)
+            .enumerate()
+            .map(|(i, (x, y, width, height, primary))| MonitorInfo {
+                index: i as u32,
+                name: format!("Display {}", i + 1),
+                width,
+                height,
+                x,
+                y,
+                primary: primary || i == 0,
+                hdr: false,
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Builds a strictly validated, MS-RDPBCGR & MS-RDPEDISP-compatible multi-monitor layout plan
+/// (1..=4 monitors, primary at `(0, 0)`, even widths `>= 200`, bounding box `<= 7680 × 4320`).
+pub fn build_rdp_monitor_layout(
+    preset: RdpMonitorLayoutPreset,
+    base_w: u32,
+    base_h: u32,
+    local_monitors: Option<&[MonitorInfo]>,
+) -> RdpMonitorLayoutPlan {
+    match preset {
+        RdpMonitorLayoutPreset::Single => RdpMonitorLayoutPlan::single(base_w, base_h),
+        RdpMonitorLayoutPreset::Dual1080p => RdpMonitorLayoutPlan {
+            monitors: vec![
+                MonitorInfo {
+                    index: 0,
+                    name: "Display 1".into(),
+                    width: 1920,
+                    height: 1080,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                    hdr: false,
+                },
+                MonitorInfo {
+                    index: 1,
+                    name: "Display 2".into(),
+                    width: 1920,
+                    height: 1080,
+                    x: 1920,
+                    y: 0,
+                    primary: false,
+                    hdr: false,
+                },
+            ],
+            virtual_width: 3840,
+            virtual_height: 1080,
+            virtual_origin_x: 0,
+            virtual_origin_y: 0,
+        },
+        RdpMonitorLayoutPreset::Dual1440p => RdpMonitorLayoutPlan {
+            monitors: vec![
+                MonitorInfo {
+                    index: 0,
+                    name: "Display 1".into(),
+                    width: 2560,
+                    height: 1440,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                    hdr: false,
+                },
+                MonitorInfo {
+                    index: 1,
+                    name: "Display 2".into(),
+                    width: 2560,
+                    height: 1440,
+                    x: 2560,
+                    y: 0,
+                    primary: false,
+                    hdr: false,
+                },
+            ],
+            virtual_width: 5120,
+            virtual_height: 1440,
+            virtual_origin_x: 0,
+            virtual_origin_y: 0,
+        },
+        RdpMonitorLayoutPreset::MatchLocal => {
+            let owned_local;
+            let src = match local_monitors {
+                Some(slice) => slice,
+                None => {
+                    owned_local = enumerate_local_monitors();
+                    &owned_local
+                }
+            };
+            if src.is_empty() {
+                return RdpMonitorLayoutPlan::single(base_w, base_h);
+            }
+            if src.len() == 1 {
+                return RdpMonitorLayoutPlan::single(src[0].width, src[0].height);
+            }
+
+            // Pick primary (first with primary==true, else 0) and put it at index 0.
+            let prim_pos = src.iter().position(|m| m.primary).unwrap_or(0);
+            let mut ordered: Vec<MonitorInfo> = Vec::with_capacity(src.len().min(MAX_RDP_MONITORS));
+            ordered.push(src[prim_pos].clone());
+            for (idx, m) in src.iter().enumerate() {
+                if idx != prim_pos && ordered.len() < MAX_RDP_MONITORS {
+                    ordered.push(m.clone());
+                }
+            }
+            let origin_x = ordered[0].x;
+            let origin_y = ordered[0].y;
+            let mut candidate: Vec<MonitorInfo> = ordered
+                .iter()
+                .enumerate()
+                .map(|(i, m)| MonitorInfo {
+                    index: i as u32,
+                    name: format!("Display {}", i + 1),
+                    width: (m.width.clamp(200, 4096) & !1).max(200),
+                    height: m.height.clamp(200, 4096),
+                    x: m.x.saturating_sub(origin_x),
+                    y: m.y.saturating_sub(origin_y),
+                    primary: i == 0,
+                    hdr: false,
+                })
+                .collect();
+
+            // Check if exact relative local topology fits within 7680x4320 & passes MS-RDPEDISP
+            // non-overlap/adjacency rules.
+            if let Some((ox, oy, vw, vh)) = compute_plan_bounds(&candidate) {
+                let plan = RdpMonitorLayoutPlan {
+                    monitors: candidate.clone(),
+                    virtual_width: vw,
+                    virtual_height: vh,
+                    virtual_origin_x: ox,
+                    virtual_origin_y: oy,
+                };
+                if plan.to_display_control_layout().is_ok() {
+                    return plan;
+                }
+            }
+
+            // Fallback: pack monitors cleanly left-to-right starting at (0, 0), scaling down
+            // proportionally if the combined width exceeds 7680 so every monitor fits strictly.
+            let raw_total_w: u64 = candidate.iter().map(|m| u64::from(m.width)).sum();
+            let max_w = u64::from(MAX_RDP_WIDTH);
+            let mut cursor_x = 0i32;
+            for m in &mut candidate {
+                if raw_total_w > max_w {
+                    let scaled_w = ((u64::from(m.width) * max_w) / raw_total_w) as u32;
+                    let scaled_h = ((u64::from(m.height) * max_w) / raw_total_w) as u32;
+                    m.width = (scaled_w.clamp(200, 4096) & !1).max(200);
+                    m.height = scaled_h.clamp(200, u32::from(MAX_RDP_HEIGHT));
+                }
+                m.x = cursor_x;
+                m.y = 0;
+                cursor_x = cursor_x.saturating_add(m.width as i32);
+            }
+            // Final width guard in case rounding pushed sum past 7680
+            while candidate.len() > 1
+                && candidate.iter().map(|m| u64::from(m.width)).sum::<u64>() > max_w
+            {
+                candidate.pop();
+            }
+            let vw: u32 = candidate.iter().map(|m| m.width).sum();
+            let vh: u32 = candidate
+                .iter()
+                .map(|m| m.height)
+                .max()
+                .unwrap_or(base_h.clamp(200, 4096))
+                .min(u32::from(MAX_RDP_HEIGHT));
+            RdpMonitorLayoutPlan {
+                monitors: candidate,
+                virtual_width: vw,
+                virtual_height: vh,
+                virtual_origin_x: 0,
+                virtual_origin_y: 0,
+            }
+        }
+    }
+}
+
+/// Crops a monitor sub-rectangle `(rx, ry, rw, rh)` from a tightly-packed virtual desktop RGBA
+/// buffer (`src_w × src_h`). Returns `None` if bounds overflow or `src` is truncated.
+pub fn crop_rgba_subrect(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+) -> Option<Vec<u8>> {
+    if rw == 0 || rh == 0 || rx.checked_add(rw)? > src_w || ry.checked_add(rh)? > src_h {
+        return None;
+    }
+    let src_stride = (src_w as usize).checked_mul(4)?;
+    let required_src = src_stride.checked_mul(src_h as usize)?;
+    if src.len() < required_src {
+        return None;
+    }
+    let dst_stride = (rw as usize).checked_mul(4)?;
+    let dst_len = dst_stride.checked_mul(rh as usize)?;
+    let mut out = vec![0u8; dst_len];
+    let x_byte_off = (rx as usize).checked_mul(4)?;
+    for row in 0..(rh as usize) {
+        let src_start = (ry as usize + row) * src_stride + x_byte_off;
+        let dst_start = row * dst_stride;
+        out[dst_start..dst_start + dst_stride]
+            .copy_from_slice(&src[src_start..src_start + dst_stride]);
+    }
+    Some(out)
+}
+
+/// Translates monitor-local mouse coordinates `(x, y)` into virtual-desktop FastPath coordinates.
+pub fn translate_rdp_monitor_mouse(
+    plan: &RdpMonitorLayoutPlan,
+    monitor_index: u32,
+    x: i32,
+    y: i32,
+) -> (u16, u16) {
+    if let Some((fb_x, fb_y, mw, mh)) = plan.monitor_fb_rect(monitor_index) {
+        let lx = x.clamp(0, mw.saturating_sub(1) as i32) as u32;
+        let ly = y.clamp(0, mh.saturating_sub(1) as i32) as u32;
+        let vx = fb_x.saturating_add(lx).min(u32::from(u16::MAX)) as u16;
+        let vy = fb_y.saturating_add(ly).min(u32::from(u16::MAX)) as u16;
+        (vx, vy)
+    } else {
+        (
+            x.clamp(0, i32::from(u16::MAX)) as u16,
+            y.clamp(0, i32::from(u16::MAX)) as u16,
+        )
+    }
+}
+
+fn build_rdp_config(
+    host: &HostConfig,
+    layout_plan: &RdpMonitorLayoutPlan,
+) -> Result<Config, String> {
+    let width = layout_plan.virtual_width.clamp(200, u32::from(MAX_RDP_WIDTH)) as u16;
+    let height = layout_plan.virtual_height.clamp(200, u32::from(MAX_RDP_HEIGHT)) as u16;
+    let (monitor_layout, monitor_extended_layout) = if layout_plan.is_multi_monitor() {
+        let (gcc_mon, gcc_ext) = layout_plan.to_gcc_monitor_data();
+        (Some(gcc_mon), Some(gcc_ext))
+    } else {
+        (None, None)
+    };
     let (enable_tls, enable_credssp, enable_standard_rdp_security) =
         match host.security.unwrap_or(RdpSecurity::Any) {
             RdpSecurity::Any => (true, true, false),
@@ -1303,12 +2264,12 @@ fn build_rdp_config(host: &HostConfig) -> Result<Config, String> {
     #[allow(deprecated)]
     Ok(Config {
         desktop_size: DesktopSize { width, height },
-        monitor_layout: None,
+        monitor_layout,
         desktop_scale_factor: 0,
         desktop_physical_size: None,
         desktop_orientation: None,
         device_scale_factor: None,
-        monitor_extended_layout: None,
+        monitor_extended_layout,
         relative_mouse_input: false,
         enable_tls,
         enable_credssp,
@@ -1365,21 +2326,62 @@ async fn run_rdp_session(
     audio_streaming: Arc<AtomicBool>,
     audio_sink: Option<AudioSinkSlot>,
 ) -> Result<(), String> {
-    let config = build_rdp_config(&host)?;
+    let base_w = host.width.unwrap_or(1920).clamp(320, 4096);
+    let base_h = host.height.unwrap_or(1080).clamp(240, 4096);
+    let initial_preset = host.rdp_monitor_layout.unwrap_or_default();
+    let requested_layout = tokio::task::spawn_blocking(move || {
+        build_rdp_monitor_layout(initial_preset, base_w, base_h, None)
+    })
+    .await
+    .map_err(|e| format!("Failed building RDP display layout: {e}"))?;
+
+    let config = build_rdp_config(&host, &requested_layout)?;
+    let ssh_enabled = host.ssh_tunnel.as_ref().is_some_and(|s| s.enabled);
+    let active_transport = if ssh_enabled {
+        ActiveTransportKind::SshTcp
+    } else {
+        ActiveTransportKind::Tcp
+    };
     let addr = format!("{}:{}", host.hostname, host.port);
     tracing::info!("Direct RDP connecting to {addr}...");
 
+    // Opt-in sandboxed RDPDR drive redirection (`\\tsclient\VersyxDesk`): prepare folder off-Tokio.
+    let rdp_drive_requested = host.rdp_drive_redirection.unwrap_or(false);
+    let rdp_drive_read_only = host.rdp_drive_read_only.unwrap_or(false);
+    let (rdpdr_wake_tx, mut rdpdr_wake_rx) = mpsc::channel::<()>(2);
+    let (rdpdr_act_tx, mut rdpdr_act_rx) = mpsc::channel::<RdpDriveActivityEntry>(64);
+    let (prepared_rdpdr_root, rdp_shared_dir_display) = if rdp_drive_requested {
+        let configured = host.rdp_shared_dir.clone();
+        let canonical_root = tokio::task::spawn_blocking(move || {
+            resolve_and_prepare_rdp_shared_dir(configured.as_deref())
+        })
+        .await
+        .map_err(|e| format!("Failed initializing RDP Shared Drive: {e}"))??;
+        let display = display_rdp_shared_dir(&canonical_root);
+        (Some(canonical_root), Some(display))
+    } else {
+        (None, None)
+    };
+    let rdp_drive_enabled = prepared_rdpdr_root.is_some();
+
     let (clip_cmd_tx, mut clip_cmd_rx) = mpsc::unbounded_channel::<ClipCmd>();
+    let (clip_decoded_img_tx, mut clip_decoded_img_rx) =
+        mpsc::channel::<NativeClipboardImage>(2);
+    let (clip_encoded_rsp_tx, mut clip_encoded_rsp_rx) =
+        mpsc::channel::<OwnedFormatDataResponse>(2);
+    let clip_decode_sem = Arc::new(Semaphore::new(1));
+    let suppress_sync_paste_err = Arc::new(AtomicBool::new(false));
+
     let (audio_status_tx, mut audio_status_rx) =
         watch::channel::<Option<RdpAudioStatusSnapshot>>(None);
     let audio_tracker = Arc::new(Mutex::new(RdpAudioChannelTracker::new(
         audio_channel_enabled,
         audio_streaming.clone(),
     )));
-    let local_clipboard = Arc::new(Mutex::new(String::new()));
+    let local_clipboard = Arc::new(Mutex::new(LocalRdpClipboard::Empty));
     let clip_backend = AgentCliprdrBackend {
         cmd_tx: clip_cmd_tx,
-        pending_requested_formats: VecDeque::new(),
+        suppress_sync_paste_err: suppress_sync_paste_err.clone(),
     };
 
     let cert_validation = if host.ignore_cert.unwrap_or(true) {
@@ -1393,7 +2395,7 @@ async fn run_rdp_session(
     let rdpsnd_clock_origin = Instant::now();
 
     let handshake_fut = async {
-        let transport_timeout = if host.ssh_tunnel.as_ref().is_some_and(|s| s.enabled) {
+        let transport_timeout = if ssh_enabled {
             Duration::from_secs(15)
         } else {
             Duration::from_secs(10)
@@ -1435,7 +2437,9 @@ async fn run_rdp_session(
 
         let mut connector = ClientConnector::new(config, client_addr)
             .with_static_channel(drdynvc)
-            .with_static_channel(CliprdrClient::new(Box::new(clip_backend)));
+            .with_static_channel(BoundedCliprdrSvc::new(CliprdrClient::new(Box::new(
+                clip_backend,
+            ))));
         if audio_channel_enabled {
             let svc_handler = VersyxRdpsndHandler::new(
                 RdpAudioChannelKind::Svc,
@@ -1450,6 +2454,43 @@ async fn run_rdp_session(
                     .with_quality_mode(QualityMode::High)
                     .with_clock(Box::new(move || rdpsnd_clock_origin.elapsed())),
             ));
+        } else if rdp_drive_enabled {
+            // MS-RDPEFS Appendix A<1>: Windows RDP servers silently ignore `rdpdr` unless `rdpsnd`
+            // is also advertised! Register a permanently muted `rdpsnd` channel alongside `rdpdr`.
+            let muted_flag = Arc::new(AtomicBool::new(false));
+            let muted_tracker = Arc::new(Mutex::new(RdpAudioChannelTracker::new(
+                false,
+                muted_flag.clone(),
+            )));
+            let (muted_status_tx, _muted_status_rx) =
+                watch::channel::<Option<RdpAudioStatusSnapshot>>(None);
+            let muted_handler = VersyxRdpsndHandler::new(
+                RdpAudioChannelKind::Svc,
+                AudioSinkSlot::new(),
+                muted_flag,
+                Arc::new(AtomicU32::new(1)),
+                muted_tracker,
+                muted_status_tx,
+            );
+            connector = connector.with_static_channel(BoundedRdpsndSvc::new(
+                Rdpsnd::new(Box::new(muted_handler))
+                    .with_quality_mode(QualityMode::High)
+                    .with_clock(Box::new(move || rdpsnd_clock_origin.elapsed())),
+            ));
+        }
+        if let Some(canonical_root) = prepared_rdpdr_root {
+            let rdpdr_backend = VersyxRdpdrBackend::spawn(
+                canonical_root,
+                rdp_drive_read_only,
+                rdpdr_wake_tx.clone(),
+                rdpdr_act_tx.clone(),
+            )?;
+            let rdpdr = Rdpdr::new(Box::new(rdpdr_backend), "VersyxDesk".to_string())
+                .with_drives(Some(vec![(
+                    RDP_DRIVE_DEVICE_ID,
+                    RDP_DRIVE_SHARE_NAME.to_string(),
+                )]));
+            connector = connector.with_static_channel(BoundedRdpdrSvc::new(rdpdr));
         }
 
         let mut framed = TokioFramed::new(transport);
@@ -1520,6 +2561,34 @@ async fn run_rdp_session(
     }
     tracing::info!("Direct RDP connected to {addr}: {width}x{height}");
 
+    // Prefer authoritative server-reported MonitorLayoutPdu if provided; otherwise adopt the
+    // requested multi-monitor layout only when the server honored its exact virtual desktop size.
+    let mut active_layout = conn_res
+        .monitor_layout
+        .as_ref()
+        .and_then(|ml| {
+            RdpMonitorLayoutPlan::from_gcc_monitors(&ml.monitors, u32::from(width), u32::from(height))
+        })
+        .unwrap_or_else(|| {
+            if requested_layout.is_multi_monitor()
+                && requested_layout.virtual_width == u32::from(width)
+                && requested_layout.virtual_height == u32::from(height)
+            {
+                requested_layout
+            } else {
+                RdpMonitorLayoutPlan::from_single_actual(u32::from(width), u32::from(height))
+            }
+        });
+    let mut pending_layout: Option<RdpMonitorLayoutPlan> = None;
+    let mut active_monitor: u32 = active_layout
+        .monitors
+        .iter()
+        .find(|m| m.primary)
+        .map(|m| m.index)
+        .unwrap_or(0);
+    let mut subscribed_monitors: Vec<u32> = Vec::new();
+    let mut secondary_seqs: HashMap<u32, u64> = HashMap::new();
+
     let activation_factory = conn_res.activation_factory;
     let io_channel_id = conn_res.io_channel_id;
     let user_channel_id = conn_res.user_channel_id;
@@ -1541,8 +2610,7 @@ async fn run_rdp_session(
     let mut last_mouse_mask: u32 = 0;
     let mut held_shortcut_mods: HashSet<u32> = HashSet::new();
     let mut active_unicode_keys: HashMap<u32, char> = HashMap::new();
-    let mut cliprdr_ready = false;
-    let mut pending_local_clipboard = false;
+    let mut clip_fifo = RdpClipFifoState::default();
     let mut frame_seq: u64 = 0;
     let mut frame_dirty = false;
     let mut last_frame_sent = tokio::time::Instant::now() - RDP_FRAME_MIN_INTERVAL;
@@ -1550,13 +2618,26 @@ async fn run_rdp_session(
     tokio::pin!(flush_timer);
     let mut flush_timer_armed = false;
 
+    let (ready_w, ready_h) = active_layout
+        .monitor_fb_rect(active_monitor)
+        .map(|(_, _, mw, mh)| (mw, mh))
+        .unwrap_or((u32::from(width), u32::from(height)));
+
     if ev_tx
         .send(DirectRdpEvent::Ready {
-            width: u32::from(width),
-            height: u32::from(height),
+            width: ready_w,
+            height: ready_h,
             name: host.name.clone(),
+            monitors: active_layout.monitors.clone(),
+            active_monitor,
+            multi_monitor_supported: true,
             audio_supported: true,
             audio_allowed: audio_channel_enabled,
+            clipboard_image_supported: true,
+            rdp_drive_enabled,
+            rdp_drive_read_only,
+            rdp_shared_dir: rdp_shared_dir_display,
+            active_transport,
         })
         .await
         .is_err()
@@ -1578,13 +2659,64 @@ async fn run_rdp_session(
                         flush_timer_armed = false;
                         frame_seq += 1;
                         last_frame_sent = tokio::time::Instant::now();
-                        let frame = Arc::new(RgbaFrame {
-                            width: u32::from(image.width()),
-                            height: u32::from(image.height()),
-                            data: Arc::new(image.data().to_vec()),
-                            seq: frame_seq,
-                        });
-                        permit.send(DirectRdpEvent::Frame(frame));
+                        let full_w = u32::from(image.width());
+                        let full_h = u32::from(image.height());
+                        let primary_frame = if active_layout.is_multi_monitor()
+                            && let Some((rx, ry, rw, rh)) =
+                                active_layout.monitor_fb_rect(active_monitor)
+                            && let Some(cropped) =
+                                crop_rgba_subrect(image.data(), full_w, full_h, rx, ry, rw, rh)
+                        {
+                            Arc::new(RgbaFrame {
+                                width: rw,
+                                height: rh,
+                                data: Arc::new(cropped),
+                                seq: frame_seq,
+                            })
+                        } else {
+                            Arc::new(RgbaFrame {
+                                width: full_w,
+                                height: full_h,
+                                data: Arc::new(image.data().to_vec()),
+                                seq: frame_seq,
+                            })
+                        };
+                        permit.send(DirectRdpEvent::Frame(primary_frame));
+
+                        // Also emit cropped MonitorFrame updates for subscribed secondary monitors
+                        // (Side-by-Side & Pop-Out Monitor Windows) without stalling the primary loop.
+                        if active_layout.is_multi_monitor() && !subscribed_monitors.is_empty() {
+                            for &mon_idx in &subscribed_monitors {
+                                if mon_idx == active_monitor {
+                                    continue;
+                                }
+                                if let Ok(sub_permit) = ev_tx.try_reserve()
+                                    && let Some((rx, ry, rw, rh)) =
+                                        active_layout.monitor_fb_rect(mon_idx)
+                                    && let Some(cropped) = crop_rgba_subrect(
+                                        image.data(),
+                                        full_w,
+                                        full_h,
+                                        rx,
+                                        ry,
+                                        rw,
+                                        rh,
+                                    )
+                                {
+                                    let entry = secondary_seqs.entry(mon_idx).or_insert(0);
+                                    *entry = entry.wrapping_add(1);
+                                    sub_permit.send(DirectRdpEvent::MonitorFrame {
+                                        monitor_index: mon_idx,
+                                        frame: Arc::new(RgbaFrame {
+                                            width: rw,
+                                            height: rh,
+                                            data: Arc::new(cropped),
+                                            seq: *entry,
+                                        }),
+                                    });
+                                }
+                            }
+                        }
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => break 'session,
                     Err(mpsc::error::TrySendError::Full(_)) => {
@@ -1653,6 +2785,50 @@ async fn run_rdp_session(
                             ActiveStageOutput::GraphicsUpdate(_) => {
                                 frame_dirty = true;
                             }
+                            ActiveStageOutput::MonitorLayout(server_monitors) => {
+                                if let Some(next_layout) = RdpMonitorLayoutPlan::from_gcc_monitors(
+                                    &server_monitors,
+                                    u32::from(width),
+                                    u32::from(height),
+                                ) {
+                                    pending_layout = None;
+                                    if next_layout != active_layout {
+                                        active_layout = next_layout;
+                                        if !active_layout
+                                            .monitors
+                                            .iter()
+                                            .any(|m| m.index == active_monitor)
+                                        {
+                                            active_monitor = active_layout
+                                                .monitors
+                                                .iter()
+                                                .find(|m| m.primary)
+                                                .map(|m| m.index)
+                                                .unwrap_or(0);
+                                        }
+                                        subscribed_monitors.retain(|m| {
+                                            active_layout.monitors.iter().any(|am| am.index == *m)
+                                        });
+                                        frame_dirty = true;
+                                        let (mon_w, mon_h) = active_layout
+                                            .monitor_fb_rect(active_monitor)
+                                            .map(|(_, _, mw, mh)| (mw, mh))
+                                            .unwrap_or((u32::from(width), u32::from(height)));
+                                        if ev_tx
+                                            .send(DirectRdpEvent::MonitorsChanged {
+                                                monitors: active_layout.monitors.clone(),
+                                                active_monitor,
+                                                width: mon_w,
+                                                height: mon_h,
+                                            })
+                                            .await
+                                            .is_err()
+                                        {
+                                            break 'session;
+                                        }
+                                    }
+                                }
+                            }
                             ActiveStageOutput::DeactivateAll => {
                                 tracing::info!("Direct RDP received DeactivateAll — running reactivation...");
                                 let _ = input_db.release_all();
@@ -1698,7 +2874,12 @@ async fn run_rdp_session(
                                             "RDP reactivation failed: invalid static channel chunk size ({static_channel_chunk_size})"
                                         ));
                                     }
-                                    if desktop_size.width != width || desktop_size.height != height {
+                                    let server_layout = seq.monitor_layout();
+                                    if desktop_size.width != width
+                                        || desktop_size.height != height
+                                        || pending_layout.is_some()
+                                        || server_layout.is_some()
+                                    {
                                         if desktop_size.width == 0
                                             || desktop_size.height == 0
                                             || desktop_size.width > MAX_RDP_WIDTH
@@ -1713,10 +2894,62 @@ async fn run_rdp_session(
                                         height = desktop_size.height;
                                         image = DecodedImage::new(PixelFormat::RgbA32, width, height);
                                         frame_dirty = true;
+
+                                        let planned_opt = pending_layout.take();
+                                        let next_layout = server_layout
+                                            .as_ref()
+                                            .and_then(|ml| {
+                                                RdpMonitorLayoutPlan::from_gcc_monitors(
+                                                    &ml.monitors,
+                                                    u32::from(width),
+                                                    u32::from(height),
+                                                )
+                                            })
+                                            .unwrap_or_else(|| {
+                                                if let Some(planned) = planned_opt
+                                                    && planned.virtual_width == u32::from(width)
+                                                    && planned.virtual_height == u32::from(height)
+                                                {
+                                                    planned
+                                                } else if active_layout.virtual_width
+                                                    == u32::from(width)
+                                                    && active_layout.virtual_height
+                                                        == u32::from(height)
+                                                {
+                                                    active_layout.clone()
+                                                } else {
+                                                    RdpMonitorLayoutPlan::from_single_actual(
+                                                        u32::from(width),
+                                                        u32::from(height),
+                                                    )
+                                                }
+                                            });
+                                        active_layout = next_layout;
+                                        if !active_layout
+                                            .monitors
+                                            .iter()
+                                            .any(|m| m.index == active_monitor)
+                                        {
+                                            active_monitor = active_layout
+                                                .monitors
+                                                .iter()
+                                                .find(|m| m.primary)
+                                                .map(|m| m.index)
+                                                .unwrap_or(0);
+                                        }
+                                        subscribed_monitors.retain(|m| {
+                                            active_layout.monitors.iter().any(|am| am.index == *m)
+                                        });
+                                        let (mon_w, mon_h) = active_layout
+                                            .monitor_fb_rect(active_monitor)
+                                            .map(|(_, _, mw, mh)| (mw, mh))
+                                            .unwrap_or((u32::from(width), u32::from(height)));
                                         if ev_tx
-                                            .send(DirectRdpEvent::Resize {
-                                                width: u32::from(width),
-                                                height: u32::from(height),
+                                            .send(DirectRdpEvent::MonitorsChanged {
+                                                monitors: active_layout.monitors.clone(),
+                                                active_monitor,
+                                                width: mon_w,
+                                                height: mon_h,
                                             })
                                             .await
                                             .is_err()
@@ -1760,8 +2993,10 @@ async fn run_rdp_session(
             Some(cmd) = out_rx.recv() => {
                 match cmd {
                     RdpOutbound::Mouse { x, y, mask } => {
+                        let (vx, vy) =
+                            translate_rdp_monitor_mouse(&active_layout, active_monitor, x, y);
                         let mut ops = Vec::with_capacity(4);
-                        ops.push(Operation::MouseMove(MousePosition { x, y }));
+                        ops.push(Operation::MouseMove(MousePosition { x: vx, y: vy }));
 
                         // Left (bit 0 = 1), Middle (bit 1 = 2), Right (bit 2 = 4)
                         for (bit, btn) in [
@@ -1792,6 +3027,75 @@ async fn run_rdp_session(
                         }
                         last_mouse_mask = mask;
 
+                        let events = input_db.apply(ops);
+                        if !events.is_empty()
+                            && let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &events)
+                        {
+                            for out in outputs {
+                                match out {
+                                    ActiveStageOutput::ResponseFrame(frame) if !frame.is_empty() => {
+                                        if tls_framed.write_all(&frame).await.is_err() {
+                                            break 'session;
+                                        }
+                                    }
+                                    ActiveStageOutput::GraphicsUpdate(_) => {
+                                        frame_dirty = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    RdpOutbound::MonitorMouse {
+                        monitor_index,
+                        x,
+                        y,
+                        mask,
+                        delta_y,
+                        delta_x,
+                    } => {
+                        let (vx, vy) =
+                            translate_rdp_monitor_mouse(&active_layout, monitor_index, x, y);
+                        let mut ops = Vec::with_capacity(6);
+                        ops.push(Operation::MouseMove(MousePosition { x: vx, y: vy }));
+                        for (bit, btn) in [
+                            (1u32, RdpMouseButton::Left),
+                            (2u32, RdpMouseButton::Middle),
+                            (4u32, RdpMouseButton::Right),
+                        ] {
+                            let was = (last_mouse_mask & bit) != 0;
+                            let now = (mask & bit) != 0;
+                            if now && !was {
+                                ops.push(Operation::MouseButtonPressed(btn));
+                            } else if !now && was {
+                                ops.push(Operation::MouseButtonReleased(btn));
+                            }
+                        }
+                        if (mask & 8) != 0 && (last_mouse_mask & 8) == 0 {
+                            ops.push(Operation::WheelRotations(WheelRotations {
+                                is_vertical: true,
+                                rotation_units: 120,
+                            }));
+                        }
+                        if (mask & 16) != 0 && (last_mouse_mask & 16) == 0 {
+                            ops.push(Operation::WheelRotations(WheelRotations {
+                                is_vertical: true,
+                                rotation_units: -120,
+                            }));
+                        }
+                        if delta_y != 0 {
+                            ops.push(Operation::WheelRotations(WheelRotations {
+                                is_vertical: true,
+                                rotation_units: delta_y.clamp(-255, 255),
+                            }));
+                        }
+                        if delta_x != 0 {
+                            ops.push(Operation::WheelRotations(WheelRotations {
+                                is_vertical: false,
+                                rotation_units: delta_x.clamp(-255, 255),
+                            }));
+                        }
+                        last_mouse_mask = mask;
                         let events = input_db.apply(ops);
                         if !events.is_empty()
                             && let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &events)
@@ -1868,26 +3172,49 @@ async fn run_rdp_session(
                         }
                     }
                     RdpOutbound::Clipboard(text) => {
-                        if let Ok(mut guard) = local_clipboard.lock() {
-                            *guard = text;
-                        }
-                        if cliprdr_ready {
-                            pending_local_clipboard = false;
-                            if let Some(cliprdr) = active_stage.get_svc_processor_mut::<CliprdrClient>() {
-                                let formats = [
-                                    ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
-                                    ClipboardFormat::new(ClipboardFormatId::CF_TEXT),
-                                ];
-                                if let Ok(msgs) = cliprdr.initiate_copy(&formats)
-                                    && let Ok(frame) = active_stage.process_svc_processor_messages(msgs)
-                                    && !frame.is_empty()
-                                    && tls_framed.write_all(&frame).await.is_err()
-                                {
-                                    break 'session;
-                                }
+                        let formats = {
+                            let mut guard = local_clipboard
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            *guard = LocalRdpClipboard::Text(text);
+                            build_local_clip_formats(&guard)
+                        };
+                        if clip_fifo.ready {
+                            clip_fifo.pending_local_clipboard = false;
+                            if let Some(cliprdr) = active_stage
+                                .get_svc_processor_mut::<BoundedCliprdrSvc>()
+                                && let Ok(msgs) = cliprdr.initiate_copy(&formats)
+                                && let Ok(frame) = active_stage.process_svc_processor_messages(msgs)
+                                && !frame.is_empty()
+                                && tls_framed.write_all(&frame).await.is_err()
+                            {
+                                break 'session;
                             }
                         } else {
-                            pending_local_clipboard = true;
+                            clip_fifo.pending_local_clipboard = true;
+                        }
+                    }
+                    RdpOutbound::ClipboardImage(img) => {
+                        let formats = {
+                            let mut guard = local_clipboard
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            *guard = LocalRdpClipboard::Image(img);
+                            build_local_clip_formats(&guard)
+                        };
+                        if clip_fifo.ready {
+                            clip_fifo.pending_local_clipboard = false;
+                            if let Some(cliprdr) = active_stage
+                                .get_svc_processor_mut::<BoundedCliprdrSvc>()
+                                && let Ok(msgs) = cliprdr.initiate_copy(&formats)
+                                && let Ok(frame) = active_stage.process_svc_processor_messages(msgs)
+                                && !frame.is_empty()
+                                && tls_framed.write_all(&frame).await.is_err()
+                            {
+                                break 'session;
+                            }
+                        } else {
+                            clip_fifo.pending_local_clipboard = true;
                         }
                     }
                     RdpOutbound::Resize { width: req_w, height: req_h } => {
@@ -1896,9 +3223,68 @@ async fn run_rdp_session(
                         let adj_h = req_h.clamp(200, 4096);
                         if let Some(Ok(frame)) = active_stage.encode_resize(adj_w, adj_h, None, None)
                             && !frame.is_empty()
-                            && tls_framed.write_all(&frame).await.is_err()
                         {
-                            break 'session;
+                            pending_layout = Some(RdpMonitorLayoutPlan::single(adj_w, adj_h));
+                            if tls_framed.write_all(&frame).await.is_err() {
+                                break 'session;
+                            }
+                        }
+                    }
+                    RdpOutbound::SelectMonitor(idx) => {
+                        if let Some((_, _, mw, mh)) = active_layout.monitor_fb_rect(idx) {
+                            active_monitor = idx;
+                            frame_dirty = true;
+                            if ev_tx
+                                .send(DirectRdpEvent::MonitorsChanged {
+                                    monitors: active_layout.monitors.clone(),
+                                    active_monitor,
+                                    width: mw,
+                                    height: mh,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break 'session;
+                            }
+                        }
+                    }
+                    RdpOutbound::SubscribeMonitors(monitors) => {
+                        subscribed_monitors = monitors
+                            .into_iter()
+                            .filter(|m| active_layout.monitors.iter().any(|am| am.index == *m))
+                            .take(MAX_RDP_MONITORS)
+                            .collect();
+                        if !subscribed_monitors.is_empty() {
+                            frame_dirty = true;
+                        }
+                    }
+                    RdpOutbound::SetMonitorLayout(preset) => {
+                        let plan = tokio::task::spawn_blocking(move || {
+                            build_rdp_monitor_layout(preset, base_w, base_h, None)
+                        })
+                        .await
+                        .ok();
+                        if let Some(plan) = plan
+                            && let Ok(raw_disp_layout) = plan.to_display_control_layout()
+                        {
+                            let fitted_disp = match active_stage.display_control_capabilities() {
+                                Some(caps) => raw_disp_layout
+                                    .fit_to_capabilities(&caps)
+                                    .unwrap_or(raw_disp_layout),
+                                None => raw_disp_layout,
+                            };
+                            let fitted_plan =
+                                RdpMonitorLayoutPlan::from_display_control_layout(&fitted_disp)
+                                    .unwrap_or(plan);
+                            if let Some(Ok(frame)) =
+                                active_stage.encode_monitor_layout(&fitted_disp)
+                                && !frame.is_empty()
+                            {
+                                pending_layout = Some(fitted_plan);
+                                if tls_framed.write_all(&frame).await.is_err() {
+                                    break 'session;
+                                }
+                            }
                         }
                     }
                     RdpOutbound::Close => {
@@ -1919,47 +3305,55 @@ async fn run_rdp_session(
             Some(clip_cmd) = clip_cmd_rx.recv() => {
                 match clip_cmd {
                     ClipCmd::Ready => {
-                        cliprdr_ready = true;
-                        if pending_local_clipboard {
-                            pending_local_clipboard = false;
-                            let has_text = local_clipboard
-                                .lock()
-                                .map(|s| !s.is_empty())
-                                .unwrap_or(false);
-                            if has_text
-                                && let Some(cliprdr) = active_stage.get_svc_processor_mut::<CliprdrClient>()
+                        let (should_advertise, deferred_paste) = clip_fifo.on_ready();
+                        if should_advertise {
+                            let formats = {
+                                let guard = local_clipboard
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                build_local_clip_formats(&guard)
+                            };
+                            if !formats.is_empty()
+                                && let Some(cliprdr) = active_stage
+                                    .get_svc_processor_mut::<BoundedCliprdrSvc>()
+                                && let Ok(msgs) = cliprdr.initiate_copy(&formats)
+                                && let Ok(frame) = active_stage.process_svc_processor_messages(msgs)
+                                && !frame.is_empty()
+                                && tls_framed.write_all(&frame).await.is_err()
                             {
-                                let formats = [
-                                    ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
-                                    ClipboardFormat::new(ClipboardFormatId::CF_TEXT),
-                                ];
-                                if let Ok(msgs) = cliprdr.initiate_copy(&formats)
-                                    && let Ok(frame) = active_stage.process_svc_processor_messages(msgs)
-                                    && !frame.is_empty()
-                                    && tls_framed.write_all(&frame).await.is_err()
-                                {
+                                break 'session;
+                            }
+                        }
+                        if let Some((fmt_id, kind)) = deferred_paste
+                            && let Some(cliprdr) =
+                                active_stage.get_svc_processor_mut::<BoundedCliprdrSvc>()
+                        {
+                            suppress_sync_paste_err.store(true, Ordering::Release);
+                            let res = cliprdr.initiate_paste_if_nonempty(fmt_id);
+                            suppress_sync_paste_err.store(false, Ordering::Release);
+                            if let Ok(Some(msgs)) = res
+                                && let Ok(frame) = active_stage.process_svc_processor_messages(msgs)
+                                && !frame.is_empty()
+                            {
+                                clip_fifo.record_paste_sent(kind);
+                                if tls_framed.write_all(&frame).await.is_err() {
                                     break 'session;
                                 }
                             }
                         }
                     }
                     ClipCmd::AdvertiseLocal => {
-                        let has_text = local_clipboard
-                            .lock()
-                            .map(|s| !s.is_empty())
-                            .unwrap_or(false);
-                        if has_text {
-                            pending_local_clipboard = false;
-                        }
-                        let formats: Vec<ClipboardFormat> = if has_text {
-                            vec![
-                                ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
-                                ClipboardFormat::new(ClipboardFormatId::CF_TEXT),
-                            ]
-                        } else {
-                            Vec::new()
+                        let formats = {
+                            let guard = local_clipboard
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            build_local_clip_formats(&guard)
                         };
-                        if let Some(cliprdr) = active_stage.get_svc_processor_mut::<CliprdrClient>()
+                        if !formats.is_empty() {
+                            clip_fifo.pending_local_clipboard = false;
+                        }
+                        if let Some(cliprdr) = active_stage
+                            .get_svc_processor_mut::<BoundedCliprdrSvc>()
                             && let Ok(msgs) = cliprdr.initiate_copy(&formats)
                             && let Ok(frame) = active_stage.process_svc_processor_messages(msgs)
                             && !frame.is_empty()
@@ -1968,51 +3362,182 @@ async fn run_rdp_session(
                             break 'session;
                         }
                     }
-                    ClipCmd::InitiatePaste(fmt_id) => {
-                        if let Some(cliprdr) = active_stage.get_svc_processor_mut::<CliprdrClient>()
-                            && let Ok(msgs) = cliprdr.initiate_paste(fmt_id)
-                            && let Ok(frame) = active_stage.process_svc_processor_messages(msgs)
-                            && !frame.is_empty()
-                            && tls_framed.write_all(&frame).await.is_err()
+                    ClipCmd::RemoteCopyAvailable { format_id, kind } => {
+                        if let Some((fmt_id, req_kind)) = clip_fifo.on_remote_copy(format_id, kind)
+                            && let Some(cliprdr) =
+                                active_stage.get_svc_processor_mut::<BoundedCliprdrSvc>()
                         {
-                            break 'session;
+                            suppress_sync_paste_err.store(true, Ordering::Release);
+                            let res = cliprdr.initiate_paste_if_nonempty(fmt_id);
+                            suppress_sync_paste_err.store(false, Ordering::Release);
+                            if let Ok(Some(msgs)) = res
+                                && let Ok(frame) = active_stage.process_svc_processor_messages(msgs)
+                                && !frame.is_empty()
+                            {
+                                clip_fifo.record_paste_sent(req_kind);
+                                if tls_framed.write_all(&frame).await.is_err() {
+                                    break 'session;
+                                }
+                            }
+                        }
+                    }
+                    ClipCmd::RemoteFormatDataResponse(raw_opt) => {
+                        match clip_fifo.on_remote_format_data_response(raw_opt.as_deref()) {
+                            Some(RemoteClipAction::Text(text)) => {
+                                if ev_tx.send(DirectRdpEvent::Clipboard(text)).await.is_err() {
+                                    break 'session;
+                                }
+                            }
+                            Some(RemoteClipAction::Image { is_png, bytes }) => {
+                                if let Ok(permit) = clip_decode_sem.clone().try_acquire_owned() {
+                                    let tx = clip_decoded_img_tx.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let _permit = permit;
+                                        let decoded = if is_png {
+                                            decode_raw_png_to_clipboard_image(&bytes)
+                                        } else {
+                                            decode_dib_to_clipboard_png(&bytes)
+                                        };
+                                        match decoded {
+                                            Ok(img) => {
+                                                let _ = tx.blocking_send(img);
+                                            }
+                                            Err(err) => {
+                                                tracing::debug!(
+                                                    "Ignored invalid remote RDP clipboard image: {err}"
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            None => {}
                         }
                     }
                     ClipCmd::RespondFormatData(fmt_id) => {
-                        let text = local_clipboard
+                        clip_fifo.enqueue_format_data_request(fmt_id);
+                        let snapshot = local_clipboard
                             .lock()
-                            .map(|s| s.clone())
-                            .unwrap_or_default();
-                        let crlf = text.replace("\r\n", "\n").replace('\n', "\r\n");
-                        let response = if fmt_id == ClipboardFormatId::CF_UNICODETEXT {
-                            let mut bytes = Vec::with_capacity((crlf.len() + 1) * 2);
-                            for u in crlf.encode_utf16() {
-                                bytes.extend_from_slice(&u.to_le_bytes());
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        while let Some(step) = clip_fifo.pop_next_format_data_step(&snapshot) {
+                            match step {
+                                FormatDataRequestStep::Immediate(response) => {
+                                    if let Some(cliprdr) = active_stage
+                                        .get_svc_processor_mut::<BoundedCliprdrSvc>()
+                                        && let Ok(msgs) = cliprdr.submit_format_data(response)
+                                        && let Ok(frame) =
+                                            active_stage.process_svc_processor_messages(msgs)
+                                        && !frame.is_empty()
+                                        && tls_framed.write_all(&frame).await.is_err()
+                                    {
+                                        break 'session;
+                                    }
+                                }
+                                FormatDataRequestStep::SpawnDibEncode { image, v5 } => {
+                                    let tx = clip_encoded_rsp_tx.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let rsp = match encode_clipboard_png_to_dib(&image, v5) {
+                                            Ok(dib) => OwnedFormatDataResponse::new_data(dib),
+                                            Err(err) => {
+                                                tracing::debug!(
+                                                    "Failed encoding RDP clipboard DIB: {err}"
+                                                );
+                                                OwnedFormatDataResponse::new_error()
+                                            }
+                                        };
+                                        let _ = tx.blocking_send(rsp);
+                                    });
+                                    break;
+                                }
                             }
-                            bytes.extend_from_slice(&0u16.to_le_bytes());
-                            OwnedFormatDataResponse::new_data(bytes)
-                        } else if fmt_id == ClipboardFormatId::CF_TEXT {
-                            let mut bytes = encode_windows_1252(&crlf);
-                            bytes.push(0);
-                            OwnedFormatDataResponse::new_data(bytes)
-                        } else {
-                            OwnedFormatDataResponse::new_error()
-                        };
-                        if let Some(cliprdr) = active_stage.get_svc_processor_mut::<CliprdrClient>()
-                            && let Ok(msgs) = cliprdr.submit_format_data(response)
-                            && let Ok(frame) = active_stage.process_svc_processor_messages(msgs)
-                            && !frame.is_empty()
-                            && tls_framed.write_all(&frame).await.is_err()
-                        {
-                            break 'session;
-                        }
-                    }
-                    ClipCmd::EmitRemoteClipboard(text) => {
-                        if ev_tx.send(DirectRdpEvent::Clipboard(text)).await.is_err() {
-                            break 'session;
                         }
                     }
                 }
+            }
+
+            Some(encoded_rsp) = clip_encoded_rsp_rx.recv() => {
+                if let Some(cliprdr) = active_stage
+                    .get_svc_processor_mut::<BoundedCliprdrSvc>()
+                    && let Ok(msgs) = cliprdr.submit_format_data(encoded_rsp)
+                    && let Ok(frame) = active_stage.process_svc_processor_messages(msgs)
+                    && !frame.is_empty()
+                    && tls_framed.write_all(&frame).await.is_err()
+                {
+                    break 'session;
+                }
+                clip_fifo.finish_dib_encode();
+                // Drain any queued FormatDataRequests in strict [MS-RDPECLIP] 3.1.5.4.2 FIFO order.
+                let snapshot = local_clipboard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                while let Some(step) = clip_fifo.pop_next_format_data_step(&snapshot) {
+                    match step {
+                        FormatDataRequestStep::Immediate(response) => {
+                            if let Some(cliprdr) =
+                                active_stage.get_svc_processor_mut::<BoundedCliprdrSvc>()
+                                && let Ok(msgs) = cliprdr.submit_format_data(response)
+                                && let Ok(frame) = active_stage.process_svc_processor_messages(msgs)
+                                && !frame.is_empty()
+                                && tls_framed.write_all(&frame).await.is_err()
+                            {
+                                break 'session;
+                            }
+                        }
+                        FormatDataRequestStep::SpawnDibEncode { image, v5 } => {
+                            let tx = clip_encoded_rsp_tx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let rsp = match encode_clipboard_png_to_dib(&image, v5) {
+                                    Ok(dib) => OwnedFormatDataResponse::new_data(dib),
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            "Failed encoding RDP clipboard DIB: {err}"
+                                        );
+                                        OwnedFormatDataResponse::new_error()
+                                    }
+                                };
+                                let _ = tx.blocking_send(rsp);
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+
+            Some(decoded_img) = clip_decoded_img_rx.recv() => {
+                if ev_tx
+                    .send(DirectRdpEvent::ClipboardImage(decoded_img))
+                    .await
+                    .is_err()
+                {
+                    break 'session;
+                }
+            }
+
+            Some(()) = rdpdr_wake_rx.recv(), if rdp_drive_enabled => {
+                if let Some(rdpdr) = active_stage.get_svc_processor_mut::<BoundedRdpdrSvc>()
+                    && let Ok(msgs) = rdpdr.poll_deferred_messages()
+                    && !msgs.is_empty()
+                {
+                    match active_stage.process_svc_processor_messages(
+                        SvcProcessorMessages::<BoundedRdpdrSvc>::new(msgs),
+                    ) {
+                        Ok(frame) if !frame.is_empty() => {
+                            if tls_framed.write_all(&frame).await.is_err() {
+                                break 'session;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!("Failed encoding deferred RDPDR completion frame: {err}");
+                        }
+                    }
+                }
+            }
+
+            Some(activity) = rdpdr_act_rx.recv(), if rdp_drive_enabled => {
+                let _ = ev_tx.try_send(DirectRdpEvent::DriveActivity(activity));
             }
 
             Ok(()) = audio_status_rx.changed() => {
@@ -2033,4 +3558,230 @@ async fn run_rdp_session(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rdp_monitor_layout_presets_negative_left_coords_cropping_and_mouse_translation() {
+        // 1. Dual 1080p preset
+        let dual = build_rdp_monitor_layout(RdpMonitorLayoutPreset::Dual1080p, 1920, 1080, None);
+        assert_eq!(dual.monitors.len(), 2);
+        assert_eq!((dual.virtual_width, dual.virtual_height), (3840, 1080));
+        assert_eq!(dual.monitor_fb_rect(0), Some((0, 0, 1920, 1080)));
+        assert_eq!(dual.monitor_fb_rect(1), Some((1920, 0, 1920, 1080)));
+        assert_eq!(translate_rdp_monitor_mouse(&dual, 0, 100, 200), (100, 200));
+        assert_eq!(translate_rdp_monitor_mouse(&dual, 1, 100, 200), (2020, 200));
+        let (gcc, ext) = dual.to_gcc_monitor_data();
+        assert_eq!(gcc.monitors.len(), 2);
+        assert_eq!(ext.extended_monitors_info.len(), 2);
+        // Inclusive MS-RDPBCGR bounds: right = left + w - 1, bottom = top + h - 1
+        assert_eq!(
+            (gcc.monitors[0].left, gcc.monitors[0].right, gcc.monitors[0].bottom),
+            (0, 1919, 1079)
+        );
+        assert_eq!(
+            (gcc.monitors[1].left, gcc.monitors[1].right, gcc.monitors[1].bottom),
+            (1920, 3839, 1079)
+        );
+        assert!(dual.to_display_control_layout().is_ok());
+
+        // 2. MatchLocal with a secondary monitor positioned to the LEFT (negative x = -1280)
+        let local_neg = vec![
+            MonitorInfo {
+                index: 0,
+                name: "Left".into(),
+                width: 1280,
+                height: 720,
+                x: -1280,
+                y: 0,
+                primary: false,
+                hdr: false,
+            },
+            MonitorInfo {
+                index: 1,
+                name: "Primary".into(),
+                width: 1920,
+                height: 1080,
+                x: 0,
+                y: 0,
+                primary: true,
+                hdr: false,
+            },
+        ];
+        let plan = build_rdp_monitor_layout(
+            RdpMonitorLayoutPreset::MatchLocal,
+            1920,
+            1080,
+            Some(&local_neg),
+        );
+        assert_eq!(plan.monitors.len(), 2);
+        assert!(plan.monitors[0].primary);
+        assert_eq!((plan.monitors[0].x, plan.monitors[0].y), (0, 0));
+        assert_eq!((plan.monitors[1].x, plan.monitors[1].y), (-1280, 0));
+        assert_eq!((plan.virtual_origin_x, plan.virtual_origin_y), (-1280, 0));
+        assert_eq!((plan.virtual_width, plan.virtual_height), (3200, 1080));
+        // Primary sits at fb_x=1280 inside virtual framebuffer; left monitor sits at fb_x=0!
+        assert_eq!(plan.monitor_fb_rect(0), Some((1280, 0, 1920, 1080)));
+        assert_eq!(plan.monitor_fb_rect(1), Some((0, 0, 1280, 720)));
+        assert_eq!(translate_rdp_monitor_mouse(&plan, 0, 50, 60), (1330, 60));
+        assert_eq!(translate_rdp_monitor_mouse(&plan, 1, 50, 60), (50, 60));
+        assert!(plan.to_display_control_layout().is_ok());
+
+        // 3. MatchLocal exceeding 7680px width scales down & stays strictly within 7680x4320
+        let ultra: Vec<MonitorInfo> = (0..4)
+            .map(|i| MonitorInfo {
+                index: i,
+                name: format!("4K-{i}"),
+                width: 3840,
+                height: 2160,
+                x: (i as i32) * 3840,
+                y: 0,
+                primary: i == 0,
+                hdr: false,
+            })
+            .collect();
+        let clamped = build_rdp_monitor_layout(
+            RdpMonitorLayoutPreset::MatchLocal,
+            1920,
+            1080,
+            Some(&ultra),
+        );
+        assert!(clamped.virtual_width <= u32::from(MAX_RDP_WIDTH));
+        assert!(clamped.virtual_height <= u32::from(MAX_RDP_HEIGHT));
+        for m in &clamped.monitors {
+            assert_eq!(m.width % 2, 0);
+            assert!(m.width >= 200 && m.height >= 200);
+        }
+        assert!(clamped.to_display_control_layout().is_ok());
+
+        // 4. RGBA sub-rect cropping extracts exact pixel values
+        let mut virtual_fb = vec![0u8; 4 * 2 * 4];
+        // Left 2x2 red, right 2x2 blue
+        for y in 0..2usize {
+            for x in 0..4usize {
+                let off = (y * 4 + x) * 4;
+                if x < 2 {
+                    virtual_fb[off..off + 4].copy_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    virtual_fb[off..off + 4].copy_from_slice(&[0, 0, 255, 255]);
+                }
+            }
+        }
+        let left_crop = crop_rgba_subrect(&virtual_fb, 4, 2, 0, 0, 2, 2).unwrap();
+        let right_crop = crop_rgba_subrect(&virtual_fb, 4, 2, 2, 0, 2, 2).unwrap();
+        assert_eq!(&left_crop[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&right_crop[0..4], &[0, 0, 255, 255]);
+        assert!(crop_rgba_subrect(&virtual_fb, 4, 2, 3, 0, 2, 2).is_none());
+    }
+
+    #[test]
+    fn cliprdr_backend_prefers_text_then_png_then_dibv5_then_dib_and_enforces_fifo() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut backend = AgentCliprdrBackend {
+            cmd_tx: tx,
+            suppress_sync_paste_err: Arc::new(AtomicBool::new(false)),
+        };
+
+        // 1. Format preference: PNG > CF_DIBV5 > CF_DIB when image-only
+        backend.on_remote_copy(&[
+            ClipboardFormat::new(ClipboardFormatId::CF_DIB),
+            ClipboardFormat::new(ClipboardFormatId(0xC042))
+                .with_name(ClipboardFormatName::new_static("PNG")),
+            ClipboardFormat::new(ClipboardFormatId::CF_DIBV5),
+        ]);
+        match rx.try_recv().unwrap() {
+            ClipCmd::RemoteCopyAvailable { format_id, kind } => {
+                assert_eq!(format_id, ClipboardFormatId(0xC042));
+                assert_eq!(kind, RequestedClipKind::Png);
+            }
+            other => panic!("expected RemoteCopyAvailable(0xC042, Png), got {other:?}"),
+        }
+
+        // DIBV5 preferred over DIB when PNG is absent
+        backend.on_remote_copy(&[
+            ClipboardFormat::new(ClipboardFormatId::CF_DIB),
+            ClipboardFormat::new(ClipboardFormatId::CF_DIBV5),
+        ]);
+        match rx.try_recv().unwrap() {
+            ClipCmd::RemoteCopyAvailable { format_id, kind } => {
+                assert_eq!(format_id, ClipboardFormatId::CF_DIBV5);
+                assert_eq!(kind, RequestedClipKind::Dib);
+            }
+            other => panic!("expected RemoteCopyAvailable(CF_DIBV5, Dib), got {other:?}"),
+        }
+
+        // 2. Pre-Ready remote FormatList does NOT desync FIFO; deferred paste runs once Ready fires
+        let mut fifo = RdpClipFifoState::default();
+        assert!(fifo
+            .on_remote_copy(ClipboardFormatId::CF_UNICODETEXT, RequestedClipKind::UnicodeText)
+            .is_none());
+        assert!(fifo.in_flight_remote_pastes.is_empty());
+        let (_, deferred) = fifo.on_ready();
+        assert_eq!(
+            deferred,
+            Some((
+                ClipboardFormatId::CF_UNICODETEXT,
+                RequestedClipKind::UnicodeText
+            ))
+        );
+        // Simulate wire initiate_paste succeeding for deferred text, then PNG
+        fifo.record_paste_sent(RequestedClipKind::UnicodeText);
+        assert_eq!(
+            fifo.on_remote_copy(ClipboardFormatId(0xC042), RequestedClipKind::Png),
+            Some((ClipboardFormatId(0xC042), RequestedClipKind::Png))
+        );
+        fifo.record_paste_sent(RequestedClipKind::Png);
+        // Error response for first request pops Text cleanly without misaligning second PNG response
+        assert_eq!(fifo.on_remote_format_data_response(None), None);
+        assert_eq!(
+            fifo.on_remote_format_data_response(Some(&[0x89, b'P', b'N', b'G'])),
+            Some(RemoteClipAction::Image {
+                is_png: true,
+                bytes: vec![0x89, b'P', b'N', b'G'],
+            })
+        );
+
+        // 3. Server FormatDataRequest FIFO: DIBV5 (async) followed by PNG (sync) MUST wait until
+        //    DIBV5 finishes before PNG response is submitted ([MS-RDPECLIP] 3.1.5.4.2).
+        let dummy = Arc::new(NativeClipboardImage {
+            width: 1,
+            height: 1,
+            png_bytes: vec![0x89, b'P', b'N', b'G'],
+        });
+        let local = LocalRdpClipboard::Image(dummy);
+        let fmts = build_local_clip_formats(&local);
+        assert_eq!(fmts.len(), 3);
+        assert_eq!(fmts[0].id, RDP_CLIP_FMT_PNG_ID);
+        assert_eq!(fmts[1].id, ClipboardFormatId::CF_DIBV5);
+        assert_eq!(fmts[2].id, ClipboardFormatId::CF_DIB);
+
+        fifo.enqueue_format_data_request(ClipboardFormatId::CF_DIBV5);
+        fifo.enqueue_format_data_request(RDP_CLIP_FMT_PNG_ID);
+        assert!(matches!(
+            fifo.pop_next_format_data_step(&local),
+            Some(FormatDataRequestStep::SpawnDibEncode { v5: true, .. })
+        ));
+        // While DIBV5 encode is in flight, PNG MUST stay queued (cannot overtake!)
+        assert!(fifo.pop_next_format_data_step(&local).is_none());
+        fifo.finish_dib_encode();
+        match fifo.pop_next_format_data_step(&local) {
+            Some(FormatDataRequestStep::Immediate(rsp)) => {
+                assert!(!rsp.is_error());
+                assert_eq!(rsp.data(), &[0x89, b'P', b'N', b'G']);
+            }
+            _ => panic!("expected queued PNG response after DIBV5 completion"),
+        }
+
+        // 4. Server-reported MonitorLayoutPdu adoption (`from_gcc_monitors`)
+        let dual = build_rdp_monitor_layout(RdpMonitorLayoutPreset::Dual1080p, 1920, 1080, None);
+        let (gcc, _) = dual.to_gcc_monitor_data();
+        let adopted = RdpMonitorLayoutPlan::from_gcc_monitors(&gcc.monitors, 3840, 1080)
+            .expect("adopt valid server MonitorLayoutPdu");
+        assert_eq!(adopted, dual);
+        // Mismatched desktop size is rejected cleanly
+        assert!(RdpMonitorLayoutPlan::from_gcc_monitors(&gcc.monitors, 1920, 1080).is_none());
+    }
 }

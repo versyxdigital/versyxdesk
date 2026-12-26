@@ -35564,3 +35564,101 @@ async fn m16_phase2_quic_input_media_tiles_suppression_and_legacy_bulk_lazy_open
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn m16_phase3_rdp_clipboard_dib_multimonitor_and_drive_integration() {
+    use versyxdesk_core::desktop::clipboard_image::{
+        decode_dib_to_clipboard_png, decode_raw_png_to_clipboard_image,
+        encode_clipboard_png_to_dib, encode_rgba_to_clipboard_png,
+    };
+    use versyxdesk_core::desktop::direct_rdp::{
+        build_rdp_monitor_layout, crop_rgba_subrect, translate_rdp_monitor_mouse,
+    };
+    use versyxdesk_core::desktop::rdp_drive::{
+        copy_local_file_to_rdp_shared_dir, display_rdp_shared_dir,
+        resolve_and_prepare_rdp_shared_dir, write_bytes_to_rdp_shared_dir,
+    };
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::types::{HostConfig, RdpMonitorLayoutPreset};
+
+    // 1. CLIPRDR PNG <-> CF_DIB / CF_DIBV5 round-trip
+    let encoded = encode_rgba_to_clipboard_png(
+        3,
+        2,
+        &[
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255, 0, 255, 255, 255,
+            255, 0, 255, 255,
+        ],
+    )
+    .unwrap();
+    let img = decode_raw_png_to_clipboard_image(&encoded.png_bytes).unwrap();
+    assert_eq!((img.width, img.height), (3, 2));
+    let dib_v3 = encode_clipboard_png_to_dib(&img, false).unwrap();
+    let dib_v5 = encode_clipboard_png_to_dib(&img, true).unwrap();
+    let rt_v3 = decode_dib_to_clipboard_png(&dib_v3).unwrap();
+    let rt_v5 = decode_dib_to_clipboard_png(&dib_v5).unwrap();
+    assert_eq!((rt_v3.width, rt_v3.height), (3, 2));
+    assert_eq!((rt_v5.width, rt_v5.height), (3, 2));
+    assert!(decode_dib_to_clipboard_png(&[0u8; 16]).is_err());
+
+    // 2. Multi-monitor RDP layout presets, cropping, and mouse translation
+    let dual = build_rdp_monitor_layout(RdpMonitorLayoutPreset::Dual1080p, 1920, 1080, None);
+    assert_eq!(dual.monitors.len(), 2);
+    assert_eq!((dual.virtual_width, dual.virtual_height), (3840, 1080));
+    assert_eq!(translate_rdp_monitor_mouse(&dual, 0, 50, 75), (50, 75));
+    assert_eq!(translate_rdp_monitor_mouse(&dual, 1, 50, 75), (1970, 75));
+    let (gcc, gcc_ext) = dual.to_gcc_monitor_data();
+    assert_eq!(gcc.monitors.len(), 2);
+    assert_eq!(gcc_ext.extended_monitors_info.len(), 2);
+    assert_eq!(gcc.monitors[0].right, 1919);
+    assert_eq!(gcc.monitors[1].left, 1920);
+    assert_eq!(gcc.monitors[1].right, 3839);
+
+    let full_rgba = vec![0xAAu8; 4 * 4 * 4];
+    let sub = crop_rgba_subrect(&full_rgba, 4, 4, 2, 1, 2, 2).unwrap();
+    assert_eq!(sub.len(), 2 * 2 * 4);
+    assert!(crop_rgba_subrect(&full_rgba, 4, 4, 3, 0, 2, 2).is_none());
+
+    // 3. RDP Shared Drive directory preparation, validation, and collision-safe copies
+    let tmp = std::env::temp_dir().join(format!(
+        "vxd-m16-p3-int-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let share = tmp.join("share");
+    let src_dir = tmp.join("src");
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let src_file = src_dir.join("deck.txt");
+    std::fs::write(&src_file, b"slide-deck").unwrap();
+
+    assert!(resolve_and_prepare_rdp_shared_dir(Some(r"\\server\share")).is_err());
+    assert!(resolve_and_prepare_rdp_shared_dir(Some(r"C:\")).is_err());
+    let canon = resolve_and_prepare_rdp_shared_dir(Some(&share.to_string_lossy())).unwrap();
+    assert!(!display_rdp_shared_dir(&canon).starts_with(r"\\?\"));
+
+    let (_, copied_name, copied_len) =
+        copy_local_file_to_rdp_shared_dir(&canon, &src_file).unwrap();
+    assert_eq!(copied_name, "deck.txt");
+    assert_eq!(copied_len, 10);
+    let (_, second_name, _) =
+        write_bytes_to_rdp_shared_dir(&canon, "deck.txt", b"v2").unwrap();
+    assert_eq!(second_name, "deck (1).txt");
+
+    // 4. Sandbox session rejects RDP-only helpers fail-closed
+    let sb_host: HostConfig = serde_json::from_value(serde_json::json!({
+        "id": "sb-m16-p3",
+        "name": "Sandbox",
+        "protocol": "sandbox",
+        "hostname": "127.0.0.1",
+        "port": 0,
+        "createdAt": "2026-01-01T00:00:00Z",
+        "updatedAt": "2026-01-01T00:00:00Z"
+    }))
+    .expect("valid sandbox HostConfig");
+    let sb = DesktopSession::new(sb_host, Some(1280), Some(720));
+    assert!(sb.copy_file_to_rdp_shared_drive(src_file).await.is_err());
+    assert!(!sb.set_rdp_monitor_layout(RdpMonitorLayoutPreset::Dual1080p));
+    sb.dispose();
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

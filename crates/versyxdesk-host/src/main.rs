@@ -88,10 +88,11 @@ use versyxdesk_core::desktop::quic_transport::{
     AudioDatagramSendResult, Connection as QuicConnection, ConnectionError as QuicConnectionError,
     Endpoint as QuicEndpoint, QUIC_ERR_AUTH_FAILED, QUIC_ERR_DISALLOWED_MESSAGE,
     QUIC_ERR_GRACEFUL_CLOSE, QUIC_ERR_INVALID_LANE, QUIC_ERR_PREAUTH_VIOLATION,
-    QUIC_ERR_PROTOCOL_ERROR, QuicLaneId, RecvStream as QuicRecvStream, SendStream as QuicSendStream,
-    VarInt as QuicVarInt, bind_quic_server_endpoint, host_outbound_lane_for_message,
-    is_allowed_on_client_to_host_lane, read_lane_header, try_send_audio_datagram,
-    write_lane_header,
+    QUIC_ERR_PROTOCOL_ERROR, QUIC_TAILSCALE_SAFE_MTU_UPPER_BOUND, QuicLaneId,
+    RecvStream as QuicRecvStream, SendStream as QuicSendStream, VarInt as QuicVarInt,
+    bind_quic_server_endpoint, build_quic_server_config_with_mtu_cap,
+    host_outbound_lane_for_message, is_allowed_on_client_to_host_lane, is_tailscale_ip,
+    read_lane_header, try_send_audio_datagram, write_lane_header,
 };
 use versyxdesk_core::desktop::ui_tree::{UiTreeRequestPayload, UiTreeResponsePayload};
 use versyxdesk_core::store::config::restrict_path_to_owner;
@@ -3333,6 +3334,23 @@ impl SharedHostState {
         self.input.release_all();
     }
 
+    pub fn clear_host_log(&self) -> Result<(), String> {
+        if self.log_path.as_os_str().is_empty() {
+            return Err("Host log path is unavailable".into());
+        }
+        if let Some((active_path, tx)) = HOST_LOG_CONTROL.get()
+            && active_path == &self.log_path
+        {
+            let (reply_tx, reply_rx) = std_mpsc::sync_channel::<Result<(), String>>(1);
+            tx.send(HostLogCommand::Clear(reply_tx))
+                .map_err(|_| "Host log writer is unavailable".to_string())?;
+            return reply_rx
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|_| "Timed out waiting for host log writer to clear log".to_string())?;
+        }
+        truncate_host_log_files_safely(&self.log_path).map(|_| ())
+    }
+
     pub fn request_shutdown(&self) {
         tracing::info!("Shutting down VersyxDesk Native Host...");
         self.pending_knocks
@@ -3578,21 +3596,57 @@ async fn run_client_audio_task_scoped(
     }
 }
 
+/// Commands sent to the dedicated non-blocking host log writer thread.
+enum HostLogCommand {
+    Write(Vec<u8>),
+    Clear(std_mpsc::SyncSender<Result<(), String>>),
+}
+
+static HOST_LOG_CONTROL: std::sync::OnceLock<(PathBuf, std_mpsc::SyncSender<HostLogCommand>)> =
+    std::sync::OnceLock::new();
+
+/// Truncates `log_path` in place (preserving NTFS ACLs such as `%ProgramData%\VersyxDesk-Host`'s
+/// `SYSTEM` + `Administrators` DACL) and removes any rotated `host.log.1`, refusing symlinks or
+/// NTFS reparse points. Returns the newly opened writable `File` handle.
+fn truncate_host_log_files_safely(log_path: &Path) -> Result<std::fs::File, String> {
+    if let Some(parent) = log_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        updater::reject_ancestors_reparse_points(parent)?;
+        fs::create_dir_all(parent).map_err(|e| format!("Failed creating log directory: {e}"))?;
+        updater::reject_symlink_or_reparse_point(parent)?;
+    }
+    updater::reject_symlink_or_reparse_point(log_path)?;
+    let rotated = log_path.with_extension("log.1");
+    if updater::reject_symlink_or_reparse_point(&rotated).is_ok()
+        && fs::symlink_metadata(&rotated).is_ok_and(|m| m.is_file())
+    {
+        let _ = fs::remove_file(&rotated);
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(log_path)
+        .map_err(|e| format!("Failed truncating host log: {e}"))?;
+    Ok(file)
+}
+
 /// Non-blocking log writer that forwards log bytes over a bounded channel to a single dedicated
 /// background thread which handles BOTH `<data_dir>/host.log` (with 10 MiB rotation) AND stdout.
 /// This guarantees neither disk I/O nor Windows Console Quick-Edit selection can ever stall Tokio or DXGI!
 #[derive(Clone)]
 struct NonBlockingHostLogMakeWriter {
-    log_tx: std_mpsc::SyncSender<Vec<u8>>,
+    log_tx: std_mpsc::SyncSender<HostLogCommand>,
 }
 
 struct NonBlockingHostLogWriter {
-    log_tx: std_mpsc::SyncSender<Vec<u8>>,
+    log_tx: std_mpsc::SyncSender<HostLogCommand>,
 }
 
 impl Write for NonBlockingHostLogWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let _ = self.log_tx.try_send(buf.to_vec());
+        let _ = self.log_tx.try_send(HostLogCommand::Write(buf.to_vec()));
         Ok(buf.len())
     }
 
@@ -3615,7 +3669,8 @@ fn init_non_blocking_logging(data_dir: &Path) -> PathBuf {
     let _ = fs::create_dir_all(data_dir);
     let log_path = data_dir.join("host.log");
     let log_path_bg = log_path.clone();
-    let (tx, rx) = std_mpsc::sync_channel::<Vec<u8>>(512);
+    let (tx, rx) = std_mpsc::sync_channel::<HostLogCommand>(512);
+    let _ = HOST_LOG_CONTROL.set((log_path.clone(), tx.clone()));
     std::thread::spawn(move || {
         let mut file = OpenOptions::new()
             .create(true)
@@ -3628,28 +3683,56 @@ fn init_non_blocking_logging(data_dir: &Path) -> PathBuf {
             .map(|m| m.len())
             .unwrap_or(0);
         let stdout = std::io::stdout();
-        while let Ok(chunk) = rx.recv() {
-            if written_bytes.saturating_add(chunk.len() as u64) > MAX_LOG_FILE_BYTES {
-                drop(file.take());
-                let rotated = log_path_bg.with_extension("log.1");
-                let _ = fs::remove_file(&rotated);
-                let _ = fs::rename(&log_path_bg, &rotated);
-                file = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&log_path_bg)
-                    .ok();
-                written_bytes = 0;
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                HostLogCommand::Clear(reply_tx) => {
+                    drop(file.take());
+                    match truncate_host_log_files_safely(&log_path_bg) {
+                        Ok(fresh) => {
+                            file = Some(fresh);
+                            written_bytes = 0;
+                            let _ = reply_tx.send(Ok(()));
+                        }
+                        Err(err) => {
+                            // Reopen best-effort so future log entries aren't silently dropped.
+                            file = OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&log_path_bg)
+                                .ok();
+                            written_bytes = file
+                                .as_ref()
+                                .and_then(|f| f.metadata().ok())
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            let _ = reply_tx.send(Err(err));
+                        }
+                    }
+                }
+                HostLogCommand::Write(chunk) => {
+                    if written_bytes.saturating_add(chunk.len() as u64) > MAX_LOG_FILE_BYTES {
+                        drop(file.take());
+                        let rotated = log_path_bg.with_extension("log.1");
+                        let _ = fs::remove_file(&rotated);
+                        let _ = fs::rename(&log_path_bg, &rotated);
+                        file = OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .truncate(true)
+                            .open(&log_path_bg)
+                            .ok();
+                        written_bytes = 0;
+                    }
+                    if let Some(ref mut f) = file
+                        && f.write_all(&chunk).is_ok()
+                    {
+                        written_bytes = written_bytes.saturating_add(chunk.len() as u64);
+                    }
+                    let mut lock = stdout.lock();
+                    let _ = lock.write_all(&chunk);
+                    let _ = lock.flush();
+                }
             }
-            if let Some(ref mut f) = file
-                && f.write_all(&chunk).is_ok()
-            {
-                written_bytes = written_bytes.saturating_add(chunk.len() as u64);
-            }
-            let mut lock = stdout.lock();
-            let _ = lock.write_all(&chunk);
-            let _ = lock.flush();
         }
     });
     let make_writer = NonBlockingHostLogMakeWriter { log_tx: tx };
@@ -3657,7 +3740,7 @@ fn init_non_blocking_logging(data_dir: &Path) -> PathBuf {
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
                 tracing_subscriber::EnvFilter::new(
-                    "info,gpui=warn,gpui_component=warn,blade_graphics=warn,naga=warn",
+                    "info,gpui=warn,gpui_component=warn,blade_graphics=warn,naga=warn,quinn_udp=error",
                 )
             }),
         )
@@ -6116,6 +6199,21 @@ async fn run_quic_server_loop(
             continue;
         };
 
+        let tailscale_server_cfg = match build_quic_server_config_with_mtu_cap(
+            cert_der.clone(),
+            (*key_der).clone(),
+            Some(QUIC_TAILSCALE_SAFE_MTU_UPPER_BOUND),
+        ) {
+            Ok(cfg) => Some(Arc::new(cfg)),
+            Err(err) => {
+                tracing::warn!(
+                    "Failed building Tailscale MTU-capped QUIC ServerConfig (falling back to default MTU): {err}"
+                );
+                None
+            }
+        };
+        let local_is_tailscale = is_tailscale_ip(local_addr.ip());
+
         logged_bind_err = false;
         shared.quic_active.store(true, Ordering::Release);
         shared.discovery_notify.notify_waiters();
@@ -6173,8 +6271,29 @@ async fn run_quic_server_loop(
                         continue;
                     };
                     let shared_c = shared.clone();
+                    let ts_cfg_opt = if local_is_tailscale || is_tailscale_ip(peer.ip()) {
+                        tailscale_server_cfg.clone()
+                    } else {
+                        None
+                    };
                     tokio::spawn(async move {
-                        let conn = match tokio::time::timeout(Duration::from_secs(10), incoming).await {
+                        let connecting = match ts_cfg_opt {
+                            Some(ts_cfg) => match incoming.accept_with(ts_cfg) {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    tracing::debug!("QUIC accept_with failed from {peer}: {err}");
+                                    return;
+                                }
+                            },
+                            None => match incoming.accept() {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    tracing::debug!("QUIC accept failed from {peer}: {err}");
+                                    return;
+                                }
+                            },
+                        };
+                        let conn = match tokio::time::timeout(Duration::from_secs(10), connecting).await {
                             Ok(Ok(c)) => c,
                             Ok(Err(err)) => {
                                 tracing::debug!("QUIC handshake failed from {peer}: {err}");
@@ -6466,10 +6585,19 @@ async fn handle_client_transport(
     let (active_transport_kind, quic_conn, mut reader, mut writer) = match transport {
         ClientTransport::TcpTls { stream, acceptor } => {
             let _ = stream.set_nodelay(true);
-            let tls_stream = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream))
-                .await
-                .map_err(|_| "TLS handshake timed out".to_string())?
-                .map_err(|e| format!("TLS handshake failed: {e}"))?;
+            let tls_stream = match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    // Mission Control TCP reachability probes and cancelled `Auto` transport races
+                    // connect TCP and drop before sending TLS ClientHello; keep at DEBUG like QUIC.
+                    tracing::debug!(
+                        "Pre-auth TCP connection from {peer} closed before TLS handshake ({e})"
+                    );
+                    return Ok(());
+                }
+                Ok(Err(e)) => return Err(format!("TLS handshake failed: {e}")),
+                Err(_) => return Err("TLS handshake timed out".to_string()),
+            };
             let (read_half, write_half) = tokio::io::split(tls_stream);
             (
                 ActiveTransportKind::Tcp,
@@ -13578,7 +13706,7 @@ fn run_secondary_capture_thread(
             if let Some(m) = mons.into_iter().find(|m| m.info.index == mon_idx) {
                 current_mon = m;
                 let upgraded = DesktopCapturer::open_quiet(&current_mon);
-                if upgraded.backend_name() == "DXGI" {
+                if upgraded.is_dxgi() {
                     if let Some(ref mut vs) = video_session {
                         vs.reset_encoder();
                     }
@@ -13600,7 +13728,13 @@ fn run_secondary_capture_thread(
             active_video_guard.set_active(false);
         }
 
-        let force_kf = keyframe_flag.swap(false, Ordering::SeqCst);
+        if *shutdown_rx.borrow() || *stop_rx.borrow() {
+            break;
+        }
+        let force_kf = keyframe_flag.swap(false, Ordering::SeqCst)
+            || video_session
+                .as_ref()
+                .is_some_and(|vs| vs.has_pending_keyframe());
         let next_seq = frame_seq.wrapping_add(1);
 
         let capture_step_err: Option<CaptureError> = if let Some(ref mut vs) = video_session
@@ -13853,8 +13987,73 @@ fn run_secondary_capture_thread(
                     capturer = DesktopCapturer::open_gdi(&current_mon);
                     keyframe_flag.store(true, Ordering::SeqCst);
                 }
+                CaptureError::PromoteToDxgi => {
+                    if *shutdown_rx.borrow() || *stop_rx.borrow() {
+                        break;
+                    }
+                    drop(capturer);
+                    if shared.display_manager.is_mode_change_recent()
+                        || shared.display_reinit_gen.load(Ordering::Acquire) != seen_display_gen
+                    {
+                        for _ in 0..2 {
+                            if *shutdown_rx.borrow() || *stop_rx.borrow() {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(40));
+                        }
+                    }
+                    if *shutdown_rx.borrow() || *stop_rx.borrow() {
+                        return;
+                    }
+                    let _ = desktop_tracker.sync_to_input_desktop();
+                    let mons = enumerate_monitors();
+                    let mons_info: Vec<MonitorInfo> = mons.iter().map(|m| m.info.clone()).collect();
+                    *known_monitors.lock().unwrap() = mons_info.clone();
+                    let Some(next_mon) = mons.into_iter().find(|m| m.info.index == mon_idx) else {
+                        let primary = active_monitor_info.lock().unwrap().clone();
+                        let _ = ctrl_tx.blocking_send(NativeMessage::MonitorsChanged(
+                            MonitorsChangedPayload {
+                                monitors: mons_info,
+                                active_monitor: primary.index,
+                                width: primary.width,
+                                height: primary.height,
+                            },
+                        ));
+                        return;
+                    };
+                    let geom_changed = next_mon.info.width != current_mon.info.width
+                        || next_mon.info.height != current_mon.info.height
+                        || next_mon.info.x != current_mon.info.x
+                        || next_mon.info.y != current_mon.info.y
+                        || next_mon.info.primary != current_mon.info.primary
+                        || next_mon.info.hdr != current_mon.info.hdr
+                        || next_mon.info.name != current_mon.info.name;
+                    current_mon = next_mon;
+                    seen_display_gen = shared.display_reinit_gen.load(Ordering::Acquire);
+                    dxgi_disabled_for_format = false;
+                    last_dxgi_retry = Instant::now();
+                    capturer = DesktopCapturer::open_quiet(&current_mon);
+                    keyframe_flag.store(true, Ordering::SeqCst);
+                    paused_notice_sent = false;
+                    if geom_changed {
+                        let primary = active_monitor_info.lock().unwrap().clone();
+                        let _ = ctrl_tx.blocking_send(NativeMessage::MonitorsChanged(
+                            MonitorsChangedPayload {
+                                monitors: mons_info,
+                                active_monitor: primary.index,
+                                width: primary.width,
+                                height: primary.height,
+                            },
+                        ));
+                    }
+                }
                 CaptureError::ReinitRequired(_) => {
-                    if !paused_notice_sent {
+                    if *shutdown_rx.borrow() || *stop_rx.borrow() {
+                        break;
+                    }
+                    let mode_transition = shared.display_manager.is_mode_change_recent()
+                        || shared.display_reinit_gen.load(Ordering::Acquire) != seen_display_gen;
+                    if !mode_transition && !paused_notice_sent {
                         frame_seq = frame_seq.wrapping_add(1);
                         if let Some(placeholder) = render_paused_desktop_frame(
                             frame_seq,
@@ -13869,13 +14068,17 @@ fn run_secondary_capture_thread(
                         }
                         paused_notice_sent = true;
                     }
-                    for _ in 0..8 {
+                    let chunks = if mode_transition { 2 } else { 8 };
+                    for _ in 0..chunks {
                         if *shutdown_rx.borrow() || *stop_rx.borrow() {
                             return;
                         }
                         std::thread::sleep(Duration::from_millis(50));
                     }
                     drop(capturer);
+                    if *shutdown_rx.borrow() || *stop_rx.borrow() {
+                        return;
+                    }
                     let _ = desktop_tracker.sync_to_input_desktop();
                     let mons = enumerate_monitors();
                     let mons_info: Vec<MonitorInfo> = mons.iter().map(|m| m.info.clone()).collect();
@@ -14220,9 +14423,10 @@ fn run_capture_thread(
             *known_monitors.lock().unwrap() = monitors.iter().map(|m| m.info.clone()).collect();
             current_mon = pick_monitor(&monitors, current_idx);
             let upgraded = DesktopCapturer::open_quiet(&current_mon);
-            if upgraded.backend_name() == "DXGI" {
+            if upgraded.is_dxgi() {
                 tracing::info!(
-                    "Upgraded capture back to DXGI Desktop Duplication ({}×{})",
+                    "Upgraded capture back to {} ({}×{})",
+                    upgraded.backend_name(),
                     current_mon.info.width,
                     current_mon.info.height
                 );
@@ -14255,7 +14459,11 @@ fn run_capture_thread(
             break;
         }
 
-        let force_kf = keyframe_flag.swap(false, Ordering::SeqCst);
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let force_kf =
+            keyframe_flag.swap(false, Ordering::SeqCst) || video_session.has_pending_keyframe();
         let next_seq = frame_seq.wrapping_add(1);
 
         let capture_step_err: Option<CaptureError> = if video_session.is_video_active() {
@@ -14581,7 +14789,133 @@ fn run_capture_thread(
                     capturer = DesktopCapturer::open_gdi(&current_mon);
                     keyframe_flag.store(true, Ordering::SeqCst);
                 }
+                CaptureError::PromoteToDxgi => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    drop(capturer);
+                    if shared.display_manager.is_mode_change_recent()
+                        || shared.display_reinit_gen.load(Ordering::Acquire) != seen_display_gen
+                    {
+                        for _ in 0..2 {
+                            if *shutdown_rx.borrow() {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(40));
+                        }
+                    }
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                    if desktop_tracker.sync_to_input_desktop().is_ok() {
+                        shared.set_active_desktop_name(desktop_tracker.current_desktop_name());
+                    }
+                    let prev_monitors_info: Vec<MonitorInfo> =
+                        monitors.iter().map(|m| m.info.clone()).collect();
+                    monitors = enumerate_monitors();
+                    let next_monitors_info: Vec<MonitorInfo> =
+                        monitors.iter().map(|m| m.info.clone()).collect();
+                    *known_monitors.lock().unwrap() = next_monitors_info.clone();
+                    let topology_changed =
+                        monitors_topology_changed(&prev_monitors_info, &next_monitors_info);
+                    let next_mon = pick_monitor(&monitors, current_idx);
+                    let prev_idx = current_idx;
+                    let mon_changed = topology_changed
+                        || next_mon.info.index != current_mon.info.index
+                        || next_mon.info.width != current_mon.info.width
+                        || next_mon.info.height != current_mon.info.height
+                        || next_mon.info.x != current_mon.info.x
+                        || next_mon.info.y != current_mon.info.y;
+                    current_mon = next_mon;
+                    current_idx = current_mon.info.index;
+                    *active_monitor_info.lock().unwrap() = current_mon.info.clone();
+                    if current_idx != prev_idx {
+                        signal_stop_colliding_secondary(
+                            &secondary_captures,
+                            current_idx,
+                            &shutdown_rx,
+                        );
+                        active_monitor_idx.store(current_idx, Ordering::SeqCst);
+                    }
+                    if current_idx != prev_idx || topology_changed {
+                        primary_switch_gen = primary_switch_gen.wrapping_add(1);
+                        let _ = primary_mon_tx.send((primary_switch_gen, current_idx));
+                    }
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                    seen_display_gen = shared.display_reinit_gen.load(Ordering::Acquire);
+                    dxgi_disabled_for_format = false;
+                    last_dxgi_retry = Instant::now();
+                    consecutive_secure_reinits = 0;
+                    capturer = DesktopCapturer::open_quiet(&current_mon);
+                    video_session.set_hdr_active(capturer.is_hdr_active());
+                    if capturer.backend_name() == "DXGI" {
+                        tracing::info!(
+                            "Promoted shared DXGI viewer to direct DXGI Desktop Duplication on {} ({}×{})",
+                            current_mon.info.name,
+                            current_mon.info.width,
+                            current_mon.info.height
+                        );
+                    }
+                    keyframe_flag.store(true, Ordering::SeqCst);
+                    paused_notice_sent = false;
+                    if mon_changed {
+                        let _ = ctrl_tx.blocking_send(NativeMessage::MonitorsChanged(
+                            MonitorsChangedPayload {
+                                monitors: next_monitors_info,
+                                active_monitor: current_idx,
+                                width: current_mon.info.width,
+                                height: current_mon.info.height,
+                            },
+                        ));
+                    }
+                }
                 CaptureError::ReinitRequired(reason) => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                // If an intentional host-initiated dynamic display mode/DPI change is active or
+                // just settled, reattach quietly without logging a false lock-screen/UAC warning
+                // or flashing the "REMOTE DISPLAY PAUSED" placeholder frame.
+                if shared.display_manager.is_mode_change_recent()
+                    || shared.display_reinit_gen.load(Ordering::Acquire) != seen_display_gen
+                {
+                    tracing::debug!(
+                        "Reattaching desktop capture during display mode transition ({reason})"
+                    );
+                    drop(capturer);
+                    for _ in 0..2 {
+                        if *shutdown_rx.borrow() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    monitors = enumerate_monitors();
+                    *known_monitors.lock().unwrap() =
+                        monitors.iter().map(|m| m.info.clone()).collect();
+                    let prev_idx = current_idx;
+                    current_mon = pick_monitor(&monitors, current_idx);
+                    current_idx = current_mon.info.index;
+                    *active_monitor_info.lock().unwrap() = current_mon.info.clone();
+                    if current_idx != prev_idx {
+                        signal_stop_colliding_secondary(
+                            &secondary_captures,
+                            current_idx,
+                            &shutdown_rx,
+                        );
+                        active_monitor_idx.store(current_idx, Ordering::SeqCst);
+                        primary_switch_gen = primary_switch_gen.wrapping_add(1);
+                        let _ = primary_mon_tx.send((primary_switch_gen, current_idx));
+                    }
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                    capturer = DesktopCapturer::open_quiet(&current_mon);
+                    keyframe_flag.store(true, Ordering::SeqCst);
+                    paused_notice_sent = false;
+                    continue;
+                }
                 // First attempt immediate desktop reattachment: when running as SYSTEM, Windows
                 // triggers DXGI_ERROR_ACCESS_LOST at the exact instant UAC or Lock Screen opens.
                 // Switching this thread onto Winlogon and re-opening capture streams UAC seamlessly!
@@ -14600,6 +14934,9 @@ fn run_capture_thread(
                         );
                         drop(capturer);
                         std::thread::sleep(Duration::from_millis(60));
+                        if *shutdown_rx.borrow() {
+                            return;
+                        }
                         monitors = enumerate_monitors();
                         *known_monitors.lock().unwrap() =
                             monitors.iter().map(|m| m.info.clone()).collect();
@@ -14617,6 +14954,9 @@ fn run_capture_thread(
                             active_monitor_idx.store(current_idx, Ordering::SeqCst);
                             primary_switch_gen = primary_switch_gen.wrapping_add(1);
                             let _ = primary_mon_tx.send((primary_switch_gen, current_idx));
+                        }
+                        if *shutdown_rx.borrow() {
+                            return;
                         }
                         capturer = if consecutive_secure_reinits == 1 {
                             DesktopCapturer::open_quiet(&current_mon)
@@ -21396,6 +21736,240 @@ mod tests {
         }
 
         let _ = tokio::time::timeout(Duration::from_secs(3), tcp_task).await;
+        if let Ok(Ok(Some(ep))) = tokio::time::timeout(Duration::from_secs(3), quic_task).await {
+            ep.close(QuicVarInt::from_u32(0), b"test done");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn tcp_reachability_probe_eof_is_clean_and_quic_client_close_flushes_immediately() {
+        use super::*;
+        use versyxdesk_core::desktop::direct_native::{DirectNativeEvent, connect_direct_native};
+        use versyxdesk_core::types::{
+            ActiveTransportKind, HostConfig, HostProtocol, NativeTransportMode,
+        };
+
+        let test_nonce: u64 = rand::random();
+        let tmp = std::env::temp_dir().join(format!(
+            "versyxdesk-phase1-close-probe-{}-{test_nonce:016x}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let (cert_der, key_der, public_fp) = load_or_generate_host_cert(&tmp).unwrap();
+        let cert_sha256 = cert_sha256_bytes(&cert_der);
+        let cert_fp_hex: String = cert_sha256.iter().map(|b| format!("{b:02x}")).collect();
+        let tls_cfg = build_server_tls_config(cert_der.clone(), key_der.clone()).unwrap();
+        let acceptor = TlsAcceptor::from(tls_cfg);
+
+        let (listener, addr) = bind_loopback_tcp_with_free_udp().await;
+        let mut shared_val = SharedHostState::new_test_fixture();
+        shared_val.cert_sha256 = cert_sha256;
+        shared_val.cert_fp = public_fp;
+        shared_val.listen_port = addr.port();
+        shared_val.listen_addr = addr;
+        shared_val.pause_screen.store(true, Ordering::Release);
+        let (host_sh_tx, host_sh_rx) = watch::channel(false);
+        shared_val.shutdown_tx = host_sh_tx;
+        let shared = Arc::new(shared_val);
+        let token = shared.current_token();
+        shared.set_allow_quic(true);
+
+        let preauth_sem = Arc::new(tokio::sync::Semaphore::new(8));
+        let tcp_shared = shared.clone();
+        let tcp_acc = acceptor.clone();
+        let tcp_sem = preauth_sem.clone();
+        let tcp_probe_ok = Arc::new(AtomicBool::new(false));
+        let tcp_probe_ok_c = tcp_probe_ok.clone();
+        let tcp_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((stream, peer)) = listener.accept().await {
+                    let permit = tcp_sem.clone().acquire_owned().await.unwrap();
+                    let res = handle_client(stream, peer, tcp_acc.clone(), tcp_shared.clone(), permit).await;
+                    if !tcp_probe_ok_c.load(Ordering::SeqCst) {
+                        tcp_probe_ok_c.store(res.is_ok(), Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+
+        let quic_task = tokio::spawn(run_quic_server_loop(
+            addr,
+            cert_der,
+            zeroize::Zeroizing::new(key_der),
+            shared.clone(),
+            host_sh_rx,
+            false,
+        ));
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !shared.quic_active.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("QUIC listener active");
+
+        // 1. Bare TCP connect + immediate drop (Mission Control reachability probe) must return
+        //    Ok(()) cleanly without incrementing auth failure lockout state.
+        let probe_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        drop(probe_stream);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !tcp_probe_ok.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("bare TCP reachability probe EOF must return Ok(()) cleanly");
+        assert!(
+            shared
+                .auth_limiter
+                .lock()
+                .unwrap()
+                .check_locked(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+                .is_none()
+        );
+
+        // 1b. TCP client connect + close() + wait_closed_blocking() (off-thread) must flush
+        //     TLS close_notify and drop host active_clients cleanly.
+        let tcp_host_cfg = HostConfig {
+            id: "phase1-tcp-close".into(),
+            name: "Phase1-TCP".into(),
+            description: None,
+            protocol: HostProtocol::Native,
+            hostname: "127.0.0.1".into(),
+            port: addr.port(),
+            username: None,
+            password: Some(token.clone()),
+            domain: None,
+            security: None,
+            ignore_cert: None,
+            pinned_cert_sha256: Some(cert_fp_hex.clone()),
+            mac_address: None,
+            wol_broadcast: None,
+            ssh_tunnel: None,
+            transport_mode: Some(NativeTransportMode::Tcp),
+            rdp_monitor_layout: None,
+            rdp_drive_redirection: None,
+            rdp_shared_dir: None,
+            rdp_drive_read_only: None,
+            width: None,
+            height: None,
+            dpi: None,
+            resize_method: None,
+            monitor_preset: None,
+            enable_wallpaper: None,
+            enable_font_smoothing: None,
+            enable_desktop_composition: None,
+            enable_audio: None,
+            color_depth: None,
+            saved_regions: None,
+            guardrails: None,
+            key_deck: None,
+            tags: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let (tcp_handle, mut tcp_ev_rx) = connect_direct_native(tcp_host_cfg);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = tcp_ev_rx.recv().await {
+                if let DirectNativeEvent::Ready {
+                    active_transport, ..
+                } = ev
+                {
+                    assert_eq!(active_transport, ActiveTransportKind::Tcp);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("TCP client authenticated");
+        assert_eq!(shared.active_clients.load(Ordering::SeqCst), 1);
+        tcp_handle.close();
+        let tcp_wait_handle = tcp_handle.clone();
+        let tcp_closed = tokio::task::spawn_blocking(move || {
+            tcp_wait_handle.wait_closed_blocking(Duration::from_secs(2))
+        })
+        .await
+        .unwrap();
+        assert!(tcp_closed, "wait_closed_blocking must complete promptly on TCP close()");
+        tokio::time::timeout(Duration::from_secs(3), tcp_task)
+            .await
+            .expect("TCP handler finished cleanly")
+            .expect("TCP task joined");
+        assert_eq!(shared.active_clients.load(Ordering::SeqCst), 0);
+
+        // 2. QUIC client connect + close() + wait_closed_async() must deliver CONNECTION_CLOSE so
+        //    host drops active_clients back to 0 within < 2s (never stalling for 30s idle timeout).
+        let host_cfg = HostConfig {
+            id: "phase1-quic-close".into(),
+            name: "Phase1-QUIC".into(),
+            description: None,
+            protocol: HostProtocol::Native,
+            hostname: "127.0.0.1".into(),
+            port: addr.port(),
+            username: None,
+            password: Some(token),
+            domain: None,
+            security: None,
+            ignore_cert: None,
+            pinned_cert_sha256: Some(cert_fp_hex),
+            mac_address: None,
+            wol_broadcast: None,
+            ssh_tunnel: None,
+            transport_mode: Some(NativeTransportMode::Quic),
+            rdp_monitor_layout: None,
+            rdp_drive_redirection: None,
+            rdp_shared_dir: None,
+            rdp_drive_read_only: None,
+            width: None,
+            height: None,
+            dpi: None,
+            resize_method: None,
+            monitor_preset: None,
+            enable_wallpaper: None,
+            enable_font_smoothing: None,
+            enable_desktop_composition: None,
+            enable_audio: None,
+            color_depth: None,
+            saved_regions: None,
+            guardrails: None,
+            key_deck: None,
+            tags: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let (handle, mut ev_rx) = connect_direct_native(host_cfg);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = ev_rx.recv().await {
+                if let DirectNativeEvent::Ready {
+                    active_transport, ..
+                } = ev
+                {
+                    assert_eq!(active_transport, ActiveTransportKind::Quic);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("QUIC client authenticated");
+        assert_eq!(shared.active_clients.load(Ordering::SeqCst), 1);
+
+        handle.close();
+        assert!(
+            handle.wait_closed_async(Duration::from_secs(2)).await,
+            "DirectNativeHandle::wait_closed_async must complete promptly on close()"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while shared.active_clients.load(Ordering::SeqCst) > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Host must observe QUIC client close immediately without 30s idle timeout");
+
+        shared.request_shutdown();
         if let Ok(Ok(Some(ep))) = tokio::time::timeout(Duration::from_secs(3), quic_task).await {
             ep.close(QuicVarInt::from_u32(0), b"test done");
         }

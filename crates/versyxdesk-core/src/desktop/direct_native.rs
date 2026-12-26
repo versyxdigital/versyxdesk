@@ -47,7 +47,7 @@ use rustls::pki_types::ServerName;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -570,6 +570,8 @@ pub struct DirectNativeHandle {
     shell_in_tx: mpsc::Sender<ShellIoPayload>,
     bulk_tx: mpsc::Sender<FileChunkPayload>,
     shutdown_tx: watch::Sender<bool>,
+    closed_rx: watch::Receiver<bool>,
+    closed_sync: Arc<(Mutex<bool>, Condvar)>,
     ui_automation_supported: Arc<AtomicBool>,
     remote_update_supported: Arc<AtomicBool>,
     file_transfer_v2_supported: Arc<AtomicBool>,
@@ -1247,6 +1249,81 @@ impl DirectNativeHandle {
         let _ = self.shutdown_tx.send(true);
         let _ = self.tx.send(NativeOutbound::Close);
     }
+
+    /// Blocks the calling non-Tokio (or multi-thread) OS thread up to `timeout` waiting for the
+    /// transport task to finish flushing TLS `close_notify` / QUIC `CONNECTION_CLOSE`.
+    pub fn wait_closed_blocking(&self, timeout: Duration) -> bool {
+        let (lock, cvar) = &*self.closed_sync;
+        let Ok(mut done) = lock.lock() else {
+            return false;
+        };
+        if *done {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        while !*done {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            match cvar.wait_timeout(done, remaining) {
+                Ok((guard, _)) => done = guard,
+                Err(poisoned) => {
+                    done = poisoned.into_inner().0;
+                }
+            }
+        }
+        true
+    }
+
+    /// Asynchronously waits up to `timeout` for the transport task to finish flushing TLS
+    /// `close_notify` / QUIC `CONNECTION_CLOSE`.
+    pub async fn wait_closed_async(&self, timeout: Duration) -> bool {
+        let mut rx = self.closed_rx.clone();
+        if *rx.borrow() {
+            return true;
+        }
+        tokio::time::timeout(timeout, async move {
+            loop {
+                if *rx.borrow_and_update() {
+                    return true;
+                }
+                if rx.changed().await.is_err() {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+}
+
+/// RAII signal fired when the `connect_direct_native_full` transport finishes (or on task
+/// cancellation/panic) so shutdown waiters never stall behind a full UI event channel.
+struct SignalClosedOnDrop {
+    closed_tx: watch::Sender<bool>,
+    closed_sync: Arc<(Mutex<bool>, Condvar)>,
+    signaled: bool,
+}
+
+impl SignalClosedOnDrop {
+    fn signal(&mut self) {
+        if self.signaled {
+            return;
+        }
+        self.signaled = true;
+        let _ = self.closed_tx.send(true);
+        let (lock, cvar) = &*self.closed_sync;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cvar.notify_all();
+    }
+}
+
+impl Drop for SignalClosedOnDrop {
+    fn drop(&mut self) {
+        self.signal();
+    }
 }
 
 pub fn connect_direct_native(
@@ -1303,6 +1380,8 @@ pub fn connect_direct_native_full(
     let (shell_in_tx, shell_in_rx) = mpsc::channel(CLIENT_SHELL_IN_QUEUE_CAPACITY);
     let (bulk_tx, bulk_rx) = mpsc::channel(CLIENT_BULK_CHUNK_QUEUE_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (closed_tx, closed_rx) = watch::channel(false);
+    let closed_sync = Arc::new((Mutex::new(false), Condvar::new()));
     let ui_automation_supported = Arc::new(AtomicBool::new(false));
     let remote_update_supported = Arc::new(AtomicBool::new(false));
     let file_transfer_v2_supported = Arc::new(AtomicBool::new(false));
@@ -1359,8 +1438,14 @@ pub fn connect_direct_native_full(
     let loop_pending_power = pending_power_reqs.clone();
     let loop_pending_display = pending_display_reqs.clone();
     let loop_transfer_sinks = active_transfer_sinks.clone();
+    let loop_closed_sync = closed_sync.clone();
     tokio::spawn(async move {
-        if let Err(err) = run_direct_native_loop(
+        let mut closed_guard = SignalClosedOnDrop {
+            closed_tx,
+            closed_sync: loop_closed_sync,
+            signaled: false,
+        };
+        let loop_res = run_direct_native_loop(
             host,
             initial_audio_enabled,
             audio_sink,
@@ -1397,8 +1482,11 @@ pub fn connect_direct_native_full(
             loop_pending_display.clone(),
             loop_transfer_sinks.clone(),
         )
-        .await
-        {
+        .await;
+        // Transport I/O (including TLS close_notify / QUIC CONNECTION_CLOSE drain) is now complete;
+        // wake shutdown waiters immediately so a full UI `ev_tx` channel can never stall app exit.
+        closed_guard.signal();
+        if let Err(err) = loop_res {
             let _ = ev_tx.send(DirectNativeEvent::Error(err)).await;
         }
         // Mark negotiated capabilities unsupported and wake any in-flight queries/transfers immediately on disconnect.
@@ -1455,6 +1543,8 @@ pub fn connect_direct_native_full(
             shell_in_tx,
             bulk_tx,
             shutdown_tx,
+            closed_rx,
+            closed_sync,
             ui_automation_supported,
             remote_update_supported,
             file_transfer_v2_supported,
@@ -1585,6 +1675,19 @@ struct QuicEndpointDropGuard {
 impl QuicEndpointDropGuard {
     fn new(endpoint: Option<QuicEndpoint>) -> Self {
         Self { endpoint }
+    }
+
+    /// Explicitly closes the ephemeral client QUIC endpoint and drives it briefly so the UDP
+    /// driver transmits `CONNECTION_CLOSE` before socket teardown (preventing 30s zombie sessions
+    /// on the host after Disconnect or app exit).
+    async fn close_and_drain(&mut self, timeout: Duration) {
+        if let Some(ep) = self.endpoint.take() {
+            ep.close(
+                QuicVarInt::from_u32(QUIC_ERR_GRACEFUL_CLOSE),
+                b"client closed",
+            );
+            let _ = tokio::time::timeout(timeout, ep.wait_idle()).await;
+        }
     }
 }
 
@@ -2431,7 +2534,7 @@ async fn run_direct_native_loop(
         return Ok(());
     };
 
-    let (active_transport_kind, server_cert_sha256, _quic_ep_guard, quic_conn, mut reader, mut writer) =
+    let (active_transport_kind, server_cert_sha256, mut quic_ep_guard, quic_conn, mut reader, mut writer) =
         match established {
             ClientNativeTransport::TcpTls {
                 tls_stream,
@@ -5063,6 +5166,10 @@ async fn run_direct_native_loop(
             Ok(())
         }
     };
+
+    if is_watch_true_or_closed(&shutdown_rx) {
+        quic_ep_guard.close_and_drain(Duration::from_millis(100)).await;
+    }
 
     outcome
 }

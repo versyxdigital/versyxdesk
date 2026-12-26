@@ -312,6 +312,7 @@ pub enum IpcRequest {
         #[serde(default)]
         max_bytes: usize,
     },
+    ClearLog,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -553,6 +554,15 @@ fn dispatch_ipc_request(shared: &SharedHostState, req: IpcRequest) -> IpcRespons
             },
             Err(err) => IpcResponse::Error {
                 message: format!("Failed reading host log: {err}"),
+            },
+        },
+        IpcRequest::ClearLog => match shared.clear_host_log() {
+            Ok(()) => IpcResponse::State {
+                snapshot: Box::new(HostSnapshot::from_shared(shared)),
+                message: Some("Cleared host log".into()),
+            },
+            Err(err) => IpcResponse::Error {
+                message: format!("Failed clearing host log: {err}"),
             },
         },
     }
@@ -2345,5 +2355,40 @@ mod tests {
         assert!(!legacy_snap.allow_remote_shell);
         assert!(!legacy_snap.allow_file_browser);
         assert_eq!(legacy_snap.active_shells, 0);
+
+        // 7. ClearLog IPC round-trip truncates host.log and removes rotated host.log.1
+        let tmp_log_dir = std::env::temp_dir().join(format!(
+            "versyxdesk-ipc-clear-log-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_log_dir);
+        std::fs::create_dir_all(&tmp_log_dir).unwrap();
+        let log_file = tmp_log_dir.join("host.log");
+        let rotated_file = tmp_log_dir.join("host.log.1");
+        std::fs::write(&log_file, b"2026-12-26T00:00:00Z  INFO sample entry\n").unwrap();
+        std::fs::write(&rotated_file, b"old rotated entry\n").unwrap();
+
+        let mut log_fixture = SharedHostState::new_test_fixture();
+        log_fixture.log_path = log_file.clone();
+
+        let clear_bytes = encode_framed_json(&IpcRequest::ClearLog, MAX_IPC_REQUEST_BYTES).unwrap();
+        let clear_dec: IpcRequest = decode_framed_json(&clear_bytes, MAX_IPC_REQUEST_BYTES).unwrap();
+        match dispatch_ipc_request(&log_fixture, clear_dec) {
+            IpcResponse::State { message, .. } => {
+                assert_eq!(message.as_deref(), Some("Cleared host log"));
+            }
+            other => panic!("expected State on ClearLog, got {other:?}"),
+        }
+        assert!(!rotated_file.exists(), "ClearLog must remove rotated host.log.1");
+        match dispatch_ipc_request(&log_fixture, IpcRequest::ReadLog { max_bytes: 4096 }) {
+            IpcResponse::Log {
+                content, truncated, ..
+            } => {
+                assert!(content.is_empty(), "host.log must be empty after ClearLog");
+                assert!(!truncated);
+            }
+            other => panic!("expected Log on ReadLog after ClearLog, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp_log_dir);
     }
 }

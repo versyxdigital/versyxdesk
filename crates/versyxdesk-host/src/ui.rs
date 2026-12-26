@@ -363,6 +363,24 @@ fn snapshot_direct_service_log(log_path: &Path) -> Result<PathBuf, String> {
     snapshot_direct_service_log_in_dir(log_path, &base_dir)
 }
 
+/// Removes any stale user-local `service-host.log` snapshot (refusing symlinks/reparse points)
+/// after the host log is cleared so opening the folder doesn't show old entries.
+fn remove_stale_service_log_snapshot_in_dir(base_dir: &Path) {
+    let normalized_dir = tray::normalize_shell_path(base_dir);
+    let snap_path = normalized_dir.join("service-host.log");
+    if versyxdesk_core::updater::reject_ancestors_reparse_points(&normalized_dir).is_ok()
+        && versyxdesk_core::updater::reject_symlink_or_reparse_point(&snap_path).is_ok()
+        && std::fs::symlink_metadata(&snap_path).is_ok_and(|m| m.is_file())
+    {
+        let _ = std::fs::remove_file(&snap_path);
+    }
+}
+
+fn remove_stale_service_log_snapshot() {
+    let base_dir = resolve_service_log_snapshot_dir();
+    remove_stale_service_log_snapshot_in_dir(&base_dir);
+}
+
 fn format_install_service_args(migrate_from: Option<&Path>) -> String {
     let Some(dir) = migrate_from.filter(|p| !p.as_os_str().is_empty()) else {
         return "--install-service".to_string();
@@ -498,6 +516,7 @@ pub(crate) struct HostCardView {
     service_state: ServiceState,
     pub(crate) service_busy: Option<ServiceBusyOp>,
     log_opening: bool,
+    log_clearing: bool,
     ipc_poller_started: bool,
     fast_ipc_poll: Arc<AtomicBool>,
     seen_knock_ids: std::collections::HashSet<u64>,
@@ -527,6 +546,7 @@ pub(crate) struct HostCardView {
     show_token: bool,
     active_tab: HostCardTab,
     clear_audit_armed_until: Option<Instant>,
+    clear_log_armed_until: Option<Instant>,
     token_label_input: Entity<InputState>,
     chat_input: Entity<InputState>,
     chat_scroll: ScrollHandle,
@@ -710,6 +730,7 @@ impl HostCardView {
             service_state,
             service_busy: None,
             log_opening: false,
+            log_clearing: false,
             ipc_poller_started: false,
             fast_ipc_poll: Arc::new(AtomicBool::new(initial_fast_poll)),
             seen_knock_ids: std::collections::HashSet::new(),
@@ -736,6 +757,7 @@ impl HostCardView {
             show_token: false,
             active_tab: HostCardTab::Overview,
             clear_audit_armed_until: None,
+            clear_log_armed_until: None,
             token_label_input,
             chat_input,
             chat_scroll: ScrollHandle::new(),
@@ -854,6 +876,7 @@ impl HostCardView {
         if self.copied.is_some()
             || self.toast.is_some()
             || self.clear_audit_armed_until.is_some()
+            || self.clear_log_armed_until.is_some()
             || self.revoke_armed.is_some()
             || self.copied_scoped_token.is_some()
         {
@@ -926,6 +949,7 @@ impl HostCardView {
         if self.active_tab != tab {
             self.active_tab = tab;
             self.clear_audit_armed_until = None;
+            self.clear_log_armed_until = None;
             self.revoke_armed = None;
             self.open_menu = None;
             if tab == HostCardTab::Chat {
@@ -1398,6 +1422,7 @@ impl HostCardView {
             return true;
         }
         if self.clear_audit_armed_until.take().is_some()
+            || self.clear_log_armed_until.take().is_some()
             || self.revoke_armed.take().is_some()
         {
             cx.notify();
@@ -2771,7 +2796,7 @@ impl HostCardView {
     }
 
     fn open_host_log(&mut self, cx: &mut Context<Self>) {
-        if self.log_opening {
+        if self.log_opening || self.log_clearing {
             return;
         }
         self.log_opening = true;
@@ -2930,6 +2955,125 @@ impl HostCardView {
             });
         })
         .detach();
+    }
+
+    fn handle_clear_host_log_click(&mut self, cx: &mut Context<Self>) {
+        if self.log_clearing || self.log_opening {
+            return;
+        }
+        if self.backend.is_unreachable() {
+            self.clear_log_armed_until = None;
+            self.show_toast("Host service unavailable", true, cx);
+            return;
+        }
+        let now = Instant::now();
+        if !self
+            .clear_log_armed_until
+            .is_some_and(|expires_at| now < expires_at)
+        {
+            self.clear_log_armed_until = Some(now + Duration::from_secs(4));
+            self.tick_wake.notify_one();
+            cx.notify();
+            return;
+        }
+
+        self.clear_log_armed_until = None;
+        self.log_clearing = true;
+        cx.notify();
+
+        let weak = cx.entity().downgrade();
+        match &self.backend {
+            HostBackend::Local(shared) => {
+                let shared_bg = shared.clone();
+                cx.spawn(async move |_, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            shared_bg.clear_host_log()?;
+                            remove_stale_service_log_snapshot();
+                            Ok::<(), String>(())
+                        })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        this.log_clearing = false;
+                        match res {
+                            Ok(()) => this.show_toast("Cleared host log", false, cx),
+                            Err(err) => {
+                                tracing::warn!("Failed clearing host log: {err}");
+                                this.show_toast(format!("Failed clearing host log: {err}"), true, cx);
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+            HostBackend::RemoteIpc { .. } => {
+                cx.spawn(async move |_, cx| {
+                    let (res, observed_svc_state): (
+                        Result<(HostSnapshot, String), String>,
+                        Option<ServiceState>,
+                    ) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let outcome = match ipc::send_ipc_request(&IpcRequest::ClearLog) {
+                                Ok(IpcResponse::State { snapshot, message }) => {
+                                    remove_stale_service_log_snapshot();
+                                    Ok((*snapshot, message.unwrap_or_else(|| "Cleared host log".into())))
+                                }
+                                Ok(IpcResponse::Error { message }) => {
+                                    if message.contains("unknown variant") {
+                                        Err("Update the SYSTEM service to clear the host log".into())
+                                    } else {
+                                        Err(message)
+                                    }
+                                }
+                                Ok(IpcResponse::Log { .. } | IpcResponse::PairingLink { .. }) => {
+                                    Err("Unexpected service response clearing host log".into())
+                                }
+                                Err(err) => {
+                                    let svc_state = service::query_service_state();
+                                    let msg = if matches!(
+                                        svc_state,
+                                        ServiceState::Stopped
+                                            | ServiceState::StopPending
+                                            | ServiceState::NotInstalled
+                                    ) {
+                                        "Host service stopped — start service to clear host log".into()
+                                    } else if err.contains("unknown variant") {
+                                        "Update the SYSTEM service to clear the host log".into()
+                                    } else {
+                                        format!("Could not clear host log: {err}")
+                                    };
+                                    return (Err(msg), Some(svc_state));
+                                }
+                            };
+                            (outcome, Some(ServiceState::Running))
+                        })
+                        .await;
+
+                    let _ = weak.update(cx, |this, cx| {
+                        this.log_clearing = false;
+                        if let Some(st) = observed_svc_state {
+                            this.service_state = st;
+                            if st != ServiceState::Running && !this.backend.is_unreachable() {
+                                this.backend = HostBackend::RemoteIpc { unreachable: true };
+                                this.snapshot.clients.clear();
+                                this.update_tray_tooltip();
+                            }
+                        }
+                        match res {
+                            Ok((snap, msg)) => {
+                                this.snapshot = snap;
+                                this.snapshot_at = Instant::now();
+                                this.show_toast(msg, false, cx);
+                            }
+                            Err(err) => this.show_toast(err, true, cx),
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     // ==================== Host Update Lifecycle ====================
@@ -3985,6 +4129,12 @@ impl HostCardView {
             self.clear_audit_armed_until = None;
             need_repaint = true;
         }
+        if let Some(exp) = self.clear_log_armed_until
+            && now >= exp
+        {
+            self.clear_log_armed_until = None;
+            need_repaint = true;
+        }
         if let Some((_, exp)) = &self.revoke_armed
             && now >= *exp
         {
@@ -4073,6 +4223,10 @@ impl Render for HostCardView {
         let settings_open = self.open_menu == Some(FooterMenu::Settings);
         let help_open = self.open_menu == Some(FooterMenu::Help);
         let activity_count = self.snapshot.recent_sessions.len();
+        let clear_log_armed = self
+            .clear_log_armed_until
+            .is_some_and(|exp| Instant::now() < exp);
+        let clear_log_enabled = !self.backend.is_unreachable() && !self.log_clearing;
         let has_active_audit = self
             .snapshot
             .recent_sessions
@@ -5436,6 +5590,7 @@ impl Render for HostCardView {
                                                             )
                                                             .child(
                                                                 div()
+                                                                    .whitespace_nowrap()
                                                                     .text_size(px(12.))
                                                                     .font_weight(FontWeight::MEDIUM)
                                                                     .text_color(text_primary())
@@ -5473,11 +5628,79 @@ impl Render for HostCardView {
                                                             )
                                                             .child(
                                                                 div()
+                                                                    .whitespace_nowrap()
                                                                     .text_size(px(12.))
                                                                     .font_weight(FontWeight::MEDIUM)
                                                                     .text_color(text_primary())
                                                                     .child("Host log"),
                                                             ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("clear-log-btn")
+                                                            .flex_none()
+                                                            .h(px(30.))
+                                                            .when(clear_log_armed, |d| d.px(px(8.)))
+                                                            .when(!clear_log_armed, |d| d.w(px(30.)))
+                                                            .rounded(px(RADIUS_SM))
+                                                            .bg(if clear_log_armed {
+                                                                rose_bg()
+                                                            } else {
+                                                                bg_card()
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if clear_log_armed {
+                                                                rose_border()
+                                                            } else {
+                                                                border_hairline()
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .gap(px(4.))
+                                                            .when(clear_log_enabled, |d| {
+                                                                d.cursor_pointer()
+                                                                    .hover(|s| {
+                                                                        if clear_log_armed {
+                                                                            s.bg(rose_bg_hover())
+                                                                        } else {
+                                                                            s.bg(bg_card_hover())
+                                                                                .border_color(
+                                                                                    border_strong(),
+                                                                                )
+                                                                        }
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.handle_clear_host_log_click(
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                            })
+                                                            .child(
+                                                                Icon::new(HostIcon::Trash2)
+                                                                    .size(px(12.5))
+                                                                    .text_color(if clear_log_armed {
+                                                                        rose_text()
+                                                                    } else if clear_log_enabled {
+                                                                        text_secondary()
+                                                                    } else {
+                                                                        text_dim()
+                                                                    }),
+                                                            )
+                                                            .when(clear_log_armed, |d| {
+                                                                d.child(
+                                                                    div()
+                                                                        .whitespace_nowrap()
+                                                                        .text_size(px(11.5))
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(rose_text())
+                                                                        .child("Clear?"),
+                                                                )
+                                                            }),
                                                     ),
                                             ),
                                     ),
@@ -9815,7 +10038,8 @@ mod tests {
         IPC_SNAPSHOT_SOURCE_NOTE, PrivilegeInlineAction, ServiceBusyOp,
         classify_remote_log_open_error, format_display_summary, format_idle_subtitle,
         format_install_service_args, format_service_log_snapshot, format_transport_security_label,
-        resolve_privilege_inline_action, snapshot_direct_service_log_in_dir, transport_pill_label,
+        remove_stale_service_log_snapshot_in_dir, resolve_privilege_inline_action,
+        snapshot_direct_service_log_in_dir, transport_pill_label,
         write_service_log_snapshot_in_dir_with_note,
     };
     use crate::service::ServiceState;
@@ -9899,6 +10123,10 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(snap_entries, vec!["service-host.log".to_string()]);
+
+        // Clearing host log removes stale local `service-host.log` snapshot cleanly.
+        remove_stale_service_log_snapshot_in_dir(&snap_dir);
+        assert!(!snap_dir.join("service-host.log").exists());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

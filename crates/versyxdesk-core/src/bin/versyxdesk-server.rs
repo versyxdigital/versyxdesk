@@ -8,7 +8,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,quinn_udp=error")),
         )
         .init();
 
@@ -74,7 +74,7 @@ async fn main() -> anyhow::Result<()> {
     versyxdesk_core::desktop::watchers::REGION_WATCHER_MANAGER.clear_all();
     versyxdesk_core::fleet::FLEET_DISPATCHER.cancel_all();
     AGENT_RUNNER.stop_all_runs();
-    SESSION_MANAGER.dispose_all();
+    SESSION_MANAGER.dispose_all_async().await;
     handle.shutdown();
     Ok(())
 }

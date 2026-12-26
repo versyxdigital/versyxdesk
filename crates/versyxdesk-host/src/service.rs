@@ -505,6 +505,18 @@ pub fn spawn_worker_stop_event_listener(on_stop: impl FnOnce() + Send + 'static)
     }
 }
 
+/// Computes a bounded backoff delay (in ms) when the Session-0 service supervisor observes rapid
+/// worker exits or console-session flapping during boot/Windows Update transitions.
+pub(crate) fn supervisor_respawn_backoff_ms(rapid_streak: u32) -> u32 {
+    match rapid_streak {
+        0 => 0,
+        1 => 500,
+        2 => 1_000,
+        3 => 2_000,
+        _ => 3_000,
+    }
+}
+
 /// Runs the Session-0 `NT AUTHORITY\SYSTEM` Windows Service dispatcher & active-console session
 /// worker supervisor (`versyxdesk-host.exe --service --data-dir ...`).
 pub fn run_windows_service(data_dir: PathBuf) -> anyhow::Result<()> {
@@ -2252,6 +2264,8 @@ mod win_scm {
         let supervisor_started = Instant::now();
 
         let mut child: Option<WorkerChild> = None;
+        let mut last_spawn_at: Option<Instant> = None;
+        let mut rapid_respawn_streak: u32 = 0;
 
         while !SERVICE_STOP_FLAG.load(Ordering::SeqCst) {
             if let Some(ev) = wake_event {
@@ -2314,8 +2328,41 @@ mod win_scm {
                 if let Some(old) = child.take() {
                     old.terminate_and_close();
                 }
+                if let Some(prev) = last_spawn_at {
+                    if prev.elapsed() < Duration::from_secs(10) {
+                        rapid_respawn_streak = rapid_respawn_streak.saturating_add(1);
+                    } else {
+                        rapid_respawn_streak = 0;
+                    }
+                }
+                let backoff_ms = super::supervisor_respawn_backoff_ms(rapid_respawn_streak);
+                if backoff_ms > 0 && !SERVICE_STOP_FLAG.load(Ordering::SeqCst) {
+                    let backoff_deadline = Instant::now() + Duration::from_millis(u64::from(backoff_ms));
+                    while !SERVICE_STOP_FLAG.load(Ordering::SeqCst) {
+                        let rem = backoff_deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        if let Some(ev) = wake_event {
+                            unsafe {
+                                let _ = ResetEvent(ev);
+                                if SERVICE_STOP_FLAG.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                let _ = WaitForSingleObject(ev, rem.as_millis().clamp(1, 3_000) as u32);
+                            }
+                        } else {
+                            std::thread::sleep(rem.min(Duration::from_millis(100)));
+                        }
+                    }
+                }
                 if !SERVICE_STOP_FLAG.load(Ordering::SeqCst) {
-                    child = spawn_worker_in_session(active_sid, data_dir);
+                    let fresh_sid = unsafe { WTSGetActiveConsoleSessionId() };
+                    if fresh_sid == 0xFFFF_FFFF {
+                        continue;
+                    }
+                    last_spawn_at = Some(Instant::now());
+                    child = spawn_worker_in_session(fresh_sid, data_dir);
                     if child.is_none() {
                         if let Some(ev) = wake_event {
                             unsafe {
@@ -2593,5 +2640,16 @@ mod tests {
             ElevatedLaunchError::Failed(msg) => assert!(msg.contains("ShellExecuteExW failed")),
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn supervisor_respawn_backoff_ramps_and_caps_cleanly() {
+        use super::supervisor_respawn_backoff_ms;
+        assert_eq!(supervisor_respawn_backoff_ms(0), 0);
+        assert_eq!(supervisor_respawn_backoff_ms(1), 500);
+        assert_eq!(supervisor_respawn_backoff_ms(2), 1_000);
+        assert_eq!(supervisor_respawn_backoff_ms(3), 2_000);
+        assert_eq!(supervisor_respawn_backoff_ms(4), 3_000);
+        assert_eq!(supervisor_respawn_backoff_ms(100), 3_000);
     }
 }

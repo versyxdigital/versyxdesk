@@ -1,7 +1,8 @@
 use crate::capture::{EnumeratedMonitor, enumerate_monitors};
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 use versyxdesk_core::desktop::native_proto::{
     DISPLAY_MODE_CONFIRM_TIMEOUT_SECS, DisplayModeEntry, DisplayModeErrorCode,
     DisplayModeResponsePayload, HeadlessDisplayStatus, MAX_DISPLAY_MODES_PER_RESPONSE,
@@ -541,6 +542,44 @@ pub struct HostDisplayManager {
     tracker: Mutex<DisplayResizeTracker>,
 }
 
+/// Process-wide tracker of active or recently completed host-initiated OS display mode / DPI
+/// mutations so capture threads can distinguish intentional display resizes from lock-screen/UAC
+/// pauses and avoid spurious warnings or paused placeholder frames.
+static DISPLAY_MODE_CHANGE_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+static DISPLAY_MODE_LAST_CHANGE_AT: Mutex<Option<Instant>> = Mutex::new(None);
+const DISPLAY_MODE_SETTLE_WINDOW: Duration = Duration::from_millis(450);
+
+struct DisplayModeChangeGuard;
+
+impl DisplayModeChangeGuard {
+    fn enter() -> Self {
+        DISPLAY_MODE_CHANGE_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for DisplayModeChangeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = DISPLAY_MODE_LAST_CHANGE_AT.lock() {
+            *slot = Some(Instant::now());
+        }
+        DISPLAY_MODE_CHANGE_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Returns `true` while an OS display resolution/DPI mutation is currently executing or within
+/// the brief post-change DXGI settle window (`450 ms`).
+pub fn is_display_mode_change_recent() -> bool {
+    if DISPLAY_MODE_CHANGE_IN_FLIGHT.load(Ordering::Acquire) > 0 {
+        return true;
+    }
+    DISPLAY_MODE_LAST_CHANGE_AT
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .is_some_and(|at| at.elapsed() < DISPLAY_MODE_SETTLE_WINDOW)
+}
+
 /// Result of an `apply_mode` call including rollback timer metadata when a new mode was applied.
 pub struct ApplyModeOutcome {
     pub response: DisplayModeResponsePayload,
@@ -551,6 +590,10 @@ pub struct ApplyModeOutcome {
 impl HostDisplayManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn is_mode_change_recent(&self) -> bool {
+        is_display_mode_change_recent()
     }
 
     /// Builds a lightweight unsolicited (`request_id: 0`) policy update notice without invoking
@@ -1629,6 +1672,7 @@ fn os_apply_resolution_safe(
     height: u32,
     refresh_hz: Option<u32>,
 ) -> Result<DisplayModeEntry, (DisplayModeErrorCode, String)> {
+    let _mode_guard = DisplayModeChangeGuard::enter();
     #[cfg(target_os = "windows")]
     {
         win_display::apply_resolution_safe(device_name, width, height, refresh_hz)
@@ -1662,6 +1706,7 @@ fn os_set_dpi_scale_pct(device_name: &str, target_pct: u32) -> Result<u32, Strin
     if !DPI_SCALE_VALUES.contains(&target_pct) {
         return Err(format!("Unsupported DPI scale {target_pct}%."));
     }
+    let _mode_guard = DisplayModeChangeGuard::enter();
     #[cfg(target_os = "windows")]
     {
         win_display::set_dpi_scale_pct(device_name, target_pct)
@@ -2394,5 +2439,16 @@ mod tests {
         assert!(tracker.is_modified(r"\\.\DISPLAY1"));
         assert_eq!(tracker.baseline_for(r"\\.\DISPLAY1").unwrap().mode, orig);
         assert!(tracker.baseline_for(r"\\.\DISPLAY1").unwrap().auto_restore_on_disconnect);
+    }
+
+    #[test]
+    fn display_mode_change_guard_marks_change_active_and_recent() {
+        let guard = DisplayModeChangeGuard::enter();
+        assert!(is_display_mode_change_recent());
+        drop(guard);
+        assert!(
+            is_display_mode_change_recent(),
+            "should remain recent during post-change DXGI settle window"
+        );
     }
 }

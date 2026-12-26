@@ -6414,6 +6414,11 @@ impl DesktopSession {
                     action_meta: Some(preview_meta),
                     agent_label: cursor_tag.as_ref().map(|t| t.agent_label.clone()),
                     agent_color: cursor_tag.as_ref().map(|t| t.agent_color.clone()),
+                    run_id: cursor_tag
+                        .as_ref()
+                        .map(|t| t.run_id.clone())
+                        .filter(|id| !id.starts_with("mcp:")),
+                    result_summary: None,
                 };
                 let approved = self
                     .request_mcp_human_approval(
@@ -7582,8 +7587,8 @@ impl DesktopSession {
                 *existing = activity.clone();
             } else {
                 st.mcp_activities.push(activity.clone());
-                if st.mcp_activities.len() > 100 {
-                    let drain = st.mcp_activities.len() - 100;
+                if st.mcp_activities.len() > 250 {
+                    let drain = st.mcp_activities.len() - 250;
                     st.mcp_activities.drain(0..drain);
                 }
             }
@@ -7627,7 +7632,10 @@ impl DesktopSession {
                 host_id: self.host.id.clone(),
                 host_name: self.host.name.clone(),
                 item_id: a.id.clone(),
-                run_id: None,
+                run_id: a
+                    .run_id
+                    .clone()
+                    .filter(|id| !id.starts_with("mcp:")),
                 label: format!("MCP · {}", a.tool),
                 action_summary: a.label.clone(),
                 agent_label: a.agent_label.clone(),
@@ -7741,6 +7749,20 @@ impl DesktopSession {
         args_summary: &str,
         error: &str,
     ) {
+        self.record_mcp_error_tagged(tool, label, args_summary, error, None);
+    }
+
+    pub fn record_mcp_error_tagged(
+        &self,
+        tool: &str,
+        label: &str,
+        args_summary: &str,
+        error: &str,
+        cursor_tag: Option<&LeaseCursorTag>,
+    ) {
+        let linked_run_id = cursor_tag
+            .map(|t| t.run_id.clone())
+            .filter(|id| !id.starts_with("mcp:"));
         let activity = McpActivityRecord {
             id: format!("mcp-{}", random_hex(4)),
             tool: tool.to_string(),
@@ -7752,9 +7774,14 @@ impl DesktopSession {
             error: Some(error.to_string()),
             action: None,
             action_meta: None,
-            agent_label: None,
-            agent_color: None,
+            agent_label: cursor_tag.map(|t| t.agent_label.clone()),
+            agent_color: cursor_tag.map(|t| t.agent_color.clone()),
+            run_id: linked_run_id.clone(),
+            result_summary: None,
         };
+        if let Some(ref rid) = linked_run_id {
+            crate::agent::runner::AGENT_RUNNER.increment_run_tool_calls(rid);
+        }
         self.upsert_mcp_activity(activity);
     }
 
@@ -7787,6 +7814,34 @@ impl DesktopSession {
     {
         self.track_mcp_call_with_approval(tool, label, args_summary, action, mutating, |_| run())
             .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn track_mcp_call_tagged<T, F, Fut>(
+        &self,
+        tool: &str,
+        label: &str,
+        args_summary: &str,
+        action: Option<&DesktopAction>,
+        mutating: bool,
+        cursor_tag: Option<&LeaseCursorTag>,
+        run: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, String>>,
+    {
+        self.track_mcp_call_with_coop(
+            tool,
+            label,
+            args_summary,
+            action,
+            mutating,
+            cursor_tag,
+            |_| async move { run().await.map_err(ActionExecError::Other) },
+        )
+        .await
+        .map_err(|e| e.to_string())
     }
 
     pub async fn track_mcp_call_with_approval<T, F, Fut>(
@@ -7873,6 +7928,9 @@ impl DesktopSession {
             }
             None => (None, None),
         };
+        let run_id_for_count = cursor_tag
+            .map(|t| t.run_id.clone())
+            .filter(|id| !id.starts_with("mcp:"));
         let mut activity = McpActivityRecord {
             id: format!("mcp-{}", random_hex(4)),
             tool: tool.to_string(),
@@ -7886,7 +7944,13 @@ impl DesktopSession {
             action_meta: preview_meta,
             agent_label: cursor_tag.map(|t| t.agent_label.clone()),
             agent_color: cursor_tag.map(|t| t.agent_color.clone()),
+            run_id: run_id_for_count.clone(),
+            result_summary: None,
         };
+
+        if let Some(ref rid) = run_id_for_count {
+            crate::agent::runner::AGENT_RUNNER.increment_run_tool_calls(rid);
+        }
 
         let mut waited_for_approval = false;
         if (mutating && force_approval) || self.needs_mcp_approval(action, mutating) {

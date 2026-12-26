@@ -1015,6 +1015,8 @@ pub struct HarnessCoopPromptContext {
     pub max_agents: u32,
     pub workspace_region: Option<ScreenRegion>,
     pub target_window: Option<AgentWindowTarget>,
+    /// Optional bounded, XML-escaped prior thread history + quoted reply target.
+    pub conversation_context: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1129,6 +1131,13 @@ pub fn build_harness_mcp_prompt_with_coop(
                 "Cooperative Multi-Agent Support: This VersyxDesk session allows up to {max_agents} concurrent subagents sharing a fair FIFO input lease. If you parallelize subtasks across subagents, use desktop_list_windows / desktop_focus_window to target separate windows, desktop_coop_board (read/post/claim/done) to coordinate without colliding, pass distinct agentLabel (and optional workspaceRegion) values, and pass expectedInputEpoch from desktop_screenshot / desktop_inspect_ui to guard against stale frames."
             ));
         }
+    }
+    if let Some(ctx) = coop_ctx
+        && let Some(ref conv) = ctx.conversation_context
+        && !conv.trim().is_empty()
+    {
+        lines.push(String::new());
+        lines.push(conv.clone());
     }
     lines.push(String::new());
     lines.push(format!("User Goal: {goal}"));
@@ -1520,6 +1529,7 @@ invalid line without separator
             max_agents: 8,
             workspace_region: None,
             target_window: None,
+            conversation_context: None,
         };
         let lead_prompt = build_harness_mcp_prompt_with_coop(
             "sess-1",
@@ -1546,6 +1556,7 @@ invalid line without separator
             max_agents: 8,
             workspace_region: None,
             target_window: None,
+            conversation_context: None,
         };
         let secret_prompt = build_harness_mcp_prompt_with_coop(
             "sess-1",
@@ -1581,6 +1592,7 @@ invalid line without separator
                 title: Some("Excel — Ledger".into()),
                 process_name: Some("EXCEL.EXE".into()),
             }),
+            conversation_context: None,
         };
         let child_prompt = build_harness_mcp_prompt_with_coop(
             "sess-1",

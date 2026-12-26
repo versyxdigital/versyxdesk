@@ -1217,41 +1217,44 @@ pub async fn execute_mcp_tool_with_grant(
     } else {
         args_summary(args)
     };
+    let record_mcp_err = |tool: &str, label: &str, args_sum: &str, err: &str| {
+        session.record_mcp_error_tagged(tool, label, args_sum, err, grant_cursor_tag.as_ref());
+    };
 
     match name {
         "desktop_spawn_agents" => {
             let Some(grant) = harness_grant else {
                 let msg = "desktop_spawn_agents is only available to a lead Local Harness run launched by VersyxDesk (not external MCP clients).".to_string();
-                session.record_mcp_error(name, "Spawn co-agents (unauthorized)", &summary, &msg);
+                record_mcp_err(name, "Spawn co-agents (unauthorized)", &summary, &msg);
                 return mcp_err(msg);
             };
             // Fail fast BEFORE parsing args or invoking `track_mcp_call` so secret parameters
             // never leak into previews/activities and blocked callers never trigger approval prompts.
             if grant.parent_run_id.is_some() {
                 let msg = "Co-agents cannot recursively spawn sub-agents (max delegation depth is 1).".to_string();
-                session.record_mcp_error(name, "Spawn co-agents (depth limit)", &summary, &msg);
+                record_mcp_err(name, "Spawn co-agents (depth limit)", &summary, &msg);
                 return mcp_err(msg);
             }
             if grant.has_secret_goal {
                 let msg = "Multi-agent delegation is disabled on runs with secret parameters to prevent secret disclosure.".to_string();
-                session.record_mcp_error(name, "Spawn co-agents (secret blocked)", &summary, &msg);
+                record_mcp_err(name, "Spawn co-agents (secret blocked)", &summary, &msg);
                 return mcp_err(msg);
             }
             if grant.autonomy_mode == AutonomyMode::Ask {
                 let msg = "Ask mode is read-only — spawning co-agents is disabled.".to_string();
-                session.record_mcp_error(name, "Spawn co-agents (ask mode)", &summary, &msg);
+                record_mcp_err(name, "Spawn co-agents (ask mode)", &summary, &msg);
                 return mcp_err(msg);
             }
             if !grant.can_spawn_agents {
                 let msg = "Multi-agent delegation is disabled when maxAgentsPerSession is set to 1.".to_string();
-                session.record_mcp_error(name, "Spawn co-agents (disabled)", &summary, &msg);
+                record_mcp_err(name, "Spawn co-agents (disabled)", &summary, &msg);
                 return mcp_err(msg);
             }
             let (dw, dh) = session.dimensions();
             let (specs, extra_truncated) = match parse_spawn_co_agent_specs(args, dw, dh) {
                 Ok(s) => s,
                 Err(e) => {
-                    session.record_mcp_error(name, "Spawn co-agents (invalid args)", &summary, &e);
+                    record_mcp_err(name, "Spawn co-agents (invalid args)", &summary, &e);
                     return mcp_err(e);
                 }
             };
@@ -1308,7 +1311,14 @@ pub async fn execute_mcp_tool_with_grant(
         }
         "desktop_list_windows" => {
             let res = session
-                .track_mcp_call(name, "List remote windows", &summary, None, false, || async {
+                .track_mcp_call_tagged(
+                    name,
+                    "List remote windows",
+                    &summary,
+                    None,
+                    false,
+                    grant_cursor_tag.as_ref(),
+                    || async {
                     session
                         .coop()
                         .wait_for_idle_before_observe(
@@ -1337,7 +1347,7 @@ pub async fn execute_mcp_tool_with_grant(
                 Some(h) if h > 0 => h,
                 _ => {
                     let msg = "\"hwnd\" must be a positive integer from desktop_list_windows.".to_string();
-                    session.record_mcp_error(name, "Focus window (invalid args)", &summary, &msg);
+                    record_mcp_err(name, "Focus window (invalid args)", &summary, &msg);
                     return mcp_err(msg);
                 }
             };
@@ -1347,20 +1357,20 @@ pub async fn execute_mcp_tool_with_grant(
                 let msg = format!(
                     "Co-agent is pinned to target window hwnd {assigned_hwnd} and cannot focus another window (hwnd {hwnd})."
                 );
-                session.record_mcp_error(name, "Focus window (window pinned)", &summary, &msg);
+                record_mcp_err(name, "Focus window (window pinned)", &summary, &msg);
                 return mcp_err(msg);
             }
             let coop_opts = match extract_mcp_coop_opts(args, dw, dh, harness_grant) {
                 Ok(o) => o,
                 Err(e) => {
-                    session.record_mcp_error(name, "Focus window (invalid args)", &summary, &e);
+                    record_mcp_err(name, "Focus window (invalid args)", &summary, &e);
                     return mcp_err(e);
                 }
             };
             if let Some(expected) = coop_opts.expected_input_epoch {
                 let cur = session.input_epoch();
                 if cur != expected {
-                    session.record_mcp_error(
+                    record_mcp_err(
                         name,
                         &format!("Focus window #{hwnd} (stale epoch {expected} != {cur})"),
                         &summary,
@@ -1409,7 +1419,7 @@ pub async fn execute_mcp_tool_with_grant(
                 Some(Value::String(s)) => s.as_str(),
                 Some(_) => {
                     let msg = "\"action\" must be one of \"read\", \"post\", \"claim\", or \"done\".".to_string();
-                    session.record_mcp_error(name, "Coop board (invalid args)", &summary, &msg);
+                    record_mcp_err(name, "Coop board (invalid args)", &summary, &msg);
                     return mcp_err(msg);
                 }
             };
@@ -1417,7 +1427,7 @@ pub async fn execute_mcp_tool_with_grant(
                 let msg = format!(
                     "Unsupported desktop_coop_board action \"{action}\" (expected read, post, claim, or done)."
                 );
-                session.record_mcp_error(name, "Coop board (invalid args)", &summary, &msg);
+                record_mcp_err(name, "Coop board (invalid args)", &summary, &msg);
                 return mcp_err(msg);
             }
             if let Some(grant) = harness_grant
@@ -1425,7 +1435,7 @@ pub async fn execute_mcp_tool_with_grant(
                 && action != "read"
             {
                 let msg = "Writing to the Shared Coordination Board is disabled on runs with secret parameters to prevent secret disclosure.".to_string();
-                session.record_mcp_error(name, "Coop board (secret blocked)", &summary, &msg);
+                record_mcp_err(name, "Coop board (secret blocked)", &summary, &msg);
                 return mcp_err(msg);
             }
             let (owner_id, author_label, author_color) = match args.get("agentLabel") {
@@ -1468,7 +1478,7 @@ pub async fn execute_mcp_tool_with_grant(
                 }
                 Some(_) => {
                     let msg = "\"agentLabel\" must be a string.".to_string();
-                    session.record_mcp_error(name, "Coop board (invalid args)", &summary, &msg);
+                    record_mcp_err(name, "Coop board (invalid args)", &summary, &msg);
                     return mcp_err(msg);
                 }
             };
@@ -1486,13 +1496,13 @@ pub async fn execute_mcp_tool_with_grant(
                 ) {
                     Ok(norm) => Some(norm),
                     Err(e) => {
-                        session.record_mcp_error(name, "Coop board (invalid region)", &summary, &e);
+                        record_mcp_err(name, "Coop board (invalid region)", &summary, &e);
                         return mcp_err(e);
                     }
                 },
                 Ok(None) => None,
                 Err(e) => {
-                    session.record_mcp_error(name, "Coop board (invalid region)", &summary, &e);
+                    record_mcp_err(name, "Coop board (invalid region)", &summary, &e);
                     return mcp_err(e);
                 }
             };
@@ -1501,7 +1511,7 @@ pub async fn execute_mcp_tool_with_grant(
                 Some(Value::String(s)) => Some(s.clone()),
                 Some(_) => {
                     let msg = "\"target\" must be a string.".to_string();
-                    session.record_mcp_error(name, "Coop board (invalid args)", &summary, &msg);
+                    record_mcp_err(name, "Coop board (invalid args)", &summary, &msg);
                     return mcp_err(msg);
                 }
             };
@@ -1510,7 +1520,7 @@ pub async fn execute_mcp_tool_with_grant(
                 Some(Value::String(s)) => Some(s.clone()),
                 Some(_) => {
                     let msg = "\"text\" must be a string.".to_string();
-                    session.record_mcp_error(name, "Coop board (invalid args)", &summary, &msg);
+                    record_mcp_err(name, "Coop board (invalid args)", &summary, &msg);
                     return mcp_err(msg);
                 }
             };
@@ -1518,7 +1528,14 @@ pub async fn execute_mcp_tool_with_grant(
             let session_exec = session.clone();
             let action_owned = action.to_string();
             let res = session
-                .track_mcp_call(name, &label, &summary, None, false, move || async move {
+                .track_mcp_call_tagged(
+                    name,
+                    &label,
+                    &summary,
+                    None,
+                    false,
+                    grant_cursor_tag.as_ref(),
+                    move || async move {
                     match action_owned.as_str() {
                         "read" => {}
                         "post" => {
@@ -1591,7 +1608,14 @@ pub async fn execute_mcp_tool_with_grant(
 
         "desktop_info" => {
             let res = session
-                .track_mcp_call(name, "Inspect session info", &summary, None, false, || async {
+                .track_mcp_call_tagged(
+                    name,
+                    "Inspect session info",
+                    &summary,
+                    None,
+                    false,
+                    grant_cursor_tag.as_ref(),
+                    || async {
                     let info = redact_session_info_for_mcp(session.get_info());
                     let host = CONFIG_STORE
                         .get_host(&session.host.id)
@@ -1626,7 +1650,14 @@ pub async fn execute_mcp_tool_with_grant(
             let region_name = args.get("regionName").and_then(|v| v.as_str()).map(String::from);
 
             let res = session
-                .track_mcp_call(name, "Capture desktop screenshot", &summary, None, false, || async {
+                .track_mcp_call_tagged(
+                    name,
+                    "Capture desktop screenshot",
+                    &summary,
+                    None,
+                    false,
+                    grant_cursor_tag.as_ref(),
+                    || async {
                     // Wait briefly for any in-flight leased mutation + frame settle so cooperating
                     // MCP subagents never snapshot a half-drawn stroke or mid-typing frame.
                     session
@@ -1732,7 +1763,14 @@ pub async fn execute_mcp_tool_with_grant(
             };
             let label = format!("Inspect UI ({})", scope.as_str());
             let res = session
-                .track_mcp_call(name, &label, &summary, None, false, || async {
+                .track_mcp_call_tagged(
+                    name,
+                    &label,
+                    &summary,
+                    None,
+                    false,
+                    grant_cursor_tag.as_ref(),
+                    || async {
                     session
                         .coop()
                         .wait_for_idle_before_observe(
@@ -1791,7 +1829,14 @@ pub async fn execute_mcp_tool_with_grant(
             };
 
             let res = session
-                .track_mcp_call(name, "Wait for visual change", &summary, None, false, || async {
+                .track_mcp_call_tagged(
+                    name,
+                    "Wait for visual change",
+                    &summary,
+                    None,
+                    false,
+                    grant_cursor_tag.as_ref(),
+                    || async {
                     let result = session.wait_for_visual_change(opts).await?;
                     let meta = json!({
                         "status": result.status,
@@ -1881,7 +1926,7 @@ pub async fn execute_mcp_tool_with_grant(
             let coop_opts = match extract_mcp_coop_opts(args, dw, dh, harness_grant) {
                 Ok(o) => o,
                 Err(e) => {
-                    session.record_mcp_error(
+                    record_mcp_err(
                         name,
                         &format!("{name} (invalid args)"),
                         &safe_seq_summary,
@@ -1893,7 +1938,7 @@ pub async fn execute_mcp_tool_with_grant(
             if let Some(expected) = coop_opts.expected_input_epoch {
                 let cur = session.input_epoch();
                 if cur != expected {
-                    session.record_mcp_error(
+                    record_mcp_err(
                         name,
                         &format!("Action sequence (stale epoch {expected} != {cur})"),
                         &safe_seq_summary,
@@ -2167,7 +2212,7 @@ pub async fn execute_mcp_tool_with_grant(
                     } else {
                         summary.clone()
                     };
-                    session.record_mcp_error(name, &format!("{name} (invalid args)"), &safe_err_summary, &e);
+                    record_mcp_err(name, &format!("{name} (invalid args)"), &safe_err_summary, &e);
                     return mcp_err(e);
                 }
             };
@@ -2179,7 +2224,7 @@ pub async fn execute_mcp_tool_with_grant(
                     } else {
                         summary.clone()
                     };
-                    session.record_mcp_error(
+                    record_mcp_err(
                         name,
                         &format!("{name} (stale epoch {expected} != {cur})"),
                         &safe_err_summary,
@@ -2196,7 +2241,7 @@ pub async fn execute_mcp_tool_with_grant(
                     } else {
                         summary.clone()
                     };
-                    session.record_mcp_error(name, &format!("{name} (invalid args)"), &safe_err_summary, &e);
+                    record_mcp_err(name, &format!("{name} (invalid args)"), &safe_err_summary, &e);
                     return mcp_err(e);
                 }
             };
@@ -2216,7 +2261,7 @@ pub async fn execute_mcp_tool_with_grant(
                         summary.clone()
                     };
                     let err_label = format_action_label_redacted(&raw_action, redact_err);
-                    session.record_mcp_error(name, &err_label, &safe_err_summary, &e);
+                    record_mcp_err(name, &err_label, &safe_err_summary, &e);
                     return mcp_err(e);
                 }
             };
@@ -2232,7 +2277,7 @@ pub async fn execute_mcp_tool_with_grant(
                     summary.clone()
                 };
                 let bounds_label = format_action_label_redacted(&prepared.action, redact_bounds);
-                session.record_mcp_error(name, &bounds_label, &safe_err_summary, &bounds_err);
+                record_mcp_err(name, &bounds_label, &safe_err_summary, &bounds_err);
                 return mcp_err(bounds_err);
             }
             let is_pwd_preview = is_action_password_sensitive(&prepared.action);
@@ -2294,7 +2339,7 @@ pub async fn execute_mcp_tool_with_grant(
                 let coop_opts = match extract_mcp_coop_opts(args, dw, dh, harness_grant) {
                     Ok(o) => o,
                     Err(e) => {
-                        session.record_mcp_error(
+                        record_mcp_err(
                             name,
                             &format!("{name} (invalid args)"),
                             &summary,
@@ -2306,7 +2351,7 @@ pub async fn execute_mcp_tool_with_grant(
                 if let Some(expected) = coop_opts.expected_input_epoch {
                     let cur = session.input_epoch();
                     if cur != expected {
-                        session.record_mcp_error(
+                        record_mcp_err(
                             name,
                             &format!("Set clipboard (stale epoch {expected} != {cur})"),
                             &summary,
@@ -2367,7 +2412,14 @@ pub async fn execute_mcp_tool_with_grant(
                 res.unwrap_or_else(mcp_exec_err)
             } else {
                 let res = session
-                    .track_mcp_call(name, "Read clipboard", &summary, None, false, || async {
+                    .track_mcp_call_tagged(
+                        name,
+                        "Read clipboard",
+                        &summary,
+                        None,
+                        false,
+                        grant_cursor_tag.as_ref(),
+                        || async {
                         Ok(mcp_ok(vec![mcp_text(json!({
                             "clipboardText": session.clipboard_text(),
                         }))]))
@@ -2387,7 +2439,7 @@ pub async fn execute_mcp_tool_with_grant(
             let coop_opts = match extract_mcp_coop_opts(args, dw, dh, harness_grant) {
                 Ok(o) => o,
                 Err(e) => {
-                    session.record_mcp_error(
+                    record_mcp_err(
                         name,
                         &format!("{name} (invalid args)"),
                         &summary,
@@ -2399,7 +2451,7 @@ pub async fn execute_mcp_tool_with_grant(
             if let Some(ws_region) = coop_opts.workspace_region
                 && let Some(bounds_err) = check_action_workspace_bounds(&action, ws_region)
             {
-                session.record_mcp_error(
+                record_mcp_err(
                     name,
                     &format_action_label_redacted(&action, is_secret_grant),
                     &summary,
@@ -2410,7 +2462,7 @@ pub async fn execute_mcp_tool_with_grant(
             if let Some(expected) = coop_opts.expected_input_epoch {
                 let cur = session.input_epoch();
                 if cur != expected {
-                    session.record_mcp_error(
+                    record_mcp_err(
                         name,
                         &format!(
                             "{} (stale epoch {expected} != {cur})",

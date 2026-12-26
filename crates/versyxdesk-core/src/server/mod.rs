@@ -6,6 +6,7 @@ pub mod sessions;
 use crate::agent::runner::{
     AGENT_RUNNER, HarnessMcpGrantInfo, StartAgentRunInput, list_all_pending_approvals,
 };
+use crate::agent::threads::{THREAD_STORE, is_valid_thread_id, thread_to_summary};
 use crate::desktop::session_manager::{DesktopSession, SESSION_MANAGER};
 use crate::mcp::handle_mcp_json_rpc_with_harness_grant;
 use crate::mcp::sse::{MCP_SSE_REGISTRY, MAX_MCP_SSE_SESSIONS, SseAttachError};
@@ -13,7 +14,7 @@ use crate::store::backup::{
     BackupExportOptions, BackupImportMode, EncryptedBackupEnvelope, decrypt_and_preview_envelope,
     export_backup_bytes,
 };
-use crate::store::config::CONFIG_STORE;
+use crate::store::config::{CONFIG_STORE, is_valid_host_id};
 use crate::types::{
     AgentWindowTarget, AutonomyMode, PendingApprovalKind, ProviderId, ScreenRegion,
     SessionStreamEvent,
@@ -110,6 +111,23 @@ pub fn build_router(web_dist: Option<&Path>) -> Router {
         .route(
             "/api/agent/approve",
             post(approve_agent_step).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/threads",
+            get(list_threads_handler)
+                .post(create_thread_handler)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/threads/{id}",
+            get(get_thread_handler)
+                .patch(patch_thread_handler)
+                .delete(delete_thread_handler)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/threads/{id}/branch",
+            post(branch_thread_handler).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route("/api/approvals", get(list_approvals_handler))
         .route(
@@ -561,6 +579,9 @@ struct StartRunBody {
     workspace_region: Option<ScreenRegion>,
     workspace_region_name: Option<String>,
     target_window: Option<AgentWindowTarget>,
+    thread_id: Option<String>,
+    reply_to_message_id: Option<String>,
+    target_agent_label: Option<String>,
 }
 
 async fn start_agent_run(Json(body): Json<StartRunBody>) -> impl IntoResponse {
@@ -591,8 +612,178 @@ async fn start_agent_run(Json(body): Json<StartRunBody>) -> impl IntoResponse {
         workspace_region: body.workspace_region,
         workspace_region_name: body.workspace_region_name,
         target_window: body.target_window,
+        thread_id: body.thread_id,
+        reply_to_message_id: body.reply_to_message_id,
+        target_agent_label: body.target_agent_label,
+        skip_thread: false,
     }) {
         Ok(run) => (StatusCode::ACCEPTED, Json(json!({ "run": run }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ListThreadsQuery {
+    host_id: Option<String>,
+    #[serde(default)]
+    include_messages: bool,
+    #[serde(default)]
+    include_archived: bool,
+}
+
+async fn list_threads_handler(Query(q): Query<ListThreadsQuery>) -> impl IntoResponse {
+    let host_filter = q
+        .host_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if let Some(ref hid) = host_filter
+        && !is_valid_host_id(hid)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid hostId." })),
+        );
+    }
+    let include_archived = q.include_archived;
+    let list = tokio::task::spawn_blocking(move || match host_filter {
+        Some(hid) => THREAD_STORE.list_threads_for_host_filtered(&hid, include_archived),
+        None => THREAD_STORE.list_all_threads_filtered(include_archived),
+    })
+    .await
+    .unwrap_or_default();
+    if q.include_messages {
+        (StatusCode::OK, Json(json!({ "threads": list })))
+    } else {
+        let summaries: Vec<_> = list.iter().map(thread_to_summary).collect();
+        (StatusCode::OK, Json(json!({ "threads": summaries })))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateThreadBody {
+    host_id: String,
+    title: Option<String>,
+}
+
+async fn create_thread_handler(Json(body): Json<CreateThreadBody>) -> impl IntoResponse {
+    let res = tokio::task::spawn_blocking(move || {
+        THREAD_STORE.create_thread(&body.host_id, body.title.as_deref())
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Failed creating thread: {e}")));
+    match res {
+        Ok(thread) => (StatusCode::CREATED, Json(json!({ "thread": thread }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn get_thread_handler(axum::extract::Path(id): axum::extract::Path<String>) -> impl IntoResponse {
+    if !is_valid_thread_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid thread ID." })),
+        );
+    }
+    let found = tokio::task::spawn_blocking(move || THREAD_STORE.get_thread(&id))
+        .await
+        .ok()
+        .flatten();
+    match found {
+        Some(thread) => (StatusCode::OK, Json(json!({ "thread": thread }))),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Thread not found." })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PatchThreadBody {
+    title: Option<String>,
+    archived: Option<bool>,
+}
+
+async fn patch_thread_handler(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(body): Json<PatchThreadBody>,
+) -> impl IntoResponse {
+    if !is_valid_thread_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid thread ID." })),
+        );
+    }
+    if body.title.is_none() && body.archived.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Provide at least one field to update (title or archived)." })),
+        );
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        THREAD_STORE.update_thread(&id, body.title.as_deref(), body.archived)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Failed updating thread: {e}")));
+    match res {
+        Ok(thread) => (StatusCode::OK, Json(json!({ "thread": thread }))),
+        Err(e) if e.starts_with("Thread not found:") => {
+            (StatusCode::NOT_FOUND, Json(json!({ "error": e })))
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn delete_thread_handler(
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    if !is_valid_thread_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid thread ID." })),
+        );
+    }
+    let deleted = tokio::task::spawn_blocking(move || THREAD_STORE.delete_thread(&id))
+        .await
+        .unwrap_or(false);
+    if deleted {
+        (StatusCode::OK, Json(json!({ "ok": true })))
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Thread not found." })),
+        )
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BranchThreadBody {
+    message_id: String,
+    title: Option<String>,
+}
+
+async fn branch_thread_handler(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(body): Json<BranchThreadBody>,
+) -> impl IntoResponse {
+    if !is_valid_thread_id(&id) || !is_valid_thread_id(&body.message_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid thread or message ID." })),
+        );
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        THREAD_STORE.branch_thread(&id, &body.message_id, body.title.as_deref())
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Failed branching thread: {e}")));
+    match res {
+        Ok(thread) => (StatusCode::CREATED, Json(json!({ "thread": thread }))),
+        Err(e) if e.contains("not found") => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     }
 }
@@ -1340,6 +1531,9 @@ mod vault_gate_tests {
             "/api/agent/run",
             "/api/agent/runs",
             "/api/agent/stop",
+            "/api/threads",
+            "/api/threads/thr-1",
+            "/api/threads/thr-1/branch",
             "/mcp",
             "/mcp/agent",
             "/mcp/agent/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",

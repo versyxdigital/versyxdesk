@@ -16,9 +16,10 @@ use crate::relative_mouse::{
 use crate::monitor_window::MonitorWindowView;
 use crate::notifications::DesktopNotifier;
 use crate::theme::{
-    ProvidersSubTab, ScaleMode, SidebarTab, data_url_to_render_image, image_bytes_to_render_image,
-    keystroke_to_typed_char, keystroke_to_x11_keysym, rgba_bytes_to_render_image,
-    rgba_frame_to_thumbnail_render_image, rgba_to_render_image,
+    ActivityFilterKind, AgentSubView, ProvidersSubTab, ScaleMode, SidebarTab,
+    data_url_to_render_image, image_bytes_to_render_image, keystroke_to_typed_char,
+    keystroke_to_x11_keysym, rgba_bytes_to_render_image, rgba_frame_to_thumbnail_render_image,
+    rgba_to_render_image,
 };
 use versyxdesk_core::agent::providers::anthropic::{self, DiscoveredModel};
 use versyxdesk_core::agent::providers::gemini;
@@ -29,8 +30,9 @@ use versyxdesk_core::agent::providers::openai_sub::{self, DeviceCodeResponse, OA
 use versyxdesk_core::agent::runner::{
     AGENT_RUNNER, StartAgentRunInput, list_all_pending_approvals,
 };
+use versyxdesk_core::agent::threads::{DEFAULT_THREAD_TITLE, THREAD_STORE};
 use versyxdesk_core::desktop::coop::{
-    MAX_AGENTS_PER_SESSION_HARD_CAP, sanitize_agent_label,
+    MAX_AGENTS_PER_SESSION_HARD_CAP, sanitize_agent_label, sanitize_single_line_text,
 };
 use versyxdesk_core::desktop::direct_native::RemoteShellUpdate;
 use versyxdesk_core::desktop::direct_rdp::keysym_to_rdp_scancode;
@@ -97,7 +99,8 @@ use versyxdesk_core::store::vault::{
 };
 use versyxdesk_core::types::{
     ActionSequenceStepInput, ActionSource, AgentRunState, AgentRunStatus, AgentWindowTarget,
-    AutonomyMode, ControlMode, CoopBoardKind, DesktopAction, DvrExportFormat, DvrExportOptions,
+    AutonomyMode, ControlMode, ConversationThread, CoopBoardKind, DesktopAction, DvrExportFormat,
+    DvrExportOptions,
     FileTransferProgressInfo, FileTransferState, FleetDispatchRun, FleetDispatchStatus,
     HarnessMode, HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig,
     HostReachabilityInfo, KeyDeckEntry,
@@ -108,7 +111,7 @@ use versyxdesk_core::types::{
     RdpSecurity, RecordedAction, RegionWatcherAlert, RegionWatcherInfo, RegionWatcherTrigger,
     RemoteWindowInfo, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion,
     SessionCoopSnapshot, SessionInfo, SessionRecordingFormat, SessionRecordingOptions,
-    SessionStreamEvent, SshAuthMethod, SshTunnelConfig,
+    SessionStreamEvent, SshAuthMethod, SshTunnelConfig, ThreadMessageRole,
     TimelineFrame, TransferredFileInfo, TypeMethod, UiInspectOptions, UiInspectScope,
     VaultLockMode, VaultPublicStatus, WindowsHelloAvailability, parse_host_tags_csv,
 };
@@ -134,6 +137,101 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerReplyTarget {
+    pub message_id: String,
+    pub author_label: String,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComposerMentionOption {
+    LiveAgent {
+        run_id: String,
+        label: String,
+        color: String,
+    },
+    NewCoAgent,
+}
+
+/// Parses an active leading `/query` Playbook trigger in the Chat composer.
+/// Returns `Some(query)` when the trimmed-left draft starts with `/` on a single line.
+pub fn parse_composer_slash_query(text: &str) -> Option<String> {
+    let trimmed_start = text.trim_start_matches([' ', '\t']);
+    if !trimmed_start.starts_with('/') || trimmed_start.contains('\n') || trimmed_start.contains('\r')
+    {
+        return None;
+    }
+    Some(trimmed_start[1..].to_string())
+}
+
+/// Parses an active trailing `@query` co-agent mention trigger at the end of `text`
+/// (either at byte 0 or immediately after whitespace, with no whitespace inside `query`).
+/// Returns `(at_byte_index, query)`.
+pub fn parse_composer_mention_query(text: &str) -> Option<(usize, String)> {
+    let at_idx = text.rfind('@')?;
+    if at_idx > 0 {
+        let prev = text[..at_idx].chars().next_back()?;
+        if !prev.is_whitespace() {
+            return None;
+        }
+    }
+    let after = &text[at_idx + 1..];
+    if after.chars().any(char::is_whitespace) || after.chars().count() > 32 {
+        return None;
+    }
+    Some((at_idx, after.to_string()))
+}
+
+/// Parses a leading `@Label <message>` prefix when submitting a targeted steer message.
+/// Matches `label` case-insensitively against any live co-agent label on the session, preferring
+/// the longest label match so `"Agent 10"` beats `"Agent 1"`.
+pub fn extract_leading_live_agent_mention<'a>(
+    text: &'a str,
+    live_labels: &[&str],
+) -> Option<(String, &'a str)> {
+    let trimmed = text.trim_start();
+    let rest = trimmed.strip_prefix('@')?;
+    let mut best: Option<(String, &'a str)> = None;
+    for &lbl in live_labels {
+        let lbl_clean = lbl.trim();
+        if lbl_clean.is_empty() || rest.len() < lbl_clean.len() {
+            continue;
+        }
+        if !rest.is_char_boundary(lbl_clean.len()) {
+            continue;
+        }
+        let candidate = &rest[..lbl_clean.len()];
+        if candidate.eq_ignore_ascii_case(lbl_clean) {
+            let tail = &rest[lbl_clean.len()..];
+            let boundary_ok = tail.is_empty()
+                || tail.starts_with(char::is_whitespace)
+                || tail.starts_with(':')
+                || tail.starts_with(',');
+            if boundary_ok {
+                let tail_clean = tail.trim_start_matches([':', ',']).trim_start();
+                let is_longer = best
+                    .as_ref()
+                    .is_none_or(|(prev, _)| lbl_clean.len() > prev.len());
+                if is_longer {
+                    best = Some((lbl_clean.to_string(), tail_clean));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Returns `true` when a GPUI vertical `ScrollHandle` (`offset_y <= 0.0`, `max_offset_y >= 0.0`)
+/// is within `threshold_px` of the bottom edge (or has no vertical overflow).
+pub fn is_scroll_near_bottom(offset_y: f32, max_offset_y: f32, threshold_px: f32) -> bool {
+    if !offset_y.is_finite() || !max_offset_y.is_finite() || max_offset_y <= 1.0 {
+        return true;
+    }
+    let dist_from_bottom = (max_offset_y + offset_y).max(0.0);
+    dist_from_bottom <= threshold_px.max(0.0)
+}
 
 pub const NATIVE_TOKEN_PLACEHOLDER: &str = "VXD-XXXX-XXXX-XXXX-XXXX (from VersyxDesk-Host.exe)";
 
@@ -1608,8 +1706,6 @@ pub struct VersyxDeskWorkbench {
     pub run_history: Vec<AgentRunState>,
     /// Unified pending approvals across ALL open sessions (built-in Co-Pilot + external MCP).
     pub all_pending_approvals: Vec<PendingApprovalItem>,
-    /// `false` = filter Agent feed to active session; `true` = show runs across all sessions.
-    pub agent_runs_scope_all: bool,
     /// Active and recent multi-host Fleet Playbook dispatches.
     pub fleet_runs: Vec<FleetDispatchRun>,
     pub fleet_drawer: Option<FleetDispatchUiState>,
@@ -1988,22 +2084,59 @@ pub struct VersyxDeskWorkbench {
     session_windows_req_gen: u64,
     pub co_agent_composer_open: bool,
     pub co_agent_scope: CoAgentScopeDraft,
-    pub coop_board_expanded: Option<bool>,
     pending_clear_coop_inputs: bool,
     pub agent_coop_inputs: AgentCoopInputs,
 
     // Agent tab state
+    pub agent_sub_view: AgentSubView,
+    pub agent_approvals_scroll: ScrollHandle,
+    pub agent_activity_scroll: ScrollHandle,
+    pub agent_board_scroll: ScrollHandle,
+    pub agent_playbooks_scroll: ScrollHandle,
+    pub activity_filter_run_id: Option<String>,
+    pub activity_filter_kind: ActivityFilterKind,
+    pub expanded_activity_ids: HashSet<String>,
+    pub board_last_seen_rev: HashMap<String, u64>,
+    pub threads_loaded: bool,
+    last_seen_threads_rev: u64,
+    threads_hydrate_gen: u64,
+    pending_clear_agent_inputs: bool,
+    pub threads_cache: Vec<ConversationThread>,
+    pub active_thread_by_host: HashMap<String, String>,
+    pub mission_control_thread_host_id: Option<String>,
+    pub viewing_other_host_thread_id: Option<String>,
+    pub thread_dropdown_open: bool,
+    pub thread_dropdown_all_hosts: bool,
+    pub thread_rename_id: Option<String>,
+    pub thread_rename_input: Entity<InputState>,
+    pub mcp_gate_popover_open: bool,
+    pub composer_mode_popover_open: bool,
+    pub agent_chat_context_message_id: Option<String>,
+    pub reply_target: Option<ComposerReplyTarget>,
+    pub composer_target_agent: Option<String>,
+    pub composer_slash_query: Option<String>,
+    pub composer_slash_index: usize,
+    pub composer_mention_range: Option<(usize, String)>,
+    pub composer_mention_index: usize,
+    /// Fixed-point guard for programmatic `agent_goal_input.set_value(...)` calls so async
+    /// `InputEvent::Change` flushes never overwrite another thread's draft or pop up `/` / `@`.
+    composer_last_programmatic_val: Option<String>,
+    pub thread_drafts: HashMap<String, String>,
+    pub thread_scroll_offsets: HashMap<String, f32>,
+    pub chat_pinned_to_bottom: bool,
+    pub chat_has_unread_below: bool,
+    pub pending_chat_scroll_bottom: bool,
+    pub pending_chat_restore_offset: Option<f32>,
+    pub pending_chat_scroll_item: Option<usize>,
+    pub highlighted_message_id: Option<(String, Instant)>,
+    pub pending_delete_thread: Option<(String, Instant)>,
     pub agent_goal_input: Entity<TextareaState>,
     pub agent_autonomy_mode: AutonomyMode,
     pub agent_max_steps: u32,
     pub agent_grid_overlay: bool,
     pub agent_ui_automation: bool,
-    /// Collapses the Live MCP Stream card (awaiting-approval items always remain visible).
-    pub mcp_stream_collapsed: bool,
     /// Cached global + host + built-in playbooks library.
     pub playbooks: Vec<Playbook>,
-    /// `None` = auto (expanded when run history is empty, compact when runs exist); `Some(b)` = explicit user toggle.
-    pub playbooks_collapsed: Option<bool>,
     pub playbooks_scope: PlaybookScopeFilter,
     pub playbook_editor_open: bool,
     pub playbook_editor_id: Option<String>,
@@ -2025,13 +2158,7 @@ pub struct VersyxDeskWorkbench {
     pub next_recording_id: u64,
     pub playbook_sequence_running: bool,
     pub pending_delete_playbook: Option<(String, Instant)>,
-    /// Run IDs whose entire card is collapsed down to the header bar.
-    pub collapsed_runs: HashSet<String>,
-    /// Per-run override for expanding/collapsing the Steps/Trace section (`run_id -> expanded`).
-    pub steps_expanded_overrides: HashMap<String, bool>,
-    /// Per-step override for expanding/collapsing an individual step box (`"run_id:step_id" -> expanded`).
-    pub step_detail_overrides: HashMap<String, bool>,
-    /// Scroll handle for the Agent sidebar feed so opening the Playbook editor/runner brings it into view.
+    /// Scroll handle for the Agent Chat thread message feed.
     pub agent_feed_scroll: ScrollHandle,
     /// Focus handle for the Agent sidebar chat feed so `Ctrl+C` and right-click context menu actions
     /// always route cleanly even when a selection starts in a `Label` or blank space.
@@ -2406,7 +2533,8 @@ impl VersyxDeskWorkbench {
         let shell_focus = cx.focus_handle();
         let resize_w_input = single_input("Width", "1280", false, window, cx);
         let resize_h_input = single_input("Height", "720", false, window, cx);
-        let agent_goal_input = multi_input("Describe a task for the agent…", 2, window, cx);
+        let agent_goal_input = multi_input("Reply in this thread…", 2, window, cx);
+        let thread_rename_input = single_input("Thread title…", "", false, window, cx);
         let agent_coop_inputs = AgentCoopInputs {
             co_agent_label: single_input("Optional name (e.g. Form Filler, Painter)", "", false, window, cx),
             co_agent_goal: multi_input("Describe subtask for this co-agent…", 2, window, cx),
@@ -2585,7 +2713,6 @@ impl VersyxDeskWorkbench {
             active_runs: AGENT_RUNNER.list_active_runs(),
             run_history: AGENT_RUNNER.get_run_history(),
             all_pending_approvals: list_all_pending_approvals(),
-            agent_runs_scope_all: false,
             fleet_runs: FLEET_DISPATCHER.list_dispatches(),
             fleet_drawer: None,
             all_watchers: REGION_WATCHER_MANAGER.list_all_watchers(),
@@ -2907,17 +3034,54 @@ impl VersyxDeskWorkbench {
             session_windows_req_gen: 0,
             co_agent_composer_open: false,
             co_agent_scope: CoAgentScopeDraft::FullDesktop,
-            coop_board_expanded: None,
             pending_clear_coop_inputs: false,
             agent_coop_inputs,
+            agent_sub_view: AgentSubView::Chat,
+            agent_approvals_scroll: ScrollHandle::new(),
+            agent_activity_scroll: ScrollHandle::new(),
+            agent_board_scroll: ScrollHandle::new(),
+            agent_playbooks_scroll: ScrollHandle::new(),
+            activity_filter_run_id: None,
+            activity_filter_kind: ActivityFilterKind::All,
+            expanded_activity_ids: HashSet::new(),
+            board_last_seen_rev: HashMap::new(),
+            threads_loaded: false,
+            last_seen_threads_rev: 0,
+            threads_hydrate_gen: 0,
+            pending_clear_agent_inputs: false,
+            threads_cache: Vec::new(),
+            active_thread_by_host: HashMap::new(),
+            mission_control_thread_host_id: None,
+            viewing_other_host_thread_id: None,
+            thread_dropdown_open: false,
+            thread_dropdown_all_hosts: false,
+            thread_rename_id: None,
+            thread_rename_input,
+            mcp_gate_popover_open: false,
+            composer_mode_popover_open: false,
+            agent_chat_context_message_id: None,
+            reply_target: None,
+            composer_target_agent: None,
+            composer_slash_query: None,
+            composer_slash_index: 0,
+            composer_mention_range: None,
+            composer_mention_index: 0,
+            composer_last_programmatic_val: None,
+            thread_drafts: HashMap::new(),
+            thread_scroll_offsets: HashMap::new(),
+            chat_pinned_to_bottom: true,
+            chat_has_unread_below: false,
+            pending_chat_scroll_bottom: false,
+            pending_chat_restore_offset: None,
+            pending_chat_scroll_item: None,
+            highlighted_message_id: None,
+            pending_delete_thread: None,
             agent_goal_input,
             agent_autonomy_mode: cfg.agent.autonomy_mode,
             agent_max_steps: cfg.agent.max_steps,
             agent_grid_overlay: cfg.agent.grid_overlay_for_vision,
             agent_ui_automation: cfg.agent.ui_automation_for_agent,
-            mcp_stream_collapsed: false,
             playbooks: initial_playbooks,
-            playbooks_collapsed: None,
             playbooks_scope: PlaybookScopeFilter::ThisHost,
             playbook_editor_open: false,
             playbook_editor_id: None,
@@ -2936,9 +3100,6 @@ impl VersyxDeskWorkbench {
             next_recording_id: 1,
             playbook_sequence_running: false,
             pending_delete_playbook: None,
-            collapsed_runs: HashSet::new(),
-            steps_expanded_overrides: HashMap::new(),
-            step_detail_overrides: HashMap::new(),
             agent_feed_scroll: ScrollHandle::new(),
             agent_feed_focus,
             agent_chat_context_run_id: None,
@@ -3330,16 +3491,88 @@ impl VersyxDeskWorkbench {
                 && handled
             {
                 cx.stop_propagation();
+            } else if key.eq_ignore_ascii_case("n")
+                && evt.keystroke.modifiers.control
+                && evt.keystroke.modifiers.shift
+                && !evt.keystroke.modifiers.alt
+                && !evt.keystroke.modifiers.platform
+                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
+                    if this.has_blocking_modal_or_popover()
+                        || this.is_keyboard_grab_armed(window)
+                        || this.viewport_focus.is_focused(window)
+                        || this.support_chat_open
+                        || this.playbook_editor_open
+                        || this.fleet_drawer.is_some()
+                        || !this.show_sidebar
+                        || this.sidebar_tab != SidebarTab::Agent
+                    {
+                        return false;
+                    }
+                    this.create_new_thread(window, cx);
+                    this.suppressed_keyups.insert("n".to_string());
+                    true
+                })
+                && handled
+            {
+                cx.stop_propagation();
+            } else if wb_weak_keys
+                .update(cx, |this, cx| {
+                    this.show_sidebar
+                        && this.sidebar_tab == SidebarTab::Agent
+                        && this.agent_sub_view == AgentSubView::Chat
+                        && !this.is_viewing_readonly_other_host_thread()
+                        && !this.has_blocking_modal_or_popover()
+                        && (this.composer_slash_query.is_some()
+                            || this.composer_mention_range.is_some())
+                        && this
+                            .agent_goal_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window)
+                })
+                .unwrap_or(false)
+                && !evt.keystroke.modifiers.control
+                && !evt.keystroke.modifiers.alt
+                && !evt.keystroke.modifiers.shift
+                && !evt.keystroke.modifiers.platform
+                && (key.eq_ignore_ascii_case("up")
+                    || key.eq_ignore_ascii_case("arrowup")
+                    || key.eq_ignore_ascii_case("down")
+                    || key.eq_ignore_ascii_case("arrowdown")
+                    || key.eq_ignore_ascii_case("tab")
+                    || key.eq_ignore_ascii_case("enter")
+                    || key.eq_ignore_ascii_case("return"))
+                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
+                    let is_up =
+                        key.eq_ignore_ascii_case("up") || key.eq_ignore_ascii_case("arrowup");
+                    let is_down =
+                        key.eq_ignore_ascii_case("down") || key.eq_ignore_ascii_case("arrowdown");
+                    if is_up {
+                        this.move_composer_popover_selection(-1, cx)
+                    } else if is_down {
+                        this.move_composer_popover_selection(1, cx)
+                    } else {
+                        this.accept_composer_popover_selection(window, cx)
+                    }
+                })
+                && handled
+            {
+                cx.stop_propagation();
             } else if (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
                 && (evt.keystroke.modifiers.control || evt.keystroke.modifiers.secondary(cx))
                 && !evt.keystroke.modifiers.alt
                 && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
-                    let goal_focused = this
-                        .agent_goal_input
-                        .read(cx)
-                        .focus_handle(cx)
-                        .is_focused(window);
-                    let co_goal_focused = this.co_agent_composer_open
+                    let goal_focused = this.show_sidebar
+                        && this.sidebar_tab == SidebarTab::Agent
+                        && this.agent_sub_view == AgentSubView::Chat
+                        && !this.is_viewing_readonly_other_host_thread()
+                        && this
+                            .agent_goal_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window);
+                    let co_goal_focused = this.is_coop_board_visible()
+                        && this.co_agent_composer_open
                         && this
                             .agent_coop_inputs
                             .co_agent_goal
@@ -3368,13 +3601,35 @@ impl VersyxDeskWorkbench {
         })
         .detach();
 
-        // Fallback subscription for gpui-component's secondary-enter action (Ctrl+Enter on Windows)
+        // Chat composer subscriptions: Ctrl+Enter submit + live draft persistence & `/` / `@` detection.
         cx.subscribe_in(
             &wb.agent_goal_input,
             window,
-            |this, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { secondary: true, .. } = ev {
+            |this, ent, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter {
+                    secondary: true, ..
+                } => {
                     this.submit_agent_goal_shortcut(window, cx);
+                }
+                InputEvent::Change => {
+                    let val = ent.read(cx).value().to_string();
+                    this.handle_agent_composer_change(val, cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
+        // Inline thread rename commit on Enter
+        cx.subscribe_in(
+            &wb.thread_rename_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { secondary: false, .. })
+                    && this.thread_rename_id.is_some()
+                {
+                    this.suppress_enter_keyup();
+                    this.commit_rename_thread(window, cx);
                 }
             },
         )
@@ -3387,6 +3642,7 @@ impl VersyxDeskWorkbench {
             window,
             |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { secondary: true, .. } = ev
+                    && this.is_coop_board_visible()
                     && this.co_agent_composer_open
                     && !this.has_blocking_modal_or_popover()
                 {
@@ -3628,6 +3884,9 @@ impl VersyxDeskWorkbench {
         // performs synchronous filesystem probes on the foreground thread.
         wb.refresh_install_eligibility_async(cx);
         wb.refresh_ffmpeg_availability_async(cx);
+        if !wb.vault_status.locked {
+            wb.hydrate_threads_async(cx);
+        }
         if wb.probe_host_reachability && !wb.vault_status.locked && wb.active_session.is_none() {
             wb.refresh_host_reachability_async(false, cx);
         }
@@ -4854,6 +5113,7 @@ impl VersyxDeskWorkbench {
         }
         self.sync_pen_input_targets(window);
         self.sync_shell_drawer_resize(window, cx);
+        self.sync_chat_scroll_state();
         if window.is_fullscreen() != self.is_fullscreen {
             let weak = cx.entity().downgrade();
             window.defer(cx, move |window, cx| {
@@ -5906,6 +6166,8 @@ impl VersyxDeskWorkbench {
             || !self.local_annotation_scene.borrow().is_empty()
             || self.hud_toast.is_some()
             || self.copied_badge.is_some()
+            || self.highlighted_message_id.is_some()
+            || self.pending_delete_thread.is_some()
             || self.pending_delete_host.is_some()
             || self.pending_power_action.is_some()
             || self.pending_display_confirm.is_some()
@@ -6861,6 +7123,24 @@ impl VersyxDeskWorkbench {
                 changed = true;
             }
         }
+        if self.threads_loaded {
+            let cur_threads_rev = THREAD_STORE.revision();
+            if cur_threads_rev != self.last_seen_threads_rev {
+                let prev_active_sig = self.active_thread_message_signature();
+                self.last_seen_threads_rev = cur_threads_rev;
+                self.threads_cache = THREAD_STORE.list_all_threads();
+                let next_active_sig = self.active_thread_message_signature();
+                if next_active_sig != prev_active_sig {
+                    if self.chat_pinned_to_bottom {
+                        self.pending_chat_scroll_bottom = true;
+                        self.chat_has_unread_below = false;
+                    } else if self.agent_sub_view == AgentSubView::Chat {
+                        self.chat_has_unread_below = true;
+                    }
+                }
+                changed = true;
+            }
+        }
         if self.sync_watchers_and_dispatch_toasts() {
             changed = true;
         }
@@ -6879,6 +7159,12 @@ impl VersyxDeskWorkbench {
             {
                 self.last_seen_coop_rev = cur_coop_rev;
                 self.session_coop_snapshot = Some(s.coop().full_snapshot());
+                if self.show_sidebar
+                    && self.sidebar_tab == SidebarTab::Agent
+                    && self.agent_sub_view == AgentSubView::Board
+                {
+                    self.board_last_seen_rev.insert(s.id.clone(), cur_coop_rev);
+                }
                 changed = true;
             }
             if need_mcp_refresh {
@@ -6945,6 +7231,18 @@ impl VersyxDeskWorkbench {
             && now >= exp
         {
             self.copied_badge = None;
+            changed = true;
+        }
+        if let Some((_, exp)) = self.highlighted_message_id
+            && now >= exp
+        {
+            self.highlighted_message_id = None;
+            changed = true;
+        }
+        if let Some((_, exp)) = self.pending_delete_thread
+            && now >= exp
+        {
+            self.pending_delete_thread = None;
             changed = true;
         }
         if let Some((_, exp)) = self.pending_delete_host
@@ -7339,7 +7637,7 @@ impl VersyxDeskWorkbench {
         let active_sid = self.active_session_id.as_deref();
         let mut all_runs: Vec<&AgentRunState> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
-        if self.agent_runs_scope_all || active_sid.is_none() {
+        if active_sid.is_none() {
             for r in &self.active_runs {
                 if seen.insert(r.run_id.as_str()) {
                     all_runs.push(r);
@@ -7390,6 +7688,29 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn copy_visible_agent_conversation(&mut self, cx: &mut Context<Self>) {
+        if let Some(thread) = self.active_thread() {
+            if thread.messages.is_empty() {
+                self.show_toast("No messages in this thread to copy", "warning", cx);
+                return;
+            }
+            let text = crate::sidebar::agent_tab::format_thread_markdown(thread);
+            if text.trim().is_empty() {
+                self.show_toast("No messages in this thread to copy", "warning", cx);
+                return;
+            }
+            let count = thread.messages.len();
+            self.copy_to_local("agent-conv", &text, cx);
+            self.show_toast(
+                if count == 1 {
+                    "Copied 1 message to clipboard".to_string()
+                } else {
+                    format!("Copied {count} messages to clipboard")
+                },
+                "success",
+                cx,
+            );
+            return;
+        }
         let runs = self.visible_agent_runs();
         let text = crate::sidebar::agent_tab::format_conversation_markdown(&runs);
         if text.trim().is_empty() {
@@ -7546,6 +7867,10 @@ impl VersyxDeskWorkbench {
         self.all_pending_approvals = list_all_pending_approvals();
         self.last_seen_fleet_rev = FLEET_DISPATCHER.revision();
         self.fleet_runs = FLEET_DISPATCHER.list_dispatches();
+        if self.threads_loaded {
+            self.last_seen_threads_rev = THREAD_STORE.revision();
+            self.threads_cache = THREAD_STORE.list_all_threads();
+        }
         self.sync_watchers_and_dispatch_toasts();
         self.refresh_active_host_cache();
         self.refresh_playbooks_cache();
@@ -7741,6 +8066,12 @@ impl VersyxDeskWorkbench {
         }
         self.close_topbar_popovers();
         self.close_provider_dropdowns();
+        self.on_session_host_switch(
+            prev_session.as_ref().map(|s| s.host.id.as_str()),
+            &sess.host.id,
+            window,
+            cx,
+        );
         self.pending_delete_host = None;
         self.pending_power_action = None;
         self.privacy_curtain_in_flight = None;
@@ -8181,6 +8512,12 @@ impl VersyxDeskWorkbench {
         self.viewport_canvas_hovered = false;
         crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
         self.exit_annotation_mode_silent(cx);
+        // Save outgoing host's active thread draft & scroll offset BEFORE detaching active_session.
+        self.save_current_thread_draft(cx);
+        self.save_current_thread_scroll_offset();
+        self.mission_control_thread_host_id = prev_session.as_ref().map(|s| s.host.id.clone());
+        self.viewing_other_host_thread_id = None;
+        self.set_agent_composer_value_programmatic(String::new(), window, cx);
         self.active_session_id = None;
         self.active_session = None;
         if !had_sbs && let Some(prev) = prev_session.as_ref() {
@@ -8255,6 +8592,10 @@ impl VersyxDeskWorkbench {
         self.dvr_preview_id = None;
         self.close_topbar_popovers();
         self.close_provider_dropdowns();
+        self.close_agent_popovers();
+        self.reply_target = None;
+        self.composer_target_agent = None;
+        self.activity_filter_run_id = None;
         self.pending_delete_host = None;
         self.pending_power_action = None;
         self.privacy_curtain_in_flight = None;
@@ -8277,6 +8618,7 @@ impl VersyxDeskWorkbench {
         self.support_chat_messages.remove(session_id);
         self.support_chat_unread.remove(session_id);
         self.support_chat_seen_ids.remove(session_id);
+        self.board_last_seen_rev.remove(session_id);
         self.remote_shells.remove(session_id);
         self.shell_watcher_tasks.remove(session_id);
         if self.file_browser_session_id.as_deref() == Some(session_id) {
@@ -9366,6 +9708,7 @@ impl VersyxDeskWorkbench {
         self.pen_input.clear_window(self.window_hwnd);
         self.release_held_modifiers(cx);
         self.close_topbar_popovers();
+        self.close_agent_popovers();
         self.command_palette_open = true;
         self.command_palette_selected = 0;
         self.command_palette_scroll
@@ -9599,6 +9942,39 @@ impl VersyxDeskWorkbench {
         if self.update_modal_open && matches!(self.update_state, UpdateUiState::Installing { .. }) {
             self.suppressed_keyups.insert("escape".to_string());
             return true;
+        }
+        // Dismiss open Agent sidebar popovers, inline thread rename, or reply chip BEFORE
+        // triggering emergency agent stop so `Esc` in a popover never kills a live agent run.
+        if self.show_sidebar
+            && self.sidebar_tab == SidebarTab::Agent
+            && !self.viewport_focus.is_focused(window)
+        {
+            let was_renaming = self.thread_rename_id.is_some();
+            let has_visible_composer_popover = !self.filtered_composer_slash_playbooks().is_empty()
+                || !self.filtered_composer_mentions().is_empty();
+            if has_visible_composer_popover
+                || self.thread_dropdown_open
+                || self.mcp_gate_popover_open
+                || self.composer_mode_popover_open
+                || was_renaming
+            {
+                self.close_agent_popovers();
+                if was_renaming
+                    && self.agent_sub_view == AgentSubView::Chat
+                    && !self.is_viewing_readonly_other_host_thread()
+                {
+                    let focus = self.agent_goal_input.focus_handle(cx);
+                    window.focus(&focus, cx);
+                }
+                self.suppressed_keyups.insert("escape".to_string());
+                cx.notify();
+                return true;
+            }
+            if self.reply_target.take().is_some() {
+                self.suppressed_keyups.insert("escape".to_string());
+                cx.notify();
+                return true;
+            }
         }
         if let Some(sid) = self.active_session_id.clone() {
             let live_count = self
@@ -12287,7 +12663,7 @@ impl VersyxDeskWorkbench {
         cx: &mut Context<Self>,
     ) {
         let _tokio_guard = self.tokio_rt.enter();
-        let Some(ref sess_id) = self.active_session_id else {
+        let Some(sess_id) = self.active_session_id.clone() else {
             return;
         };
         let trimmed = goal.trim().to_string();
@@ -12297,31 +12673,86 @@ impl VersyxDeskWorkbench {
         let eff_max_steps = max_steps_override
             .map(|n| n.clamp(1, versyxdesk_core::playbooks::MAX_PLAYBOOK_AGENT_STEPS))
             .unwrap_or(self.agent_max_steps);
-        if persist_defaults {
-            self.sanitized_config.agent = CONFIG_STORE.update_agent_defaults(json!({
-                "autonomyMode": mode,
-                "maxSteps": self.agent_max_steps,
-                "gridOverlayForVision": self.agent_grid_overlay,
-                "uiAutomationForAgent": self.agent_ui_automation,
-            }));
-        }
+        let from_composer = clear_input.is_some();
+        let is_secret_run = display_goal.is_some();
+        let active_thread_id = if is_secret_run {
+            None
+        } else {
+            self.resolve_or_create_active_thread_id()
+        };
+        let reply_to_id = if from_composer && !is_secret_run {
+            self.reply_target.as_ref().map(|r| r.message_id.clone())
+        } else {
+            None
+        };
+        let target_agent = if from_composer && !is_secret_run {
+            self.composer_target_agent.clone()
+        } else {
+            None
+        };
         match AGENT_RUNNER.start_run(StartAgentRunInput {
-            session_id: sess_id.clone(),
+            session_id: sess_id,
             goal: trimmed,
             display_goal,
             provider: None,
             autonomy_mode: Some(mode),
             max_steps: Some(eff_max_steps),
             grid_overlay: Some(self.agent_grid_overlay),
+            thread_id: active_thread_id,
+            reply_to_message_id: reply_to_id,
+            target_agent_label: target_agent,
             ..Default::default()
         }) {
             Ok(run) => {
-                self.selected_agent_run_id = Some(run.run_id.clone());
+                if persist_defaults {
+                    self.sanitized_config.agent = CONFIG_STORE.update_agent_defaults(json!({
+                        "autonomyMode": mode,
+                        "maxSteps": self.agent_max_steps,
+                        "gridOverlayForVision": self.agent_grid_overlay,
+                        "uiAutomationForAgent": self.agent_ui_automation,
+                    }));
+                }
+                self.viewing_other_host_thread_id = None;
+                let attached_to_thread = run.thread_id.is_some();
+                if let Some(ref tid) = run.thread_id
+                    && let Some(hid) = self.active_thread_host_id()
+                {
+                    self.active_thread_by_host.insert(hid, tid.clone());
+                    if from_composer {
+                        self.thread_drafts.remove(tid);
+                    }
+                }
+                if from_composer {
+                    self.reply_target = None;
+                    self.composer_target_agent = None;
+                    self.composer_slash_query = None;
+                    self.composer_mention_range = None;
+                }
+                let run_id = run.run_id.clone();
+                self.selected_agent_run_id = Some(run_id.clone());
                 self.active_run = Some(run);
                 self.active_runs = AGENT_RUNNER.list_active_runs();
+                if attached_to_thread || self.threads_loaded {
+                    self.threads_loaded = true;
+                    self.last_seen_threads_rev = THREAD_STORE.revision();
+                    self.threads_cache = THREAD_STORE.list_all_threads();
+                }
+                if attached_to_thread {
+                    self.agent_sub_view = AgentSubView::Chat;
+                    self.chat_pinned_to_bottom = true;
+                    self.chat_has_unread_below = false;
+                    self.pending_chat_scroll_bottom = true;
+                    self.pending_chat_restore_offset = None;
+                    self.pending_chat_scroll_item = None;
+                } else {
+                    self.activity_filter_run_id = Some(run_id);
+                    self.activity_filter_kind = ActivityFilterKind::All;
+                    self.agent_sub_view = AgentSubView::Activity;
+                    self.agent_activity_scroll
+                        .set_offset(point(px(0.), px(0.)));
+                }
                 if let Some(window) = clear_input {
-                    self.agent_goal_input
-                        .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                    self.set_agent_composer_value_programmatic(String::new(), window, cx);
                 }
                 cx.notify();
             }
@@ -12341,7 +12772,6 @@ impl VersyxDeskWorkbench {
         self.session_windows_error = None;
         self.co_agent_composer_open = false;
         self.co_agent_scope = CoAgentScopeDraft::FullDesktop;
-        self.coop_board_expanded = None;
     }
 
     fn clear_session_coop_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -12357,26 +12787,13 @@ impl VersyxDeskWorkbench {
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
     }
 
-    /// Returns `true` when the Shared Coordination Board card is currently mounted and expanded
+    /// Returns `true` when the Shared Coordination Board view is currently mounted and visible
     /// in the Agent sidebar (prevents hidden `coop_board_note` focus from submitting on Enter).
     pub fn is_coop_board_visible(&self) -> bool {
-        if self.active_session.is_none()
-            || !self.show_sidebar
-            || self.sidebar_tab != SidebarTab::Agent
-        {
-            return false;
-        }
-        let live_count = self.active_session_live_runs().len();
-        let board_has_content = self.session_coop_snapshot.as_ref().is_some_and(|c| {
-            !c.board.claims.is_empty()
-                || !c.board.notes.is_empty()
-                || !c.board.recent_peer_actions.is_empty()
-        });
-        let shown = live_count >= 2 || board_has_content || self.coop_board_expanded == Some(true);
-        let expanded = self
-            .coop_board_expanded
-            .unwrap_or(live_count >= 2 || board_has_content);
-        shown && expanded
+        self.active_session.is_some()
+            && self.show_sidebar
+            && self.sidebar_tab == SidebarTab::Agent
+            && self.agent_sub_view == AgentSubView::Board
     }
 
     fn reconcile_selected_agent_run(&mut self) {
@@ -12498,6 +12915,8 @@ impl VersyxDeskWorkbench {
             );
             return;
         }
+        self.agent_sub_view = AgentSubView::Board;
+        self.agent_board_scroll.set_offset(point(px(0.), px(0.)));
         self.co_agent_composer_open = true;
         if sess.get_info().window_control_supported && !self.session_windows_loading {
             self.refresh_session_windows_async(cx);
@@ -12576,6 +12995,7 @@ impl VersyxDeskWorkbench {
             ),
         };
 
+        let active_thread_id = self.resolve_or_create_active_thread_id();
         match AGENT_RUNNER.start_run(StartAgentRunInput {
             session_id: sess_id,
             goal,
@@ -12590,12 +13010,20 @@ impl VersyxDeskWorkbench {
             workspace_region,
             workspace_region_name,
             target_window,
+            thread_id: active_thread_id,
+            ..Default::default()
         }) {
             Ok(run) => {
                 let lbl = run
                     .agent_label
                     .clone()
                     .unwrap_or_else(|| "Co-Agent".to_string());
+                if let Some(ref tid) = run.thread_id
+                    && let Some(hid) = self.active_thread_host_id()
+                {
+                    self.active_thread_by_host.insert(hid, tid.clone());
+                    self.threads_loaded = true;
+                }
                 self.selected_agent_run_id = Some(run.run_id.clone());
                 self.co_agent_composer_open = false;
                 self.co_agent_scope = CoAgentScopeDraft::FullDesktop;
@@ -12729,7 +13157,10 @@ impl VersyxDeskWorkbench {
         if open_agent_tab {
             self.show_sidebar = true;
             self.sidebar_tab = SidebarTab::Agent;
-            self.agent_feed_scroll.set_offset(point(px(0.), px(0.)));
+            self.pending_chat_restore_offset = None;
+            self.pending_chat_scroll_item = None;
+            self.pending_chat_scroll_bottom = true;
+            self.chat_pinned_to_bottom = true;
         }
         cx.notify();
     }
@@ -12756,18 +13187,6 @@ impl VersyxDeskWorkbench {
             );
         }
         self.refresh_all_snapshots(cx);
-    }
-
-    /// Resolves a concise host label for a `session_id` (from live sessions or short ID fallback).
-    pub fn session_host_label(&self, session_id: &str) -> String {
-        if let Some(info) = self.sessions.iter().find(|s| s.id == session_id) {
-            return info.host_name.clone();
-        }
-        if session_id.len() > 8 {
-            format!("session {}", &session_id[..8])
-        } else {
-            session_id.to_string()
-        }
     }
 
     // ==================== Multi-Host Fleet Playbook Dispatch ====================
@@ -12884,7 +13303,6 @@ impl VersyxDeskWorkbench {
 
         self.close_playbook_editor(cx);
         self.playbook_runner = None;
-        self.playbooks_collapsed = Some(false);
         self.fleet_drawer = Some(FleetDispatchUiState {
             playbook_id: pb.id,
             selected_host_ids: selected,
@@ -12895,7 +13313,9 @@ impl VersyxDeskWorkbench {
         if self.active_session.is_some() {
             self.show_sidebar = true;
             self.sidebar_tab = SidebarTab::Agent;
-            self.agent_feed_scroll.set_offset(point(px(0.), px(0.)));
+            self.agent_sub_view = AgentSubView::Playbooks;
+            self.agent_playbooks_scroll
+                .set_offset(point(px(0.), px(0.)));
         }
         cx.notify();
     }
@@ -13164,7 +13584,6 @@ impl VersyxDeskWorkbench {
             );
             return;
         }
-        self.playbooks_collapsed = Some(false);
         self.playbook_runner = None;
         self.fleet_drawer = None;
         self.playbook_editor_open = true;
@@ -13191,7 +13610,11 @@ impl VersyxDeskWorkbench {
             .body
             .update(cx, |s, cx| s.set_value(body_val, window, cx));
         self.sync_playbook_editor_params(window, cx);
-        self.agent_feed_scroll.set_offset(point(px(0.), px(0.)));
+        self.show_sidebar = true;
+        self.sidebar_tab = SidebarTab::Agent;
+        self.agent_sub_view = AgentSubView::Playbooks;
+        self.agent_playbooks_scroll
+            .set_offset(point(px(0.), px(0.)));
         self.playbook_editor_inputs
             .name
             .update(cx, |s, cx| s.focus(window, cx));
@@ -13217,7 +13640,6 @@ impl VersyxDeskWorkbench {
             );
             return;
         }
-        self.playbooks_collapsed = Some(false);
         self.playbook_runner = None;
         self.fleet_drawer = None;
         self.playbook_editor_open = true;
@@ -13302,7 +13724,11 @@ impl VersyxDeskWorkbench {
             })
             .collect();
         self.sync_playbook_editor_params(window, cx);
-        self.agent_feed_scroll.set_offset(point(px(0.), px(0.)));
+        self.show_sidebar = true;
+        self.sidebar_tab = SidebarTab::Agent;
+        self.agent_sub_view = AgentSubView::Playbooks;
+        self.agent_playbooks_scroll
+            .set_offset(point(px(0.), px(0.)));
         self.playbook_editor_inputs
             .name
             .update(cx, |s, cx| s.focus(window, cx));
@@ -13479,8 +13905,16 @@ impl VersyxDeskWorkbench {
         }
         if self.active_session.is_none() {
             if let PlaybookKind::Prompt { ref prompt, .. } = pb.kind {
-                self.agent_goal_input
-                    .update(cx, |st, cx| st.set_value(prompt.clone(), window, cx));
+                self.set_agent_composer_value_programmatic(prompt.clone(), window, cx);
+                if let Some(tid) = self.active_thread().map(|t| t.id.clone())
+                    && !self.is_viewing_readonly_other_host_thread()
+                {
+                    if prompt.is_empty() {
+                        self.thread_drafts.remove(&tid);
+                    } else {
+                        self.thread_drafts.insert(tid, prompt.clone());
+                    }
+                }
             }
             self.show_toast(
                 if self.is_sandbox_enabled() {
@@ -13550,7 +13984,11 @@ impl VersyxDeskWorkbench {
             }
             self.close_playbook_editor(cx);
             self.fleet_drawer = None;
-            self.agent_feed_scroll.set_offset(point(px(0.), px(0.)));
+            self.show_sidebar = true;
+            self.sidebar_tab = SidebarTab::Agent;
+            self.agent_sub_view = AgentSubView::Playbooks;
+            self.agent_playbooks_scroll
+                .set_offset(point(px(0.), px(0.)));
             self.playbook_runner = Some(PlaybookRunnerState {
                 playbook_id: pb.id.clone(),
                 fields,
@@ -13647,12 +14085,13 @@ impl VersyxDeskWorkbench {
                 }
                 self.playbook_runner = None;
                 let mode = autonomy_mode.unwrap_or(self.agent_autonomy_mode);
-                // Pass masked `display_summary` as `display_goal` (never exposing secrets in UI /
-                // `/api/health`) and `persist_defaults: false` so per-playbook overrides don't
-                // clobber `config.json`.
+                // Only pass `display_goal` when the playbook has secret parameters so normal
+                // prompt playbooks attach cleanly to the active conversation thread, while secret
+                // playbooks stay redacted and never persist to plaintext `agent-threads.json`.
+                let has_secret_param = pb.params.iter().any(|p| p.secret);
                 self.start_agent_run_with_overrides(
                     prompt,
-                    Some(display_summary),
+                    has_secret_param.then_some(display_summary),
                     mode,
                     max_steps,
                     false,
@@ -13745,8 +14184,18 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn start_agent_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let goal = self.agent_goal_input.read(cx).value().to_string();
-        self.start_agent_run_with_goal(goal, self.agent_autonomy_mode, Some(window), cx);
+        let raw_goal = self.agent_goal_input.read(cx).value().to_string();
+        let trimmed = raw_goal.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // If user addressed a currently live co-agent via `@Agent N` (either via the composer chip
+        // or a leading `@Agent N` token), steer that live co-agent via the Shared Coordination
+        // Board and record the message in the thread instead of spawning a redundant agent slot.
+        if self.try_steer_live_co_agent_from_composer(trimmed, window, cx) {
+            return;
+        }
+        self.start_agent_run_with_goal(raw_goal, self.agent_autonomy_mode, Some(window), cx);
     }
 
     pub fn toggle_agent_ui_automation(&mut self, cx: &mut Context<Self>) {
@@ -13757,11 +14206,24 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn submit_agent_goal_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_blocking_modal_or_popover() {
+        if self.has_blocking_modal_or_popover()
+            || !self.show_sidebar
+            || self.sidebar_tab != SidebarTab::Agent
+            || self.agent_sub_view != AgentSubView::Chat
+            || self.is_viewing_readonly_other_host_thread()
+        {
             return;
         }
         if self.active_session.is_none() {
             self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        }
+        let raw_goal = self.agent_goal_input.read(cx).value().to_string();
+        let trimmed = raw_goal.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.try_steer_live_co_agent_from_composer(trimmed, window, cx) {
             return;
         }
         let live_count = self.active_session_live_runs().len();
@@ -13776,7 +14238,1211 @@ impl VersyxDeskWorkbench {
             );
             return;
         }
-        self.start_agent_run(window, cx);
+        self.start_agent_run_with_goal(raw_goal, self.agent_autonomy_mode, Some(window), cx);
+    }
+
+    // ==================== Agent Threads, Sub-Views, Popovers & Scroll ====================
+
+    /// Loads persisted conversation threads off the GPUI UI thread so startup and Vault unlock
+    /// never perform synchronous disk reads on the foreground thread.
+    pub fn hydrate_threads_async(&mut self, cx: &mut Context<Self>) {
+        self.threads_hydrate_gen = self.threads_hydrate_gen.wrapping_add(1);
+        let hydrate_gen = self.threads_hydrate_gen;
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let (rev, list) = cx
+                .background_executor()
+                .spawn(async move { (THREAD_STORE.revision(), THREAD_STORE.list_all_threads()) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.vault_status.locked || this.threads_hydrate_gen != hydrate_gen {
+                    return;
+                }
+                if this.threads_loaded && rev < this.last_seen_threads_rev {
+                    return;
+                }
+                this.threads_loaded = true;
+                this.last_seen_threads_rev = rev;
+                this.threads_cache = list;
+                if this.chat_pinned_to_bottom && !this.threads_cache.is_empty() {
+                    this.pending_chat_scroll_bottom = true;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn active_thread_host_id(&self) -> Option<String> {
+        if let Some(ref sess) = self.active_session {
+            return Some(sess.host.id.clone());
+        }
+        if let Some(ref mc_hid) = self.mission_control_thread_host_id
+            && self
+                .threads_cache
+                .iter()
+                .any(|t| t.host_id == *mc_hid && !t.archived)
+        {
+            return Some(mc_hid.clone());
+        }
+        self.threads_cache
+            .iter()
+            .find(|t| !t.archived)
+            .map(|t| t.host_id.clone())
+    }
+
+    /// Returns `true` when the user is inspecting an "All Hosts" thread belonging to a host
+    /// other than the currently connected session's host (read-only preview mode so the active
+    /// session's composer draft and agent runs stay cleanly scoped).
+    pub fn is_viewing_readonly_other_host_thread(&self) -> bool {
+        let Some(ref other_tid) = self.viewing_other_host_thread_id else {
+            return false;
+        };
+        let Some(ref sess) = self.active_session else {
+            return false;
+        };
+        self.threads_cache
+            .iter()
+            .find(|t| t.id == *other_tid && !t.archived)
+            .is_some_and(|t| t.host_id != sess.host.id)
+    }
+
+    pub fn exit_readonly_other_host_thread(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.viewing_other_host_thread_id.is_none() {
+            return;
+        }
+        self.save_current_thread_scroll_offset();
+        self.viewing_other_host_thread_id = None;
+        self.close_agent_popovers();
+        self.chat_has_unread_below = false;
+        if let Some(tid) = self.active_thread().map(|t| t.id.clone()) {
+            let restored = self.thread_drafts.get(&tid).cloned().unwrap_or_default();
+            self.set_agent_composer_value_programmatic(restored, window, cx);
+            self.pending_chat_scroll_item = None;
+            if let Some(&saved_y) = self.thread_scroll_offsets.get(&tid) {
+                self.pending_chat_restore_offset = Some(saved_y);
+                self.pending_chat_scroll_bottom = false;
+            } else {
+                self.pending_chat_restore_offset = None;
+                self.pending_chat_scroll_bottom = true;
+                self.chat_pinned_to_bottom = true;
+            }
+        } else {
+            self.set_agent_composer_value_programmatic(String::new(), window, cx);
+            self.pending_chat_restore_offset = None;
+            self.pending_chat_scroll_item = None;
+            self.pending_chat_scroll_bottom = true;
+            self.chat_pinned_to_bottom = true;
+        }
+        cx.notify();
+    }
+
+    pub fn threads_for_active_host(&self) -> Vec<&ConversationThread> {
+        let Some(hid) = self.active_thread_host_id() else {
+            return Vec::new();
+        };
+        self.threads_cache
+            .iter()
+            .filter(|t| t.host_id == hid && !t.archived)
+            .collect()
+    }
+
+    pub fn active_thread(&self) -> Option<&ConversationThread> {
+        if let Some(ref other_tid) = self.viewing_other_host_thread_id
+            && let Some(found) = self
+                .threads_cache
+                .iter()
+                .find(|t| t.id == *other_tid && !t.archived)
+        {
+            return Some(found);
+        }
+        let hid = self.active_thread_host_id()?;
+        if let Some(sel_id) = self.active_thread_by_host.get(&hid)
+            && let Some(found) = self
+                .threads_cache
+                .iter()
+                .find(|t| t.id == *sel_id && t.host_id == hid && !t.archived)
+        {
+            return Some(found);
+        }
+        self.threads_cache
+            .iter()
+            .find(|t| t.host_id == hid && !t.archived)
+    }
+
+    fn resolve_or_create_active_thread_id(&mut self) -> Option<String> {
+        let hid = self.active_thread_host_id()?;
+        if let Some(sel_id) = self.active_thread_by_host.get(&hid).cloned()
+            && self
+                .threads_cache
+                .iter()
+                .any(|t| t.id == sel_id && t.host_id == hid && !t.archived)
+        {
+            return Some(sel_id);
+        }
+        if let Some(existing_id) = self
+            .threads_cache
+            .iter()
+            .find(|t| t.host_id == hid && !t.archived)
+            .map(|t| t.id.clone())
+        {
+            self.active_thread_by_host.insert(hid, existing_id.clone());
+            return Some(existing_id);
+        }
+        if !self.threads_loaded {
+            return None;
+        }
+        if let Ok(created) = THREAD_STORE.create_thread_in_memory(&hid, None) {
+            THREAD_STORE.schedule_persist();
+            self.last_seen_threads_rev = THREAD_STORE.revision();
+            self.threads_cache = THREAD_STORE.list_all_threads();
+            self.active_thread_by_host.insert(hid, created.id.clone());
+            return Some(created.id);
+        }
+        None
+    }
+
+    fn active_thread_message_signature(&self) -> Option<(String, usize, u64)> {
+        use std::hash::{Hash, Hasher};
+        let thr = self.active_thread()?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for m in &thr.messages {
+            m.id.hash(&mut h);
+            m.content.len().hash(&mut h);
+            m.content.hash(&mut h);
+            if let Some(ref s) = m.execution_summary {
+                std::mem::discriminant(&s.status).hash(&mut h);
+                s.step_count.hash(&mut h);
+                s.tool_call_count.hash(&mut h);
+                s.duration_ms.hash(&mut h);
+            }
+        }
+        Some((thr.id.clone(), thr.messages.len(), h.finish()))
+    }
+
+    pub fn close_agent_popovers(&mut self) {
+        self.thread_dropdown_open = false;
+        self.mcp_gate_popover_open = false;
+        self.composer_mode_popover_open = false;
+        self.composer_slash_query = None;
+        self.composer_mention_range = None;
+        self.thread_rename_id = None;
+        self.pending_delete_thread = None;
+    }
+
+    pub fn set_agent_sub_view(&mut self, view: AgentSubView, cx: &mut Context<Self>) {
+        if self.agent_sub_view == AgentSubView::Chat && view != AgentSubView::Chat {
+            self.save_current_thread_scroll_offset();
+        }
+        self.close_agent_popovers();
+        self.agent_sub_view = view;
+        if view == AgentSubView::Board
+            && let Some(ref sid) = self.active_session_id
+            && let Some(ref snap) = self.session_coop_snapshot
+        {
+            self.board_last_seen_rev
+                .insert(sid.clone(), snap.revision);
+        }
+        if view == AgentSubView::Chat
+            && let Some(tid) = self.active_thread().map(|t| t.id.clone())
+        {
+            self.pending_chat_scroll_item = None;
+            if let Some(&saved) = self.thread_scroll_offsets.get(&tid) {
+                self.pending_chat_restore_offset = Some(saved);
+                self.pending_chat_scroll_bottom = false;
+            } else {
+                self.pending_chat_restore_offset = None;
+                self.pending_chat_scroll_bottom = true;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_activity_for_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+        self.save_current_thread_scroll_offset();
+        self.close_agent_popovers();
+        self.activity_filter_run_id = Some(run_id);
+        self.activity_filter_kind = ActivityFilterKind::All;
+        self.agent_sub_view = AgentSubView::Activity;
+        self.agent_activity_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    pub fn clear_activity_run_filter(&mut self, cx: &mut Context<Self>) {
+        self.activity_filter_run_id = None;
+        cx.notify();
+    }
+
+    pub fn toggle_activity_item_expanded(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.expanded_activity_ids.remove(&key) {
+            self.expanded_activity_ids.insert(key);
+        }
+        cx.notify();
+    }
+
+    pub fn is_activity_executing(&self) -> bool {
+        let Some(sid) = self.active_session_id.as_deref() else {
+            return self.active_runs.iter().any(|r| r.status.is_live());
+        };
+        let has_live_run = self
+            .active_runs
+            .iter()
+            .any(|r| r.session_id == sid && r.status.is_live());
+        let has_live_mcp = self.mcp_activities.iter().any(|a| {
+            matches!(
+                a.status,
+                versyxdesk_core::types::McpActivityStatus::Running
+                    | versyxdesk_core::types::McpActivityStatus::AwaitingApproval
+            )
+        });
+        has_live_run || has_live_mcp
+    }
+
+    pub fn board_attention_count(&self) -> usize {
+        let Some(sid) = self.active_session_id.as_deref() else {
+            return 0;
+        };
+        if self.agent_sub_view == AgentSubView::Board {
+            return 0;
+        }
+        let Some(ref snap) = self.session_coop_snapshot else {
+            return 0;
+        };
+        let has_content = !snap.board.claims.is_empty() || !snap.board.notes.is_empty();
+        let last_seen = self.board_last_seen_rev.get(sid).copied().unwrap_or(0);
+        if has_content && snap.revision > last_seen {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Returns `true` when submitting the Chat composer will steer an already-running co-agent
+    /// (via the active `Steering @Agent` chip or a leading `@LiveAgent` mention) without needing
+    /// a new concurrent agent slot.
+    pub fn is_composer_steering_live_agent(&self, cx: &App) -> bool {
+        if self.active_session.is_none() {
+            return false;
+        }
+        if self.composer_target_agent.is_some() {
+            return true;
+        }
+        let live_labels: Vec<String> = self
+            .active_session_live_runs()
+            .iter()
+            .filter_map(|r| r.agent_label.clone())
+            .collect();
+        if live_labels.is_empty() {
+            return false;
+        }
+        let val = self.agent_goal_input.read(cx).value();
+        let trimmed = val.trim();
+        if !trimmed.starts_with('@') {
+            return false;
+        }
+        let label_refs: Vec<&str> = live_labels.iter().map(String::as_str).collect();
+        extract_leading_live_agent_mention(trimmed, &label_refs).is_some()
+    }
+
+    fn save_current_thread_draft(&mut self, cx: &App) {
+        if self.is_viewing_readonly_other_host_thread() {
+            return;
+        }
+        if let Some(tid) = self.active_thread().map(|t| t.id.clone()) {
+            let cur_draft = self.agent_goal_input.read(cx).value().to_string();
+            if cur_draft.is_empty() {
+                self.thread_drafts.remove(&tid);
+            } else {
+                self.thread_drafts.insert(tid, cur_draft);
+            }
+        }
+    }
+
+    pub fn save_current_thread_scroll_offset(&mut self) {
+        if let Some(tid) = self.active_thread().map(|t| t.id.clone()) {
+            if self.chat_pinned_to_bottom {
+                self.thread_scroll_offsets.remove(&tid);
+            } else {
+                let y: f32 = self.agent_feed_scroll.offset().y.into();
+                if y.is_finite() {
+                    self.thread_scroll_offsets.insert(tid, y);
+                }
+            }
+        }
+    }
+
+    fn set_agent_composer_value_programmatic(
+        &mut self,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_last_programmatic_val = Some(value.clone());
+        self.agent_goal_input
+            .update(cx, |s, cx| s.set_value(value, window, cx));
+    }
+
+    fn on_session_host_switch(
+        &mut self,
+        prev_host_id: Option<&str>,
+        new_host_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Save outgoing host's thread draft & scroll offset ONLY when switching away from an
+        // attached session (never overwrite a Mission Control preview thread's saved draft).
+        if prev_host_id.is_some() {
+            self.save_current_thread_draft(cx);
+            self.save_current_thread_scroll_offset();
+        }
+        self.viewing_other_host_thread_id = None;
+        self.mission_control_thread_host_id = None;
+        self.close_agent_popovers();
+        self.reply_target = None;
+        self.composer_target_agent = None;
+        self.activity_filter_run_id = None;
+        self.chat_has_unread_below = false;
+
+        if self.threads_loaded {
+            self.last_seen_threads_rev = THREAD_STORE.revision();
+            self.threads_cache = THREAD_STORE.list_all_threads();
+        }
+
+        let next_tid = self
+            .active_thread_by_host
+            .get(new_host_id)
+            .cloned()
+            .filter(|id| {
+                self.threads_cache
+                    .iter()
+                    .any(|t| t.id == *id && t.host_id == new_host_id && !t.archived)
+            })
+            .or_else(|| {
+                self.threads_cache
+                    .iter()
+                    .find(|t| t.host_id == new_host_id && !t.archived)
+                    .map(|t| t.id.clone())
+            });
+        if let Some(ref tid) = next_tid {
+            self.active_thread_by_host
+                .insert(new_host_id.to_string(), tid.clone());
+        }
+        let next_draft = next_tid
+            .as_ref()
+            .and_then(|id| self.thread_drafts.get(id).cloned())
+            .unwrap_or_default();
+        self.set_agent_composer_value_programmatic(next_draft, window, cx);
+        self.pending_chat_scroll_item = None;
+        if let Some(ref tid) = next_tid
+            && let Some(&saved_y) = self.thread_scroll_offsets.get(tid)
+        {
+            self.pending_chat_restore_offset = Some(saved_y);
+            self.pending_chat_scroll_bottom = false;
+        } else {
+            self.pending_chat_restore_offset = None;
+            self.pending_chat_scroll_bottom = true;
+            self.chat_pinned_to_bottom = true;
+        }
+    }
+
+    pub fn select_thread(
+        &mut self,
+        thread_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target_host_id) = self
+            .threads_cache
+            .iter()
+            .find(|t| t.id == thread_id && !t.archived)
+            .map(|t| t.host_id.clone())
+        else {
+            return;
+        };
+
+        // Cross-host selection from the "All Hosts" dropdown while connected to another host:
+        // if that target host already has an open live session, jump straight to it; otherwise
+        // preview the thread read-only without clobbering the active host's composer draft.
+        if let Some(active_host_id) = self.active_session.as_ref().map(|s| s.host.id.clone())
+            && target_host_id != active_host_id
+        {
+            let open_target_sess = SESSION_MANAGER
+                .list_sessions()
+                .into_iter()
+                .find(|s| s.host_id == target_host_id)
+                .and_then(|info| SESSION_MANAGER.get_session(&info.id));
+            if let Some(target_sess) = open_target_sess {
+                self.active_thread_by_host
+                    .insert(target_host_id, thread_id);
+                self.attach_session(target_sess, window, cx);
+                self.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::Agent;
+                self.agent_sub_view = AgentSubView::Chat;
+                cx.notify();
+                return;
+            }
+
+            if self.active_thread().is_some_and(|t| t.id != thread_id) {
+                self.save_current_thread_draft(cx);
+                self.save_current_thread_scroll_offset();
+            }
+            self.viewing_other_host_thread_id = Some(thread_id.clone());
+            self.close_agent_popovers();
+            self.reply_target = None;
+            self.composer_target_agent = None;
+            self.chat_has_unread_below = false;
+            self.agent_sub_view = AgentSubView::Chat;
+            self.pending_chat_scroll_item = None;
+            if let Some(&saved_y) = self.thread_scroll_offsets.get(&thread_id) {
+                self.pending_chat_restore_offset = Some(saved_y);
+                self.pending_chat_scroll_bottom = false;
+            } else {
+                self.pending_chat_restore_offset = None;
+                self.pending_chat_scroll_bottom = true;
+                self.chat_pinned_to_bottom = true;
+            }
+            cx.notify();
+            return;
+        }
+
+        if let Some(prev_tid) = self.active_thread().map(|t| t.id.clone())
+            && prev_tid != thread_id
+        {
+            self.save_current_thread_draft(cx);
+            self.save_current_thread_scroll_offset();
+        }
+
+        self.viewing_other_host_thread_id = None;
+        if self.active_session.is_none() {
+            self.mission_control_thread_host_id = Some(target_host_id.clone());
+        }
+        self.active_thread_by_host
+            .insert(target_host_id, thread_id.clone());
+        self.close_agent_popovers();
+        self.reply_target = None;
+        self.composer_target_agent = None;
+        self.chat_has_unread_below = false;
+        self.agent_sub_view = AgentSubView::Chat;
+
+        let restored_draft = self
+            .thread_drafts
+            .get(&thread_id)
+            .cloned()
+            .unwrap_or_default();
+        self.set_agent_composer_value_programmatic(restored_draft, window, cx);
+        self.pending_chat_scroll_item = None;
+        if let Some(&saved_y) = self.thread_scroll_offsets.get(&thread_id) {
+            self.pending_chat_restore_offset = Some(saved_y);
+            self.pending_chat_scroll_bottom = false;
+        } else {
+            self.pending_chat_restore_offset = None;
+            self.pending_chat_scroll_bottom = true;
+            self.chat_pinned_to_bottom = true;
+        }
+        cx.notify();
+    }
+
+    pub fn create_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_status.locked {
+            return;
+        }
+        if !self.threads_loaded {
+            self.show_toast("Loading conversation threads…", "info", cx);
+            return;
+        }
+        let Some(hid) = self.active_thread_host_id() else {
+            self.show_toast("Connect to a Windows target to start a thread", "warning", cx);
+            return;
+        };
+        if self.viewing_other_host_thread_id.is_some() {
+            self.save_current_thread_scroll_offset();
+            self.viewing_other_host_thread_id = None;
+        }
+        // If the currently active thread for this host is already an empty untitled thread, reuse it
+        // cleanly and just focus the composer instead of creating duplicate blank threads.
+        if let Some(cur) = self.active_thread()
+            && cur.host_id == hid
+            && cur.messages.is_empty()
+            && cur.title == DEFAULT_THREAD_TITLE
+            && cur.parent_thread_id.is_none()
+        {
+            self.close_agent_popovers();
+            self.agent_sub_view = AgentSubView::Chat;
+            self.reply_target = None;
+            self.composer_target_agent = None;
+            let focus = self.agent_goal_input.focus_handle(cx);
+            window.focus(&focus, cx);
+            cx.notify();
+            return;
+        }
+
+        // Save outgoing thread's draft & scroll offset BEFORE mutating `threads_cache` so the
+        // new thread becoming newest-first never steals the previous thread's draft/scroll.
+        self.save_current_thread_draft(cx);
+        self.save_current_thread_scroll_offset();
+
+        match THREAD_STORE.create_thread_in_memory(&hid, None) {
+            Ok(created) => {
+                THREAD_STORE.schedule_persist();
+                self.last_seen_threads_rev = THREAD_STORE.revision();
+                self.threads_cache = THREAD_STORE.list_all_threads();
+                self.select_thread(created.id, window, cx);
+                let focus = self.agent_goal_input.focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+            Err(err) => self.show_toast(err, "warning", cx),
+        }
+    }
+
+    pub fn start_rename_thread(
+        &mut self,
+        thread_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cur_title) = self
+            .threads_cache
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.title.clone())
+        else {
+            return;
+        };
+        self.thread_dropdown_open = false;
+        self.mcp_gate_popover_open = false;
+        self.composer_mode_popover_open = false;
+        self.thread_rename_id = Some(thread_id);
+        self.thread_rename_input
+            .update(cx, |s, cx| s.set_value(cur_title, window, cx));
+        let focus = self.thread_rename_input.focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    pub fn commit_rename_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tid) = self.thread_rename_id.take() else {
+            return;
+        };
+        let raw = self.thread_rename_input.read(cx).value().to_string();
+        match THREAD_STORE.update_thread_in_memory(&tid, Some(&raw), None) {
+            Ok(_) => {
+                THREAD_STORE.schedule_persist();
+                self.last_seen_threads_rev = THREAD_STORE.revision();
+                self.threads_cache = THREAD_STORE.list_all_threads();
+            }
+            Err(err) => self.show_toast(err, "warning", cx),
+        }
+        if self.agent_sub_view == AgentSubView::Chat
+            && !self.is_viewing_readonly_other_host_thread()
+        {
+            let focus = self.agent_goal_input.focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn request_or_confirm_delete_thread(
+        &mut self,
+        thread_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        if let Some((ref armed_id, exp)) = self.pending_delete_thread
+            && armed_id == &thread_id
+            && now < exp
+        {
+            self.pending_delete_thread = None;
+            self.delete_thread_by_id(&thread_id, window, cx);
+            return;
+        }
+        self.pending_delete_thread = Some((thread_id, now + Duration::from_secs(4)));
+        cx.notify();
+    }
+
+    pub fn delete_thread_by_id(
+        &mut self,
+        thread_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_delete_thread = None;
+        let deleted_host = self
+            .threads_cache
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.host_id.clone());
+        let was_active = self.active_thread().is_some_and(|t| t.id == thread_id);
+        if THREAD_STORE.delete_thread_in_memory(thread_id) {
+            THREAD_STORE.schedule_persist();
+            self.last_seen_threads_rev = THREAD_STORE.revision();
+            self.threads_cache = THREAD_STORE.list_all_threads();
+            self.thread_drafts.remove(thread_id);
+            self.thread_scroll_offsets.remove(thread_id);
+            if self.thread_rename_id.as_deref() == Some(thread_id) {
+                self.thread_rename_id = None;
+            }
+            if self.viewing_other_host_thread_id.as_deref() == Some(thread_id) {
+                self.viewing_other_host_thread_id = None;
+            }
+            if let Some(ref hid) = deleted_host
+                && self.active_thread_by_host.get(hid).map(String::as_str) == Some(thread_id)
+            {
+                self.active_thread_by_host.remove(hid);
+            }
+            if was_active {
+                self.close_agent_popovers();
+                self.reply_target = None;
+                self.composer_target_agent = None;
+                self.highlighted_message_id = None;
+                self.agent_chat_context_message_id = None;
+                let next_draft = self
+                    .active_thread()
+                    .and_then(|t| self.thread_drafts.get(&t.id).cloned())
+                    .unwrap_or_default();
+                self.set_agent_composer_value_programmatic(next_draft, window, cx);
+                self.pending_chat_restore_offset = None;
+                self.pending_chat_scroll_item = None;
+                self.pending_chat_scroll_bottom = true;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn branch_thread_from_message(
+        &mut self,
+        thread_id: &str,
+        message_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Save outgoing thread's draft & scroll offset BEFORE creating the branched thread.
+        self.save_current_thread_draft(cx);
+        self.save_current_thread_scroll_offset();
+        match THREAD_STORE.branch_thread_in_memory(thread_id, message_id, None) {
+            Ok(branched) => {
+                THREAD_STORE.schedule_persist();
+                self.last_seen_threads_rev = THREAD_STORE.revision();
+                self.threads_cache = THREAD_STORE.list_all_threads();
+                let title = branched.title.clone();
+                self.select_thread(branched.id, window, cx);
+                self.pending_chat_restore_offset = None;
+                self.pending_chat_scroll_item = None;
+                self.pending_chat_scroll_bottom = true;
+                if !self.is_viewing_readonly_other_host_thread() {
+                    let focus = self.agent_goal_input.focus_handle(cx);
+                    window.focus(&focus, cx);
+                }
+                self.show_toast(format!("Branched thread: {title}"), "info", cx);
+            }
+            Err(err) => self.show_toast(err, "warning", cx),
+        }
+    }
+
+    pub fn set_reply_target_message(
+        &mut self,
+        message_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_viewing_readonly_other_host_thread() {
+            return;
+        }
+        let found = self.active_thread().and_then(|t| {
+            t.messages.iter().find(|m| m.id == message_id).map(|m| {
+                let author = match m.role {
+                    ThreadMessageRole::User => "You".to_string(),
+                    ThreadMessageRole::Assistant => m
+                        .agent_label
+                        .clone()
+                        .unwrap_or_else(|| "Agent".to_string()),
+                    ThreadMessageRole::System => "System".to_string(),
+                };
+                let mut preview = sanitize_single_line_text(&m.content.replace('`', ""), 100);
+                if preview.is_empty() {
+                    preview = "(empty message)".to_string();
+                }
+                ComposerReplyTarget {
+                    message_id: m.id.clone(),
+                    author_label: author,
+                    preview,
+                }
+            })
+        });
+        if let Some(target) = found {
+            self.reply_target = Some(target);
+            self.agent_sub_view = AgentSubView::Chat;
+            self.close_agent_popovers();
+            let focus = self.agent_goal_input.focus_handle(cx);
+            window.focus(&focus, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn jump_to_thread_message(&mut self, message_id: &str, cx: &mut Context<Self>) {
+        let Some(idx) = self
+            .active_thread()
+            .and_then(|t| t.messages.iter().position(|m| m.id == message_id))
+        else {
+            return;
+        };
+        self.agent_sub_view = AgentSubView::Chat;
+        self.highlighted_message_id = Some((
+            message_id.to_string(),
+            Instant::now() + Duration::from_millis(1800),
+        ));
+        self.chat_pinned_to_bottom = false;
+        self.pending_chat_scroll_bottom = false;
+        self.pending_chat_restore_offset = None;
+        self.pending_chat_scroll_item = Some(idx);
+        cx.notify();
+    }
+
+    pub fn copy_thread_message_by_id(&mut self, message_id: &str, cx: &mut Context<Self>) {
+        let content = self
+            .active_thread()
+            .and_then(|t| t.messages.iter().find(|m| m.id == message_id))
+            .and_then(|m| {
+                let body = m.content.trim();
+                if !body.is_empty() {
+                    return Some(m.content.clone());
+                }
+                if let Some(err) = m
+                    .execution_summary
+                    .as_ref()
+                    .and_then(|s| s.error.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(err.to_string());
+                }
+                m.run_id.as_deref().and_then(|rid| {
+                    self.active_runs
+                        .iter()
+                        .chain(self.run_history.iter())
+                        .find(|r| r.run_id == rid)
+                        .and_then(|r| {
+                            r.final_summary
+                                .as_deref()
+                                .or(r.error.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                })
+            });
+        if let Some(txt) = content {
+            self.copy_to_local(&format!("msg:{message_id}"), &txt, cx);
+            self.show_toast("Copied message to clipboard", "success", cx);
+        } else {
+            self.show_toast("Nothing to copy yet", "warning", cx);
+        }
+    }
+
+    pub fn scroll_chat_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.chat_pinned_to_bottom = true;
+        self.chat_has_unread_below = false;
+        self.pending_chat_restore_offset = None;
+        self.pending_chat_scroll_item = None;
+        self.pending_chat_scroll_bottom = true;
+        self.agent_feed_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    pub fn sync_chat_scroll_state(&mut self) {
+        if self.vault_status.locked
+            || !self.show_sidebar
+            || self.sidebar_tab != SidebarTab::Agent
+            || self.agent_sub_view != AgentSubView::Chat
+        {
+            return;
+        }
+        if self.pending_chat_scroll_bottom {
+            self.pending_chat_scroll_bottom = false;
+            self.pending_chat_restore_offset = None;
+            self.pending_chat_scroll_item = None;
+            self.chat_pinned_to_bottom = true;
+            self.chat_has_unread_below = false;
+            self.agent_feed_scroll.scroll_to_bottom();
+            return;
+        }
+        if let Some(y) = self.pending_chat_restore_offset.take() {
+            self.pending_chat_scroll_item = None;
+            self.agent_feed_scroll.set_offset(point(px(0.), px(y)));
+            self.chat_pinned_to_bottom = false;
+            return;
+        }
+        if let Some(idx) = self.pending_chat_scroll_item.take() {
+            self.agent_feed_scroll.scroll_to_top_of_item(idx);
+            self.chat_pinned_to_bottom = false;
+            return;
+        }
+        let offset_y: f32 = self.agent_feed_scroll.offset().y.into();
+        let max_y: f32 = self.agent_feed_scroll.max_offset().y.into();
+        let near_bottom = is_scroll_near_bottom(offset_y, max_y, 48.0);
+        self.chat_pinned_to_bottom = near_bottom;
+        if near_bottom {
+            self.chat_has_unread_below = false;
+        }
+    }
+
+    fn handle_agent_composer_change(&mut self, value: String, cx: &mut Context<Self>) {
+        // Guard against async `InputEvent::Change` emitted by programmatic `set_value` calls
+        // (e.g. thread switch or post-submit clear) using fixed-point string equality.
+        if let Some(ref expected) = self.composer_last_programmatic_val
+            && *expected == value
+        {
+            self.composer_last_programmatic_val = None;
+            return;
+        }
+        self.composer_last_programmatic_val = None;
+
+        if !self.is_viewing_readonly_other_host_thread()
+            && let Some(tid) = self.active_thread().map(|t| t.id.clone())
+        {
+            if value.is_empty() {
+                self.thread_drafts.remove(&tid);
+            } else {
+                self.thread_drafts.insert(tid, value.clone());
+            }
+        }
+
+        let next_slash = parse_composer_slash_query(&value);
+        if next_slash != self.composer_slash_query {
+            self.composer_slash_query = next_slash;
+            self.composer_slash_index = 0;
+        }
+        let next_mention = if self.composer_slash_query.is_none() {
+            parse_composer_mention_query(&value)
+        } else {
+            None
+        };
+        if next_mention != self.composer_mention_range {
+            self.composer_mention_range = next_mention;
+            self.composer_mention_index = 0;
+        }
+        cx.notify();
+    }
+
+    pub fn filtered_composer_slash_playbooks(&self) -> Vec<&Playbook> {
+        let Some(ref q) = self.composer_slash_query else {
+            return Vec::new();
+        };
+        let q_lower = q.trim().to_ascii_lowercase();
+        let active_hid = self.active_session.as_ref().map(|s| s.host.id.as_str());
+        self.playbooks
+            .iter()
+            .filter(|pb| match (pb.host_id.as_deref(), active_hid) {
+                (None, _) => true,
+                (Some(hid), Some(cur)) => hid == cur,
+                (Some(_), None) => false,
+            })
+            .filter(|pb| {
+                if q_lower.is_empty() {
+                    return true;
+                }
+                pb.name.to_ascii_lowercase().contains(&q_lower)
+                    || pb
+                        .description
+                        .as_deref()
+                        .is_some_and(|d| d.to_ascii_lowercase().contains(&q_lower))
+                    || pb
+                        .tags
+                        .iter()
+                        .any(|t| t.to_ascii_lowercase().contains(&q_lower))
+            })
+            .take(8)
+            .collect()
+    }
+
+    pub fn filtered_composer_mentions(&self) -> Vec<ComposerMentionOption> {
+        let Some((_, ref q)) = self.composer_mention_range else {
+            return Vec::new();
+        };
+        let q_lower = q.trim().to_ascii_lowercase();
+        let mut out: Vec<ComposerMentionOption> = Vec::new();
+        let live_runs = self.active_session_live_runs();
+        for run in &live_runs {
+            let label = run
+                .agent_label
+                .as_deref()
+                .map(|s| sanitize_single_line_text(s, 32))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Agent".to_string());
+            if q_lower.is_empty() || label.to_ascii_lowercase().contains(&q_lower) {
+                out.push(ComposerMentionOption::LiveAgent {
+                    run_id: run.run_id.clone(),
+                    label,
+                    color: run
+                        .agent_color
+                        .clone()
+                        .unwrap_or_else(|| "#22c55e".to_string()),
+                });
+            }
+        }
+        let max_agents = self.max_agents_per_session() as usize;
+        if self.active_session.is_some()
+            && max_agents > 1
+            && live_runs.len() < max_agents
+            && (q_lower.is_empty()
+                || "new co-agent".contains(&q_lower)
+                || "coagent".contains(&q_lower))
+        {
+            out.push(ComposerMentionOption::NewCoAgent);
+        }
+        out
+    }
+
+    pub fn move_composer_popover_selection(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        if self.composer_slash_query.is_some() {
+            let len = self.filtered_composer_slash_playbooks().len();
+            if len == 0 {
+                return false;
+            }
+            self.composer_slash_index =
+                (self.composer_slash_index as isize + delta).rem_euclid(len as isize) as usize;
+            cx.notify();
+            return true;
+        }
+        if self.composer_mention_range.is_some() {
+            let len = self.filtered_composer_mentions().len();
+            if len == 0 {
+                return false;
+            }
+            self.composer_mention_index =
+                (self.composer_mention_index as isize + delta).rem_euclid(len as isize) as usize;
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    pub fn accept_composer_popover_selection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.composer_slash_query.is_some() {
+            let ix = self.composer_slash_index;
+            return self.apply_composer_slash_playbook(ix, window, cx);
+        }
+        if self.composer_mention_range.is_some() {
+            let ix = self.composer_mention_index;
+            return self.apply_composer_mention(ix, window, cx);
+        }
+        false
+    }
+
+    pub fn apply_composer_slash_playbook(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let items = self.filtered_composer_slash_playbooks();
+        if items.is_empty() {
+            return false;
+        }
+        let pb = items[ix.min(items.len() - 1)].clone();
+        self.composer_slash_query = None;
+        self.composer_slash_index = 0;
+        let active_tid = (!self.is_viewing_readonly_other_host_thread())
+            .then(|| self.active_thread().map(|t| t.id.clone()))
+            .flatten();
+        match &pb.kind {
+            PlaybookKind::Prompt { prompt, .. } if pb.params.is_empty() => {
+                self.set_agent_composer_value_programmatic(prompt.clone(), window, cx);
+                if let Some(tid) = active_tid {
+                    if prompt.is_empty() {
+                        self.thread_drafts.remove(&tid);
+                    } else {
+                        self.thread_drafts.insert(tid, prompt.clone());
+                    }
+                }
+                let focus = self.agent_goal_input.focus_handle(cx);
+                window.focus(&focus, cx);
+                cx.notify();
+            }
+            _ => {
+                self.set_agent_composer_value_programmatic(String::new(), window, cx);
+                if let Some(tid) = active_tid {
+                    self.thread_drafts.remove(&tid);
+                }
+                self.trigger_playbook(&pb, window, cx);
+            }
+        }
+        true
+    }
+
+    pub fn apply_composer_mention(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let items = self.filtered_composer_mentions();
+        if items.is_empty() {
+            return false;
+        }
+        let opt = items[ix.min(items.len() - 1)].clone();
+        let range_start = self.composer_mention_range.as_ref().map(|(s, _)| *s);
+        self.composer_mention_range = None;
+        self.composer_mention_index = 0;
+
+        let current = self.agent_goal_input.read(cx).value().to_string();
+        let stripped = match range_start {
+            Some(at_idx) if at_idx <= current.len() && current.is_char_boundary(at_idx) => {
+                current[..at_idx].trim_end().to_string()
+            }
+            _ => current,
+        };
+        let active_tid = (!self.is_viewing_readonly_other_host_thread())
+            .then(|| self.active_thread().map(|t| t.id.clone()))
+            .flatten();
+
+        match opt {
+            ComposerMentionOption::LiveAgent { label, .. } => {
+                self.composer_target_agent = Some(label);
+                let next_val = if stripped.is_empty() {
+                    String::new()
+                } else {
+                    format!("{stripped} ")
+                };
+                self.set_agent_composer_value_programmatic(next_val.clone(), window, cx);
+                if let Some(tid) = active_tid {
+                    if next_val.is_empty() {
+                        self.thread_drafts.remove(&tid);
+                    } else {
+                        self.thread_drafts.insert(tid, next_val);
+                    }
+                }
+                let focus = self.agent_goal_input.focus_handle(cx);
+                window.focus(&focus, cx);
+                cx.notify();
+            }
+            ComposerMentionOption::NewCoAgent => {
+                self.set_agent_composer_value_programmatic(String::new(), window, cx);
+                if let Some(tid) = active_tid {
+                    self.thread_drafts.remove(&tid);
+                }
+                if !stripped.is_empty() {
+                    self.agent_coop_inputs
+                        .co_agent_goal
+                        .update(cx, |s, cx| s.set_value(stripped, window, cx));
+                }
+                self.open_co_agent_composer(window, cx);
+            }
+        }
+        true
+    }
+
+    fn try_steer_live_co_agent_from_composer(
+        &mut self,
+        trimmed: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(sess) = self.active_session.clone() else {
+            return false;
+        };
+        let live_labels: Vec<String> = self
+            .active_session_live_runs()
+            .iter()
+            .filter_map(|r| r.agent_label.clone())
+            .collect();
+
+        // If the user explicitly targeted a live co-agent chip that has finished in the meantime,
+        // clear the stale chip and warn instead of silently spawning a brand-new agent run.
+        let resolved: Option<(String, String)> = if let Some(chip_lbl) =
+            self.composer_target_agent.clone()
+        {
+            if let Some(matched) = live_labels
+                .iter()
+                .find(|l| l.eq_ignore_ascii_case(&chip_lbl))
+            {
+                Some((matched.clone(), trimmed.to_string()))
+            } else {
+                self.composer_target_agent = None;
+                self.show_toast(
+                    format!("@{chip_lbl} is no longer running — send again to start a new run"),
+                    "warning",
+                    cx,
+                );
+                cx.notify();
+                return true;
+            }
+        } else if !live_labels.is_empty() {
+            let label_refs: Vec<&str> = live_labels.iter().map(String::as_str).collect();
+            extract_leading_live_agent_mention(trimmed, &label_refs)
+                .map(|(lbl, body)| (lbl, body.to_string()))
+        } else {
+            None
+        };
+
+        let Some((target_label, body)) = resolved else {
+            return false;
+        };
+        if body.trim().is_empty() {
+            self.show_toast(format!("Enter a message for @{target_label}"), "warning", cx);
+            return true;
+        }
+
+        if let Err(err) = sess.coop().post_board_note(
+            None,
+            "Operator",
+            "#f2f2f2",
+            CoopBoardKind::Operator,
+            Some(&target_label),
+            &body,
+        ) {
+            self.show_toast(err, "warning", cx);
+            return true;
+        }
+        sess.broadcast_coop_board_update();
+        self.last_seen_coop_rev = sess.coop().revision();
+        self.session_coop_snapshot = Some(sess.coop().full_snapshot());
+
+        if let Some(tid) = self.resolve_or_create_active_thread_id() {
+            let reply_id = self.reply_target.as_ref().map(|r| r.message_id.clone());
+            let append_res = THREAD_STORE.append_user_message_in_memory(
+                &tid,
+                &body,
+                reply_id.as_deref(),
+                Some(&target_label),
+                None,
+            );
+            if append_res.is_err() && reply_id.is_some() {
+                let _ = THREAD_STORE.append_user_message_in_memory(
+                    &tid,
+                    &body,
+                    None,
+                    Some(&target_label),
+                    None,
+                );
+            }
+            THREAD_STORE.schedule_persist();
+            self.last_seen_threads_rev = THREAD_STORE.revision();
+            self.threads_cache = THREAD_STORE.list_all_threads();
+            self.thread_drafts.remove(&tid);
+        }
+        self.reply_target = None;
+        self.composer_target_agent = None;
+        self.composer_slash_query = None;
+        self.composer_mention_range = None;
+        self.agent_sub_view = AgentSubView::Chat;
+        self.set_agent_composer_value_programmatic(String::new(), window, cx);
+        self.chat_pinned_to_bottom = true;
+        self.chat_has_unread_below = false;
+        self.pending_chat_restore_offset = None;
+        self.pending_chat_scroll_item = None;
+        self.pending_chat_scroll_bottom = true;
+        self.show_toast(format!("Steered @{target_label}"), "info", cx);
+        cx.notify();
+        true
     }
 
     pub fn inject_text(&mut self, as_paste: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -14038,8 +15704,9 @@ impl VersyxDeskWorkbench {
         }
         self.show_sidebar = true;
         self.sidebar_tab = SidebarTab::Agent;
-        self.playbooks_collapsed = Some(false);
-        self.agent_feed_scroll.set_offset(point(px(0.), px(0.)));
+        self.agent_sub_view = AgentSubView::Playbooks;
+        self.agent_playbooks_scroll
+            .set_offset(point(px(0.), px(0.)));
         cx.notify();
     }
 
@@ -19431,6 +21098,9 @@ impl VersyxDeskWorkbench {
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.cancel_edit_key_deck_entry(window, cx);
         self.clear_session_coop_inputs(window, cx);
+        self.set_agent_composer_value_programmatic(String::new(), window, cx);
+        self.thread_rename_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.backup_import_preview = None;
         self.backup_import_path = None;
         self.backup_export_error = None;
@@ -19441,6 +21111,7 @@ impl VersyxDeskWorkbench {
         self.pending_clear_support_chat_input = false;
         self.pending_clear_file_browser_inputs = false;
         self.pending_clear_key_deck_inputs = false;
+        self.pending_clear_agent_inputs = false;
         if self.vault_status.locked && self.vault_status.mode == VaultLockMode::Passphrase {
             let focus_h = self.vault_unlock_passphrase_input.focus_handle(cx);
             window.focus(&focus_h, cx);
@@ -19539,6 +21210,31 @@ impl VersyxDeskWorkbench {
                 self.active_host_regions.clear();
                 self.active_run = None;
                 self.active_runs.clear();
+                self.threads_loaded = false;
+                self.last_seen_threads_rev = 0;
+                self.threads_hydrate_gen = self.threads_hydrate_gen.wrapping_add(1);
+                self.threads_cache.clear();
+                self.active_thread_by_host.clear();
+                self.mission_control_thread_host_id = None;
+                self.viewing_other_host_thread_id = None;
+                self.thread_drafts.clear();
+                self.thread_scroll_offsets.clear();
+                self.agent_chat_context_message_id = None;
+                self.agent_chat_context_run_id = None;
+                self.highlighted_message_id = None;
+                self.activity_filter_run_id = None;
+                self.expanded_activity_ids.clear();
+                self.board_last_seen_rev.clear();
+                self.composer_last_programmatic_val = None;
+                self.chat_has_unread_below = false;
+                self.pending_chat_scroll_bottom = false;
+                self.pending_chat_restore_offset = None;
+                self.pending_chat_scroll_item = None;
+                self.pending_delete_thread = None;
+                self.pending_clear_agent_inputs = true;
+                self.close_agent_popovers();
+                self.reply_target = None;
+                self.composer_target_agent = None;
                 self.clear_session_coop_ui_state();
                 self.pending_clear_coop_inputs = true;
                 self.all_pending_approvals.clear();
@@ -19568,6 +21264,7 @@ impl VersyxDeskWorkbench {
         self.vault_unlock_busy = false;
         self.vault_unlock_error = None;
         self.last_user_activity = Instant::now();
+        self.hydrate_threads_async(cx);
         if self.pending_clear_coop_inputs {
             self.clear_session_coop_inputs(window, cx);
         }
@@ -19585,6 +21282,12 @@ impl VersyxDeskWorkbench {
         if self.pending_clear_support_chat_input {
             self.pending_clear_support_chat_input = false;
             self.support_chat_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+        }
+        if self.pending_clear_agent_inputs {
+            self.pending_clear_agent_inputs = false;
+            self.set_agent_composer_value_programmatic(String::new(), window, cx);
+            self.thread_rename_input
                 .update(cx, |inp, cx| inp.set_value("", window, cx));
         }
         self.hosts = CONFIG_STORE.list_public_hosts();
@@ -20853,6 +22556,11 @@ mod cursor_tests {
             workspace_region_name: None,
             target_window: None,
             stale_retries: 0,
+            thread_id: None,
+            user_message_id: None,
+            assistant_message_id: None,
+            reply_to_message_id: None,
+            tool_call_count: 0,
         };
 
         let runs = vec![
@@ -21137,5 +22845,63 @@ mod cursor_tests {
             &saved_rdp_dir,
             &info_rdp
         ));
+    }
+
+    #[test]
+    fn agent_composer_slash_mention_and_sticky_scroll_helpers() {
+        use super::{
+            extract_leading_live_agent_mention, is_scroll_near_bottom,
+            parse_composer_mention_query, parse_composer_slash_query,
+        };
+
+        // `/` Playbook query parsing
+        assert_eq!(parse_composer_slash_query("/"), Some(String::new()));
+        assert_eq!(
+            parse_composer_slash_query("  /wsl"),
+            Some("wsl".to_string())
+        );
+        assert_eq!(parse_composer_slash_query("/line1\nline2"), None);
+        assert_eq!(parse_composer_slash_query("check /etc/hosts"), None);
+
+        // `@` Co-agent mention parsing
+        assert_eq!(
+            parse_composer_mention_query("@"),
+            Some((0, String::new()))
+        );
+        assert_eq!(
+            parse_composer_mention_query("please check @Ag"),
+            Some((13, "Ag".to_string()))
+        );
+        assert_eq!(parse_composer_mention_query("user@example.com"), None);
+        assert_eq!(parse_composer_mention_query("@Agent1 done"), None);
+
+        // Leading live-agent mention prefers longest match and handles non-ASCII labels
+        let labels = ["Agent 1", "Agent 10", "Form Filler", "Agent É"];
+        assert_eq!(
+            extract_leading_live_agent_mention("@Agent 10: focus terminal", &labels),
+            Some(("Agent 10".to_string(), "focus terminal"))
+        );
+        assert_eq!(
+            extract_leading_live_agent_mention("@form filler check totals", &labels),
+            Some(("Form Filler".to_string(), "check totals"))
+        );
+        assert_eq!(
+            extract_leading_live_agent_mention("@Agent É: check logs", &labels),
+            Some(("Agent É".to_string(), "check logs"))
+        );
+        assert_eq!(
+            extract_leading_live_agent_mention("@Unknown hello", &labels),
+            None
+        );
+
+        // Sticky-bottom scroll math (`offset_y <= 0.0`, `max_offset_y >= 0.0`)
+        assert!(is_scroll_near_bottom(0.0, 0.0, 48.0));
+        assert!(is_scroll_near_bottom(-500.0, 500.0, 48.0));
+        assert!(is_scroll_near_bottom(-460.0, 500.0, 48.0));
+        assert!(is_scroll_near_bottom(-452.0, 500.0, 48.0));
+        assert!(!is_scroll_near_bottom(-451.9, 500.0, 48.0));
+        assert!(!is_scroll_near_bottom(-400.0, 500.0, 48.0));
+        assert!(!is_scroll_near_bottom(0.0, 500.0, 48.0));
+        assert!(is_scroll_near_bottom(f32::NAN, 500.0, 48.0));
     }
 }

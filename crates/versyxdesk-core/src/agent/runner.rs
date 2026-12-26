@@ -1,4 +1,5 @@
 use crate::agent::providers::{anthropic, gemini, harness, ollama, openai_compat, openai_sub};
+use crate::agent::threads::{THREAD_STORE, is_valid_thread_id};
 use crate::agent::tools::{HistoryEntry, ProviderTurnResult, StepTurnContext};
 use crate::desktop::coop::{
     FreshnessVerdict, LeaseAcquireRequest, LeaseCursorTag, MAX_AGENTS_PER_SESSION_HARD_CAP,
@@ -59,6 +60,16 @@ pub struct StartAgentRunInput {
     pub workspace_region_name: Option<String>,
     /// Optional target window metadata for window-scoped collaboration.
     pub target_window: Option<AgentWindowTarget>,
+    /// Optional conversation thread ID (`ConversationThread.id`) to append this turn to.
+    /// When `None`, reuses/creates the host's active thread (or inherits parent's thread for co-agents).
+    pub thread_id: Option<String>,
+    /// Optional earlier `ThreadMessage.id` quoted by this user prompt.
+    pub reply_to_message_id: Option<String>,
+    /// Optional co-agent label explicitly addressed via `@Agent N` in the composer.
+    pub target_agent_label: Option<String>,
+    /// When `true`, skips attaching this run to any interactive `ConversationThread` (used for
+    /// background Region Watchers and automated Fleet dispatches so they never pollute manual chat).
+    pub skip_thread: bool,
 }
 
 const MAX_AGENT_RUN_HISTORY: usize = 60;
@@ -214,6 +225,23 @@ impl AgentRunner {
 
     fn bump_revision(&self) {
         self.revision.fetch_add(1, Ordering::Release);
+    }
+
+    /// Attributes a completed or in-flight MCP tool call to a live `AgentRunner` run,
+    /// incrementing `AgentRunState.tool_call_count` and updating the linked thread message in RAM.
+    pub fn increment_run_tool_calls(&self, run_id: &str) {
+        let updated_snapshot = {
+            let mut active = self.active_runs.lock().unwrap();
+            let Some(run) = active.get_mut(run_id) else {
+                return;
+            };
+            run.tool_call_count = run.tool_call_count.saturating_add(1);
+            run.clone()
+        };
+        self.bump_revision();
+        if let Some(ref tid) = updated_snapshot.thread_id {
+            THREAD_STORE.upsert_assistant_message_for_run(tid, &updated_snapshot, false);
+        }
     }
 
     pub fn set_server_port(&self, port: u16) {
@@ -397,9 +425,13 @@ impl AgentRunner {
         drop(active);
         for r in &stopped {
             crate::mcp::sse::MCP_SSE_REGISTRY.remove_sessions_for_run(&r.run_id);
+            if let Some(ref tid) = r.thread_id {
+                THREAD_STORE.upsert_assistant_message_for_run(tid, r, false);
+            }
         }
         if !stopped.is_empty() {
             self.bump_revision();
+            Self::schedule_thread_store_persist();
         }
         stopped
     }
@@ -432,9 +464,13 @@ impl AgentRunner {
         drop(active);
         for r in &stopped {
             crate::mcp::sse::MCP_SSE_REGISTRY.remove_sessions_for_run(&r.run_id);
+            if let Some(ref tid) = r.thread_id {
+                THREAD_STORE.upsert_assistant_message_for_run(tid, r, false);
+            }
         }
         if !stopped.is_empty() {
             self.bump_revision();
+            Self::schedule_thread_store_persist();
         }
         stopped
     }
@@ -508,10 +544,20 @@ impl AgentRunner {
         }
         drop(active);
         crate::mcp::sse::MCP_SSE_REGISTRY.remove_all_agent_sessions();
+        for r in &stopped {
+            if let Some(ref tid) = r.thread_id {
+                THREAD_STORE.upsert_assistant_message_for_run(tid, r, false);
+            }
+        }
         if !stopped.is_empty() {
             self.bump_revision();
+            Self::schedule_thread_store_persist();
         }
         stopped
+    }
+
+    fn schedule_thread_store_persist() {
+        THREAD_STORE.schedule_persist();
     }
 
     /// Backwards-compatible stop: stops all live runs on the currently active session if present,
@@ -552,13 +598,19 @@ impl AgentRunner {
         if execution_goal.is_empty() {
             return Err("Goal prompt cannot be empty.".into());
         }
-        let visible_goal = input
-            .display_goal
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&execution_goal)
-            .to_string();
+        // Never fall back to raw `execution_goal` when caller passed `Some(whitespace)` as a
+        // redacted `display_goal` — use a safe redacted placeholder instead.
+        let visible_goal = match input.display_goal.as_deref() {
+            Some(raw) => {
+                let t = raw.trim();
+                if t.is_empty() {
+                    "[Secret prompt]".to_string()
+                } else {
+                    t.to_string()
+                }
+            }
+            None => execution_goal.clone(),
+        };
 
         let session = SESSION_MANAGER
             .get_session(&input.session_id)
@@ -652,13 +704,78 @@ impl AgentRunner {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from);
+        let requested_thread_id = input
+            .thread_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let reply_to_message_id = input
+            .reply_to_message_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let target_agent_label = input
+            .target_agent_label
+            .as_deref()
+            .map(sanitize_agent_label)
+            .filter(|s| !s.is_empty());
+
+        if let Some(ref tid) = requested_thread_id
+            && !is_valid_thread_id(tid)
+        {
+            return Err("Invalid threadId.".into());
+        }
+        if let Some(ref rid) = reply_to_message_id
+            && !is_valid_thread_id(rid)
+        {
+            return Err("Invalid replyToMessageId.".into());
+        }
+
+        // Never attach secret-parameter runs (`has_secret_goal`) or explicit background runs
+        // (`skip_thread`) to plaintext `agent-threads.json` so neither secret inputs nor model
+        // summaries echoing secrets can persist to disk or leak into future `<conversation_history>`.
+        let attach_thread = !has_secret_goal && !input.skip_thread;
+
+        let pre_resolved_thread_id = if attach_thread && parent_run_id.is_none() {
+            if let Some(ref tid) = requested_thread_id {
+                let Some(thr) = THREAD_STORE.get_thread(tid) else {
+                    return Err(format!("Conversation thread not found: {tid}"));
+                };
+                if thr.host_id != session.host.id {
+                    return Err(format!(
+                        "Conversation thread {tid} belongs to a different remote host."
+                    ));
+                }
+                if thr.archived {
+                    return Err(format!(
+                        "Conversation thread {tid} is archived. Unarchive it or start a new thread."
+                    ));
+                }
+                if let Some(ref rid) = reply_to_message_id
+                    && !thr.messages.iter().any(|m| m.id == *rid)
+                {
+                    return Err(format!(
+                        "Reply target message {rid} not found in thread {tid}"
+                    ));
+                }
+                Some(tid.clone())
+            } else {
+                Some(
+                    THREAD_STORE
+                        .ensure_active_thread_for_host_in_memory(&session.host.id)?
+                        .id,
+                )
+            }
+        } else {
+            None
+        };
 
         let use_harness_mcp = provider == ProviderId::LocalHarness
             && (cfg.providers.local_harness.mode == HarnessMode::Mcp
                 || cfg.providers.local_harness.harness.is_mcp_only());
 
         let (abort_tx, abort_rx) = watch::channel(false);
-        let run_state = {
+        let mut run_state = {
             // Hold `active_runs` atomically across cap checks, depth-1 parent validation, slot
             // assignment, grant minting, and insertion to eliminate TOCTOU races.
             let mut active = self.active_runs.lock().unwrap();
@@ -686,6 +803,7 @@ impl AgentRunner {
                     "Maximum concurrent agents ({max_per_session}) already active on this session. Stop an agent or raise the per-session limit in Settings."
                 ));
             }
+            let mut parent_thread_id = None;
             if let Some(ref pid) = parent_run_id {
                 let Some(parent) = active.get(pid) else {
                     return Err(format!("Parent agent run not found or already finished: {pid}"));
@@ -698,6 +816,9 @@ impl AgentRunner {
                         "Co-agents cannot recursively spawn sub-agents (max delegation depth is 1)."
                             .into(),
                     );
+                }
+                if attach_thread {
+                    parent_thread_id = parent.thread_id.clone();
                 }
             }
 
@@ -720,11 +841,19 @@ impl AgentRunner {
 
             let agent_label = custom_label.unwrap_or_else(|| format!("Agent {}", slot + 1));
             let agent_color = custom_color.unwrap_or_else(|| agent_color_for_slot(slot).to_string());
+            let resolved_tid = if attach_thread {
+                pre_resolved_thread_id.clone().or(parent_thread_id)
+            } else {
+                None
+            };
+            let assistant_msg_id = resolved_tid
+                .as_ref()
+                .map(|_| format!("msg-{}", &uuid::Uuid::new_v4().to_string()[..8]));
 
             let run_state = AgentRunState {
                 run_id: format!("run-{}", &uuid::Uuid::new_v4().to_string()[..8]),
                 session_id: session.id.clone(),
-                goal: visible_goal,
+                goal: visible_goal.clone(),
                 provider,
                 model,
                 autonomy_mode,
@@ -736,13 +865,18 @@ impl AgentRunner {
                 error: None,
                 steps: Vec::new(),
                 pending_approval_step_id: None,
-                parent_run_id,
+                parent_run_id: parent_run_id.clone(),
                 agent_label: Some(agent_label),
                 agent_color: Some(agent_color),
                 workspace_region,
                 workspace_region_name,
                 target_window,
                 stale_retries: 0,
+                thread_id: resolved_tid,
+                user_message_id: None,
+                assistant_message_id: assistant_msg_id,
+                reply_to_message_id: reply_to_message_id.clone(),
+                tool_call_count: 0,
             };
 
             self.abort_txs
@@ -760,6 +894,83 @@ impl AgentRunner {
             }
             run_state
         };
+
+        // Append turn to `THREAD_STORE` in memory AFTER dropping `active_runs` (strictly acyclic
+        // lock order, zero blocking disk I/O on Tokio/UI threads). Roll back cleanly if the
+        // target thread was concurrently deleted or Vault Lock / stop fired mid-setup.
+        let mut conversation_context = None;
+        if let Some(ref resolved_thread_id) = run_state.thread_id {
+            if parent_run_id.is_none() {
+                match THREAD_STORE.append_user_message_in_memory(
+                    resolved_thread_id,
+                    &visible_goal,
+                    reply_to_message_id.as_deref(),
+                    target_agent_label.as_deref(),
+                    Some(&run_state.run_id),
+                ) {
+                    Ok(user_msg) => {
+                        conversation_context = THREAD_STORE.build_conversation_context(
+                            resolved_thread_id,
+                            Some(&user_msg.id),
+                            user_msg.reply_to_message_id.as_deref(),
+                        );
+                        run_state.user_message_id = Some(user_msg.id);
+                        run_state.reply_to_message_id = user_msg.reply_to_message_id;
+                    }
+                    Err(err) => {
+                        let mut active = self.active_runs.lock().unwrap();
+                        active.remove(&run_state.run_id);
+                        self.harness_mcp_grants
+                            .lock()
+                            .unwrap()
+                            .remove(&run_state.run_id);
+                        self.abort_txs.lock().unwrap().remove(&run_state.run_id);
+                        drop(active);
+                        self.bump_revision();
+                        return Err(err);
+                    }
+                }
+            }
+
+            // Re-verify run was not stopped and Vault was not locked during thread attachment.
+            let aborted_during_start = {
+                let mut active = self.active_runs.lock().unwrap();
+                if CONFIG_STORE.is_vault_locked() {
+                    active.remove(&run_state.run_id);
+                    self.harness_mcp_grants
+                        .lock()
+                        .unwrap()
+                        .remove(&run_state.run_id);
+                    self.abort_txs.lock().unwrap().remove(&run_state.run_id);
+                    true
+                } else if let Some(entry) = active.get_mut(&run_state.run_id) {
+                    if !Self::is_live_status(entry.status) {
+                        true
+                    } else {
+                        entry.user_message_id = run_state.user_message_id.clone();
+                        entry.reply_to_message_id = run_state.reply_to_message_id.clone();
+                        false
+                    }
+                } else {
+                    true
+                }
+            };
+            if aborted_during_start {
+                run_state.status = AgentRunStatus::Stopped;
+                run_state.ended_at = Some(Utc::now().to_rfc3339());
+                THREAD_STORE.upsert_assistant_message_for_run(
+                    resolved_thread_id,
+                    &run_state,
+                    false,
+                );
+                Self::schedule_thread_store_persist();
+                self.bump_revision();
+                return Err("Agent run was stopped or Vault locked while starting.".into());
+            }
+
+            THREAD_STORE.upsert_assistant_message_for_run(resolved_thread_id, &run_state, false);
+            Self::schedule_thread_store_persist();
+        }
         self.bump_revision();
 
         session.broadcast_event(SessionStreamEvent::AgentRunUpdate {
@@ -773,6 +984,7 @@ impl AgentRunner {
                     session,
                     spawned,
                     execution_goal,
+                    conversation_context,
                     has_secret_goal,
                     use_harness_mcp,
                     grid_overlay,
@@ -795,10 +1007,15 @@ impl AgentRunner {
         if current.status == AgentRunStatus::Stopped && Self::is_live_status(run.status) {
             return;
         }
-        active.insert(run.run_id.clone(), run.clone());
+        let mut merged = run.clone();
+        merged.tool_call_count = merged.tool_call_count.max(current.tool_call_count);
+        active.insert(run.run_id.clone(), merged.clone());
         drop(active);
         self.bump_revision();
-        session.broadcast_event(SessionStreamEvent::AgentRunUpdate { run: run.clone() });
+        if let Some(ref tid) = merged.thread_id {
+            THREAD_STORE.upsert_assistant_message_for_run(tid, &merged, false);
+        }
+        session.broadcast_event(SessionStreamEvent::AgentRunUpdate { run: merged });
     }
 
     fn sync_step(&self, session: &DesktopSession, run: &mut AgentRunState, step: AgentStepRecord) {
@@ -811,6 +1028,7 @@ impl AgentRunner {
         let Some(current) = active.get(&run.run_id) else {
             return;
         };
+        run.tool_call_count = run.tool_call_count.max(current.tool_call_count);
         if current.status == AgentRunStatus::Stopped && Self::is_live_status(run.status) {
             run.status = AgentRunStatus::Stopped;
             run.pending_approval_step_id = None;
@@ -821,6 +1039,9 @@ impl AgentRunner {
         active.insert(run.run_id.clone(), run.clone());
         drop(active);
         self.bump_revision();
+        if let Some(ref tid) = run.thread_id {
+            THREAD_STORE.upsert_assistant_message_for_run(tid, run, false);
+        }
         session.broadcast_event(SessionStreamEvent::AgentStepUpdate {
             run_id: run.run_id.clone(),
             step,
@@ -1449,6 +1670,7 @@ impl AgentRunner {
                 workspace_region: child_scope.workspace_region,
                 workspace_region_name: child_scope.workspace_region_name,
                 target_window: child_scope.target_window,
+                ..Default::default()
             }) {
                 Ok(child) => spawned.push(child),
                 Err(e) => skipped.push(e),
@@ -1519,6 +1741,7 @@ impl AgentRunner {
         session: Arc<DesktopSession>,
         mut run: AgentRunState,
         execution_goal: String,
+        conversation_context: Option<String>,
         has_secret_goal: bool,
         use_harness_mcp: bool,
         grid_overlay: bool,
@@ -1635,6 +1858,7 @@ impl AgentRunner {
                 max_agents,
                 workspace_region: run.workspace_region,
                 target_window: run.target_window.clone(),
+                conversation_context: conversation_context.clone(),
             };
 
             let res = harness::run_harness_mcp_task_with_coop(
@@ -1653,16 +1877,17 @@ impl AgentRunner {
             )
             .await;
 
-            // Preserve any delegation steps (e.g. `desktop_spawn_agents`) appended to `active_runs`
-            // while the harness process was executing before updating step 1 and finalizing.
-            if let Some(live_steps) = self
+            // Preserve any delegation steps (e.g. `desktop_spawn_agents`) and MCP tool counts
+            // appended to `active_runs` while the harness process was executing.
+            if let Some((live_steps, live_tools)) = self
                 .active_runs
                 .lock()
                 .unwrap()
                 .get(&run.run_id)
-                .map(|r| r.steps.clone())
+                .map(|r| (r.steps.clone(), r.tool_call_count))
             {
                 run.steps = live_steps;
+                run.tool_call_count = run.tool_call_count.max(live_tools);
             }
             drop(_grant_guard);
 
@@ -1928,6 +2153,7 @@ impl AgentRunner {
                     None
                 },
                 can_post_note,
+                conversation_context: conversation_context.clone(),
             };
 
             let mut step_abort_rx = abort_rx.clone();
@@ -2486,6 +2712,7 @@ impl AgentRunner {
                         workspace_region: child_scope.workspace_region,
                         workspace_region_name: child_scope.workspace_region_name,
                         target_window: child_scope.target_window,
+                        ..Default::default()
                     }) {
                         Ok(child) => {
                             let lbl = child
@@ -2964,12 +3191,30 @@ impl AgentRunner {
     }
 
     fn finish_run(&self, session: &DesktopSession, run: &mut AgentRunState) {
+        {
+            // Mark terminal in `active_runs` first so concurrent `increment_run_tool_calls`
+            // snapshots carry the terminal status and never regress the thread message.
+            let mut active_guard = self.active_runs.lock().unwrap();
+            if let Some(current) = active_guard.get_mut(&run.run_id) {
+                run.tool_call_count = run.tool_call_count.max(current.tool_call_count);
+                current.status = run.status;
+                current.ended_at = run.ended_at.clone();
+            }
+        }
         // Record in history BEFORE removing from active_runs so concurrent `get_run_by_id`
         // lookups (e.g. Fleet dispatcher polling) never observe a transient disappearance gap.
         self.push_history_stripped(run);
         {
             let mut active_guard = self.active_runs.lock().unwrap();
-            active_guard.remove(&run.run_id);
+            if let Some(removed) = active_guard.remove(&run.run_id)
+                && removed.tool_call_count > run.tool_call_count
+            {
+                run.tool_call_count = removed.tool_call_count;
+                let mut hist = self.history.lock().unwrap();
+                if let Some(h) = hist.iter_mut().find(|h| h.run_id == run.run_id) {
+                    h.tool_call_count = run.tool_call_count;
+                }
+            }
             let mut grants = self.harness_mcp_grants.lock().unwrap();
             grants.remove(&run.run_id);
             let mut abort_guard = self.abort_txs.lock().unwrap();
@@ -2985,6 +3230,10 @@ impl AgentRunner {
                     let _ = p.tx.send(false);
                 }
             }
+        }
+        if let Some(ref tid) = run.thread_id {
+            THREAD_STORE.upsert_assistant_message_for_run(tid, run, false);
+            Self::schedule_thread_store_persist();
         }
         if session.coop().release_claims_for_run(&run.run_id) > 0 {
             session.broadcast_coop_board_update();
@@ -3057,6 +3306,10 @@ impl Drop for RunCleanupGuard {
             AGENT_RUNNER.push_history_stripped(&snapshot);
             if let Ok(mut active_guard) = AGENT_RUNNER.active_runs.lock() {
                 active_guard.remove(&self.run_id);
+            }
+            if let Some(ref tid) = snapshot.thread_id {
+                THREAD_STORE.upsert_assistant_message_for_run(tid, &snapshot, false);
+                AgentRunner::schedule_thread_store_persist();
             }
             AGENT_RUNNER.bump_revision();
             self.session
@@ -3147,6 +3400,11 @@ mod tests {
                     workspace_region_name: None,
                     target_window: None,
                     stale_retries: 0,
+                    thread_id: None,
+                    user_message_id: None,
+                    assistant_message_id: None,
+                    reply_to_message_id: None,
+                    tool_call_count: 0,
                 },
             );
             AGENT_RUNNER.pending_approvals.lock().unwrap().insert(

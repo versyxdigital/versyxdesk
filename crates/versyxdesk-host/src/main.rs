@@ -17061,6 +17061,11 @@ mod tests {
             mac_address: None,
             wol_broadcast: None,
             ssh_tunnel: None,
+            transport_mode: None,
+            rdp_monitor_layout: None,
+            rdp_drive_redirection: None,
+            rdp_shared_dir: None,
+            rdp_drive_read_only: None,
             created_at: String::new(),
             updated_at: String::new(),
         };

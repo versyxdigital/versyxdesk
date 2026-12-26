@@ -6139,6 +6139,10 @@ mod tests {
             remote_shell_allowed: false,
             file_browser_supported: false,
             file_browser_allowed: false,
+            active_transport: None,
+            rdp_drive_enabled: false,
+            rdp_drive_read_only: false,
+            rdp_shared_dir: None,
             remote_update: None,
             reconnect: None,
         }
@@ -6318,6 +6322,8 @@ mod tests {
             host_ram_used_mb: Some(8192),
             host_ram_total_mb: Some(16384),
             host_ram_percent: Some(50.0),
+            quic_lost_packets: None,
+            quic_cwnd_bytes: None,
         });
         assert_eq!(
             format_telemetry_strip(&info, TelemetryStripDensity::Full).as_deref(),

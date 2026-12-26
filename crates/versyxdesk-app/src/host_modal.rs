@@ -1703,6 +1703,7 @@ mod tests {
             hostname: "STUDIO-PC".into(),
             host_version: Some("V0.1.10".into()),
             cert_fp_prefix: Some("aabbccddeeff0011".into()),
+            quic_enabled: true,
             online: true,
             host_ready: true,
         };
@@ -1716,6 +1717,7 @@ mod tests {
             hostname: "lab-win11.tailnet.ts.net.".into(),
             host_version: Some("v".into()),
             cert_fp_prefix: None,
+            quic_enabled: false,
             online: true,
             host_ready: false,
         };
@@ -1732,6 +1734,7 @@ mod tests {
             hostname: "v6-peer".into(),
             host_version: None,
             cert_fp_prefix: None,
+            quic_enabled: false,
             online: false,
             host_ready: false,
         };

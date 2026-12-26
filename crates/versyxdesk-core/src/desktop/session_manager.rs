@@ -820,6 +820,10 @@ struct SessionMutableState {
     pub remote_shell_allowed: bool,
     pub file_browser_supported: bool,
     pub file_browser_allowed: bool,
+    pub active_transport: Option<crate::types::ActiveTransportKind>,
+    pub rdp_drive_enabled: bool,
+    pub rdp_drive_read_only: bool,
+    pub rdp_shared_dir: Option<String>,
     pub remote_update_supported: bool,
     pub remote_update_allowed: bool,
     pub host_install_mode: Option<HostInstallMode>,
@@ -952,6 +956,10 @@ impl DesktopSession {
                 remote_shell_allowed: false,
                 file_browser_supported: false,
                 file_browser_allowed: false,
+                active_transport: None,
+                rdp_drive_enabled: false,
+                rdp_drive_read_only: false,
+                rdp_shared_dir: None,
                 remote_update_supported: false,
                 remote_update_allowed: false,
                 host_install_mode: None,
@@ -1405,6 +1413,10 @@ impl DesktopSession {
             remote_shell_allowed: st.remote_shell_allowed,
             file_browser_supported: st.file_browser_supported,
             file_browser_allowed: st.file_browser_allowed,
+            active_transport: st.active_transport,
+            rdp_drive_enabled: st.rdp_drive_enabled,
+            rdp_drive_read_only: st.rdp_drive_read_only,
+            rdp_shared_dir: st.rdp_shared_dir.clone(),
             created_at: self.created_at.clone(),
             last_activity_at,
             clipboard_text: st.clipboard_text.clone(),
@@ -1857,6 +1869,10 @@ impl DesktopSession {
             st.remote_shell_allowed = false;
             st.file_browser_supported = false;
             st.file_browser_allowed = false;
+            st.active_transport = None;
+            st.rdp_drive_enabled = false;
+            st.rdp_drive_read_only = false;
+            st.rdp_shared_dir = None;
             st.remote_update_supported = false;
             st.remote_update_allowed = false;
             st.host_install_mode = None;
@@ -1974,6 +1990,10 @@ impl DesktopSession {
                 st.remote_shell_allowed = false;
                 st.file_browser_supported = false;
                 st.file_browser_allowed = false;
+                st.active_transport = None;
+                st.rdp_drive_enabled = false;
+                st.rdp_drive_read_only = false;
+                st.rdp_shared_dir = None;
                 st.remote_update_supported = false;
                 st.remote_update_allowed = false;
                 st.host_install_mode = None;
@@ -3440,6 +3460,10 @@ impl DesktopSession {
                             st.remote_shell_allowed = false;
                             st.file_browser_supported = false;
                             st.file_browser_allowed = false;
+                            st.active_transport = None;
+                            st.rdp_drive_enabled = false;
+                            st.rdp_drive_read_only = false;
+                            st.rdp_shared_dir = None;
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -3648,6 +3672,10 @@ impl DesktopSession {
                             st.remote_shell_allowed = false;
                             st.file_browser_supported = false;
                             st.file_browser_allowed = false;
+                            st.active_transport = None;
+                            st.rdp_drive_enabled = false;
+                            st.rdp_drive_read_only = false;
+                            st.rdp_shared_dir = None;
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -3860,6 +3888,10 @@ impl DesktopSession {
                             st.remote_shell_allowed = false;
                             st.file_browser_supported = false;
                             st.file_browser_allowed = false;
+                            st.active_transport = None;
+                            st.rdp_drive_enabled = false;
+                            st.rdp_drive_read_only = false;
+                            st.rdp_shared_dir = None;
                             st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
@@ -12938,6 +12970,10 @@ impl DesktopSession {
             st.remote_shell_allowed = false;
             st.file_browser_supported = false;
             st.file_browser_allowed = false;
+            st.active_transport = None;
+            st.rdp_drive_enabled = false;
+            st.rdp_drive_read_only = false;
+            st.rdp_shared_dir = None;
             st.cursor_shape_supported = false;
             st.multi_monitor_supported = false;
             st.file_transfer_v2_supported = false;

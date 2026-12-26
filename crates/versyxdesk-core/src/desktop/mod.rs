@@ -16,6 +16,7 @@ pub mod native_proto;
 pub mod ocr;
 pub mod power;
 pub mod protocol;
+pub mod quic_transport;
 pub mod reachability;
 pub mod sandbox;
 pub mod session_manager;

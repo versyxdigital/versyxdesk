@@ -78,6 +78,7 @@ pub fn build_host_mdns_record(
         port: listen_port,
         host_version: host_version.to_string(),
         cert_fp_prefix,
+        quic_enabled: false,
     }
 }
 

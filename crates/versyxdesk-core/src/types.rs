@@ -32,6 +32,114 @@ pub enum HostProtocol {
     Sandbox,
 }
 
+/// Transport mode preference for Versyx Native v2 hosts (`Auto` tries QUIC UDP first with fast
+/// staggered TCP fallback; `Quic` enforces UDP + TLS 1.3 only; `Tcp` forces TLS 1.3 over TCP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeTransportMode {
+    #[default]
+    Auto,
+    Quic,
+    Tcp,
+}
+
+impl NativeTransportMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Quic, Self::Tcp];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (QUIC + TCP)",
+            Self::Quic => "QUIC (UDP)",
+            Self::Tcp => "TCP Only",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Quic => "QUIC",
+            Self::Tcp => "TCP",
+        }
+    }
+}
+
+/// Active negotiated transport layer reported on live sessions (`SessionInfo.active_transport`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActiveTransportKind {
+    Tcp,
+    Quic,
+    SshTcp,
+}
+
+impl ActiveTransportKind {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Quic => "QUIC",
+            Self::SshTcp => "SSH",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tcp => "TLS 1.3 · TCP",
+            Self::Quic => "TLS 1.3 · QUIC (UDP)",
+            Self::SshTcp => "SSH Tunnel · TCP",
+        }
+    }
+}
+
+/// Multi-monitor layout preset advertised to Direct RDP servers (`ClientMonitorData` / `MS-RDPEDISP`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RdpMonitorLayoutPreset {
+    #[default]
+    Single,
+    MatchLocal,
+    Dual1080p,
+    Dual1440p,
+}
+
+impl RdpMonitorLayoutPreset {
+    pub const ALL: [Self; 4] = [
+        Self::Single,
+        Self::MatchLocal,
+        Self::Dual1080p,
+        Self::Dual1440p,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Single => "Single Monitor",
+            Self::MatchLocal => "Match Local Displays",
+            Self::Dual1080p => "Dual 1920×1080",
+            Self::Dual1440p => "Dual 2560×1440",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Single => "Single",
+            Self::MatchLocal => "Match Local",
+            Self::Dual1080p => "Dual 1080p",
+            Self::Dual1440p => "Dual 1440p",
+        }
+    }
+}
+
+/// Sanitized single-line activity entry emitted when a remote RDP server accesses the redirected
+/// `\\tsclient\VersyxDesk` (`RDPDR`) folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdpDriveActivityEntry {
+    pub action: String,
+    pub path: String,
+    #[serde(default)]
+    pub bytes: u64,
+    pub timestamp_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitorInfo {
@@ -259,6 +367,21 @@ pub struct HostConfig {
     /// Optional pure-Rust SSH jump-host / bastion tunnel (`direct-tcpip`) wrapping this host's transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_tunnel: Option<SshTunnelConfig>,
+    /// Versyx Native transport preference (`Auto` = QUIC UDP + TCP fallback, `Quic`, or `Tcp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_mode: Option<NativeTransportMode>,
+    /// Direct RDP multi-monitor layout preset (`Single`, `MatchLocal`, `Dual1080p`, `Dual1440p`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp_monitor_layout: Option<RdpMonitorLayoutPreset>,
+    /// Opt-in Direct RDP drive redirection (`RDPDR`, mounts local folder as `\\tsclient\VersyxDesk`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp_drive_redirection: Option<bool>,
+    /// Optional local directory override for Direct RDP `RDPDR` drive redirection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp_shared_dir: Option<String>,
+    /// When `true`, mounts the Direct RDP `RDPDR` redirected drive strictly read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp_drive_read_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
     pub created_at: String,
@@ -319,6 +442,21 @@ pub struct HostPublicConfig {
     /// Optional sanitized SSH jump-host / bastion tunnel configuration (secrets masked).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_tunnel: Option<SshTunnelPublicConfig>,
+    /// Versyx Native transport preference (`Auto`, `Quic`, or `Tcp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_mode: Option<NativeTransportMode>,
+    /// Direct RDP multi-monitor layout preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp_monitor_layout: Option<RdpMonitorLayoutPreset>,
+    /// Opt-in Direct RDP drive redirection (`RDPDR`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp_drive_redirection: Option<bool>,
+    /// Optional local directory override for Direct RDP `RDPDR` drive redirection (redacted on MCP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp_shared_dir: Option<String>,
+    /// Read-only flag for Direct RDP `RDPDR` drive redirection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp_drive_read_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
     pub created_at: String,
@@ -2170,6 +2308,12 @@ pub struct SessionTelemetry {
     pub host_ram_total_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_ram_percent: Option<f32>,
+    /// Cumulative QUIC lost packets reported by `quinn::ConnectionStats` (QUIC sessions only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_lost_packets: Option<u64>,
+    /// Active QUIC congestion window in bytes (QUIC sessions only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_cwnd_bytes: Option<u64>,
 }
 
 /// Lightweight metadata describing the latest synced clipboard image on a session.
@@ -2423,6 +2567,17 @@ pub struct SessionInfo {
     pub file_browser_supported: bool,
     #[serde(default)]
     pub file_browser_allowed: bool,
+    /// Active negotiated transport kind (`Quic`, `Tcp`, or `SshTcp`) when connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_transport: Option<ActiveTransportKind>,
+    /// Direct RDP `RDPDR` redirected drive active state (`\\tsclient\VersyxDesk`).
+    #[serde(default)]
+    pub rdp_drive_enabled: bool,
+    #[serde(default)]
+    pub rdp_drive_read_only: bool,
+    /// Local host path backing `\\tsclient\VersyxDesk` on Direct RDP (strictly redacted on MCP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp_shared_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

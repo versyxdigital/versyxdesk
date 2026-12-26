@@ -205,8 +205,11 @@ fn sanitize_backup_text(raw: &str, max_chars: usize) -> String {
 }
 
 fn sanitize_host_for_backup(mut host: HostConfig, include_host_secrets: bool) -> HostConfig {
+    crate::store::config::sanitize_host_transport_and_rdp_fields(&mut host);
     if !include_host_secrets {
         host.password = None;
+        // Shareable templates (`include_host_secrets == false`) must not leak machine-local user paths.
+        host.rdp_shared_dir = None;
         if let Some(ref mut ssh) = host.ssh_tunnel {
             ssh.password = None;
             ssh.key_passphrase = None;
@@ -606,6 +609,7 @@ pub fn decrypt_and_preview_envelope(
             h.key_deck = (!clean.is_empty()).then_some(clean);
         }
         h.tags = crate::types::sanitize_host_tags(h.tags.take());
+        crate::store::config::sanitize_host_transport_and_rdp_fields(&mut h);
         if let Some(ref pw) = h.password
             && (pw.is_empty() || is_any_sealed(pw))
         {
@@ -985,6 +989,223 @@ mod tests {
             dec.payload.hosts[0].tags,
             Some(vec!["Prod".to_string(), "Lab".to_string()])
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_m16_fields_roundtrip_template_scrub_and_pre_m16_compat() {
+        use crate::types::{NativeTransportMode, RdpMonitorLayoutPreset};
+
+        let dir = temp_dir("m16-fields");
+        let src = ConfigStore::new_at(dir.join("src"));
+        let dst = ConfigStore::new_at(dir.join("dst"));
+        let passphrase = "m16-backup-passphrase-2026";
+
+        src.upsert_host(UpsertHostInput {
+            id: Some("m16-quic-host".into()),
+            name: "QUIC Lab".into(),
+            protocol: Some(HostProtocol::Native),
+            hostname: "192.0.2.40".into(),
+            port: Some(4685),
+            password: Some("VXD-DEMO-QUIC-1".into()),
+            transport_mode: Some(NativeTransportMode::Quic),
+            ..Default::default()
+        });
+        src.upsert_host(UpsertHostInput {
+            id: Some("m16-rdp-host".into()),
+            name: "RDP Lab".into(),
+            protocol: Some(HostProtocol::Rdp),
+            hostname: "192.0.2.41".into(),
+            port: Some(3389),
+            password: Some("rdp-secret".into()),
+            rdp_monitor_layout: Some(RdpMonitorLayoutPreset::Dual1440p),
+            rdp_drive_redirection: Some(true),
+            rdp_shared_dir: Some(r"C:\Users\Demo\RdpShare".into()),
+            rdp_drive_read_only: Some(true),
+            ..Default::default()
+        });
+
+        // 1. Full export (`include_host_secrets = true`) preserves M16 fields including valid rdp_shared_dir
+        let full_bytes = export_backup_bytes(
+            &src,
+            &BackupExportOptions {
+                include_host_secrets: true,
+                include_ai_providers: false,
+                include_playbooks: false,
+                include_preferences: false,
+            },
+            passphrase,
+        )
+        .expect("full export");
+        let dec_full = decrypt_and_preview_backup(&dst, &full_bytes, passphrase).unwrap();
+        let rdp_full = dec_full
+            .payload
+            .hosts
+            .iter()
+            .find(|h| h.id == "m16-rdp-host")
+            .unwrap();
+        assert_eq!(rdp_full.rdp_monitor_layout, Some(RdpMonitorLayoutPreset::Dual1440p));
+        assert_eq!(rdp_full.rdp_drive_redirection, Some(true));
+        assert_eq!(rdp_full.rdp_drive_read_only, Some(true));
+        assert_eq!(rdp_full.rdp_shared_dir.as_deref(), Some(r"C:\Users\Demo\RdpShare"));
+        let quic_full = dec_full
+            .payload
+            .hosts
+            .iter()
+            .find(|h| h.id == "m16-quic-host")
+            .unwrap();
+        assert_eq!(quic_full.transport_mode, Some(NativeTransportMode::Quic));
+
+        // 2. Shareable template export (`include_host_secrets = false`) scrubs machine-local rdp_shared_dir
+        let tpl_bytes = export_backup_bytes(
+            &src,
+            &BackupExportOptions {
+                include_host_secrets: false,
+                include_ai_providers: false,
+                include_playbooks: false,
+                include_preferences: false,
+            },
+            passphrase,
+        )
+        .expect("template export");
+        let dec_tpl = decrypt_and_preview_backup(&dst, &tpl_bytes, passphrase).unwrap();
+        let rdp_tpl = dec_tpl
+            .payload
+            .hosts
+            .iter()
+            .find(|h| h.id == "m16-rdp-host")
+            .unwrap();
+        assert_eq!(rdp_tpl.rdp_shared_dir, None);
+        assert_eq!(rdp_tpl.rdp_drive_redirection, Some(true));
+
+        // 3. Tampered backup with UNC rdp_shared_dir + wrong-protocol fields is scrubbed on preview & apply
+        let mut tampered_rdp = rdp_full.clone();
+        tampered_rdp.id = "tampered-rdp".into();
+        tampered_rdp.transport_mode = Some(NativeTransportMode::Quic);
+        tampered_rdp.rdp_shared_dir = Some(r"\/evil\share\dir".into());
+        let mut tampered_native = quic_full.clone();
+        tampered_native.id = "tampered-native".into();
+        tampered_native.rdp_drive_redirection = Some(true);
+        tampered_native.rdp_shared_dir = Some(r"C:\Users\Demo\Leak".into());
+        let payload = BackupPayloadV1 {
+            include_host_secrets: true,
+            include_ai_providers: false,
+            include_playbooks: false,
+            include_preferences: false,
+            hosts: vec![tampered_rdp, tampered_native],
+            providers: None,
+            playbooks: Vec::new(),
+            agent_defaults: None,
+            ui: None,
+            updates: None,
+            key_deck: None,
+        };
+        let plaintext = serde_json::to_vec(&payload).unwrap();
+        let kdf = VaultKdfParams::generate_default();
+        let salt = kdf.validate_and_decode_salt().unwrap();
+        let kek = derive_kek_argon2id(passphrase, &kdf).unwrap();
+        let created_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let app_version = crate::core_version().to_string();
+        let aad = build_backup_aad(BACKUP_VERSION, &kdf, &salt, &created_at, &app_version);
+        let nonce_bytes: [u8; 24] = rand::rng().random();
+        let cipher = XChaCha20Poly1305::new((&*kek).into());
+        let ct = cipher
+            .encrypt(
+                XNonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: plaintext.as_slice(),
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let env = EncryptedBackupEnvelope {
+            format: BACKUP_FORMAT.into(),
+            version: BACKUP_VERSION,
+            created_at,
+            app_version,
+            kdf,
+            cipher: BACKUP_CIPHER.into(),
+            nonce_b64: STANDARD.encode(nonce_bytes),
+            ciphertext_b64: STANDARD.encode(ct),
+        };
+        let dec_tampered =
+            decrypt_and_preview_backup(&dst, &serde_json::to_vec(&env).unwrap(), passphrase)
+                .expect("preview tampered");
+        let t_rdp = dec_tampered
+            .payload
+            .hosts
+            .iter()
+            .find(|h| h.id == "tampered-rdp")
+            .unwrap();
+        assert_eq!(t_rdp.transport_mode, None);
+        assert_eq!(t_rdp.rdp_shared_dir, None);
+        let t_nat = dec_tampered
+            .payload
+            .hosts
+            .iter()
+            .find(|h| h.id == "tampered-native")
+            .unwrap();
+        assert_eq!(t_nat.rdp_drive_redirection, None);
+        assert_eq!(t_nat.rdp_shared_dir, None);
+
+        // 3b. Direct apply_backup defense-in-depth (Replace & Merge) scrubs unsanitized payloads
+        dst.apply_backup(payload.clone(), BackupImportMode::Replace)
+            .expect("apply tampered payload replace");
+        let applied_rdp = dst.get_host("tampered-rdp").unwrap();
+        assert_eq!(applied_rdp.transport_mode, None);
+        assert_eq!(applied_rdp.rdp_shared_dir, None);
+        let applied_nat = dst.get_host("tampered-native").unwrap();
+        assert_eq!(applied_nat.rdp_drive_redirection, None);
+        assert_eq!(applied_nat.rdp_shared_dir, None);
+
+        // Merge mode also scrubs tampered fields AND preserves existing local rdp_shared_dir on template merge
+        dst.upsert_host(UpsertHostInput {
+            id: Some("m16-rdp-host".into()),
+            name: "Local RDP".into(),
+            protocol: Some(HostProtocol::Rdp),
+            hostname: "192.0.2.41".into(),
+            port: Some(3389),
+            rdp_drive_redirection: Some(true),
+            rdp_shared_dir: Some(r"C:\Users\LocalOwner\KeepMe".into()),
+            ..Default::default()
+        });
+        dst.apply_backup(payload, BackupImportMode::Merge)
+            .expect("apply tampered payload merge");
+        assert_eq!(dst.get_host("tampered-rdp").unwrap().rdp_shared_dir, None);
+        assert_eq!(dst.get_host("tampered-native").unwrap().rdp_shared_dir, None);
+
+        dst.apply_backup(dec_tpl.payload, BackupImportMode::Merge)
+            .expect("merge shareable template");
+        assert_eq!(
+            dst.get_host("m16-rdp-host")
+                .unwrap()
+                .rdp_shared_dir
+                .as_deref(),
+            Some(r"C:\Users\LocalOwner\KeepMe")
+        );
+
+        // 4. Pre-M16 payload JSON omitting all M16 fields deserializes cleanly
+        let pre_m16_json = serde_json::json!({
+            "includeHostSecrets": false,
+            "includeAiProviders": false,
+            "includePlaybooks": false,
+            "includePreferences": false,
+            "hosts": [{
+                "id": "legacy-host",
+                "name": "Legacy RDP",
+                "protocol": "rdp",
+                "hostname": "192.0.2.50",
+                "port": 3389,
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z"
+            }],
+            "playbooks": []
+        });
+        let legacy_parsed: BackupPayloadV1 =
+            serde_json::from_value(pre_m16_json).expect("pre-M16 backup payload compat");
+        assert_eq!(legacy_parsed.hosts[0].transport_mode, None);
+        assert_eq!(legacy_parsed.hosts[0].rdp_drive_redirection, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

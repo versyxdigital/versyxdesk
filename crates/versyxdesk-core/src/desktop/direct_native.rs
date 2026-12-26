@@ -3443,6 +3443,8 @@ async fn run_direct_native_loop(
                     host_ram_used_mb: last_host_tel.map(|t| t.ram_used_mb),
                     host_ram_total_mb: last_host_tel.map(|t| t.ram_total_mb),
                     host_ram_percent: last_host_tel.map(|t| t.ram_percent),
+                    quic_lost_packets: None,
+                    quic_cwnd_bytes: None,
                 };
                 let _ = reader_ev_tx.try_send(DirectNativeEvent::Telemetry(snap));
             }

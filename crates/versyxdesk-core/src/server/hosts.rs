@@ -8,10 +8,13 @@ use crate::desktop::reachability::{MAX_REACHABILITY_HOSTS, probe_hosts_reachabil
 use crate::desktop::ssh_tunnel::{
     parse_and_normalize_ssh_host_key_pin, probe_host_transport, probe_ssh_host_key,
 };
-use crate::store::config::{CONFIG_STORE, ConfigStore, KeyDeckStoreError, UpsertHostInput};
+use crate::store::config::{
+    CONFIG_STORE, ConfigStore, KeyDeckStoreError, UpsertHostInput,
+    sanitize_optional_rdp_shared_dir,
+};
 use crate::types::{
-    HostProtocol, KeyDeckEntry, MonitorPreset, ProtectedZone, RdpSecurity, ResizeMethod,
-    SavedRegion, SshAuthMethod, SshTunnelConfig,
+    HostProtocol, KeyDeckEntry, MonitorPreset, NativeTransportMode, ProtectedZone,
+    RdpMonitorLayoutPreset, RdpSecurity, ResizeMethod, SavedRegion, SshAuthMethod, SshTunnelConfig,
 };
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -168,6 +171,11 @@ struct HostBody {
     /// Optional IPv4 broadcast override for Wake-on-LAN (`""` clears on update).
     wol_broadcast: Option<String>,
     ssh_tunnel: Option<SshTunnelBody>,
+    transport_mode: Option<NativeTransportMode>,
+    rdp_monitor_layout: Option<RdpMonitorLayoutPreset>,
+    rdp_drive_redirection: Option<bool>,
+    rdp_shared_dir: Option<String>,
+    rdp_drive_read_only: Option<bool>,
     width: Option<u32>,
     height: Option<u32>,
     dpi: Option<u32>,
@@ -294,6 +302,23 @@ impl HostBody {
             }
         };
 
+        let rdp_shared_dir = match self.rdp_shared_dir {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Some(String::new())
+                } else if is_sandbox {
+                    return Err("Built-in Sandbox hosts cannot configure an RDP shared folder.".to_string());
+                } else {
+                    Some(sanitize_optional_rdp_shared_dir(trimmed).ok_or_else(|| {
+                        "Invalid rdpSharedDir (must be an absolute local non-root folder path without traversal or UNC prefix)."
+                            .to_string()
+                    })?)
+                }
+            }
+        };
+
         Ok(UpsertHostInput {
             id: id_override.or(self.id),
             name,
@@ -310,6 +335,11 @@ impl HostBody {
             mac_address,
             wol_broadcast,
             ssh_tunnel,
+            transport_mode: self.transport_mode,
+            rdp_monitor_layout: self.rdp_monitor_layout,
+            rdp_drive_redirection: self.rdp_drive_redirection,
+            rdp_shared_dir,
+            rdp_drive_read_only: self.rdp_drive_read_only,
             width: self.width,
             height: self.height,
             dpi: self.dpi,

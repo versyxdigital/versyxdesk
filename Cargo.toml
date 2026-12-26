@@ -44,6 +44,7 @@ ironrdp-svc = "0.10"
 ironrdp-tls = { version = "0.3", features = ["native-tls"] }
 ironrdp-tokio = "0.13"
 lz4_flex = "0.11"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
 rand = "0.9"
 rcgen = "0.13"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "stream", "charset", "http2", "system-proxy"] }

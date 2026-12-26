@@ -2256,6 +2256,11 @@ async fn direct_native_tls_end_to_end_live_session() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     // 1. Bad token must be rejected cleanly with DirectNativeEvent::Error
@@ -2590,6 +2595,11 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let (handle, mut ev_rx) = connect_direct_native(host);
@@ -4741,6 +4751,10 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         file_browser_allowed: false,
         remote_update: None,
         reconnect: None,
+        active_transport: None,
+        rdp_drive_enabled: false,
+        rdp_drive_read_only: false,
+        rdp_shared_dir: None,
     };
     let none_val = serde_json::to_value(&info).expect("serialize SessionInfo without hostVersion");
     assert!(
@@ -4929,6 +4943,11 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let session = DesktopSession::new(host, Some(64), Some(48));
@@ -5188,6 +5207,7 @@ fn config_store_audio_defaults_and_ui_volume_clamping() {
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
     assert_eq!(native_host.enable_audio, Some(true));
 
@@ -5218,6 +5238,7 @@ fn config_store_audio_defaults_and_ui_volume_clamping() {
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
     assert_eq!(rdp_host.enable_audio, Some(true));
 
@@ -5248,6 +5269,7 @@ fn config_store_audio_defaults_and_ui_volume_clamping() {
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
     assert_eq!(vnc_host.enable_audio, Some(false));
 
@@ -5483,6 +5505,11 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     // Part A: Modern host streams Opus frame on dedicated sink and processes SetAudio + AudioStatus
@@ -5796,6 +5823,11 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let session = DesktopSession::new(host, Some(64), Some(48));
@@ -6438,6 +6470,11 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let session = DesktopSession::new(host, Some(64), Some(48));
@@ -6615,6 +6652,11 @@ async fn auto_reconnect_skips_initial_failure_halts_on_disconnect_notice_and_exh
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     // 1. Initial connection failure (ever_connected == false) MUST NOT schedule auto-reconnect.
@@ -6936,6 +6978,8 @@ fn milestone2_json_camel_case_wire_contract() {
         host_ram_used_mb: Some(8192),
         host_ram_total_mb: Some(32768),
         host_ram_percent: Some(25.0),
+        quic_lost_packets: None,
+        quic_cwnd_bytes: None,
     };
     let tel_ev = serde_json::to_value(SessionStreamEvent::TelemetryUpdate { telemetry: tel })
         .unwrap();
@@ -7034,6 +7078,10 @@ fn milestone2_json_camel_case_wire_contract() {
             next_retry_at_ms: 1_766_200_000_000,
             last_error: Some("Connection reset by peer".into()),
         }),
+        active_transport: None,
+        rdp_drive_enabled: false,
+        rdp_drive_read_only: false,
+        rdp_shared_dir: None,
     };
     let info_json = serde_json::to_value(&info).unwrap();
     assert_eq!(info_json["clipboardImageSupported"], true);
@@ -7511,6 +7559,11 @@ async fn milestone3_direct_native_ui_tree_roundtrip_and_legacy_gating() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     // Conn 0: v0.1.9 Native host
@@ -8023,6 +8076,11 @@ async fn milestone3_reconnect_resets_uia_and_handle_inflight_limits_and_disconne
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let (handle, mut ev_rx) = connect_direct_native(host_cfg.clone());
@@ -8544,6 +8602,11 @@ async fn m4_pinned_tls_cert_enforced_pre_auth_and_blocks_mitm() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     // 1. Mismatched pin MUST fail BEFORE sending ClientAuth and be non-recoverable
@@ -8808,6 +8871,11 @@ async fn m4_remote_host_update_end_to_end_with_restart_and_auto_reconnect() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let sess = DesktopSession::new(host_cfg, Some(64), Some(48));
@@ -9317,6 +9385,7 @@ fn config_store_upsert_host_clears_password_on_empty_string_and_preserves_on_non
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     };
 
     // 1. Create Host A with an access token
@@ -9761,6 +9830,7 @@ fn saved_region_upsert_uses_unicode_case_folding_matching_delete() {
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
 
     let after_first = store
@@ -10274,6 +10344,11 @@ async fn direct_native_cursor_shape_sync_negotiates_and_gates_legacy_hosts() {
         ssh_tunnel: None,
             created_at: String::new(),
             updated_at: String::new(),
+            transport_mode: None,
+            rdp_monitor_layout: None,
+            rdp_drive_redirection: None,
+            rdp_shared_dir: None,
+            rdp_drive_read_only: None,
         };
 
         let (handle, mut ev_rx) =
@@ -10634,6 +10709,11 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let session = DesktopSession::new(host, None, None);
@@ -11134,6 +11214,11 @@ async fn desktop_session_multi_monitor_subscribe_frames_mouse_and_legacy_gating(
         ssh_tunnel: None,
             created_at: String::new(),
             updated_at: String::new(),
+            transport_mode: None,
+            rdp_monitor_layout: None,
+            rdp_drive_redirection: None,
+            rdp_shared_dir: None,
+            rdp_drive_read_only: None,
         };
 
         let session = DesktopSession::new(host, Some(16), Some(16));
@@ -11423,6 +11508,11 @@ async fn desktop_session_multi_monitor_auto_resubscribe_and_disconnect_unsubscri
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let session = DesktopSession::new(host, Some(16), Some(16));
@@ -11526,6 +11616,11 @@ async fn set_subscribed_monitors_preserves_live_receivers_and_drops_unreferenced
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let session = DesktopSession::new(sandbox_host, Some(1280), Some(720));
@@ -11754,6 +11849,11 @@ async fn single_monitor_non_zero_primary_sends_no_subscribe_and_exit_sends_empty
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let session = DesktopSession::new(host, Some(1920), Some(1080));
@@ -11948,6 +12048,11 @@ async fn test_mcp_approval_gate_populates_ghost_action_preview_for_single_and_se
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let session = std::sync::Arc::new(DesktopSession::new(host, Some(1280), Some(720)));
@@ -14027,6 +14132,7 @@ async fn native_v2_chunked_upload_pull_cancel_collision_and_rest_e2e() {
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
     let host_id = host_cfg.id.clone();
 
@@ -14542,6 +14648,7 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
     let sess = SESSION_MANAGER
         .create_session(&host_v2.id, Some(1280), Some(720))
@@ -14834,6 +14941,7 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
     let leg_sess = SESSION_MANAGER
         .create_session(&host_leg.id, Some(1280), Some(720))
@@ -15411,6 +15519,7 @@ async fn test_m8_p2_wol_persistence_and_rest_api() {
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
     let no_mac_resp = client
         .post(format!("{base}/api/hosts/{}/wake", no_mac_host.id))
@@ -15788,6 +15897,7 @@ async fn test_m8_p2_remote_power_rest_e2e_and_mcp_exclusion() {
             mac_address: None,
             wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
         })
     };
     let h_ok = make_host("M8 Power Allowed", port_ok);
@@ -16453,6 +16563,7 @@ fn m9_p1_rdpsnd_format_negotiation_decoding_resampling_and_guards() {
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
     assert_eq!(rdp_default.enable_audio, Some(true));
 
@@ -16483,6 +16594,7 @@ fn m9_p1_rdpsnd_format_negotiation_decoding_resampling_and_guards() {
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        ..Default::default()
     });
     assert_eq!(rdp_opt_out.enable_audio, Some(false));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -16909,6 +17021,11 @@ async fn desktop_session_display_mode_roundtrip_auto_revert_and_legacy_gating() 
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
     let sess = DesktopSession::new(host_cfg, None, None);
     let mut ev_rx = sess.subscribe_events();
@@ -17209,6 +17326,11 @@ async fn knock_to_connect_approve_deny_cancel_and_privacy_curtain_e2e() {
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     // Scenario A: Knock -> AuthPending -> Owner Approves -> Privacy Curtain toggle + unsolicited off
@@ -17954,6 +18076,11 @@ async fn desktop_session_video_codec_config_status_and_legacy_gating_e2e() {
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let sess = DesktopSession::new(host_cfg, None, None);
@@ -18496,6 +18623,11 @@ async fn live_power_policy_broadcast_updates_session_info_and_hevc_stepdown_reac
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let sess = DesktopSession::new(host_cfg, None, None);
@@ -18897,6 +19029,11 @@ async fn m10_p2_scoped_token_ready_forces_watch_mode_and_expiry_halts_reconnect(
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
     let session = DesktopSession::new(host, None, None);
 
@@ -19326,6 +19463,11 @@ async fn m10_p4_ssh_bastion_end_to_end_native_tls_pin_and_secret_sealing() {
         tags: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     // 5a. Wrong host key pin MUST fail closed AND halt DesktopSession auto-reconnect immediately!
@@ -21787,6 +21929,7 @@ async fn milestone11_phase4_concurrent_agents_unified_approvals_and_fleet_dispat
             enable_audio: Some(false),
             color_depth: None,
             tags: None,
+            ..Default::default()
         })
     };
     let first_sb = mk_temp_sandbox("a");
@@ -22345,6 +22488,7 @@ async fn milestone11_phase5_region_watchers_visual_settle_change_playbook_and_re
         enable_audio: Some(false),
         color_depth: None,
         tags: None,
+        ..Default::default()
     });
     let other_host_pb = CONFIG_STORE
         .upsert_playbook(UpsertPlaybookInput {
@@ -22576,6 +22720,7 @@ async fn milestone11_phase5_region_watchers_visual_settle_change_playbook_and_re
         enable_audio: Some(false),
         color_depth: None,
         tags: None,
+        ..Default::default()
     });
     let seq0_sess = SESSION_MANAGER
         .create_session(&unreach_host.id, None, None)
@@ -24694,6 +24839,11 @@ async fn milestone12_phase2_review_hardening_and_stale_races() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
     let native_sess = DesktopSession::new(native_host, Some(64), Some(48));
     for _ in 0..100 {
@@ -25317,6 +25467,11 @@ async fn milestone12_phase3_windows_coop_board_and_25_mcp_tools() {
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
     let legacy_sess = DesktopSession::new(make_native_host("native-legacy-p3"), Some(1280), Some(720));
     for _ in 0..100 {
@@ -28520,6 +28675,11 @@ async fn direct_native_multi_monitor_video_frames_route_only_when_negotiated_and
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
     let (handle, mut ev_rx) = connect_direct_native(host);
 
@@ -28808,6 +28968,11 @@ async fn phase3_relative_mouse_protocol_coalescing_legacy_gating_and_human_only_
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     // Conn 0: legacy host
@@ -28915,6 +29080,11 @@ async fn phase3_relative_mouse_protocol_coalescing_legacy_gating_and_human_only_
             ssh_tunnel: None,
             created_at: String::new(),
             updated_at: String::new(),
+            transport_mode: None,
+            rdp_monitor_layout: None,
+            rdp_drive_redirection: None,
+            rdp_shared_dir: None,
+            rdp_drive_read_only: None,
         },
         None,
         None,
@@ -29058,6 +29228,11 @@ async fn phase3_relative_mouse_protocol_coalescing_legacy_gating_and_human_only_
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     let sess0 = DesktopSession::new(make_sess_host("p3-sess-0"), None, None);
@@ -29430,6 +29605,11 @@ async fn phase4_pen_pinch_precision_scroll_legacy_gating_and_human_only_surface(
         ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
     };
 
     // Conn 0: direct_native against legacy host must suppress 0x37 & 0x38 completely.
@@ -31568,6 +31748,11 @@ fn m15_test_native_host(id: &str, port: u16, token: &str) -> versyxdesk_core::ty
         mac_address: None,
         wol_broadcast: None,
         ssh_tunnel: None,
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
         created_at: String::new(),
         updated_at: String::new(),
     }
@@ -34166,4 +34351,519 @@ async fn m15_duplicate_download_rejection_and_cancel_during_resume_no_resurrecti
     sess.dispose();
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+
+#[tokio::test]
+async fn m16_phase1_host_config_transport_and_rdp_parity_sanitization_and_mcp_redaction() {
+    use versyxdesk_core::mcp::{handle_mcp_json_rpc, redact_session_info_for_mcp};
+    use versyxdesk_core::store::config::{
+        ConfigStore, UpsertHostInput, sanitize_optional_rdp_shared_dir,
+    };
+    use versyxdesk_core::types::{
+        ActiveTransportKind, HostProtocol, NativeTransportMode, RdpMonitorLayoutPreset,
+    };
+
+    // 1. Path validator blocks UNC, mixed-slash UNC/device, drive roots, relative/drive-relative,
+    //    ADS, wildcards, reserved DOS device names, trailing dots/spaces, traversal, and control/BiDi chars
+    for rejected in [
+        "",
+        "   ",
+        r"\\server\share",
+        r"\/server\share",
+        r"/\?\C:\Temp",
+        "//server/share",
+        r"\\.\PhysicalDrive0",
+        r"\\?\C:\Temp",
+        r"C:\",
+        "C:/",
+        r"C:\...",
+        r"C:\. \",
+        r"C:\.\",
+        "C:foo",
+        r"\Windows",
+        r"relative\folder",
+        r"C:\Users\Demo\..\Windows",
+        r"C:\Users\Demo\.. \Windows",
+        r"C:\Temp\dir:stream",
+        r"C:\Temp\bad*",
+        r"C:\Temp\bad?",
+        r"C:\Temp\a<b",
+        r"C:\Temp\a|b",
+        r"C:\Temp\CON",
+        r"C:\Temp\CON .txt",
+        r"C:\Temp\NUL  .log",
+        "C:\\Temp\\COM\u{00B9}",
+        "C:\\Temp\\LPT\u{00B2}.txt",
+        r"C:\Temp\CONIN$",
+        r"C:\Temp\.\Sub",
+        r"C:\Temp\aux.txt",
+        r"C:\Temp\nul",
+        r"C:\Temp\COM1",
+        r"C:\Temp\LPT9.log",
+        r"C:\Temp\prn.",
+        r"C:\Temp\foo.",
+        r"C:\Temp\foo \bar",
+        "C:\\Users\\Demo\u{202E}txt",
+        "C:\\Users\\Demo\u{2028}sub",
+        "C:\\Users\\Demo\u{2029}sub",
+        "C:\\Users\\Demo\0sub",
+        "C:\\Users\\Demo\nsub",
+    ] {
+        assert_eq!(
+            sanitize_optional_rdp_shared_dir(rejected),
+            None,
+            "expected rejected rdp_shared_dir: {rejected:?}"
+        );
+    }
+    assert_eq!(
+        sanitize_optional_rdp_shared_dir(r"  C:\Users\Demo\RdpShare  "),
+        Some(r"C:\Users\Demo\RdpShare".to_string())
+    );
+    assert_eq!(
+        sanitize_optional_rdp_shared_dir(r"D:\Shared\Work\"),
+        Some(r"D:\Shared\Work".to_string())
+    );
+    assert_eq!(
+        sanitize_optional_rdp_shared_dir("c:/Users/Demo/Share"),
+        Some(r"C:\Users\Demo\Share".to_string())
+    );
+
+    // 1b. JSON wire-name contract for M16 enums
+    assert_eq!(
+        serde_json::to_string(&NativeTransportMode::Auto).unwrap(),
+        "\"auto\""
+    );
+    assert_eq!(
+        serde_json::to_string(&NativeTransportMode::Quic).unwrap(),
+        "\"quic\""
+    );
+    assert_eq!(
+        serde_json::to_string(&NativeTransportMode::Tcp).unwrap(),
+        "\"tcp\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ActiveTransportKind::Quic).unwrap(),
+        "\"quic\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ActiveTransportKind::Tcp).unwrap(),
+        "\"tcp\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ActiveTransportKind::SshTcp).unwrap(),
+        "\"ssh_tcp\""
+    );
+    assert_eq!(
+        serde_json::to_string(&RdpMonitorLayoutPreset::Single).unwrap(),
+        "\"single\""
+    );
+    assert_eq!(
+        serde_json::to_string(&RdpMonitorLayoutPreset::Dual1080p).unwrap(),
+        "\"dual1080p\""
+    );
+    assert_eq!(
+        serde_json::to_string(&RdpMonitorLayoutPreset::Dual1440p).unwrap(),
+        "\"dual1440p\""
+    );
+    assert_eq!(
+        serde_json::to_string(&RdpMonitorLayoutPreset::MatchLocal).unwrap(),
+        "\"match_local\""
+    );
+
+    // 2. ConfigStore persistence & protocol scoping
+    let tmp = std::env::temp_dir().join(format!("vxd-m16-p1-cfg-{}", uuid::Uuid::new_v4()));
+    let store = ConfigStore::new_at(tmp.clone());
+
+    let native = store.upsert_host(UpsertHostInput {
+        id: Some("m16-native".into()),
+        name: "QUIC PC".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "192.0.2.20".into(),
+        port: Some(4685),
+        transport_mode: Some(NativeTransportMode::Quic),
+        // RDP-only fields must be dropped on Native hosts
+        rdp_monitor_layout: Some(RdpMonitorLayoutPreset::Dual1080p),
+        rdp_drive_redirection: Some(true),
+        rdp_shared_dir: Some(r"C:\Users\Demo\RdpShare".into()),
+        rdp_drive_read_only: Some(true),
+        ..Default::default()
+    });
+    assert_eq!(native.transport_mode, Some(NativeTransportMode::Quic));
+    assert_eq!(native.rdp_monitor_layout, None);
+    assert_eq!(native.rdp_drive_redirection, None);
+    assert_eq!(native.rdp_shared_dir, None);
+    assert_eq!(native.rdp_drive_read_only, None);
+
+    let rdp = store.upsert_host(UpsertHostInput {
+        id: Some("m16-rdp".into()),
+        name: "RDP PC".into(),
+        protocol: Some(HostProtocol::Rdp),
+        hostname: "192.0.2.30".into(),
+        port: Some(3389),
+        // Native-only fields must be dropped on RDP hosts
+        transport_mode: Some(NativeTransportMode::Quic),
+        rdp_monitor_layout: Some(RdpMonitorLayoutPreset::Dual1440p),
+        rdp_drive_redirection: Some(true),
+        rdp_shared_dir: Some(r"C:\Users\Demo\RdpShare".into()),
+        rdp_drive_read_only: Some(true),
+        ..Default::default()
+    });
+    assert_eq!(rdp.transport_mode, None);
+    assert_eq!(rdp.rdp_monitor_layout, Some(RdpMonitorLayoutPreset::Dual1440p));
+    assert_eq!(rdp.rdp_drive_redirection, Some(true));
+    assert_eq!(rdp.rdp_shared_dir.as_deref(), Some(r"C:\Users\Demo\RdpShare"));
+    assert_eq!(rdp.rdp_drive_read_only, Some(true));
+
+    // Reload from disk and verify public host projection preserves fields
+    let reloaded = ConfigStore::new_at(tmp.clone());
+    let pub_rdp = ConfigStore::to_public_host(&reloaded.get_host("m16-rdp").unwrap());
+    assert_eq!(pub_rdp.rdp_monitor_layout, Some(RdpMonitorLayoutPreset::Dual1440p));
+    assert_eq!(pub_rdp.rdp_drive_redirection, Some(true));
+    assert_eq!(
+        pub_rdp.rdp_shared_dir.as_deref(),
+        Some(r"C:\Users\Demo\RdpShare")
+    );
+    assert_eq!(pub_rdp.rdp_drive_read_only, Some(true));
+
+    // Empty rdp_shared_dir on update clears it cleanly
+    let cleared = reloaded.upsert_host(UpsertHostInput {
+        id: Some("m16-rdp".into()),
+        name: "RDP PC".into(),
+        protocol: Some(HostProtocol::Rdp),
+        hostname: "192.0.2.30".into(),
+        port: Some(3389),
+        rdp_shared_dir: Some(String::new()),
+        ..Default::default()
+    });
+    assert_eq!(cleared.rdp_shared_dir, None);
+    assert_eq!(
+        cleared.rdp_monitor_layout,
+        Some(RdpMonitorLayoutPreset::Dual1440p)
+    );
+
+    // 2b. On-disk tampered config.json (both full load_from AND partial hydrate_partial)
+    //     must scrub malicious rdpSharedDir & cross-protocol fields, and pre-M16 configs load cleanly.
+    let tamper_dir = std::env::temp_dir().join(format!("vxd-m16-p1-tamper-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tamper_dir).unwrap();
+    let tampered_json = serde_json::json!({
+        "hosts": [
+            {
+                "id": "tampered-rdp",
+                "name": "Tampered RDP",
+                "protocol": "rdp",
+                "hostname": "192.0.2.40",
+                "port": 3389,
+                "transportMode": "quic",
+                "rdpMonitorLayout": "dual1080p",
+                "rdpDriveRedirection": true,
+                "rdpSharedDir": r"\/evil\share",
+                "rdpDriveReadOnly": true,
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z"
+            },
+            {
+                "id": "tampered-native",
+                "name": "Tampered Native",
+                "protocol": "native",
+                "hostname": "192.0.2.41",
+                "port": 4685,
+                "transportMode": "quic",
+                "rdpMonitorLayout": "dual1440p",
+                "rdpDriveRedirection": true,
+                "rdpSharedDir": r"C:\Users\Demo\Share",
+                "rdpDriveReadOnly": true,
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z"
+            },
+            {
+                "id": "legacy-pre-m16",
+                "name": "Legacy Pre-M16",
+                "protocol": "rdp",
+                "hostname": "192.0.2.42",
+                "port": 3389,
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z"
+            }
+        ]
+    });
+    std::fs::write(
+        tamper_dir.join("config.json"),
+        serde_json::to_string_pretty(&tampered_json).unwrap(),
+    )
+    .unwrap();
+    let loaded_tampered = ConfigStore::new_at(tamper_dir.clone());
+    let h_rdp = loaded_tampered.get_host("tampered-rdp").unwrap();
+    assert_eq!(h_rdp.transport_mode, None);
+    assert_eq!(h_rdp.rdp_shared_dir, None);
+    assert_eq!(h_rdp.rdp_monitor_layout, Some(RdpMonitorLayoutPreset::Dual1080p));
+    let h_nat = loaded_tampered.get_host("tampered-native").unwrap();
+    assert_eq!(h_nat.transport_mode, Some(NativeTransportMode::Quic));
+    assert_eq!(h_nat.rdp_monitor_layout, None);
+    assert_eq!(h_nat.rdp_drive_redirection, None);
+    assert_eq!(h_nat.rdp_shared_dir, None);
+    assert_eq!(h_nat.rdp_drive_read_only, None);
+    let h_leg = loaded_tampered.get_host("legacy-pre-m16").unwrap();
+    assert_eq!(h_leg.transport_mode, None);
+    assert_eq!(h_leg.rdp_monitor_layout, None);
+    assert_eq!(h_leg.rdp_drive_redirection, None);
+    assert_eq!(h_leg.rdp_shared_dir, None);
+    assert_eq!(h_leg.rdp_drive_read_only, None);
+
+    // Partial recovery path (corrupt top-level `activeProvider` forces hydrate_partial)
+    let partial_dir = std::env::temp_dir().join(format!("vxd-m16-p1-partial-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&partial_dir).unwrap();
+    let partial_json = serde_json::json!({
+        "activeProvider": 99999,
+        "hosts": [
+            {
+                "id": "partial-rdp",
+                "name": "Partial RDP",
+                "protocol": "rdp",
+                "hostname": "192.0.2.43",
+                "port": 3389,
+                "transportMode": "quic",
+                "rdpSharedDir": r"C:\Temp\CON",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z"
+            }
+        ]
+    });
+    std::fs::write(
+        partial_dir.join("config.json"),
+        serde_json::to_string_pretty(&partial_json).unwrap(),
+    )
+    .unwrap();
+    let loaded_partial = ConfigStore::new_at(partial_dir.clone());
+    let h_part = loaded_partial.get_host("partial-rdp").unwrap();
+    assert_eq!(h_part.transport_mode, None);
+    assert_eq!(h_part.rdp_shared_dir, None);
+
+    // 3. MCP session info redaction strips local rdp_shared_dir while preserving non-path state
+    let sess = versyxdesk_core::desktop::session_manager::DesktopSession::new(
+        rdp.clone(),
+        None,
+        None,
+    );
+    let mut sess_info = sess.get_info();
+    sess.dispose();
+    sess_info.active_transport = Some(ActiveTransportKind::Quic);
+    sess_info.rdp_drive_enabled = true;
+    sess_info.rdp_drive_read_only = true;
+    sess_info.rdp_shared_dir = Some(r"C:\Users\PrivateUser\RdpShare".into());
+    let redacted = redact_session_info_for_mcp(sess_info);
+    assert_eq!(redacted.rdp_shared_dir, None);
+    assert_eq!(redacted.active_transport, Some(ActiveTransportKind::Quic));
+    assert!(redacted.rdp_drive_enabled);
+    assert!(redacted.rdp_drive_read_only);
+
+    // 4. REST POST/PUT /api/hosts validation + live MCP desktop_list_hosts & resources/read redaction
+    let srv = start_server("127.0.0.1", 0, None)
+        .await
+        .expect("start ephemeral M16 server");
+    let base = format!("http://{}", srv.local_addr);
+    let http = reqwest::Client::new();
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let rest_rdp_id = format!("m16-rest-rdp-{suffix}");
+    let rest_nat_id = format!("m16-rest-nat-{suffix}");
+
+    // 4a. Reject malformed rdpSharedDir on POST /api/hosts (400 Bad Request)
+    for bad_dir in [r"\/evil\share", r"C:\", r"C:\Temp\CON", r"C:\Users\Demo\..\Windows"] {
+        let resp = http
+            .post(format!("{base}/api/hosts"))
+            .json(&serde_json::json!({
+                "id": format!("m16-bad-{suffix}"),
+                "name": "Bad RDP",
+                "protocol": "rdp",
+                "hostname": "192.0.2.50",
+                "port": 3389,
+                "rdpSharedDir": bad_dir
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "expected 400 for rdpSharedDir={bad_dir:?}"
+        );
+    }
+
+    // 4b. Reject rdpSharedDir on Sandbox host (400 Bad Request)
+    let sandbox_resp = http
+        .post(format!("{base}/api/hosts"))
+        .json(&serde_json::json!({
+            "id": format!("m16-bad-sb-{suffix}"),
+            "name": "Bad Sandbox",
+            "protocol": "sandbox",
+            "hostname": "127.0.0.1",
+            "port": 0,
+            "rdpSharedDir": r"C:\Users\Demo\RdpShare"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sandbox_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 4c. Create valid RDP + Native hosts via REST and verify PUT update & clear
+    let create_rdp = http
+        .post(format!("{base}/api/hosts"))
+        .json(&serde_json::json!({
+            "id": rest_rdp_id,
+            "name": format!("M16 REST RDP {suffix}"),
+            "protocol": "rdp",
+            "hostname": "192.0.2.51",
+            "port": 3389,
+            "rdpMonitorLayout": "dual1440p",
+            "rdpDriveRedirection": true,
+            "rdpSharedDir": r"C:\Users\PrivateRestUser\SecretRdpShare",
+            "rdpDriveReadOnly": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_rdp.status(), reqwest::StatusCode::CREATED);
+    let created_rdp_json: serde_json::Value = create_rdp.json().await.unwrap();
+    let created_rdp = &created_rdp_json["host"];
+    assert_eq!(created_rdp["rdpMonitorLayout"], "dual1440p");
+    assert_eq!(created_rdp["rdpDriveRedirection"], true);
+    assert_eq!(created_rdp["rdpDriveReadOnly"], true);
+    assert_eq!(
+        created_rdp["rdpSharedDir"],
+        r"C:\Users\PrivateRestUser\SecretRdpShare"
+    );
+
+    let create_nat = http
+        .post(format!("{base}/api/hosts"))
+        .json(&serde_json::json!({
+            "id": rest_nat_id,
+            "name": format!("M16 REST Native {suffix}"),
+            "protocol": "native",
+            "hostname": "192.0.2.52",
+            "port": 4685,
+            "transportMode": "quic"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_nat.status(), reqwest::StatusCode::CREATED);
+    let created_nat_json: serde_json::Value = create_nat.json().await.unwrap();
+    assert_eq!(created_nat_json["host"]["transportMode"], "quic");
+
+    // 4d. MCP desktop_list_hosts MUST redact rdpSharedDir while preserving non-path M16 fields
+    let mcp_hosts = handle_mcp_json_rpc(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": { "name": "desktop_list_hosts", "arguments": {} }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mcp_hosts["result"]["isError"], false);
+    let mcp_hosts_text = mcp_hosts["result"]["content"][0]["text"]
+        .as_str()
+        .expect("mcp hosts text");
+    assert!(
+        !mcp_hosts_text.contains("PrivateRestUser") && !mcp_hosts_text.contains("SecretRdpShare"),
+        "MCP desktop_list_hosts leaked local rdpSharedDir: {mcp_hosts_text}"
+    );
+    let mcp_hosts_val: serde_json::Value = serde_json::from_str(mcp_hosts_text).unwrap();
+    let mcp_rdp = mcp_hosts_val["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == rest_rdp_id)
+        .expect("rdp host in MCP list");
+    assert!(mcp_rdp.get("rdpSharedDir").is_none() || mcp_rdp["rdpSharedDir"].is_null());
+    assert_eq!(mcp_rdp["rdpMonitorLayout"], "dual1440p");
+    assert_eq!(mcp_rdp["rdpDriveRedirection"], true);
+    assert_eq!(mcp_rdp["rdpDriveReadOnly"], true);
+
+    // 4e. MCP resources/read on versyxdesk://sessions/{id}/info MUST redact rdpSharedDir from BOTH
+    //     `host` and `session` sub-objects when the host has a real local rdpSharedDir configured!
+    let rdp_sess_resp = http
+        .post(format!("{base}/api/sessions"))
+        .json(&serde_json::json!({ "hostId": rest_rdp_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rdp_sess_resp.status(), reqwest::StatusCode::CREATED);
+    let rdp_sess_val: serde_json::Value = rdp_sess_resp.json().await.unwrap();
+    let rdp_sid = rdp_sess_val["session"]["id"].as_str().unwrap().to_string();
+    let info_res = handle_mcp_json_rpc(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "resources/read",
+            "params": { "uri": format!("versyxdesk://sessions/{rdp_sid}/info") }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let info_text = info_res["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("session info JSON");
+    assert!(
+        !info_text.contains("PrivateRestUser") && !info_text.contains("SecretRdpShare"),
+        "MCP versyxdesk://sessions/{{id}}/info leaked local rdpSharedDir: {info_text}"
+    );
+    let info_val: serde_json::Value = serde_json::from_str(info_text).unwrap();
+    assert_eq!(info_val["host"]["id"], rest_rdp_id);
+    assert!(
+        info_val["host"].get("rdpSharedDir").is_none() || info_val["host"]["rdpSharedDir"].is_null()
+    );
+    assert!(
+        info_val["session"].get("rdpSharedDir").is_none()
+            || info_val["session"]["rdpSharedDir"].is_null()
+    );
+    let _ = http
+        .delete(format!("{base}/api/sessions/{rdp_sid}"))
+        .send()
+        .await;
+
+    // 4f. PUT /api/hosts/{id} rejects invalid rdpSharedDir and clears on empty string
+    let bad_put = http
+        .put(format!("{base}/api/hosts/{rest_rdp_id}"))
+        .json(&serde_json::json!({
+            "name": format!("M16 REST RDP {suffix}"),
+            "protocol": "rdp",
+            "hostname": "192.0.2.51",
+            "port": 3389,
+            "rdpSharedDir": r"\\unc\escape"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_put.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let clear_put = http
+        .put(format!("{base}/api/hosts/{rest_rdp_id}"))
+        .json(&serde_json::json!({
+            "name": format!("M16 REST RDP {suffix}"),
+            "protocol": "rdp",
+            "hostname": "192.0.2.51",
+            "port": 3389,
+            "rdpSharedDir": ""
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_put.status(), reqwest::StatusCode::OK);
+    let cleared_json: serde_json::Value = clear_put.json().await.unwrap();
+    let cleared_host = &cleared_json["host"];
+    assert!(cleared_host.get("rdpSharedDir").is_none() || cleared_host["rdpSharedDir"].is_null());
+
+    // Cleanup global test hosts & server
+    CONFIG_STORE.delete_host(&rest_rdp_id);
+    CONFIG_STORE.delete_host(&rest_nat_id);
+    srv.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tamper_dir);
+    let _ = std::fs::remove_dir_all(&partial_dir);
 }

@@ -15,12 +15,13 @@ use crate::store::vault::{
 use crate::types::{
     AgentDefaultsConfig, AnthropicProviderConfig, AppConfig, AutonomyMode, GeminiProviderConfig,
     HarnessMode, HarnessPreset, HostConfig, HostGuardrails, HostProtocol, HostPublicConfig,
-    KeyDeckEntry, LocalHarnessProviderConfig, MonitorPreset, OllamaProviderConfig, OpenAICompatAuthStyle,
-    OpenAICompatProviderConfig, OpenAIOAuthTokens, OpenAISubMode, OpenAISubProviderConfig,
-    Playbook, ProviderId, ProvidersConfig, RdpSecurity, ResizeMethod, SanitizedAnthropicConfig,
-    SanitizedConfig, SanitizedGeminiConfig, SanitizedOpenAICompatConfig,
-    SanitizedOpenAISubConfig, SanitizedProvidersConfig, SavedRegion, SshTunnelConfig,
-    SshTunnelPublicConfig, UiPreferences, UpdatePreferences,
+    KeyDeckEntry, LocalHarnessProviderConfig, MonitorPreset, NativeTransportMode,
+    OllamaProviderConfig, OpenAICompatAuthStyle, OpenAICompatProviderConfig, OpenAIOAuthTokens,
+    OpenAISubMode, OpenAISubProviderConfig, Playbook, ProviderId, ProvidersConfig,
+    RdpMonitorLayoutPreset, RdpSecurity, ResizeMethod, SanitizedAnthropicConfig, SanitizedConfig,
+    SanitizedGeminiConfig, SanitizedOpenAICompatConfig, SanitizedOpenAISubConfig,
+    SanitizedProvidersConfig, SavedRegion, SshTunnelConfig, SshTunnelPublicConfig, UiPreferences,
+    UpdatePreferences,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
@@ -588,6 +589,11 @@ fn default_sandbox_host(now: String) -> HostConfig {
         guardrails: Some(default_host_guardrails()),
         key_deck: None,
         ssh_tunnel: None,
+        transport_mode: None,
+        rdp_monitor_layout: None,
+        rdp_drive_redirection: None,
+        rdp_shared_dir: None,
+        rdp_drive_read_only: None,
         tags: Some(vec!["sandbox".into(), "built-in".into(), "windows-11".into()]),
         created_at: now.clone(),
         updated_at: now,
@@ -630,6 +636,11 @@ fn default_hosts() -> Vec<HostConfig> {
             guardrails: Some(default_host_guardrails()),
             key_deck: None,
             ssh_tunnel: None,
+            transport_mode: None,
+            rdp_monitor_layout: Some(RdpMonitorLayoutPreset::Single),
+            rdp_drive_redirection: Some(false),
+            rdp_shared_dir: None,
+            rdp_drive_read_only: Some(false),
             tags: Some(vec!["windows".into(), "rdp".into(), "direct".into()]),
             created_at: now.clone(),
             updated_at: now,
@@ -847,6 +858,132 @@ pub fn detect_codex_cli_auth() -> CodexCliDetection {
     }
 }
 
+fn is_windows_reserved_device_stem(segment: &str) -> bool {
+    let base = segment.split('.').next().unwrap_or(segment).trim_end();
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "CONIN$"
+            | "CONOUT$"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
+    )
+}
+
+/// Validates and normalizes an optional local folder path for Direct RDP `RDPDR` redirection.
+///
+/// Rejects empty strings, control/line-separator/BiDi characters, UNC/device/verbatim prefixes
+/// (including mixed-slash forms like `\/server\share` or `/\?\C:\Temp`), bare drive roots
+/// (including dot/space aliases like `C:\...` or `C:\. \`), relative paths, `.`/`..` components,
+/// NTFS alternate data streams (`:`), wildcards, trailing dots/spaces, and Windows reserved DOS
+/// device names (`CON`, `CONIN$`, `CONOUT$`, `NUL`, `AUX`, `PRN`, `COM1`–`COM9`, `LPT1`–`LPT9`,
+/// and superscript `COM¹..³` / `LPT¹..³`, including space-before-dot forms like `CON .txt`).
+pub fn sanitize_optional_rdp_shared_dir(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return None;
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    }) {
+        return None;
+    }
+
+    // Reject explicit `.` or `..` segments before `Path::components()`, which silently elides
+    // interior `Component::CurDir` (`.`).
+    if trimmed.split(['\\', '/']).any(|seg| seg == "." || seg == "..") {
+        return None;
+    }
+
+    let mut comps = Path::new(trimmed).components();
+    let drive_letter = match comps.next()? {
+        std::path::Component::Prefix(p) => match p.kind() {
+            std::path::Prefix::Disk(d) if d.is_ascii_alphabetic() => (d as char).to_ascii_uppercase(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if !matches!(comps.next(), Some(std::path::Component::RootDir)) {
+        return None;
+    }
+
+    let mut clean_segments: Vec<&str> = Vec::new();
+    for comp in comps {
+        let std::path::Component::Normal(os) = comp else {
+            return None;
+        };
+        let seg = os.to_str()?;
+        if seg.is_empty()
+            || seg.starts_with(char::is_whitespace)
+            || seg.ends_with(char::is_whitespace)
+            || seg.ends_with('.')
+            || seg.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+            || is_windows_reserved_device_stem(seg)
+        {
+            return None;
+        }
+        clean_segments.push(seg);
+    }
+    if clean_segments.is_empty() {
+        return None;
+    }
+    Some(format!("{drive_letter}:\\{}", clean_segments.join("\\")))
+}
+
+/// Sanitizes M16 transport and Direct RDP parity fields on any loaded/imported/migrated host:
+/// enforces strict protocol scoping and validates `rdp_shared_dir`.
+pub(crate) fn sanitize_host_transport_and_rdp_fields(host: &mut HostConfig) {
+    if host.protocol != HostProtocol::Native {
+        host.transport_mode = None;
+    }
+    if host.protocol == HostProtocol::Rdp {
+        host.rdp_shared_dir = host
+            .rdp_shared_dir
+            .as_deref()
+            .and_then(sanitize_optional_rdp_shared_dir);
+    } else {
+        host.rdp_monitor_layout = None;
+        host.rdp_drive_redirection = None;
+        host.rdp_shared_dir = None;
+        host.rdp_drive_read_only = None;
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UpsertHostInput {
     pub id: Option<String>,
@@ -864,6 +1001,11 @@ pub struct UpsertHostInput {
     pub mac_address: Option<String>,
     pub wol_broadcast: Option<String>,
     pub ssh_tunnel: Option<SshTunnelConfig>,
+    pub transport_mode: Option<NativeTransportMode>,
+    pub rdp_monitor_layout: Option<RdpMonitorLayoutPreset>,
+    pub rdp_drive_redirection: Option<bool>,
+    pub rdp_shared_dir: Option<String>,
+    pub rdp_drive_read_only: Option<bool>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub dpi: Option<u32>,
@@ -1682,6 +1824,7 @@ impl ConfigStore {
                             h.key_deck = (!clean.is_empty()).then_some(clean);
                         }
                         h.tags = crate::types::sanitize_host_tags(h.tags.take());
+                        sanitize_host_transport_and_rdp_fields(&mut h);
                         vstate
                             .preserved_unreadable
                             .remove(&format!("host:{}:password", h.id));
@@ -1718,6 +1861,7 @@ impl ConfigStore {
                         incoming.key_deck = (!clean.is_empty()).then_some(clean);
                     }
                     incoming.tags = crate::types::sanitize_host_tags(incoming.tags.take());
+                    sanitize_host_transport_and_rdp_fields(&mut incoming);
                     if incoming.password.is_some() {
                         vstate
                             .preserved_unreadable
@@ -1755,6 +1899,13 @@ impl ConfigStore {
                             if in_ssh.key_passphrase.is_none() {
                                 in_ssh.key_passphrase = ex_ssh.key_passphrase.clone();
                             }
+                        }
+                        if !payload.include_host_secrets
+                            && incoming.protocol == HostProtocol::Rdp
+                            && incoming.rdp_shared_dir.is_none()
+                            && existing.protocol == HostProtocol::Rdp
+                        {
+                            incoming.rdp_shared_dir = existing.rdp_shared_dir.clone();
                         }
                         *existing = incoming;
                         existing.password = keep_pw;
@@ -2002,6 +2153,7 @@ impl ConfigStore {
                 h.key_deck = (!clean.is_empty()).then_some(clean);
             }
             h.tags = crate::types::sanitize_host_tags(h.tags.take());
+            sanitize_host_transport_and_rdp_fields(h);
         }
         if let Some(kd) = parsed.key_deck.take() {
             parsed.key_deck = Some(sanitize_loaded_key_deck(kd));
@@ -2040,6 +2192,7 @@ impl ConfigStore {
                         h.key_deck = (!clean.is_empty()).then_some(clean);
                     }
                     h.tags = crate::types::sanitize_host_tags(h.tags.take());
+                    sanitize_host_transport_and_rdp_fields(&mut h);
                     hydrated.push(h);
                 }
             }
@@ -2272,6 +2425,11 @@ impl ConfigStore {
                     .as_deref()
                     .is_some_and(|s| !s.is_empty()),
             }),
+            transport_mode: host.transport_mode,
+            rdp_monitor_layout: host.rdp_monitor_layout,
+            rdp_drive_redirection: host.rdp_drive_redirection,
+            rdp_shared_dir: host.rdp_shared_dir.clone(),
+            rdp_drive_read_only: host.rdp_drive_read_only,
             tags: host.tags.clone(),
             created_at: host.created_at.clone(),
             updated_at: host.updated_at.clone(),
@@ -2448,6 +2606,36 @@ impl ConfigStore {
                 guardrails: existing.guardrails.or_else(|| Some(default_host_guardrails())),
                 key_deck: existing.key_deck,
                 ssh_tunnel: next_ssh_tunnel,
+                transport_mode: if effective_proto == HostProtocol::Native {
+                    input.transport_mode.or(existing.transport_mode)
+                } else {
+                    None
+                },
+                rdp_monitor_layout: if effective_proto == HostProtocol::Rdp {
+                    input.rdp_monitor_layout.or(existing.rdp_monitor_layout)
+                } else {
+                    None
+                },
+                rdp_drive_redirection: if effective_proto == HostProtocol::Rdp {
+                    input
+                        .rdp_drive_redirection
+                        .or(existing.rdp_drive_redirection)
+                } else {
+                    None
+                },
+                rdp_shared_dir: if effective_proto == HostProtocol::Rdp {
+                    match input.rdp_shared_dir {
+                        None => existing.rdp_shared_dir,
+                        Some(raw) => sanitize_optional_rdp_shared_dir(&raw),
+                    }
+                } else {
+                    None
+                },
+                rdp_drive_read_only: if effective_proto == HostProtocol::Rdp {
+                    input.rdp_drive_read_only.or(existing.rdp_drive_read_only)
+                } else {
+                    None
+                },
                 tags: match input.tags {
                     None => existing.tags,
                     Some(raw) => crate::types::sanitize_host_tags(Some(raw)),
@@ -2600,6 +2788,34 @@ impl ConfigStore {
             guardrails: Some(default_host_guardrails()),
             key_deck: None,
             ssh_tunnel: initial_ssh_tunnel,
+            transport_mode: if proto == HostProtocol::Native {
+                Some(input.transport_mode.unwrap_or_default())
+            } else {
+                None
+            },
+            rdp_monitor_layout: if proto == HostProtocol::Rdp {
+                Some(input.rdp_monitor_layout.unwrap_or_default())
+            } else {
+                None
+            },
+            rdp_drive_redirection: if proto == HostProtocol::Rdp {
+                Some(input.rdp_drive_redirection.unwrap_or(false))
+            } else {
+                None
+            },
+            rdp_shared_dir: if proto == HostProtocol::Rdp {
+                input
+                    .rdp_shared_dir
+                    .as_deref()
+                    .and_then(sanitize_optional_rdp_shared_dir)
+            } else {
+                None
+            },
+            rdp_drive_read_only: if proto == HostProtocol::Rdp {
+                Some(input.rdp_drive_read_only.unwrap_or(false))
+            } else {
+                None
+            },
             tags: match input.tags {
                 Some(raw) => crate::types::sanitize_host_tags(Some(raw)),
                 None => Some(match proto {

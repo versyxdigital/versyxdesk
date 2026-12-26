@@ -11109,6 +11109,7 @@ impl VersyxDeskWorkbench {
             mac_address,
             wol_broadcast,
             ssh_tunnel,
+            ..Default::default()
         });
         if self.probe_host_reachability && self.active_session.is_none() {
             self.refresh_host_reachability_async(false, cx);

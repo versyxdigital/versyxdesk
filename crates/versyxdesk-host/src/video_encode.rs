@@ -385,12 +385,12 @@ impl HostVideoSession {
             client_hevc_capable,
         );
         let abr = AbrController::new(config.effective_max_bitrate_kbps());
-        let initial_monitors = u32::from(
-            plan.first()
-                .copied()
-                .unwrap_or(VideoEncoderCandidate::Tiles)
-                != VideoEncoderCandidate::Tiles,
-        );
+        let video_active = plan
+            .first()
+            .copied()
+            .unwrap_or(VideoEncoderCandidate::Tiles)
+            != VideoEncoderCandidate::Tiles;
+        let initial_monitors = u32::from(video_active);
         Self {
             host_caps,
             client_h264_capable,
@@ -404,7 +404,7 @@ impl HostVideoSession {
             fps: fps.clamp(5, 120),
             hdr_active: false,
             active_video_monitors: initial_monitors,
-            pending_keyframe: true,
+            pending_keyframe: video_active,
             status_dirty: true,
             last_fallback_note: None,
             transient_hw_retries: 0,
@@ -469,8 +469,21 @@ impl HostVideoSession {
         self.current_candidate() != VideoEncoderCandidate::Tiles
     }
 
+    /// Returns `true` only when video streaming is active and a deferred IDR keyframe has not yet
+    /// been submitted to the encoder. Never returns `true` in `Tiles` mode (where `encode_*` does
+    /// not run and cannot consume `pending_keyframe`).
     pub fn has_pending_keyframe(&self) -> bool {
-        self.pending_keyframe
+        self.is_video_active() && self.pending_keyframe
+    }
+
+    /// Unconditionally consumes any latched `pending_keyframe` flag and merges it with an explicit
+    /// caller `force_keyframe` request. Never uses short-circuit `force_keyframe || take(...)`,
+    /// which would leave `pending_keyframe` latched `true` forever when callers pass
+    /// `force_kf = keyframe_flag || session.has_pending_keyframe()`.
+    #[inline]
+    fn consume_pending_keyframe(&mut self, force_keyframe: bool) -> bool {
+        let had_pending = std::mem::take(&mut self.pending_keyframe);
+        force_keyframe || had_pending
     }
 
     pub fn lossless_text_refinement_enabled(&self) -> bool {
@@ -505,7 +518,6 @@ impl HostVideoSession {
             self.encoder = None;
             self.lossless_tracker.reset();
             self.last_fallback_note = None;
-            self.pending_keyframe = true;
             self.transient_hw_retries = 0;
             self.healthy_encode_since = None;
             self.runtime_fallback_active = false;
@@ -516,6 +528,7 @@ impl HostVideoSession {
                 self.client_hevc_capable,
             );
             self.plan_idx = 0;
+            self.pending_keyframe = self.is_video_active();
             return true;
         }
         if let Some(new_kbps) = updated_kbps
@@ -550,7 +563,6 @@ impl HostVideoSession {
     pub fn reset_encoder(&mut self) {
         self.encoder = None;
         self.lossless_tracker.reset();
-        self.pending_keyframe = true;
         self.transient_hw_retries = 0;
         self.healthy_encode_since = None;
         if self.runtime_fallback_active && self.plan_idx > 0 {
@@ -558,6 +570,7 @@ impl HostVideoSession {
             self.runtime_fallback_active = false;
             self.status_dirty = true;
         }
+        self.pending_keyframe = self.is_video_active();
     }
 
     fn record_encode_success(&mut self, now: Instant) {
@@ -605,13 +618,18 @@ impl HostVideoSession {
         let (w, h) = self.encoder.as_ref()?.dimensions();
         match self.encoder.as_mut()?.drain_pending_outputs() {
             Ok(units) if !units.is_empty() => {
-                self.lossless_tracker.on_video_frame_sent(Instant::now());
+                let now = Instant::now();
+                self.record_encode_success(now);
+                self.lossless_tracker.on_video_frame_sent(now);
                 Some((codec, w, h, units))
             }
             Ok(_) => None,
             Err(err) => {
                 tracing::warn!("Async encoder drain failed ({err}); resetting encoder");
                 self.encoder = None;
+                self.lossless_tracker.reset();
+                self.healthy_encode_since = None;
+                self.pending_keyframe = self.is_video_active();
                 None
             }
         }
@@ -650,7 +668,7 @@ impl HostVideoSession {
                 }
                 None => true,
             };
-            let mut want_kf = force_keyframe || std::mem::take(&mut self.pending_keyframe);
+            let mut want_kf = self.consume_pending_keyframe(force_keyframe);
             if need_init {
                 self.encoder = None;
                 match MfVideoEncoder::new_with_d3d11(
@@ -820,7 +838,7 @@ impl HostVideoSession {
                 }
                 None => true,
             };
-            let mut want_kf = force_keyframe || std::mem::take(&mut self.pending_keyframe);
+            let mut want_kf = self.consume_pending_keyframe(force_keyframe);
             if need_init {
                 self.encoder = None;
                 let dev_for_init = if candidate.is_hardware() {
@@ -912,10 +930,10 @@ impl HostVideoSession {
     fn step_down_fallback(&mut self, note: String) {
         self.encoder = None;
         self.lossless_tracker.reset();
-        self.pending_keyframe = true;
         if self.plan_idx + 1 < self.plan.len() {
             self.plan_idx += 1;
         }
+        self.pending_keyframe = self.is_video_active();
         self.last_fallback_note = Some(note);
         self.status_dirty = true;
     }
@@ -2388,5 +2406,269 @@ mod tests {
         assert_eq!(sess.current_candidate(), VideoEncoderCandidate::H264Hw);
         sess.reset_encoder();
         assert_eq!(sess.current_candidate(), VideoEncoderCandidate::H264Hw);
+    }
+
+    #[test]
+    fn host_video_session_pending_keyframe_clears_when_force_keyframe_is_true_and_never_latches_in_tiles()
+    {
+        use versyxdesk_core::desktop::native_proto::VideoCodecMode;
+
+        // 1. Tiles-only session must never report a pending video keyframe.
+        let tiles_only = HostVideoSession::new(HostVideoCapabilities::default(), false, false, 60);
+        assert!(!tiles_only.is_video_active());
+        assert!(!tiles_only.has_pending_keyframe());
+
+        // 2. Active video session starts with pending_keyframe = true, and passing force_kf = true
+        //    (matching `main.rs`: `keyframe_flag.swap(false) || video_session.has_pending_keyframe()`)
+        //    MUST still consume/clear `pending_keyframe` rather than short-circuiting.
+        let caps = HostVideoCapabilities {
+            h264_hw: true,
+            h264_sw: true,
+            hevc_hw: true,
+            h264_hw_name: Some("Mock H.264 HW".into()),
+            h264_sw_name: Some("Mock H.264 SW".into()),
+            hevc_hw_name: Some("Mock HEVC HW".into()),
+        };
+        let mut sess = HostVideoSession::new(caps, true, true, 60);
+        assert!(sess.has_pending_keyframe());
+        assert!(sess.consume_pending_keyframe(true));
+        assert!(
+            !sess.has_pending_keyframe(),
+            "pending_keyframe must be cleared even when force_keyframe is true"
+        );
+        assert!(!sess.consume_pending_keyframe(false));
+
+        // 3. Reconfiguring into Tiles clears pending_keyframe so Tiles mode never forces every tick.
+        sess.reset_encoder();
+        assert!(sess.has_pending_keyframe());
+        assert!(sess.reconfigure(VideoCodecConfigPayload {
+            mode: VideoCodecMode::Tiles,
+            max_bitrate_kbps: 0,
+            lossless_text_refinement: true,
+            ..Default::default()
+        }));
+        assert!(!sess.is_video_active());
+        assert!(!sess.has_pending_keyframe());
+
+        // 4. Stepping all the way down to Tiles also clears pending_keyframe.
+        assert!(sess.reconfigure(VideoCodecConfigPayload {
+            mode: VideoCodecMode::H264,
+            max_bitrate_kbps: 8_000,
+            lossless_text_refinement: false,
+            ..Default::default()
+        }));
+        assert!(sess.has_pending_keyframe());
+        sess.step_down_fallback("H264 HW failed".into());
+        assert_eq!(sess.current_candidate(), VideoEncoderCandidate::H264Sw);
+        assert!(sess.has_pending_keyframe());
+        sess.step_down_fallback("H264 SW failed".into());
+        assert_eq!(sess.current_candidate(), VideoEncoderCandidate::Tiles);
+        assert!(!sess.has_pending_keyframe());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn live_windows_host_video_session_clears_pending_keyframe_and_emits_pframes() {
+        use versyxdesk_core::desktop::native_proto::VideoCodecMode;
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        let host_caps = probe_host_video_capabilities().clone();
+        if !host_caps.h264_supported() && !host_caps.hevc_supported() {
+            return;
+        }
+
+        let w = 320u32;
+        let h = 180u32;
+        let stride = (w as usize) * 4;
+        let mut bgra = vec![0u8; stride * (h as usize)];
+        for (idx, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = (idx & 0xFF) as u8;
+            px[1] = ((idx >> 4) & 0xFF) as u8;
+            px[2] = 0x40;
+            px[3] = 0xFF;
+        }
+
+        // 1. CPU BGRA encode path (simulating main.rs `force_kf = session.has_pending_keyframe()`):
+        let mut cpu_sess = HostVideoSession::new(host_caps.clone(), true, true, 30);
+        if host_caps.h264_supported() {
+            let _ = cpu_sess.reconfigure(VideoCodecConfigPayload {
+                mode: VideoCodecMode::H264,
+                max_bitrate_kbps: 4_000,
+                lossless_text_refinement: false,
+                ..Default::default()
+            });
+        }
+        assert!(cpu_sess.has_pending_keyframe());
+
+        let mut total_units = 0usize;
+        let mut p_frames = 0usize;
+        for i in 0..16 {
+            let force_kf = cpu_sess.has_pending_keyframe();
+            if i == 0 {
+                assert!(force_kf, "first tick must request initial keyframe");
+            } else {
+                assert!(
+                    !force_kf,
+                    "pending_keyframe must stay cleared after frame 0 (tick {i})"
+                );
+            }
+            if let Some((_, units)) =
+                cpu_sess.encode_frame_with_fallback_d3d11(&bgra, stride, w, h, force_kf, None)
+            {
+                for u in units {
+                    total_units += 1;
+                    if !u.is_keyframe {
+                        p_frames += 1;
+                    }
+                }
+            }
+            if i == 0 {
+                assert!(
+                    !cpu_sess.has_pending_keyframe(),
+                    "encode_frame_with_fallback_d3d11 must clear pending_keyframe even when force_kf == true"
+                );
+            }
+        }
+        if let Some((_, _, _, drained)) = cpu_sess.drain_pending_outputs() {
+            for u in drained {
+                total_units += 1;
+                if !u.is_keyframe {
+                    p_frames += 1;
+                }
+            }
+        }
+        assert!(
+            total_units >= 4 && p_frames >= 1,
+            "CPU video session must emit normal P-frames after initial IDR (total={total_units}, p_frames={p_frames})"
+        );
+
+        // 2. Zero-copy GPU encode path (when a hardware D3D11 video adapter + HW encoder exist):
+        if !host_caps.h264_hw && !host_caps.hevc_hw {
+            return;
+        }
+        let mut dev_opt = None;
+        let mut ctx_opt = None;
+        if unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev_opt),
+                None,
+                Some(&mut ctx_opt),
+            )
+        }
+        .is_err()
+        {
+            return;
+        }
+        let (Some(device), Some(context)) = (dev_opt, ctx_opt) else {
+            return;
+        };
+        crate::d3d11_video::enable_d3d11_multithread(&device, &context);
+        let tex_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init_data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: bgra.as_ptr().cast(),
+            SysMemPitch: stride as u32,
+            SysMemSlicePitch: 0,
+        };
+        let mut src_tex_opt = None;
+        if unsafe { device.CreateTexture2D(&tex_desc, Some(&init_data), Some(&mut src_tex_opt)) }
+            .is_err()
+        {
+            return;
+        }
+        let Some(src_tex) = src_tex_opt else {
+            return;
+        };
+
+        let d3d11_pair = (device, context);
+        let mut gpu_sess = HostVideoSession::new(host_caps, true, true, 30);
+        assert!(gpu_sess.has_pending_keyframe());
+        let mut gpu_total = 0usize;
+        let mut gpu_p_frames = 0usize;
+        for i in 0..16 {
+            let force_kf = gpu_sess.has_pending_keyframe();
+            if i == 0 {
+                assert!(force_kf);
+            } else {
+                assert!(
+                    !force_kf,
+                    "GPU pending_keyframe must stay cleared after frame 0 (tick {i})"
+                );
+            }
+            match gpu_sess.encode_gpu_texture_with_fallback(&src_tex, w, h, force_kf, &d3d11_pair) {
+                Ok(Some((_, units))) => {
+                    for u in units {
+                        gpu_total += 1;
+                        if !u.is_keyframe {
+                            gpu_p_frames += 1;
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    if let Some((_, units)) = gpu_sess.encode_frame_with_fallback_d3d11(
+                        &bgra,
+                        stride,
+                        w,
+                        h,
+                        force_kf,
+                        Some(&d3d11_pair),
+                    ) {
+                        for u in units {
+                            gpu_total += 1;
+                            if !u.is_keyframe {
+                                gpu_p_frames += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if i == 0 {
+                assert!(
+                    !gpu_sess.has_pending_keyframe(),
+                    "encode_gpu_texture_with_fallback must clear pending_keyframe even when force_kf == true"
+                );
+            }
+        }
+        if let Some((_, _, _, drained)) = gpu_sess.drain_pending_outputs() {
+            for u in drained {
+                gpu_total += 1;
+                if !u.is_keyframe {
+                    gpu_p_frames += 1;
+                }
+            }
+        }
+        assert!(
+            gpu_total >= 4 && gpu_p_frames >= 1,
+            "Zero-copy GPU video session must emit normal P-frames after initial IDR (total={gpu_total}, p_frames={gpu_p_frames})"
+        );
     }
 }

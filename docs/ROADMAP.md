@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.28**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.29**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -226,14 +226,14 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 16. Low-Latency QUIC Transport & Direct RDP Parity *(Planned)*
+## 16. Low-Latency QUIC Transport & Direct RDP Parity *(Shipped in v0.1.29)*
 
-- `[ ]` **Optional QUIC (UDP + TLS 1.3) Transport**
+- `[x]` **Optional QUIC (UDP + TLS 1.3) Transport** *(v0.1.29)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
-  - **Scope:** Add an optional QUIC transport preserving Versyx Native v2's exact TLS 1.3 cert-bound mutual HMAC authentication, giving independent streams and datagrams for input, Opus audio, video frames, and bulk file transfers to eliminate TCP head-of-line blocking on lossy Wi-Fi, cellular hotspots, and WAN Tailscale routes.
-- `[ ]` **Direct RDP Parity (`CLIPRDR` Image Clipboard, `RDPDR` Files & Multi-Monitor RDP)**
+  - **Scope:** Pure-Rust QUIC transport (`quinn` over `ring`, ALPN `versyxdesk-v2`, same UDP/TCP port `4685`, default-on with instant automatic TCP fallback and `--allow-quic`/`--no-quic` + live Host Card Settings toggle) preserving Versyx Native v2's exact TLS 1.3 certificate-bound mutual HMAC-SHA256 authentication, pre-auth zero metadata disclosure, pre-auth stream/size limits, and Attended Knock-to-Connect, while multiplexing independent streams (`Control/Auth`, `Input`, `Video/Media`, `Remote Shell`, `Bulk File Transfers`) plus unreliable Opus audio datagrams (with reliable fallback) to eliminate TCP head-of-line blocking on lossy Wi-Fi, cellular hotspots, and WAN Tailscale routes. Includes per-host `Auto (QUIC + TCP)` / `QUIC Only` / `TCP Only` selection, live `QUIC`/`TCP`/`SSH` badges in Client & Host Card, and cumulative QUIC packet-loss & congestion-window (`CWND`) telemetry.
+- `[x]` **Direct RDP Parity (`CLIPRDR` Image Clipboard, `RDPDR` Files & Multi-Monitor RDP)** *(v0.1.29)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
-  - **Scope:** Extend `direct_rdp` (`ironrdp`) with rich PNG/DIB image clipboard sync over `CLIPRDR`, drive/file transfer redirection via `RDPDR`, and multi-monitor RDP viewing for locked-down Windows machines where `VersyxDesk-Host.exe` cannot be installed.
+  - **Scope:** Extended `direct_rdp` (`ironrdp` + `ironrdp-rdpdr`) with bidirectional rich image clipboard sync (`CF_DIB`, `CF_DIBV5`, and `"PNG"` over `CLIPRDR` with strict `[MS-RDPECLIP]` FIFO response ordering and echo suppression), opt-in sandboxed local folder redirection (`\\tsclient\VersyxDesk` via `RDPDR` with optional Read-Only mode, live-HANDLE TOCTOU/reparse/junction confinement, `2 GiB` file cap, strict MCP isolation, and live Controls sidebar activity feed), and multi-monitor RDP viewing (`Single` / `Match Local` / `Dual 1080p` / `Dual 1440p` with live `MS-RDPEDISP` layout switching, Display Switcher, Side-by-Side view, and Pop-Out Monitor Windows) for locked-down Windows machines where `VersyxDesk-Host.exe` cannot be installed.
 
 ---
 

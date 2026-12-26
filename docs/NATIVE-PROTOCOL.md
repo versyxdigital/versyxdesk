@@ -15,11 +15,11 @@ This specification documents the **Versyx Native v2** streaming protocol (`crate
 
 ## 2. Transport, Framing & Resource Limits
 
-| Parameter | Value | Constant (`native_proto.rs`) |
+| Parameter | Value | Constant (`native_proto.rs` / `quic_transport.rs`) |
 | :--- | :--- | :--- |
-| Default TCP port | `4685` | `NATIVE_DEFAULT_PORT` |
+| Default TCP & UDP (QUIC) port | `4685` (TCP always active; optional QUIC UDP on same port, ALPN `versyxdesk-v2`) | `NATIVE_DEFAULT_PORT` / `QUIC_ALPN_V2` |
 | Protocol version | `2` | `NATIVE_PROTOCOL_VERSION` |
-| TLS version | **TLS 1.3 only** (strict; no TLS 1.2 or plaintext fallback) | `build_server_tls_config` / `build_client_tls_config` |
+| TLS version | **TLS 1.3 only** (strict on both TCP and QUIC; no TLS 1.2 or plaintext fallback) | `build_server_tls_config` / `build_client_tls_config` / `build_quic_*_config` |
 | Wire frame header | 4-byte big-endian `u32` payload length + 1-byte message tag + payload | `write_native_message` / `read_native_message_with_limit` |
 | Max pre-auth packet | `8 KiB` | `MAX_PREAUTH_PACKET_BYTES` |
 | Max post-auth packet | `32 MiB` | `MAX_NATIVE_PACKET_BYTES` |
@@ -41,10 +41,23 @@ This specification documents the **Versyx Native v2** streaming protocol (`crate
 
 ### Host Concurrency & Anti-Abuse Limits (`versyxdesk-host/src/main.rs`)
 
-- **Pre-auth concurrency cap:** `16` simultaneous unauthenticated TCP/TLS handshakes (`MAX_PREAUTH_CONCURRENT`).
-- **Authenticated clients cap:** `4` concurrent desktop clients (`MAX_AUTHENTICATED_CLIENTS`).
-- **Brute-force rate limiting:** `5` failed auth attempts from an IP within `5 minutes` locks that IP out for `60 seconds`.
+- **Pre-auth concurrency cap:** `16` simultaneous unauthenticated TCP/QUIC TLS handshakes (`MAX_PREAUTH_CONCURRENT`, shared across both listeners).
+- **Authenticated clients cap:** `4` concurrent desktop clients (`MAX_AUTHENTICATED_CLIENTS`, shared across TCP and QUIC).
+- **Brute-force rate limiting:** `5` failed auth attempts from an IP within `5 minutes` locks that IP out for `60 seconds` (shared across TCP and QUIC).
 - **Dead-peer timeout:** `30 seconds` read idle timeout (`CLIENT_READ_IDLE_TIMEOUT`); clients send periodic `Ping` (`0x26`) keepalives and expect `Pong` (`0x14`).
+
+### 2.1 Optional QUIC (UDP + TLS 1.3) Multiplexed Transport (`quic_transport.rs`)
+
+Versyx Native v2 optionally runs over **QUIC** (`quinn` + `rustls` over `ring`, ALPN `versyxdesk-v2`) on the exact same UDP port as TCP (`4685` by default), reusing the host's existing TLS certificate (`host-cert.der` / `host-key.der`), identical channel-bound mutual HMAC-SHA256 authentication (`ServerHello` → `ClientAuth` → optional `AuthPending` → `AuthResult`), pre-auth `8 KiB` packet cap, and pre-auth zero metadata disclosure:
+
+- **Multiplexed Independent Lanes (eliminates TCP head-of-line blocking):**
+  - **Control / Auth (`0x00`, first bidirectional stream):** Carries handshake messages, clipboard, telemetry, UI Automation, power/display/curtain control, file-transfer metadata/control, and keepalives. Any extra stream or datagram opened before `AuthResult { ok: true }` is immediately closed with `QUIC_ERR_PREAUTH_VIOLATION`.
+  - **Interactive Input (`0x01`, unidirectional stream):** Carries mouse, keyboard, relative mouse, stylus pen, and pinch gestures isolated from bulk uploads and video bursts.
+  - **Video / Media (`0x02`, unidirectional stream):** Carries `0x10 FrameUpdate`, `0x44 VideoFrame`, and `0x1C CursorShapeUpdate` independent of control replies and bulk transfers.
+  - **Remote Shell (`0x03`, unidirectional streams):** Carries `0x3C ShellInput` and `0x49 ShellOutput` FIFO without blocking or stalling behind video or large file chunks.
+  - **Bulk File Transfers (`0x04`, unidirectional streams):** Carries `0x2F FileChunkUpload` and `0x1E FileChunkData` strictly isolated from interactive input, audio, and video.
+  - **Low-Latency Audio (QUIC unreliable datagrams + reliable fallback):** 20 ms Opus `AudioFrame` (`0x15`) packets transmit as zero-retransmit QUIC datagrams (`send_datagram`) when peer datagram MTU fits, automatically falling back to reliable framing if datagrams are unavailable or oversized.
+- **Strict Lane Allowlisting & Automatic TCP Fallback:** Each lane validates allowed message tags (`QUIC_ERR_DISALLOWED_MESSAGE` on misuse). Clients default to **`Auto (QUIC + TCP)`** (attempting QUIC UDP first with bounded handshake timeout and instant transparent fallback to TCP TLS 1.3 if UDP is firewalled or unavailable, while never downgrading on certificate pin mismatch or invalid Access Token), or can pin **`QUIC Only`** / **`TCP Only`**. SSH jump-host tunnels remain on TCP (`Auto` routes via SSH TCP; `QUIC Only` + SSH is rejected upfront). On the host, QUIC UDP defaults to enabled (`allow_quic: true`, toggled live in Host Card **Settings (`⚙`)** or via `--allow-quic` / `--no-quic`, advertised via mDNS TXT `quic=1`).
 
 ---
 
@@ -197,7 +210,8 @@ The host companion exposes six atomic flags toggled instantaneously from the GPU
 - **`allow_ui_automation`**: Controls on-demand Win32 `IUIAutomation` queries (`0x29`/`0x1A`); when disabled (live via Host Card **"UI inspection"** toggle, `--no-ui-automation`, or `host.json`), incoming `UiTreeRequest` packets are immediately rejected without metadata leakage (0% idle CPU when unused).
 - **`pause_screen`**: Freezes outgoing frame streaming and blocks incoming `UiTreeRequest` privacy-shield inspection while keeping the connection alive.
 
-In addition, nine persisted host policies live inside the Host Card **Settings (`⚙`)** popover (`host.json`, Named Pipe IPC `PermissionKind::{RemoteUpdate, Discovery, PowerActions, DisplayResize, PrivacyCurtain, RequireApproval, AttendedSupport, RemoteShell, FileBrowser}`):
+In addition, ten persisted host policies live inside the Host Card **Settings (`⚙`)** popover (`host.json`, Named Pipe IPC `PermissionKind::{Quic, RemoteUpdate, Discovery, PowerActions, DisplayResize, PrivacyCurtain, RequireApproval, AttendedSupport, RemoteShell, FileBrowser}`):
+- **`allow_quic`** *(default `true`; CLI `--allow-quic` / `--no-quic`)*: Enables the optional QUIC (UDP + TLS 1.3, ALPN `versyxdesk-v2`) listener alongside TCP on the same port (`4685`). Toggling `allow_quic` binds or stops the UDP QUIC endpoint live without interrupting TCP availability; if UDP bind fails, the host continues serving TCP TLS 1.3 cleanly.
 - **`allow_attended_support`** *(default `true`; CLI `--allow-attended-support` / `--no-attended-support`)*: Controls whether authenticated human clients (`Owner`, `ViewOnly`, `SupportGuest`, `Custom`; strictly excluded for `AiAgent`) can use live Screen Annotations (`0x39`/`0x47`) and ephemeral Attended Support Chat (`0x3A`/`0x48`).
 - **`allow_remote_shell`** *(default `false`, opt-in; CLI `--allow-remote-shell` / `--no-remote-shell`)*: Controls whether authenticated primary **Owner** human clients can launch interactive Windows ConPTY shells (`PowerShell`, `Windows PowerShell`, `CMD`, max `2` per client / `4` globally) via `0x3B`/`0x3C`. Every shell runs inside a dedicated `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object so closing the tab, disconnecting, or toggling `allow_remote_shell` off terminates the entire child process tree immediately. In `SYSTEM` service mode, launch strictly uses `WTSQueryUserToken` + `CreateEnvironmentBlock` + `CreateProcessAsUserW` and **fails closed** when no interactive user is signed in (never spawning a `NT AUTHORITY\SYSTEM` shell). Session starts log only shell flavor metadata in `audit-history.json` (`>_` pills) — zero command input or output is ever logged.
 - **`allow_file_browser`** *(default `false`, opt-in; CLI `--allow-file-browser` / `--no-file-browser`)*: Controls whether authenticated primary **Owner** human clients can browse Quick Places/drives, list directories, create folders, rename entries, delete regular files/empty folders, or upload/pull files directly into arbitrary browsed directories (`0x3D`/`0x4B`). Enforces UNC/device-path blocking, Windows reserved name checks, reparse/junction/symlink rejection (preserving OneDrive Cloud Files), and fail-closed `ActiveUserImpersonationGuard` in `SYSTEM` service mode.
@@ -272,6 +286,8 @@ versyxdesk-host [OPTIONS]
   --no-remote-shell       Block remote ConPTY shells (default)
   --allow-file-browser    Allow primary Owner human clients to browse host directories
   --no-file-browser       Block remote file browser outside VersyxDesk Transfers (default)
+  --allow-quic            Enable optional QUIC (UDP + TLS 1.3) multiplexed transport (default)
+  --no-quic               Disable QUIC UDP listener and accept TCP TLS 1.3 only
   --headless              Run without the GUI card window or tray icon
   --install-service       Install & start the SYSTEM Windows Service (enables UAC & Lock Screen)
   --uninstall-service     Stop & remove the SYSTEM Windows Service
@@ -296,7 +312,7 @@ The host maintains a bounded persistent audit ring (`crates/versyxdesk-host/src/
 When installed with `--install-service` (or via **Install service →** on the `Privilege` row / the footer **Settings (`⚙`)** menu in the Host Card):
 
 1. **Admin-Only Binary & Data Isolation:** The executable is atomically installed to `%ProgramFiles%\VersyxDesk\VersyxDesk-Host.exe` (resolved via Win32 `SHGetKnownFolderPath`, ignoring spoofable environment variables) so standard users cannot tamper with the `SYSTEM` service binary, and `%ProgramData%\VersyxDesk-Host` is recursively ACL-locked via `SetNamedSecurityInfoW` Protected DACL to `SYSTEM` and `Administrators` only (`host.json`, `host-cert.der`, and `host-key.der` are migrated automatically from `%LOCALAPPDATA%\VersyxDesk-Host` if not already present).
-2. **Session-0 Supervisor + Console Session Worker:** The `VersyxDeskHost` Windows Service (`--service`) runs in Session 0 as `NT AUTHORITY\SYSTEM`, monitors `WTSGetActiveConsoleSessionId()`, and spawns `--session-worker` into the active physical console session (`CreateProcessAsUserW` with duplicated `SYSTEM` token + `TokenSessionId`, bound to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK` Job Object so verified detached `--update-service` helpers survive SCM stop). `--install-service` and `--update-service` also manage companion Private-profile Windows Firewall inbound rules for both TCP `:4685` (`VersyxDesk Native Host (Service)`) and LAN mDNS UDP `:5353` (`VersyxDesk Native Host mDNS (Service)`).
+2. **Session-0 Supervisor + Console Session Worker:** The `VersyxDeskHost` Windows Service (`--service`) runs in Session 0 as `NT AUTHORITY\SYSTEM`, monitors `WTSGetActiveConsoleSessionId()`, and spawns `--session-worker` into the active physical console session (`CreateProcessAsUserW` with duplicated `SYSTEM` token + `TokenSessionId`, bound to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK` Job Object so verified detached `--update-service` helpers survive SCM stop). `--install-service` and `--update-service` also manage companion Private-profile Windows Firewall inbound rules for TCP `:4685` (`VersyxDesk Native Host (Service)`), QUIC UDP `:4685` (`VersyxDesk Native Host QUIC (Service)`), and LAN mDNS UDP `:5353` (`VersyxDesk Native Host mDNS (Service)`).
 3. **Seamless Input Desktop Switching:** The capture thread, dedicated Win32 input thread (`versyxdesk-host-input`), and dedicated COM MTA UI Automation thread (`versyxdesk-host-uia`) all track the active input desktop via `OpenInputDesktop` + `SetThreadDesktop`, following transitions between `Default` and `Winlogon` (UAC prompts and Lock/Login screens) without disconnecting. Clipboard polling is suppressed while on `Winlogon`; on `Winlogon`, `versyxdesk-host-uia` allows inspecting non-password UAC/Lock Screen buttons and titles while unconditionally suppressing `value` on all `edit`, `document`, `custom`, `password`, and `combobox` controls.
 4. **Secure Attention Sequence (`Ctrl+Alt+Del`):** `--install-service` enables bit 0 of `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\SoftwareSASGeneration`, allowing the `SYSTEM` input thread to dispatch real `Ctrl+Alt+Del` via `sas.dll!SendSAS(FALSE)`.
 5. **Authenticated Local-Only Named Pipe IPC (`\\.\pipe\VersyxDeskHostControl`):** The `SYSTEM` session worker claims exclusive first-instance pipe ownership (`FILE_FLAG_FIRST_PIPE_INSTANCE`, `FILE_FLAG_OVERLAPPED` with bounded per-request I/O timeouts, `PIPE_REJECT_REMOTE_CLIENTS`, `O:SYD:P(...)` SDDL setting explicit `SYSTEM` ownership and granting `SYSTEM`, `Administrators`, and local Interactive Users), and clients open with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` and verify via `GetSecurityInfo` that the pipe owner SID is `NT AUTHORITY\SYSTEM` or `BUILTIN\Administrators` (supporting both explicit `O:SY` pipes and `LocalSystem`'s default `TokenOwner` / pre-0.1.5 workers while rejecting unprivileged and split-token squatters). Supports live status (`hostVersion`, `headlessDisplay`, `pendingKnocks`, Privacy Curtain state), permission control (`Input`, `Clipboard`, `Files`, `Audio`, `UiAutomation`, `RemoteUpdate`, `Discovery`, `PowerActions`, `DisplayResize`, `PrivacyCurtain`, `RequireApproval`, `PauseScreen`), Knock Approve/Deny (`RespondKnock`), immediate local `DisablePrivacyCurtain`, token rotation, disconnect, session audit log snapshots & `ClearAuditHistory`, and capped read-only `host.log` tail retrieval (`ReadLog`) so the unelevated Host Card can display service logs without weakening `%ProgramData%\VersyxDesk-Host` ACLs. Launching `VersyxDesk-Host.exe` normally detects the running pipe and attaches the GPUI Host Card as a lightweight tray controller without colliding on port `4685`.
@@ -305,6 +321,6 @@ When installed with `--install-service` (or via **Install service →** on the `
 ### Other Supported Transports
 
 Alongside Versyx Native (`direct_native.rs`), `versyxdesk-core` also implements:
-- **Direct RDP (`direct_rdp.rs`):** Pure-Rust `ironrdp` client with CredSSP/NLA, SChannel TLS, `DisplayControl` dynamic resize, `Cliprdr` clipboard channel, and `RDPSND` (`ironrdp-rdpsnd`) remote audio playback wired directly into the shared `ClientAudioPlayer`.
+- **Direct RDP (`direct_rdp.rs` & `rdp_drive.rs`):** Pure-Rust `ironrdp` + `ironrdp-rdpsnd` + `ironrdp-rdpdr` client with CredSSP/NLA, SChannel TLS, `DisplayControl` (`MS-RDPEDISP`) dynamic single- and multi-monitor layout switching (`Single`, `Match Local`, `Dual 1080p`, `Dual 1440p`, Side-by-Side & Pop-Out windows), `Cliprdr` bidirectional text + `CF_DIB`/`CF_DIBV5`/`PNG` image clipboard with strict FIFO response ordering, opt-in sandboxed `RDPDR` Shared Drive (`\\tsclient\VersyxDesk`, optional Read-Only mode, live-HANDLE TOCTOU/reparse defense, `2 GiB` cap, strictly isolated from MCP), and `RDPSND` remote audio playback wired directly into the shared `ClientAudioPlayer`.
 - **Direct VNC (`direct_vnc.rs`):** Pure-Rust RFB 3.3/3.7/3.8 client with Tight/ZRLE/Zlib/CopyRect/Hextile/RRE/Raw decoders and ExtendedDesktopSize.
 - **Windows 11 Sandbox (`sandbox.rs`):** In-process interactive simulator requiring zero network connections.

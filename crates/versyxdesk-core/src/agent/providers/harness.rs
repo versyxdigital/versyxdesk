@@ -457,10 +457,12 @@ pub async fn list_antigravity_models(
     Ok(parse_antigravity_models_output(&stdout))
 }
 
+pub const ANTIGRAVITY_SESSION_SETTINGS_FILE: &str = "session-settings.json";
+
 /// Builds an isolated, owner-restricted ephemeral workspace directory containing a local
-/// `.agents/plugins/versyxdesk-session/{plugin.json,mcp_config.json}` (plus `.agents/mcp_config.json`)
-/// so `agy -p` mounts the VersyxDesk Streamable HTTP MCP server for this run without modifying
-/// the user's global `~/.gemini/config/mcp_config.json`.
+/// `.agents/mcp_config.json` and ephemeral `session-settings.json` so `agy` mounts the VersyxDesk
+/// Streamable HTTP MCP server with least-privilege `mcp(versyxdesk/*)` approval without modifying
+/// the user's global `~/.gemini/config/mcp_config.json` or `~/.gemini/antigravity-cli/settings.json`.
 pub fn prepare_antigravity_ephemeral_workspace(
     base_tmp_dir: &Path,
     mcp_url: &str,
@@ -524,20 +526,30 @@ pub fn prepare_antigravity_ephemeral_workspace_with_grant(
     let mcp_cfg_bytes = serde_json::to_vec_pretty(&mcp_cfg)
         .map_err(|e| format!("Failed serializing Antigravity MCP config: {e}"))?;
 
+    // Write only the canonical workspace `.agents/mcp_config.json` (writing a duplicate
+    // `.agents/plugins/.../mcp_config.json` causes `agy` to initialize two MCP connections).
     let agents_dir = ws_dir.join(".agents");
-    let plugin_dir = agents_dir.join("plugins").join("versyxdesk-session");
-    std::fs::create_dir_all(&plugin_dir)
-        .map_err(|e| format!("Failed creating ephemeral Antigravity plugin dir: {e}"))?;
-
-    let plugin_manifest = json!({ "name": "versyxdesk-session" });
-    let manifest_bytes = serde_json::to_vec_pretty(&plugin_manifest)
-        .map_err(|e| format!("Failed serializing Antigravity plugin manifest: {e}"))?;
-    std::fs::write(plugin_dir.join("plugin.json"), manifest_bytes)
-        .map_err(|e| format!("Failed writing ephemeral plugin.json: {e}"))?;
-    std::fs::write(plugin_dir.join("mcp_config.json"), &mcp_cfg_bytes)
-        .map_err(|e| format!("Failed writing ephemeral plugin mcp_config.json: {e}"))?;
+    std::fs::create_dir_all(&agents_dir)
+        .map_err(|e| format!("Failed creating ephemeral Antigravity .agents dir: {e}"))?;
     std::fs::write(agents_dir.join("mcp_config.json"), &mcp_cfg_bytes)
         .map_err(|e| format!("Failed writing ephemeral .agents/mcp_config.json: {e}"))?;
+
+    // Ephemeral session-only settings passed via `--settings`: trust this ephemeral workspace,
+    // pin default `agentMode` (`""`) + `toolPermission: "request-review"`, and auto-approve only
+    // `versyxdesk/*` MCP tools while keeping local shell/file/other-MCP actions restricted
+    // (VersyxDesk enforces Ask/Confirm/Autonomous server-side on `/mcp/agent`).
+    let session_settings = json!({
+        "trustedWorkspaces": [ws_dir.to_string_lossy().as_ref()],
+        "agentMode": "",
+        "toolPermission": "request-review",
+        "permissions": {
+            "allow": ["mcp(versyxdesk/*)"]
+        }
+    });
+    let settings_bytes = serde_json::to_vec_pretty(&session_settings)
+        .map_err(|e| format!("Failed serializing Antigravity session settings: {e}"))?;
+    std::fs::write(ws_dir.join(ANTIGRAVITY_SESSION_SETTINGS_FILE), settings_bytes)
+        .map_err(|e| format!("Failed writing ephemeral session-settings.json: {e}"))?;
 
     rollback_guard.0 = None;
     Ok(ws_dir)
@@ -752,13 +764,388 @@ fn resolve_configured_binary(cfg: &LocalHarnessProviderConfig) -> Result<PathBuf
     })
 }
 
+fn is_conflicting_antigravity_flag(arg: &str) -> bool {
+    let normalized = arg.trim();
+    const CONFLICTS: &[&str] = &[
+        "-p",
+        "--print",
+        "-print",
+        "--prompt",
+        "-prompt",
+        "-i",
+        "--prompt-interactive",
+        "-prompt-interactive",
+        "--input-format",
+        "-input-format",
+        "--output-format",
+        "-output-format",
+        "--settings",
+        "-settings",
+    ];
+    CONFLICTS.iter().any(|&flag| {
+        normalized == flag
+            || normalized
+                .strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='))
+    })
+}
+
+pub fn validate_antigravity_extra_args(extra: &[String]) -> Result<(), String> {
+    for arg in extra {
+        if is_conflicting_antigravity_flag(arg) {
+            return Err(format!(
+                "Conflicting Antigravity Extra CLI Arg \"{arg}\": VersyxDesk manages headless streaming (`--input-format`, `--output-format`, `-p`/`--print`/`--prompt`, `-i`/`--prompt-interactive`, `--settings`) automatically. Remove it from Extra CLI Args."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Builds headless `agy` CLI flags using `stream-json` stdin/stdout transport and an ephemeral
+/// session-only `--settings` file so prompts (including secret playbook parameters) never appear
+/// in process `argv` and permissions stay scoped to `mcp(versyxdesk/*)`.
+pub fn build_antigravity_mcp_args(
+    settings_path: &Path,
+    validated_model: Option<&str>,
+    extra: &[String],
+) -> Result<Vec<String>, String> {
+    validate_antigravity_extra_args(extra)?;
+    let mut args = vec![
+        "--input-format".into(),
+        "stream-json".into(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--disable-slash-commands".into(),
+        "--sandbox".into(),
+        "--settings".into(),
+        settings_path.to_string_lossy().to_string(),
+    ];
+    if let Some(m) = validated_model {
+        args.extend(["--model".into(), m.to_string()]);
+    }
+    args.extend(extra.iter().cloned());
+    Ok(args)
+}
+
+/// Encodes a prompt as a single NDJSON `user` event line for `agy --input-format stream-json`.
+pub fn build_antigravity_stream_input(prompt: &str) -> Result<String, String> {
+    let mut line = serde_json::to_string(&json!({
+        "event": "user",
+        "message": { "content": prompt }
+    }))
+    .map_err(|e| format!("Failed serializing Antigravity stream-json prompt: {e}"))?;
+    line.push('\n');
+    Ok(line)
+}
+
+fn append_bounded_str(dst: &mut String, chunk: &str, max_bytes: usize) {
+    if dst.len() >= max_bytes {
+        return;
+    }
+    let remaining = max_bytes - dst.len();
+    if chunk.len() <= remaining {
+        dst.push_str(chunk);
+        return;
+    }
+    for ch in chunk.chars() {
+        if dst.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        dst.push(ch);
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AntigravityStreamResult {
+    pub status: String,
+    pub response: String,
+    pub error: Option<String>,
+    pub denied_actions: Vec<String>,
+}
+
+/// Incremental parser for `agy --output-format stream-json` NDJSON stdout lines.
+/// Parses each full line live (before `BoundedTail` truncation) so large tool payloads never drop
+/// the terminal `result` event and the Agent HUD receives concise tool/response updates.
+#[derive(Debug, Default)]
+pub struct AntigravityStreamState {
+    pub saw_json_event: bool,
+    pub accumulated_text: String,
+    pending_hud_line: String,
+    pub terminal_result: Option<AntigravityStreamResult>,
+}
+
+impl AntigravityStreamState {
+    fn flush_pending_hud(&mut self, hud_lines: &mut Vec<String>) {
+        let trimmed = self.pending_hud_line.trim();
+        if !trimmed.is_empty() {
+            hud_lines.push(trimmed.chars().take(240).collect());
+        }
+        self.pending_hud_line.clear();
+    }
+
+    pub fn ingest_line(&mut self, raw_line: &str) -> Vec<String> {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            return vec![trimmed.chars().take(240).collect()];
+        };
+        let Some(event) = val.get("event").and_then(|v| v.as_str()) else {
+            return Vec::new();
+        };
+        self.saw_json_event = true;
+        let mut hud_lines = Vec::new();
+
+        match event {
+            "init" => {}
+            "step_update" => {
+                let Some(su) = val.get("step_update") else {
+                    return hud_lines;
+                };
+                let step_type = su.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
+                let state = su.get("state").and_then(|v| v.as_str()).unwrap_or("");
+
+                if step_type == "tool" {
+                    let tool_name = su
+                        .get("tool_name")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| su.pointer("/tool_info/name").and_then(|v| v.as_str()))
+                        .unwrap_or("tool");
+                    let label = if tool_name == "call_mcp_tool" {
+                        if let Some(mcp_tool) = su
+                            .pointer("/tool_info/parameters/ToolName")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            match su
+                                .pointer("/tool_info/parameters/ServerName")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty() && *s != "versyxdesk")
+                            {
+                                Some(srv) => format!("MCP: {srv}/{mcp_tool}"),
+                                None => format!("MCP: {mcp_tool}"),
+                            }
+                        } else {
+                            "MCP tool call".to_string()
+                        }
+                    } else {
+                        format!("Tool: {tool_name}")
+                    };
+
+                    if state == "ACTIVE" {
+                        hud_lines.push(label);
+                    } else if state == "ERROR" {
+                        if let Some(msg) = su
+                            .pointer("/tool_info/error/message")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let short: String = msg.chars().take(180).collect();
+                            hud_lines.push(format!("{label} failed: {short}"));
+                        } else {
+                            hud_lines.push(format!("{label} failed"));
+                        }
+                    }
+                } else if step_type == "agent_response" {
+                    if let Some(delta) = su.get("text_delta").and_then(|v| v.as_str())
+                        && !delta.is_empty()
+                    {
+                        append_bounded_str(&mut self.accumulated_text, delta, MAX_CAPTURE_BYTES);
+                        append_bounded_str(&mut self.pending_hud_line, delta, 4096);
+                        while let Some(nl_idx) = self.pending_hud_line.find('\n') {
+                            let line_part = self.pending_hud_line[..nl_idx].trim();
+                            if !line_part.is_empty() {
+                                hud_lines.push(line_part.chars().take(240).collect());
+                            }
+                            self.pending_hud_line.drain(..=nl_idx);
+                        }
+                    }
+                    if state == "DONE" {
+                        self.flush_pending_hud(&mut hud_lines);
+                    }
+                }
+            }
+            "result" => {
+                self.flush_pending_hud(&mut hud_lines);
+                let Some(res) = val.get("result") else {
+                    return hud_lines;
+                };
+                let status = res
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let response = res
+                    .get("response")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let error = res
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let denied_actions: Vec<String> = res
+                    .get("denied_actions")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                let act =
+                                    item.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                                let disp = item
+                                    .get("display_name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                match (act.is_empty(), disp.is_empty()) {
+                                    (false, false) => Some(format!("{act} ({disp})")),
+                                    (false, true) => Some(act.to_string()),
+                                    (true, false) => Some(disp.to_string()),
+                                    (true, true) => None,
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !status.eq_ignore_ascii_case("SUCCESS")
+                    && let Some(ref err) = error
+                {
+                    let short: String = err.chars().take(240).collect();
+                    hud_lines.push(format!("Error: {short}"));
+                }
+                self.terminal_result = Some(AntigravityStreamResult {
+                    status,
+                    response,
+                    error,
+                    denied_actions,
+                });
+            }
+            _ => {}
+        }
+
+        hud_lines
+    }
+}
+
+/// Resolves the final text or actionable error from a completed `agy --output-format stream-json`
+/// run, ensuring non-zero exits, `ERROR` result envelopes, and silent `denied_actions` never
+/// masquerade as successful empty runs.
+pub fn finalize_antigravity_stream_result(
+    code: i32,
+    state: &AntigravityStreamState,
+    stdout: &str,
+    stderr: &str,
+) -> Result<String, String> {
+    let stderr_trim = stderr.trim();
+
+    if let Some(ref res) = state.terminal_result {
+        if !res.status.eq_ignore_ascii_case("SUCCESS") {
+            let detail = res
+                .error
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!stderr_trim.is_empty()).then_some(stderr_trim))
+                .unwrap_or("Antigravity CLI run failed.");
+            let detail_short: String = detail.chars().take(500).collect();
+            return if code != 0 {
+                Err(format!("Harness exited with code {code}: {detail_short}"))
+            } else {
+                Err(format!(
+                    "Antigravity CLI ended with status {}: {detail_short}",
+                    res.status
+                ))
+            };
+        }
+
+        let text = if !res.response.trim().is_empty() {
+            res.response.trim()
+        } else {
+            state.accumulated_text.trim()
+        };
+
+        if !text.is_empty() && code == 0 {
+            return Ok(text.to_string());
+        }
+
+        if text.is_empty() && !res.denied_actions.is_empty() {
+            let denied = res.denied_actions.join(", ");
+            let extra = if stderr_trim.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", stderr_trim.chars().take(300).collect::<String>())
+            };
+            return Err(format!(
+                "Antigravity CLI produced no output because headless permissions denied: {denied}.{extra}"
+            ));
+        }
+
+        if code != 0 {
+            let detail = res
+                .error
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!stderr_trim.is_empty()).then_some(stderr_trim))
+                .or_else(|| (!text.is_empty()).then_some(text))
+                .unwrap_or("Unknown error");
+            return Err(format!(
+                "Harness exited with code {code}: {}",
+                detail.chars().take(500).collect::<String>()
+            ));
+        }
+
+        return Ok("Harness (agy) finished cleanly.".to_string());
+    }
+
+    if code != 0 {
+        let detail = if !stderr_trim.is_empty() {
+            stderr_trim
+        } else {
+            stdout.trim()
+        };
+        return Err(format!(
+            "Harness exited with code {code}: {}",
+            detail.chars().take(500).collect::<String>()
+        ));
+    }
+
+    if !state.accumulated_text.trim().is_empty() {
+        return Ok(state.accumulated_text.trim().to_string());
+    }
+    if !state.saw_json_event && !stdout.trim().is_empty() {
+        return Ok(stdout.trim().to_string());
+    }
+    Ok("Harness (agy) finished cleanly.".to_string())
+}
+
 pub type HarnessOutputCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 async fn run_child_with_streaming(
-    mut cmd: Command,
-    stdin_prompt: Option<String>,
+    cmd: Command,
+    stdin_prompt: Option<Zeroizing<String>>,
     timeout_ms: Option<u64>,
     on_output: Option<HarnessOutputCallback>,
+    abort_rx: watch::Receiver<bool>,
+) -> Result<(i32, String, String), String> {
+    run_child_with_split_streaming(
+        cmd,
+        stdin_prompt,
+        timeout_ms,
+        on_output.clone(),
+        on_output,
+        abort_rx,
+    )
+    .await
+}
+
+async fn run_child_with_split_streaming(
+    mut cmd: Command,
+    stdin_prompt: Option<Zeroizing<String>>,
+    timeout_ms: Option<u64>,
+    on_stdout: Option<HarnessOutputCallback>,
+    on_stderr: Option<HarnessOutputCallback>,
     mut abort_rx: watch::Receiver<bool>,
 ) -> Result<(i32, String, String), String> {
     cmd.kill_on_drop(true)
@@ -779,7 +1166,6 @@ async fn run_child_with_streaming(
     let stderr_pipe = child.stderr.take();
     let stdin_pipe = child.stdin.take();
 
-    let cb_out = on_output.clone();
     let mut stdout_task = tokio::spawn(async move {
         let mut tail = BoundedTail::new(MAX_CAPTURE_BYTES);
         if let Some(out) = stdout_pipe {
@@ -787,7 +1173,7 @@ async fn run_child_with_streaming(
             while let Ok(Some(line)) = reader.next_line().await {
                 tail.push_str(&line);
                 tail.push_str("\n");
-                if let Some(ref cb) = cb_out {
+                if let Some(ref cb) = on_stdout {
                     cb(&line);
                 }
             }
@@ -802,7 +1188,7 @@ async fn run_child_with_streaming(
             while let Ok(Some(line)) = reader.next_line().await {
                 tail.push_str(&line);
                 tail.push_str("\n");
-                if let Some(ref cb) = on_output {
+                if let Some(ref cb) = on_stderr {
                     cb(&line);
                 }
             }
@@ -907,7 +1293,7 @@ pub async fn run_harness_step(
     let extra = split_extra_args(&cfg.extra_args);
     let validated_model = validate_model_name(&cfg.model)?;
     let mut args = Vec::new();
-    let stdin_prompt = Some(full_prompt);
+    let stdin_prompt = Some(Zeroizing::new(full_prompt));
 
     let bin_path = if cfg.harness == HarnessPreset::Custom
         && !cfg.custom_command_template.trim().is_empty()
@@ -1329,6 +1715,7 @@ pub async fn run_harness_mcp_task_with_coop(
                 args.push("-".into());
             }
             HarnessPreset::Antigravity => {
+                validate_antigravity_extra_args(&extra)?;
                 cmd_env.push(("VERSYXDESK_MCP_URL", Zeroizing::new(display_mcp_url.clone())));
                 let tmp_dir = CONFIG_STORE.get_data_dir().join("tmp");
                 let agy_url = if clean_grant.is_some() {
@@ -1350,22 +1737,12 @@ pub async fn run_harness_mcp_task_with_coop(
                 })
                 .await
                 .map_err(|e| format!("Antigravity MCP setup task failed: {e}"))??;
-                args.extend([
-                    "-p".into(),
-                    "--output-format".into(),
-                    "text".into(),
-                    "--disable-slash-commands".into(),
-                    "--sandbox".into(),
-                ]);
-                if ask_only {
-                    args.extend(["--mode".into(), "plan".into()]);
-                } else {
-                    args.push("--dangerously-skip-permissions".into());
-                }
-                if let Some(ref m) = validated_model {
-                    args.extend(["--model".into(), m.clone()]);
-                }
-                args.extend(extra);
+                let settings_path = ws_dir.join(ANTIGRAVITY_SESSION_SETTINGS_FILE);
+                args.extend(build_antigravity_mcp_args(
+                    &settings_path,
+                    validated_model.as_deref(),
+                    &extra,
+                )?);
                 cmd_cwd = Some(ws_dir.clone());
                 _tmp_dir_guard = TempDirGuard(Some(ws_dir));
             }
@@ -1427,12 +1804,58 @@ pub async fn run_harness_mcp_task_with_coop(
         cb
     });
 
-    let (code, raw_stdout, raw_stderr) =
-        run_child_with_streaming(cmd, Some(mcp_prompt), timeout, scrubbed_on_output, abort_rx)
-            .await
-            .map_err(|e| {
-                scrub_harness_secrets(&e, clean_grant, api_tok.as_deref().map(String::as_str))
-            })?;
+    let use_antigravity_stream = cfg.harness == HarnessPreset::Antigravity;
+    let mcp_prompt = Zeroizing::new(mcp_prompt);
+    let stdin_payload = if use_antigravity_stream {
+        Zeroizing::new(build_antigravity_stream_input(&mcp_prompt).map_err(|e| {
+            scrub_harness_secrets(&e, clean_grant, api_tok.as_deref().map(String::as_str))
+        })?)
+    } else {
+        mcp_prompt
+    };
+
+    let (code, raw_stdout, raw_stderr, agy_stream_state) = if use_antigravity_stream {
+        let state = Arc::new(std::sync::Mutex::new(AntigravityStreamState::default()));
+        let state_out = state.clone();
+        let hud_out = scrubbed_on_output.clone();
+        let on_stdout: HarnessOutputCallback = Arc::new(move |line: &str| {
+            let hud_lines = state_out
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ingest_line(line);
+            if let Some(ref cb) = hud_out {
+                for hud_line in hud_lines {
+                    cb(&hud_line);
+                }
+            }
+        });
+        let (code, out, err) = run_child_with_split_streaming(
+            cmd,
+            Some(stdin_payload),
+            timeout,
+            Some(on_stdout),
+            scrubbed_on_output,
+            abort_rx,
+        )
+        .await
+        .map_err(|e| {
+            scrub_harness_secrets(&e, clean_grant, api_tok.as_deref().map(String::as_str))
+        })?;
+        (code, out, err, Some(state))
+    } else {
+        let (code, out, err) = run_child_with_streaming(
+            cmd,
+            Some(stdin_payload),
+            timeout,
+            scrubbed_on_output,
+            abort_rx,
+        )
+        .await
+        .map_err(|e| {
+            scrub_harness_secrets(&e, clean_grant, api_tok.as_deref().map(String::as_str))
+        })?;
+        (code, out, err, None)
+    };
 
     let stdout = scrub_harness_secrets(
         &raw_stdout,
@@ -1444,6 +1867,22 @@ pub async fn run_harness_mcp_task_with_coop(
         clean_grant,
         api_tok.as_deref().map(String::as_str),
     );
+
+    if let Some(state_arc) = agy_stream_state {
+        let state = state_arc.lock().unwrap_or_else(|e| e.into_inner());
+        return match finalize_antigravity_stream_result(code, &state, &stdout, &stderr) {
+            Ok(msg) => Ok(scrub_harness_secrets(
+                &msg,
+                clean_grant,
+                api_tok.as_deref().map(String::as_str),
+            )),
+            Err(err) => Err(scrub_harness_secrets(
+                &err,
+                clean_grant,
+                api_tok.as_deref().map(String::as_str),
+            )),
+        };
+    }
 
     if code != 0 && stdout.trim().is_empty() {
         return Err(format!(
@@ -1480,41 +1919,213 @@ invalid line without separator
     }
 
     #[test]
-    fn antigravity_ephemeral_workspace_writes_plugin_and_cleans_up_on_drop() {
+    fn antigravity_ephemeral_workspace_writes_mcp_and_settings_and_cleans_up_on_drop() {
         let base = std::env::temp_dir().join(format!(
             "versyxdesk-agy-ws-test-{}",
             uuid::Uuid::new_v4()
         ));
-        let ws = prepare_antigravity_ephemeral_workspace(
+        let grant_tok = "c".repeat(64);
+        let ws = prepare_antigravity_ephemeral_workspace_with_grant(
             &base,
-            "http://127.0.0.1:4680/mcp?sessionId=s1",
+            "http://127.0.0.1:4680/mcp/agent",
             Some("demo-bearer-token"),
+            Some(&grant_tok),
         )
         .expect("workspace created");
 
-        let plugin_manifest: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(ws.join(".agents/plugins/versyxdesk-session/plugin.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(plugin_manifest["name"], "versyxdesk-session");
+        // Must write only canonical `.agents/mcp_config.json` (no duplicate plugin directory).
+        assert!(
+            !ws.join(".agents/plugins/versyxdesk-session").exists(),
+            "duplicate plugin dir must not be created alongside .agents/mcp_config.json"
+        );
 
         let mcp_cfg: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(ws.join(".agents/plugins/versyxdesk-session/mcp_config.json")).unwrap(),
+            &std::fs::read(ws.join(".agents/mcp_config.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(
             mcp_cfg["mcpServers"]["versyxdesk"]["url"],
-            "http://127.0.0.1:4680/mcp?sessionId=s1"
+            "http://127.0.0.1:4680/mcp/agent"
         );
         assert_eq!(
             mcp_cfg["mcpServers"]["versyxdesk"]["headers"]["Authorization"],
             "Bearer demo-bearer-token"
         );
+        assert_eq!(
+            mcp_cfg["mcpServers"]["versyxdesk"]["headers"]["X-VersyxDesk-Agent-Grant"],
+            grant_tok
+        );
+
+        let settings: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(ws.join(ANTIGRAVITY_SESSION_SETTINGS_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["agentMode"], "");
+        assert_eq!(settings["toolPermission"], "request-review");
+        assert_eq!(settings["permissions"]["allow"], json!(["mcp(versyxdesk/*)"]));
+        assert_eq!(
+            settings["trustedWorkspaces"],
+            json!([ws.to_string_lossy().as_ref()])
+        );
 
         let guard = TempDirGuard(Some(ws.clone()));
         drop(guard);
         assert!(!ws.exists(), "TempDirGuard must clean up ephemeral workspace on drop");
+
+        // Also verify the 3-arg compatibility wrapper (no agent grant header).
+        let ws_no_grant = prepare_antigravity_ephemeral_workspace(
+            &base,
+            "http://127.0.0.1:4680/mcp?sessionId=s1",
+            None,
+        )
+        .expect("workspace without grant created");
+        let mcp_no_grant: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(ws_no_grant.join(".agents/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            mcp_no_grant["mcpServers"]["versyxdesk"]["url"],
+            "http://127.0.0.1:4680/mcp?sessionId=s1"
+        );
+        assert!(mcp_no_grant["mcpServers"]["versyxdesk"].get("headers").is_none());
+        assert!(ws_no_grant.join(ANTIGRAVITY_SESSION_SETTINGS_FILE).is_file());
+        drop(TempDirGuard(Some(ws_no_grant.clone())));
+        assert!(!ws_no_grant.exists());
+
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn antigravity_mcp_args_use_stream_json_settings_and_reject_conflicts() {
+        let settings_path = Path::new(r"C:\Temp\agy-ws-demo\session-settings.json");
+        let extra = vec!["--effort".to_string(), "high".to_string(), "--print-timeout".to_string(), "15m".to_string()];
+        let args = build_antigravity_mcp_args(
+            settings_path,
+            Some("gemini-4-neon-high"),
+            &extra,
+        )
+        .expect("valid agy args");
+
+        assert_eq!(
+            args,
+            vec![
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--disable-slash-commands",
+                "--sandbox",
+                "--settings",
+                r"C:\Temp\agy-ws-demo\session-settings.json",
+                "--model",
+                "gemini-4-neon-high",
+                "--effort",
+                "high",
+                "--print-timeout",
+                "15m",
+            ]
+        );
+        assert!(!args.iter().any(|a| a == "-p" || a == "--mode" || a == "--dangerously-skip-permissions"));
+        assert!(validate_windows_batch_args(Path::new(r"C:\Tools\agy.cmd"), &args).is_ok());
+
+        for bad in [
+            vec!["-p".into()],
+            vec!["-p=hello".into()],
+            vec!["--print".into(), "hi".into()],
+            vec!["-print=hi".into()],
+            vec!["--prompt".into(), "hi".into()],
+            vec!["-i".into()],
+            vec!["--prompt-interactive=hi".into()],
+            vec!["--output-format".into(), "text".into()],
+            vec!["--output-format=json".into()],
+            vec!["-output-format=text".into()],
+            vec!["--input-format".into(), "text".into()],
+            vec!["--settings".into(), "custom.json".into()],
+            vec!["--settings=custom.json".into()],
+        ] {
+            assert!(
+                build_antigravity_mcp_args(settings_path, None, &bad).is_err(),
+                "expected conflict error for extra args {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_stream_input_encodes_single_line_ndjson() {
+        let prompt = "Line 1 \"quoted\" \\ path\nLine 2 — unicode & | > <\nUser Goal: demo";
+        let encoded = build_antigravity_stream_input(prompt).expect("encoded");
+        assert!(encoded.ends_with('\n'));
+        let body = encoded.trim_end_matches('\n');
+        assert!(!body.contains('\n'), "NDJSON event must be a single line");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("valid json");
+        assert_eq!(parsed["event"], "user");
+        assert_eq!(parsed["message"]["content"], prompt);
+    }
+
+    #[test]
+    fn antigravity_stream_parser_handles_success_large_tool_errors_and_denials() {
+        // 1. Happy path with tool calls, huge tool payload > MAX_CAPTURE_BYTES, and final result
+        let mut st = AntigravityStreamState::default();
+        let mut hud = Vec::new();
+        hud.extend(st.ingest_line(
+            r#"{"event":"init","conversation_id":"c1","init":{"cwd":"C:\\tmp","tools":["call_mcp_tool"],"permission_mode":"request-review"}}"#,
+        ));
+        hud.extend(st.ingest_line(
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"versyxdesk","ToolName":"desktop_screenshot","Arguments":{}}}}}"#,
+        ));
+        let huge_output = "X".repeat(MAX_CAPTURE_BYTES + 32_768);
+        let huge_tool_done = json!({
+            "event": "step_update",
+            "step_update": {
+                "step_index": 1,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "call_mcp_tool",
+                "tool_info": { "name": "call_mcp_tool", "output": huge_output }
+            }
+        })
+        .to_string();
+        hud.extend(st.ingest_line(&huge_tool_done));
+        hud.extend(st.ingest_line(
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Desktop shows "}}"#,
+        ));
+        hud.extend(st.ingest_line(
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"Notepad.\n"}}"#,
+        ));
+        hud.extend(st.ingest_line(
+            r#"{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"Desktop shows Notepad.\n","num_turns":1}}"#,
+        ));
+
+        assert_eq!(hud, vec!["MCP: desktop_screenshot", "Desktop shows Notepad."]);
+        let ok = finalize_antigravity_stream_result(0, &st, "", "").expect("success");
+        assert_eq!(ok, "Desktop shows Notepad.");
+
+        // 2. Non-zero exit with ERROR result envelope must fail even when stdout is non-empty JSON
+        let mut err_st = AntigravityStreamState::default();
+        let err_line = r#"{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"invalid model selection: unknown-model"}}"#;
+        let err_hud = err_st.ingest_line(err_line);
+        assert!(err_hud.iter().any(|l| l.contains("invalid model selection")));
+        let err = finalize_antigravity_stream_result(1, &err_st, err_line, "error: invalid model")
+            .expect_err("must return Err on ERROR status");
+        assert!(err.contains("Harness exited with code 1"));
+        assert!(err.contains("invalid model selection"));
+
+        // 3. Exit 0 with empty response and denied_actions must fail cleanly (never silent success)
+        let mut denied_st = AntigravityStreamState::default();
+        denied_st.ingest_line(
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"ERROR","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"versyxdesk","ToolName":"desktop_screenshot"},"error":{"type":"TOOL_ERROR","message":"user denied permission"}}}}"#,
+        );
+        denied_st.ingest_line(
+            r#"{"event":"result","result":{"conversation_id":"c2","status":"SUCCESS","response":"","denied_actions":[{"action":"mcp","display_name":"McpTool"}]}}"#,
+        );
+        let denied_err = finalize_antigravity_stream_result(
+            0,
+            &denied_st,
+            "",
+            "a tool required the \"mcp\" permission",
+        )
+        .expect_err("must surface headless permission denial");
+        assert!(denied_err.contains("mcp (McpTool)"));
     }
 
     #[test]

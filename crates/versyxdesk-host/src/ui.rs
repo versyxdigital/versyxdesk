@@ -1814,6 +1814,18 @@ impl HostCardView {
                     false,
                 )
             }
+            PermissionKind::Quic => {
+                let next = !self.snapshot.allow_quic;
+                (
+                    next,
+                    if next {
+                        "QUIC UDP transport enabled"
+                    } else {
+                        "QUIC UDP transport disabled (TCP only)"
+                    },
+                    false,
+                )
+            }
             PermissionKind::PauseScreen => {
                 let next = !self.snapshot.pause_screen;
                 (
@@ -2036,6 +2048,31 @@ impl HostCardView {
                         })
                         .detach();
                     }
+                    PermissionKind::Quic => {
+                        shared.allow_quic.store(next, Ordering::SeqCst);
+                        shared.quic_notify.notify_waiters();
+                        let shared_bg = shared.clone();
+                        let weak = cx.entity().downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move { shared_bg.persist_policy_from_atomics() })
+                                .await;
+                            let _ = weak.update(cx, |this, cx| {
+                                this.sync_local_state(cx);
+                                if let Err(err) = res {
+                                    tracing::warn!("Failed persisting allowQuic={next}: {err}");
+                                    this.open_menu = None;
+                                    this.show_toast(
+                                        format!("Failed saving setting: {err}"),
+                                        true,
+                                        cx,
+                                    );
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                     PermissionKind::PauseScreen => shared.set_pause_screen(next),
                 }
                 self.sync_local_state(cx);
@@ -2109,6 +2146,15 @@ impl HostCardView {
                 if matches!(kind, PermissionKind::RemoteShell | PermissionKind::FileBrowser)
                     && self.service_lacks_m15_ipc()
                 {
+                    self.open_menu = None;
+                    self.show_toast(
+                        "Update the SYSTEM service to change this setting",
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+                if kind == PermissionKind::Quic && self.service_lacks_m16_ipc() {
                     self.open_menu = None;
                     self.show_toast(
                         "Update the SYSTEM service to change this setting",
@@ -2982,6 +3028,15 @@ impl HostCardView {
 
     pub(crate) fn service_lacks_m15_ipc(&self) -> bool {
         update_ui::service_lacks_m15_ipc(
+            self.backend.is_remote(),
+            !self.backend.is_unreachable(),
+            &self.snapshot.host_version,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
+    pub(crate) fn service_lacks_m16_ipc(&self) -> bool {
+        update_ui::service_lacks_m16_ipc(
             self.backend.is_remote(),
             !self.backend.is_unreachable(),
             &self.snapshot.host_version,

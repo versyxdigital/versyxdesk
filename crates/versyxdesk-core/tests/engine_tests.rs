@@ -34867,3 +34867,700 @@ async fn m16_phase1_host_config_transport_and_rdp_parity_sanitization_and_mcp_re
     let _ = std::fs::remove_dir_all(&tamper_dir);
     let _ = std::fs::remove_dir_all(&partial_dir);
 }
+
+#[tokio::test]
+async fn m16_phase2_client_quic_modes_fallback_pin_ssh_guard_audio_and_lane_allowlist() {
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::audio::{AUDIO_SAMPLE_RATE, SessionAudioPacket};
+    use versyxdesk_core::desktop::direct_native::{
+        AudioSinkSlot, DirectNativeEvent, connect_direct_native_full,
+    };
+    use versyxdesk_core::desktop::native_proto::{
+        AudioCodec, AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeMessage,
+        ServerHelloPayload, build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+        load_or_generate_host_cert, read_native_message, verify_client_auth_hmac,
+        write_native_message,
+    };
+    use versyxdesk_core::desktop::quic_transport::{
+        AudioDatagramSendResult, ConnectionError as QuicConnectionError,
+        QUIC_ERR_DISALLOWED_MESSAGE, QuicLaneId, VarInt, bind_quic_server_endpoint,
+        read_lane_header, try_send_audio_datagram, write_lane_header,
+    };
+    use versyxdesk_core::desktop::session_manager::is_non_recoverable_disconnect_error;
+    use versyxdesk_core::types::{
+        ActiveTransportKind, HostConfig, HostProtocol, MonitorInfo, NativeTransportMode,
+        SshAuthMethod, SshTunnelConfig,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("vxd-m16-p2-cli-{}", uuid::Uuid::new_v4()));
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp).unwrap();
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
+    let secret = "VXD-DEMO-M16-CLI-9999".to_string();
+
+    // 1. SSH Jump Host + explicit Quic mode MUST fail immediately and be non-recoverable
+    let mut ssh_quic_host = m15_test_native_host("m16-ssh-quic", 4685, &secret);
+    ssh_quic_host.transport_mode = Some(NativeTransportMode::Quic);
+    ssh_quic_host.ssh_tunnel = Some(SshTunnelConfig {
+        enabled: true,
+        jump_host: "192.0.2.99".into(),
+        jump_port: 22,
+        username: "demo".into(),
+        auth_method: SshAuthMethod::Password,
+        private_key_path: None,
+        key_passphrase: None,
+        password: Some("demo".into()),
+        pinned_host_key_sha256: None,
+        use_known_hosts: false,
+    });
+    let (ssh_h, mut ssh_rx) =
+        connect_direct_native_full(ssh_quic_host, false, None, None, None, None);
+    let ssh_err = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = ssh_rx.recv().await {
+            if let DirectNativeEvent::Error(e) = ev {
+                return e;
+            }
+        }
+        panic!("expected ssh+quic error");
+    })
+    .await
+    .expect("ssh+quic error");
+    assert!(is_non_recoverable_disconnect_error(&ssh_err));
+    ssh_h.close();
+
+    // 2. TCP-only mock server (no UDP bound on port): Auto falls back seamlessly to Tcp!
+    let tcp_only_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_only_port = tcp_only_listener.local_addr().unwrap().port();
+    let tcp_acceptor = TlsAcceptor::from(
+        build_server_tls_config(cert_der.clone(), key_der.clone()).unwrap(),
+    );
+    let tcp_secret = secret.clone();
+    let tcp_srv = tokio::spawn(async move {
+        let (tcp, _) = tcp_only_listener.accept().await.unwrap();
+        let mut tls = tcp_acceptor.accept(tcp).await.unwrap();
+        let nonce = [0x12u8; 32];
+        write_native_message(
+            &mut tls,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce,
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let NativeMessage::ClientAuth(ca) = read_native_message(&mut tls).await.unwrap() else {
+            panic!("expected ClientAuth");
+        };
+        assert!(verify_client_auth_hmac(
+            &tcp_secret,
+            &cert_sha256,
+            &nonce,
+            &ca.client_nonce,
+            &ca.hmac_sha256
+        ));
+        let shmac = compute_server_auth_hmac(&tcp_secret, &cert_sha256, &nonce, &ca.client_nonce);
+        write_native_message(
+            &mut tls,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "OK".into(),
+                server_hmac: shmac,
+                host_name: "TcpOnly".into(),
+                host_version: "0.1.29".into(),
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Display 1".into(),
+                    width: 64,
+                    height: 64,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                    hdr: false,
+                }],
+                active_monitor: 0,
+                width: 64,
+                height: 64,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+
+    let mut auto_tcp_host = m15_test_native_host("m16-auto-tcp", tcp_only_port, &secret);
+    auto_tcp_host.transport_mode = Some(NativeTransportMode::Auto);
+    let (h_auto, mut rx_auto) =
+        connect_direct_native_full(auto_tcp_host, false, None, None, None, None);
+    let got_transport = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx_auto.recv().await {
+            if let DirectNativeEvent::Ready {
+                active_transport, ..
+            } = ev
+            {
+                return active_transport;
+            }
+        }
+        panic!("expected Ready over TCP fallback");
+    })
+    .await
+    .expect("Auto fallback to TCP");
+    assert_eq!(got_transport, ActiveTransportKind::Tcp);
+    h_auto.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), tcp_srv).await;
+
+    // 3. Mock QUIC server:
+    //    Conn 0: Cert pin mismatch rejected BEFORE client sends ClientAuth!
+    //    Conn 1: Valid QUIC auth -> audio datagram + fallback Audio Uni stream -> host sends
+    //            disallowed Pong on Media lane -> client closes with QUIC_ERR_DISALLOWED_MESSAGE!
+    let quic_ep = bind_quic_server_endpoint(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        cert_der.clone(),
+        key_der.clone(),
+    )
+    .unwrap();
+    let quic_port = quic_ep.local_addr().unwrap().port();
+    let (pin_saw_stream_tx, pin_saw_stream_rx) = tokio::sync::oneshot::channel::<bool>();
+    let (bad_lane_code_tx, bad_lane_code_rx) = tokio::sync::oneshot::channel::<u32>();
+    let quic_secret = secret.clone();
+
+    let quic_srv = tokio::spawn(async move {
+        // Conn 0: mismatched pinned_cert_sha256 -> client must close BEFORE opening Control stream
+        {
+            let inc = quic_ep.accept().await.unwrap();
+            let conn = inc.await.unwrap();
+            let saw_bi = tokio::time::timeout(Duration::from_millis(400), conn.accept_bi())
+                .await
+                .is_ok_and(|r| r.is_ok());
+            let _ = pin_saw_stream_tx.send(saw_bi);
+        }
+
+        // Conn 1: valid auth + datagram audio + fallback uni audio + disallowed Media message
+        {
+            let inc = quic_ep.accept().await.unwrap();
+            let conn = inc.await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            assert_eq!(read_lane_header(&mut recv).await.unwrap(), QuicLaneId::Control);
+            let nonce = [0x34u8; 32];
+            write_native_message(
+                &mut send,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: String::new(),
+                    nonce,
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+            let NativeMessage::ClientAuth(ca) = read_native_message(&mut recv).await.unwrap()
+            else {
+                panic!("expected ClientAuth");
+            };
+            assert!(verify_client_auth_hmac(
+                &quic_secret,
+                &cert_sha256,
+                &nonce,
+                &ca.client_nonce,
+                &ca.hmac_sha256
+            ));
+            let shmac =
+                compute_server_auth_hmac(&quic_secret, &cert_sha256, &nonce, &ca.client_nonce);
+            write_native_message(
+                &mut send,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "OK".into(),
+                    server_hmac: shmac,
+                    host_name: "QuicMock".into(),
+                    host_version: "0.1.29".into(),
+                    monitors: vec![MonitorInfo {
+                        index: 0,
+                        name: "Display 1".into(),
+                        width: 64,
+                        height: 64,
+                        x: 0,
+                        y: 0,
+                        primary: true,
+                        hdr: false,
+                    }],
+                    active_monitor: 0,
+                    width: 64,
+                    height: 64,
+                    audio_supported: true,
+                    audio_allowed: true,
+                    audio_sample_rate: AUDIO_SAMPLE_RATE,
+                    audio_channels: 2,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+            // Send seq=10 via unreliable audio datagram AND seq=11 via fallback Audio Uni stream
+            let dg_frame = NativeAudioFrame {
+                seq: 10,
+                timestamp_ms: 200,
+                sample_rate: AUDIO_SAMPLE_RATE,
+                channels: 2,
+                codec: AudioCodec::Opus,
+                payload: vec![0xFC, 1, 2, 3],
+            };
+            assert_eq!(
+                try_send_audio_datagram(&conn, &dg_frame),
+                AudioDatagramSendResult::Sent
+            );
+            let mut audio_uni = conn.open_uni().await.unwrap();
+            write_lane_header(&mut audio_uni, QuicLaneId::Audio)
+                .await
+                .unwrap();
+            write_native_message(
+                &mut audio_uni,
+                &NativeMessage::AudioFrame(NativeAudioFrame {
+                    seq: 11,
+                    timestamp_ms: 220,
+                    sample_rate: AUDIO_SAMPLE_RATE,
+                    channels: 2,
+                    codec: AudioCodec::Opus,
+                    payload: vec![0xFC, 4, 5, 6],
+                }),
+            )
+            .await
+            .unwrap();
+
+            tokio::time::sleep(Duration::from_millis(120)).await;
+
+            // Now send a disallowed Pong message on the Media uni lane -> client MUST close!
+            let mut bad_media = conn.open_uni().await.unwrap();
+            write_lane_header(&mut bad_media, QuicLaneId::Media)
+                .await
+                .unwrap();
+            write_native_message(&mut bad_media, &NativeMessage::Pong(42))
+                .await
+                .unwrap();
+            let err = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+                .await
+                .expect("client closed disallowed media lane");
+            let code = match err {
+                QuicConnectionError::ApplicationClosed(f) => f.error_code.into_inner() as u32,
+                _ => 0,
+            };
+            let _ = bad_lane_code_tx.send(code);
+        }
+        quic_ep.close(VarInt::from_u32(0), b"done");
+    });
+
+    // 3a. Mismatched TLS certificate pin on QUIC must reject pre-auth without opening streams
+    let mut bad_pin_host = m15_test_native_host("m16-bad-pin", quic_port, &secret);
+    bad_pin_host.transport_mode = Some(NativeTransportMode::Quic);
+    bad_pin_host.pinned_cert_sha256 = Some("ff".repeat(32));
+    let (h_pin, mut rx_pin) =
+        connect_direct_native_full(bad_pin_host, false, None, None, None, None);
+    let pin_err = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx_pin.recv().await {
+            if let DirectNativeEvent::Error(e) = ev {
+                return e;
+            }
+        }
+        panic!("expected pin mismatch error");
+    })
+    .await
+    .expect("pin mismatch error");
+    assert!(is_non_recoverable_disconnect_error(&pin_err));
+    assert!(
+        !pin_saw_stream_rx.await.unwrap(),
+        "client must NOT open Control stream or send ClientAuth on pin mismatch"
+    );
+    h_pin.close();
+
+    // 3b. Valid QUIC connection receives BOTH datagram audio (seq=10) AND fallback Audio Uni (seq=11),
+    //     then closes with QUIC_ERR_DISALLOWED_MESSAGE when host smuggles Pong on Media lane!
+    let audio_slot = AudioSinkSlot::new();
+    let (a_tx, mut a_rx) = tokio::sync::mpsc::channel::<SessionAudioPacket>(8);
+    audio_slot.attach(a_tx);
+    let mut ok_quic_host = HostConfig {
+        transport_mode: Some(NativeTransportMode::Quic),
+        ..m15_test_native_host("m16-ok-quic", quic_port, &secret)
+    };
+    ok_quic_host.protocol = HostProtocol::Native;
+    let (h_ok, mut rx_ok) =
+        connect_direct_native_full(ok_quic_host, true, Some(audio_slot), None, None, None);
+    let mut saw_ready_quic = false;
+    let mut saw_lane_err = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx_ok.recv().await {
+            match ev {
+                DirectNativeEvent::Ready {
+                    active_transport, ..
+                } => {
+                    assert_eq!(active_transport, ActiveTransportKind::Quic);
+                    saw_ready_quic = true;
+                }
+                DirectNativeEvent::Error(e) if e.contains("disallowed message") => {
+                    saw_lane_err = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("quic ok + lane rejection");
+    assert!(saw_ready_quic);
+    assert!(saw_lane_err);
+    let mut seqs = Vec::new();
+    while let Ok(pkt) = a_rx.try_recv() {
+        seqs.push(pkt.seq());
+    }
+    assert!(seqs.contains(&10), "expected audio datagram seq 10, got {seqs:?}");
+    assert!(seqs.contains(&11), "expected fallback uni audio seq 11, got {seqs:?}");
+    assert_eq!(
+        bad_lane_code_rx.await.unwrap(),
+        QUIC_ERR_DISALLOWED_MESSAGE
+    );
+    h_ok.close();
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), quic_srv).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn m16_phase2_quic_input_media_tiles_suppression_and_legacy_bulk_lazy_open() {
+    use versyxdesk_core::desktop::direct_native::{DirectNativeEvent, connect_direct_native_full};
+    use versyxdesk_core::desktop::native_proto::{
+        ActiveVideoCodec, AuthResultPayload, DirtyTile, FileTransferAckPayload,
+        NATIVE_PROTOCOL_VERSION, NativeFrameUpdate, NativeMessage, NativeVideoFrame,
+        ServerHelloPayload, TileEncoding, VideoCodecStatusPayload,
+        cert_sha256_bytes, compute_server_auth_hmac, load_or_generate_host_cert,
+        read_native_message, read_native_message_or_eof, verify_client_auth_hmac,
+        write_native_message,
+    };
+    use versyxdesk_core::desktop::quic_transport::{
+        QuicLaneId, VarInt, bind_quic_server_endpoint, read_lane_header, write_lane_header,
+    };
+    use versyxdesk_core::types::{ActiveTransportKind, MonitorInfo, NativeTransportMode};
+
+    let tmp = std::env::temp_dir().join(format!("vxd-m16-p2-lanes-{}", uuid::Uuid::new_v4()));
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp).unwrap();
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
+    let secret = "VXD-DEMO-M16-LANES-7777".to_string();
+
+    let quic_ep = bind_quic_server_endpoint(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        cert_der,
+        key_der,
+    )
+    .unwrap();
+    let quic_port = quic_ep.local_addr().unwrap().port();
+    let (input_ok_tx, input_ok_rx) = tokio::sync::oneshot::channel::<bool>();
+    let (bulk_upload_tx, bulk_upload_rx) = tokio::sync::oneshot::channel::<(String, Vec<u8>)>();
+    let (unexpected_video_fb_tx, unexpected_video_fb_rx) = tokio::sync::oneshot::channel::<bool>();
+
+    let srv_secret = secret.clone();
+    let srv = tokio::spawn(async move {
+        let inc = quic_ep.accept().await.unwrap();
+        let conn = inc.await.unwrap();
+        let (mut ctrl_send, mut ctrl_recv) = conn.accept_bi().await.unwrap();
+        assert_eq!(
+            read_lane_header(&mut ctrl_recv).await.unwrap(),
+            QuicLaneId::Control
+        );
+        let nonce = [0x67u8; 32];
+        write_native_message(
+            &mut ctrl_send,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce,
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let NativeMessage::ClientAuth(ca) = read_native_message(&mut ctrl_recv).await.unwrap()
+        else {
+            panic!("expected ClientAuth");
+        };
+        assert!(verify_client_auth_hmac(
+            &srv_secret,
+            &cert_sha256,
+            &nonce,
+            &ca.client_nonce,
+            &ca.hmac_sha256
+        ));
+        let shmac = compute_server_auth_hmac(&srv_secret, &cert_sha256, &nonce, &ca.client_nonce);
+        // Deliberately advertise `file_transfer_v2_supported: false` so client must lazily open
+        // `QuicLaneId::Bulk` on legacy `FileUpload` (`0x25`), AND advertise H.264 support so we
+        // can verify `VideoCodecStatus(Tiles)` suppresses trailing corrupt `VideoFrame` on Media!
+        write_native_message(
+            &mut ctrl_send,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "OK".into(),
+                server_hmac: shmac,
+                host_name: "LaneMock".into(),
+                host_version: "0.1.29".into(),
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Display 1".into(),
+                    width: 4,
+                    height: 4,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                    hdr: false,
+                }],
+                active_monitor: 0,
+                width: 4,
+                height: 4,
+                file_transfer_v2_supported: false,
+                video_h264_supported: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Accept client's `Input` uni lane (MouseEvent + KeyEvent)
+        let input_conn = conn.clone();
+        let input_task = tokio::spawn(async move {
+            let mut uni = input_conn.accept_uni().await.unwrap();
+            assert_eq!(read_lane_header(&mut uni).await.unwrap(), QuicLaneId::Input);
+            let m1 = read_native_message(&mut uni).await.unwrap();
+            let m2 = read_native_message(&mut uni).await.unwrap();
+            let ok = matches!(
+                m1,
+                NativeMessage::MouseEvent {
+                    x: 12,
+                    y: 34,
+                    button_mask: 1,
+                    ..
+                }
+            ) && matches!(
+                m2,
+                NativeMessage::KeyEvent {
+                    keysym: 0x0041,
+                    pressed: true
+                }
+            );
+            let _ = input_ok_tx.send(ok);
+        });
+
+        // Accept client's lazily-opened `Bulk` bidi lane carrying legacy `0x25 FileUpload`
+        let bulk_conn = conn.clone();
+        let bulk_task = tokio::spawn(async move {
+            let (_b_send, mut b_recv) = bulk_conn.accept_bi().await.unwrap();
+            assert_eq!(read_lane_header(&mut b_recv).await.unwrap(), QuicLaneId::Bulk);
+            let msg = read_native_message(&mut b_recv).await.unwrap();
+            if let NativeMessage::FileUpload { filename, data } = msg {
+                let _ = bulk_upload_tx.send((filename, data));
+            }
+        });
+
+        // Send a Media Uni `FrameUpdate` (4x4 solid red RGBA compressed with LZ4)
+        let mut media_uni = conn.open_uni().await.unwrap();
+        write_lane_header(&mut media_uni, QuicLaneId::Media)
+            .await
+            .unwrap();
+        let mut solid_red = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            solid_red.extend_from_slice(&[255, 0, 0, 255]);
+        }
+        let lz4_payload = lz4_flex::compress_prepend_size(&solid_red);
+        write_native_message(
+            &mut media_uni,
+            &NativeMessage::FrameUpdate(NativeFrameUpdate {
+                seq: 1,
+                width: 4,
+                height: 4,
+                monitor_index: 0,
+                moves: Vec::new(),
+                tiles: vec![DirtyTile {
+                    x: 0,
+                    y: 0,
+                    w: 4,
+                    h: 4,
+                    encoding: TileEncoding::Lz4Rgba,
+                    payload: lz4_payload,
+                }],
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Send `VideoCodecStatus(Tiles)` on Control (+30) followed by 6 corrupt trailing H.264
+        // `VideoFrame` packets on Media (+10): client MUST ignore them (no RequestKeyframe /
+        // no VideoCodecConfig fallback emitted on Control!).
+        write_native_message(
+            &mut ctrl_send,
+            &NativeMessage::VideoCodecStatus(VideoCodecStatusPayload {
+                active_codec: ActiveVideoCodec::Tiles,
+                h264_supported: true,
+                hevc_supported: false,
+                hardware_accelerated: false,
+                zero_copy_gpu: false,
+                encoder_name: None,
+                target_bitrate_kbps: 0,
+                lossless_text_refinement: true,
+                hdr_active: false,
+                hdr_tone_map: versyxdesk_core::desktop::hdr::HdrToneMapOperator::Aces,
+                active_video_monitors: 0,
+                message: None,
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        for seq in 1..=6u64 {
+            write_native_message(
+                &mut media_uni,
+                &NativeMessage::VideoFrame(NativeVideoFrame {
+                    seq,
+                    width: 64,
+                    height: 64,
+                    monitor_index: 0,
+                    codec: ActiveVideoCodec::H264,
+                    is_keyframe: true,
+                    bitrate_kbps: 4000,
+                    data: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02],
+                }),
+            )
+            .await
+            .unwrap();
+        }
+
+        // Wait for lazy Bulk upload, then reply FileTransferAck { ok: true } on Control
+        let _ = tokio::time::timeout(Duration::from_secs(4), bulk_task).await;
+        write_native_message(
+            &mut ctrl_send,
+            &NativeMessage::FileTransferAck(FileTransferAckPayload {
+                filename: "lazy-v1.txt".into(),
+                ok: true,
+                saved_path: Some("lazy-v1.txt".into()),
+                error: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Watch Control for 250 ms to verify client emitted ZERO bogus VideoCodecConfig/RequestKeyframe
+        let mut saw_unexpected_video_fb = false;
+        let watch_until = tokio::time::Instant::now() + Duration::from_millis(250);
+        while tokio::time::Instant::now() < watch_until {
+            let rem = watch_until.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, read_native_message_or_eof(&mut ctrl_recv)).await {
+                Ok(Ok(Some(
+                    NativeMessage::RequestKeyframe | NativeMessage::VideoCodecConfig(_),
+                ))) => {
+                    saw_unexpected_video_fb = true;
+                    break;
+                }
+                Ok(Ok(Some(_))) => continue,
+                _ => break,
+            }
+        }
+        let _ = unexpected_video_fb_tx.send(saw_unexpected_video_fb);
+        let _ = tokio::time::timeout(Duration::from_secs(2), input_task).await;
+        quic_ep.close(VarInt::from_u32(0), b"done");
+    });
+
+    let mut host = m15_test_native_host("m16-lanes-mock", quic_port, &secret);
+    host.transport_mode = Some(NativeTransportMode::Quic);
+    let (handle, mut ev_rx) = connect_direct_native_full(host, false, None, None, None, None);
+
+    let mut saw_ready = false;
+    let mut saw_red_frame = false;
+    let mut saw_tiles_status = false;
+    let mut saw_legacy_ack = false;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                DirectNativeEvent::Ready {
+                    active_transport, ..
+                } => {
+                    assert_eq!(active_transport, ActiveTransportKind::Quic);
+                    saw_ready = true;
+                    // Send Input lane messages + lazy Bulk legacy FileUpload
+                    handle.send_mouse(12, 34, 1);
+                    handle.send_key(0x0041, true);
+                    handle.send_file("lazy-v1.txt".into(), b"hello-quic-v1".to_vec());
+                }
+                DirectNativeEvent::Frame(f) => {
+                    if f.width == 4 && f.height == 4 && f.data.starts_with(&[255, 0, 0, 255]) {
+                        saw_red_frame = true;
+                    }
+                }
+                DirectNativeEvent::VideoCodecStatus(st) => {
+                    if st.active_codec == ActiveVideoCodec::Tiles {
+                        saw_tiles_status = true;
+                    }
+                }
+                DirectNativeEvent::FileTransferAck { filename, ok, .. }
+                    if filename == "lazy-v1.txt" && ok =>
+                {
+                    saw_legacy_ack = true;
+                }
+                _ => {}
+            }
+            if saw_ready && saw_red_frame && saw_tiles_status && saw_legacy_ack {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("QUIC input + media + tiles + lazy bulk events");
+
+    assert!(saw_ready);
+    assert!(saw_red_frame, "expected Media lane FrameUpdate 4x4 red RGBA");
+    assert!(saw_tiles_status, "expected VideoCodecStatus(Tiles)");
+    assert!(saw_legacy_ack, "expected FileTransferAck for lazy Bulk v1 upload");
+    assert!(
+        input_ok_rx.await.unwrap(),
+        "expected MouseEvent + KeyEvent delivered on QUIC Input uni lane"
+    );
+    assert_eq!(
+        bulk_upload_rx.await.unwrap(),
+        ("lazy-v1.txt".to_string(), b"hello-quic-v1".to_vec())
+    );
+    assert!(
+        !unexpected_video_fb_rx.await.unwrap(),
+        "late VideoFrames after VideoCodecStatus(Tiles) must be ignored without triggering decode fallback!"
+    );
+
+    handle.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+
+    // Dropping `DirectNativeHandle` without calling `.close()` must cleanly terminate the dial
+    // task and emit `Closed` (never spin a Tokio worker on `watch::Receiver::changed() -> Err`).
+    let mut blackhole_host = m15_test_native_host("m16-drop-handle", 1, &secret);
+    blackhole_host.hostname = "192.0.2.254".into();
+    blackhole_host.transport_mode = Some(NativeTransportMode::Auto);
+    let (drop_handle, mut drop_rx) =
+        connect_direct_native_full(blackhole_host, false, None, None, None, None);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    drop(drop_handle);
+    let saw_drop_closed = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(ev) = drop_rx.recv().await {
+            if matches!(ev, DirectNativeEvent::Closed) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("dropping DirectNativeHandle without close() must emit Closed promptly");
+    assert!(saw_drop_closed);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -23,14 +23,25 @@ use crate::desktop::native_proto::{
     write_native_message,
 };
 use crate::desktop::power::parse_and_normalize_mac;
+use crate::desktop::quic_transport::{
+    Connection as QuicConnection, ConnectionError as QuicConnectionError, Endpoint as QuicEndpoint,
+    QUIC_ERR_DISALLOWED_MESSAGE, QUIC_ERR_GRACEFUL_CLOSE, QUIC_ERR_INVALID_LANE,
+    QUIC_ERR_PROTOCOL_ERROR, QuicLaneId, RecvStream as QuicRecvStream,
+    SendStream as QuicSendStream, VarInt as QuicVarInt, client_outbound_lane_for_message,
+    connect_quic_peer, decode_audio_datagram, extract_quic_peer_cert_sha256,
+    is_allowed_on_host_to_client_lane, read_lane_header, read_quic_connection_telemetry,
+    write_lane_header,
+};
 use crate::desktop::session_recorder::RecordingTapSlot;
-use crate::desktop::ssh_tunnel::connect_host_transport;
+use crate::desktop::ssh_tunnel::{TransportStream, connect_host_transport};
 use crate::desktop::ui_tree::{UiTreeRequestPayload, UiTreeResponsePayload};
 use crate::desktop::video_codec::{
     DecodedVideoFrameMeta, MfVideoDecoder, probe_client_video_capabilities,
     sample_mean_luma_rgba,
 };
-use crate::types::{HostConfig, MonitorInfo, RgbaFrame, SessionTelemetry};
+use crate::types::{
+    ActiveTransportKind, HostConfig, MonitorInfo, NativeTransportMode, RgbaFrame, SessionTelemetry,
+};
 use rand::RngCore;
 use rustls::pki_types::ServerName;
 use std::collections::HashMap;
@@ -322,6 +333,7 @@ pub enum DirectNativeEvent {
         remote_shell_allowed: bool,
         file_browser_supported: bool,
         file_browser_allowed: bool,
+        active_transport: ActiveTransportKind,
     },
     Frame(Arc<RgbaFrame>),
     MonitorFrame {
@@ -1477,6 +1489,888 @@ pub fn connect_direct_native_full(
     )
 }
 
+const QUIC_AUTO_STAGGER_DELAY: Duration = Duration::from_millis(150);
+/// Minimum total handshake window granted to an in-flight QUIC attempt in `Auto` mode if TCP fails
+/// quickly (e.g. TCP RST on a UDP-only firewall). Loopback targets use a tighter 250 ms budget so
+/// dead local ports fail fast without stalling reconnect budgets; LAN/WAN targets get 850 ms so
+/// DNS + 1-RTT QUIC handshakes complete reliably across UDP-only firewalls.
+const QUIC_AUTO_MIN_GRACE_LOOPBACK_ON_TCP_ERR: Duration = Duration::from_millis(250);
+const QUIC_AUTO_MIN_GRACE_REMOTE_ON_TCP_ERR: Duration = Duration::from_millis(850);
+
+fn is_loopback_target(clean_host: &str) -> bool {
+    if clean_host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    clean_host
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_graceful_quic_close(conn: &QuicConnection) -> bool {
+    matches!(
+        conn.close_reason(),
+        Some(QuicConnectionError::ApplicationClosed(ref frame))
+            if frame.error_code == QuicVarInt::from_u32(QUIC_ERR_GRACEFUL_CLOSE)
+    )
+}
+
+/// Resolves once a boolean `watch::Receiver` becomes `true` OR its `Sender` is dropped.
+/// Prevents 100% CPU busy-spins in `biased;` `tokio::select!` loops if a handle is dropped
+/// without explicitly sending `true`.
+async fn wait_watch_true_or_closed(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() || rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn is_watch_true_or_closed(rx: &watch::Receiver<bool>) -> bool {
+    *rx.borrow() || rx.has_changed().is_err()
+}
+
+struct ClientAbortOnDrop {
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl ClientAbortOnDrop {
+    fn new() -> Self {
+        Self {
+            handles: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.handles.push(handle);
+    }
+
+    async fn abort_and_wait(&mut self) {
+        for h in self.handles.drain(..) {
+            h.abort();
+            let _ = h.await;
+        }
+    }
+
+    /// Waits up to `grace` total for tasks to exit cleanly (e.g. flushing stream FINs), then aborts
+    /// and awaits any remaining unfinished tasks without detaching handles on timeout.
+    async fn finish_or_abort(&mut self, grace: Duration) {
+        let deadline = tokio::time::Instant::now() + grace;
+        while !self.handles.is_empty() {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            if tokio::time::timeout(rem, &mut self.handles[0]).await.is_ok() {
+                self.handles.swap_remove(0);
+            } else {
+                break;
+            }
+        }
+        self.abort_and_wait().await;
+    }
+}
+
+impl Drop for ClientAbortOnDrop {
+    fn drop(&mut self) {
+        for h in self.handles.drain(..) {
+            h.abort();
+        }
+    }
+}
+
+struct QuicEndpointDropGuard {
+    endpoint: Option<QuicEndpoint>,
+}
+
+impl QuicEndpointDropGuard {
+    fn new(endpoint: Option<QuicEndpoint>) -> Self {
+        Self { endpoint }
+    }
+}
+
+impl Drop for QuicEndpointDropGuard {
+    fn drop(&mut self) {
+        if let Some(ep) = self.endpoint.take() {
+            ep.close(
+                QuicVarInt::from_u32(QUIC_ERR_GRACEFUL_CLOSE),
+                b"client closed",
+            );
+        }
+    }
+}
+
+enum ClientNativeTransport {
+    TcpTls {
+        tls_stream: Box<tokio_rustls::client::TlsStream<TransportStream>>,
+        cert_sha256: [u8; 32],
+        kind: ActiveTransportKind,
+    },
+    Quic {
+        endpoint: QuicEndpoint,
+        conn: QuicConnection,
+        cert_sha256: [u8; 32],
+    },
+}
+
+enum ClientControlRead {
+    Tcp(BufReader<tokio::io::ReadHalf<tokio_rustls::client::TlsStream<TransportStream>>>),
+    Quic(BufReader<QuicRecvStream>),
+}
+
+impl ClientControlRead {
+    async fn read_msg_with_limit(&mut self, max_bytes: usize) -> Result<NativeMessage, String> {
+        match self {
+            Self::Tcp(r) => read_native_message_with_limit(r, max_bytes).await,
+            Self::Quic(r) => read_native_message_with_limit(r, max_bytes).await,
+        }
+    }
+}
+
+enum ClientControlWrite {
+    Tcp(tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TransportStream>>),
+    Quic(QuicSendStream),
+}
+
+impl ClientControlWrite {
+    async fn write_msg(&mut self, msg: &NativeMessage) -> Result<(), String> {
+        match self {
+            Self::Tcp(w) => write_native_message(w, msg).await,
+            Self::Quic(w) => write_native_message(w, msg).await,
+        }
+    }
+
+    async fn shutdown_graceful(&mut self) {
+        match self {
+            Self::Tcp(w) => {
+                let _ = tokio::time::timeout(Duration::from_millis(200), w.shutdown()).await;
+            }
+            Self::Quic(w) => {
+                let _ = w.finish();
+            }
+        }
+    }
+}
+
+enum ClientInboundSource {
+    Tcp(BufReader<tokio::io::ReadHalf<tokio_rustls::client::TlsStream<TransportStream>>>),
+    Quic {
+        ctrl_rx: mpsc::Receiver<(NativeMessage, usize)>,
+        media_rx: mpsc::Receiver<(NativeMessage, usize)>,
+        lane_err_rx: mpsc::Receiver<String>,
+        pending_lane_err: Option<String>,
+        ctrl_closed: bool,
+        media_closed: bool,
+        lane_err_closed: bool,
+        _lane_tasks: ClientAbortOnDrop,
+    },
+}
+
+impl ClientInboundSource {
+    async fn next_message(&mut self) -> Result<Option<(NativeMessage, usize)>, String> {
+        match self {
+            Self::Tcp(reader) => {
+                read_native_message_or_eof_with_size(reader, MAX_NATIVE_PACKET_BYTES).await
+            }
+            Self::Quic {
+                ctrl_rx,
+                media_rx,
+                lane_err_rx,
+                pending_lane_err,
+                ctrl_closed,
+                media_closed,
+                lane_err_closed,
+                ..
+            } => loop {
+                // Always drain already-buffered Control frames (especially `DisconnectNotice`!)
+                // before surfacing any auxiliary lane error or stream teardown.
+                if !*ctrl_closed
+                    && let Ok(pair) = ctrl_rx.try_recv()
+                {
+                    return Ok(Some(pair));
+                }
+                if let Some(err) = pending_lane_err.take() {
+                    return Err(err);
+                }
+                if *ctrl_closed {
+                    if !*lane_err_closed {
+                        if let Ok(err) = lane_err_rx.try_recv() {
+                            return Err(err);
+                        }
+                        if let Ok(Some(err)) =
+                            tokio::time::timeout(Duration::from_millis(50), lane_err_rx.recv())
+                                .await
+                        {
+                            return Err(err);
+                        }
+                        *lane_err_closed = true;
+                    }
+                    return Ok(None);
+                }
+                tokio::select! {
+                    biased;
+                    ctrl_opt = ctrl_rx.recv() => {
+                        match ctrl_opt {
+                            Some(pair) => return Ok(Some(pair)),
+                            None => *ctrl_closed = true,
+                        }
+                    }
+                    err_opt = lane_err_rx.recv(), if !*lane_err_closed => {
+                        match err_opt {
+                            Some(err) => {
+                                if !*ctrl_closed
+                                    && let Ok(pair) = ctrl_rx.try_recv()
+                                {
+                                    *pending_lane_err = Some(err);
+                                    return Ok(Some(pair));
+                                }
+                                return Err(err);
+                            }
+                            None => *lane_err_closed = true,
+                        }
+                    }
+                    media_opt = media_rx.recv(), if !*media_closed => {
+                        match media_opt {
+                            Some(pair) => return Ok(Some(pair)),
+                            None => *media_closed = true,
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+enum QuicClientCtrlItem {
+    Message(Box<NativeMessage>),
+    ClipboardImage(Arc<NativeClipboardImage>),
+}
+
+#[derive(Clone, Copy)]
+struct OutboundCapabilityMask {
+    audio: bool,
+    clipboard_image: bool,
+    ui_automation: bool,
+    remote_update: bool,
+    multi_monitor: bool,
+    file_transfer_v2: bool,
+    power_actions: bool,
+    display_resize: bool,
+    privacy_curtain: bool,
+    video_codec: bool,
+    window_control: bool,
+    relative_mouse: bool,
+    pen_input: bool,
+    precision_gesture: bool,
+    annotations: bool,
+    support_chat: bool,
+    remote_shell_and_owner: bool,
+    file_browser: bool,
+}
+
+enum ConvertedOutbound {
+    Message(Box<NativeMessage>),
+    ClipboardImage(Arc<NativeClipboardImage>),
+    Skip,
+    Close,
+}
+
+/// Coalesces consecutive high-frequency pointer/pen/pinch updates already queued in `out_rx`
+/// while preserving exact button transitions and any trailing non-coalescable command.
+fn coalesce_native_outbound(
+    mut cmd: NativeOutbound,
+    out_rx: &mut mpsc::UnboundedReceiver<NativeOutbound>,
+    last_rel_button_mask: u8,
+) -> [Option<NativeOutbound>; 2] {
+    let mut trailing_cmd: Option<NativeOutbound> = None;
+    if let NativeOutbound::Mouse {
+        button_mask: mask0,
+        wheel_delta_y: 0,
+        wheel_delta_x: 0,
+        ..
+    } = cmd
+    {
+        while let Ok(next_cmd) = out_rx.try_recv() {
+            if let NativeOutbound::Mouse {
+                button_mask: m2,
+                wheel_delta_y: 0,
+                wheel_delta_x: 0,
+                ..
+            } = next_cmd
+                && m2 == mask0
+            {
+                cmd = next_cmd;
+                continue;
+            }
+            trailing_cmd = Some(next_cmd);
+            break;
+        }
+    } else if let NativeOutbound::MonitorMouse {
+        monitor_index: mon0,
+        button_mask: mask0,
+        wheel_delta_y: 0,
+        wheel_delta_x: 0,
+        ..
+    } = cmd
+    {
+        while let Ok(next_cmd) = out_rx.try_recv() {
+            if let NativeOutbound::MonitorMouse {
+                monitor_index: mon2,
+                button_mask: m2,
+                wheel_delta_y: 0,
+                wheel_delta_x: 0,
+                ..
+            } = next_cmd
+                && mon2 == mon0
+                && m2 == mask0
+            {
+                cmd = next_cmd;
+                continue;
+            }
+            trailing_cmd = Some(next_cmd);
+            break;
+        }
+    } else if let NativeOutbound::RelativeMouse {
+        dx: mut acc_dx,
+        dy: mut acc_dy,
+        button_mask: mask0,
+        wheel_delta_y: 0,
+        wheel_delta_x: 0,
+    } = cmd
+        && mask0 == last_rel_button_mask
+    {
+        while let Ok(next_cmd) = out_rx.try_recv() {
+            if let NativeOutbound::RelativeMouse {
+                dx: dx2,
+                dy: dy2,
+                button_mask: m2,
+                wheel_delta_y: 0,
+                wheel_delta_x: 0,
+            } = next_cmd
+                && m2 == mask0
+            {
+                let (nx, ny) = coalesce_relative_mouse_deltas(acc_dx, acc_dy, dx2, dy2);
+                acc_dx = nx;
+                acc_dy = ny;
+                continue;
+            }
+            trailing_cmd = Some(next_cmd);
+            break;
+        }
+        cmd = NativeOutbound::RelativeMouse {
+            dx: acc_dx,
+            dy: acc_dy,
+            button_mask: mask0,
+            wheel_delta_y: 0,
+            wheel_delta_x: 0,
+        };
+    } else if let NativeOutbound::PenEvent(ref pe0) = cmd
+        && pe0.phase == PenPhase::HoverMove
+    {
+        let mon0 = pe0.monitor_index;
+        let flags0 = pe0.pen_flags;
+        while let Ok(next_cmd) = out_rx.try_recv() {
+            if let NativeOutbound::PenEvent(pe2) = next_cmd
+                && pe2.phase == PenPhase::HoverMove
+                && pe2.monitor_index == mon0
+                && pe2.pen_flags == flags0
+            {
+                cmd = NativeOutbound::PenEvent(pe2);
+                continue;
+            }
+            trailing_cmd = Some(next_cmd);
+            break;
+        }
+    } else if let NativeOutbound::PinchGesture(mut pg0) = cmd
+        && pg0.phase == PinchPhase::Update
+    {
+        while let Ok(next_cmd) = out_rx.try_recv() {
+            if let NativeOutbound::PinchGesture(pg2) = next_cmd
+                && pg2.phase == PinchPhase::Update
+                && pg2.monitor_index == pg0.monitor_index
+                && pg2.flags == pg0.flags
+            {
+                pg0.x = pg2.x;
+                pg0.y = pg2.y;
+                pg0.scale_delta_ppm =
+                    coalesce_pinch_scale_ppm(pg0.scale_delta_ppm, pg2.scale_delta_ppm);
+                continue;
+            }
+            trailing_cmd = Some(next_cmd);
+            break;
+        }
+        cmd = NativeOutbound::PinchGesture(pg0);
+    }
+    [Some(cmd), trailing_cmd]
+}
+
+fn convert_outbound_to_wire(
+    item: NativeOutbound,
+    caps: OutboundCapabilityMask,
+    last_rel_button_mask: &mut u8,
+    subscribed_list: &Arc<Mutex<Vec<u32>>>,
+    subscribed_gen: &Arc<AtomicU64>,
+    max_bitrate_kbps: &Arc<AtomicU32>,
+) -> ConvertedOutbound {
+    let msg = match item {
+        NativeOutbound::Mouse {
+            x,
+            y,
+            button_mask,
+            wheel_delta_y,
+            wheel_delta_x,
+        } => NativeMessage::MouseEvent {
+            x,
+            y,
+            button_mask,
+            wheel_delta_y,
+            wheel_delta_x,
+        },
+        NativeOutbound::MonitorMouse {
+            monitor_index,
+            x,
+            y,
+            button_mask,
+            wheel_delta_y,
+            wheel_delta_x,
+        } => {
+            if !caps.multi_monitor {
+                return ConvertedOutbound::Skip;
+            }
+            NativeMessage::MonitorMouseEvent {
+                monitor_index,
+                x,
+                y,
+                button_mask,
+                wheel_delta_y,
+                wheel_delta_x,
+            }
+        }
+        NativeOutbound::RelativeMouse {
+            dx,
+            dy,
+            button_mask,
+            wheel_delta_y,
+            wheel_delta_x,
+        } => {
+            if !caps.relative_mouse {
+                return ConvertedOutbound::Skip;
+            }
+            let clean_mask = button_mask & RELATIVE_MOUSE_BUTTON_MASK;
+            *last_rel_button_mask = clean_mask;
+            NativeMessage::RelativeMouseEvent {
+                dx: dx.clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX),
+                dy: dy.clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX),
+                button_mask: clean_mask,
+                wheel_delta_y,
+                wheel_delta_x,
+            }
+        }
+        NativeOutbound::PenEvent(ev) => {
+            if !caps.pen_input {
+                return ConvertedOutbound::Skip;
+            }
+            NativeMessage::PenEvent(ev.sanitized())
+        }
+        NativeOutbound::PinchGesture(ev) => {
+            if !caps.precision_gesture {
+                return ConvertedOutbound::Skip;
+            }
+            NativeMessage::PinchGestureEvent(ev.sanitized())
+        }
+        NativeOutbound::AnnotationEvent(ev) => {
+            if !caps.annotations {
+                return ConvertedOutbound::Skip;
+            }
+            NativeMessage::AnnotationEvent(ev.sanitized())
+        }
+        NativeOutbound::SupportChatMessage(msg) => {
+            if !caps.support_chat {
+                return ConvertedOutbound::Skip;
+            }
+            let Ok(clean) = msg.validated() else {
+                return ConvertedOutbound::Skip;
+            };
+            NativeMessage::SupportChatMessage(clean)
+        }
+        NativeOutbound::Key { keysym, pressed } => NativeMessage::KeyEvent { keysym, pressed },
+        NativeOutbound::Clipboard(text) => NativeMessage::ClipboardSet(text),
+        NativeOutbound::ClipboardImage(img) => {
+            return if caps.clipboard_image {
+                ConvertedOutbound::ClipboardImage(img)
+            } else {
+                ConvertedOutbound::Skip
+            };
+        }
+        NativeOutbound::SelectMonitor(idx) => NativeMessage::SelectMonitor(idx),
+        NativeOutbound::SubscribeMonitors(monitors) => {
+            if !caps.multi_monitor {
+                return ConvertedOutbound::Skip;
+            }
+            let payload = SubscribeMonitorsPayload::new(monitors);
+            {
+                let mut guard = subscribed_list
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *guard = payload.monitors.clone();
+            }
+            subscribed_gen.fetch_add(1, Ordering::Release);
+            NativeMessage::SubscribeMonitors(payload)
+        }
+        NativeOutbound::RequestKeyframe => NativeMessage::RequestKeyframe,
+        NativeOutbound::FileUpload { filename, data } => {
+            NativeMessage::FileUpload { filename, data }
+        }
+        NativeOutbound::SetAudio(enabled) => {
+            if !caps.audio {
+                return ConvertedOutbound::Skip;
+            }
+            NativeMessage::SetAudio(enabled)
+        }
+        NativeOutbound::UiTreeRequest(req) => {
+            if !caps.ui_automation {
+                return ConvertedOutbound::Skip;
+            }
+            NativeMessage::UiTreeRequest(req)
+        }
+        NativeOutbound::HostUpdateRequest(req) => {
+            if !caps.remote_update {
+                return ConvertedOutbound::Skip;
+            }
+            NativeMessage::HostUpdateRequest(req)
+        }
+        NativeOutbound::FileListRequest(req) => {
+            if !caps.file_transfer_v2 {
+                return ConvertedOutbound::Skip;
+            }
+            NativeMessage::FileListRequest(req)
+        }
+        NativeOutbound::FileTransferBegin(mut req) => {
+            if !caps.file_transfer_v2 {
+                return ConvertedOutbound::Skip;
+            }
+            if !caps.file_browser {
+                if req.relative_path.is_some() || req.remote_dir.is_some() {
+                    return ConvertedOutbound::Skip;
+                }
+                req.resume_key = None;
+                req.resume_offset = None;
+                req.resume_prefix_sha256 = None;
+            }
+            NativeMessage::FileTransferBegin(req)
+        }
+        NativeOutbound::FileTransferCancel(req) => {
+            if !caps.file_transfer_v2 {
+                return ConvertedOutbound::Skip;
+            }
+            NativeMessage::FileTransferCancel(req)
+        }
+        NativeOutbound::PowerActionRequest(req) => {
+            if !caps.power_actions {
+                return ConvertedOutbound::Skip;
+            }
+            NativeMessage::PowerActionRequest(req)
+        }
+        NativeOutbound::DisplayModeRequest(req) => {
+            if !caps.display_resize {
+                return ConvertedOutbound::Skip;
+            }
+            NativeMessage::DisplayModeRequest(req)
+        }
+        NativeOutbound::PrivacyCurtainRequest(req) => {
+            if !caps.privacy_curtain {
+                return ConvertedOutbound::Skip;
+            }
+            NativeMessage::PrivacyCurtainRequest(req)
+        }
+        NativeOutbound::VideoCodecConfig(cfg) => {
+            if !caps.video_codec {
+                return ConvertedOutbound::Skip;
+            }
+            max_bitrate_kbps.store(cfg.max_bitrate_kbps, Ordering::Release);
+            NativeMessage::VideoCodecConfig(cfg)
+        }
+        NativeOutbound::WindowControlRequest(req) => {
+            if !caps.window_control {
+                return ConvertedOutbound::Skip;
+            }
+            NativeMessage::WindowControlRequest(req)
+        }
+        NativeOutbound::ShellControl(ctrl) => {
+            if !caps.remote_shell_and_owner {
+                return ConvertedOutbound::Skip;
+            }
+            NativeMessage::ShellControl(ctrl)
+        }
+        NativeOutbound::FileBrowserRequest(req) => {
+            if !caps.file_browser {
+                return ConvertedOutbound::Skip;
+            }
+            NativeMessage::FileBrowserRequest(req)
+        }
+        NativeOutbound::Close => return ConvertedOutbound::Close,
+    };
+    ConvertedOutbound::Message(Box::new(msg))
+}
+
+/// Cancel-safe bounded QUIC lane enqueue that immediately yields on `writer_shutdown` or any
+/// fatal lane writer error so a backpressured lane can never stall `Close` or teardown.
+async fn send_quic_lane_or_abort<T>(
+    tx: &mpsc::Sender<T>,
+    item: T,
+    writer_shutdown: &mut watch::Receiver<bool>,
+    q_err_rx: &mut mpsc::Receiver<String>,
+    fatal_err: &mut Option<String>,
+) -> bool {
+    if is_watch_true_or_closed(writer_shutdown) {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_watch_true_or_closed(writer_shutdown) => false,
+        err_opt = q_err_rx.recv() => {
+            if let Some(err) = err_opt {
+                *fatal_err = Some(err);
+            }
+            false
+        }
+        permit = tx.reserve() => {
+            match permit {
+                Ok(p) => {
+                    p.send(item);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+    }
+}
+
+async fn dial_tcp_tls_transport(
+    host: &HostConfig,
+    clean_host: &str,
+    addr: &str,
+    transport_timeout: Duration,
+) -> Result<ClientNativeTransport, String> {
+    let ssh_enabled = host.ssh_tunnel.as_ref().is_some_and(|s| s.enabled);
+    let transport = connect_host_transport(host, transport_timeout)
+        .await
+        .map_err(|e| format!("Failed connecting to VersyxDesk Native host at {addr}: {e}"))?;
+
+    let tls_cfg = build_client_tls_config();
+    let connector = TlsConnector::from(tls_cfg);
+    let server_name = if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        ServerName::IpAddress(ip.into())
+    } else {
+        ServerName::try_from(clean_host.to_string())
+            .unwrap_or_else(|_| ServerName::try_from("versyxdesk.local".to_string()).unwrap())
+    };
+
+    let tls_stream = tokio::time::timeout(
+        Duration::from_secs(10),
+        connector.connect(server_name, transport),
+    )
+    .await
+    .map_err(|_| format!("TLS handshake timed out with {addr}"))?
+    .map_err(|e| format!("TLS handshake failed with {addr}: {e}"))?;
+
+    let cert_sha256 = {
+        let (_, tls_conn) = tls_stream.get_ref();
+        let leaf = tls_conn
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .ok_or_else(|| "VersyxDesk Native host presented no TLS certificate".to_string())?;
+        cert_sha256_bytes(leaf.as_ref())
+    };
+
+    Ok(ClientNativeTransport::TcpTls {
+        tls_stream: Box::new(tls_stream),
+        cert_sha256,
+        kind: if ssh_enabled {
+            ActiveTransportKind::SshTcp
+        } else {
+            ActiveTransportKind::Tcp
+        },
+    })
+}
+
+async fn dial_quic_transport(
+    clean_host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<ClientNativeTransport, String> {
+    let (endpoint, conn) = connect_quic_peer(clean_host, port, timeout).await?;
+    let cert_sha256 = match extract_quic_peer_cert_sha256(&conn) {
+        Ok(fp) => fp,
+        Err(err) => {
+            endpoint.close(
+                QuicVarInt::from_u32(QUIC_ERR_GRACEFUL_CLOSE),
+                b"missing cert",
+            );
+            return Err(err);
+        }
+    };
+    Ok(ClientNativeTransport::Quic {
+        endpoint,
+        conn,
+        cert_sha256,
+    })
+}
+
+/// Establishes either QUIC (UDP + TLS 1.3) or TLS-over-TCP per `host.transport_mode`.
+/// In `Auto` mode, races ONLY the transport + TLS 1.3 handshake (with a 150 ms QUIC head-start,
+/// cancelling the delay immediately on fast QUIC failure) and immediately drops the losing
+/// transport BEFORE sending `ClientAuth` so Knock-to-Connect and `AuthRateLimiter` never observe
+/// duplicate attempts.
+async fn connect_native_transport_with_mode(
+    host: &HostConfig,
+    clean_host: &str,
+    addr: &str,
+    port: u16,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<Option<ClientNativeTransport>, String> {
+    let ssh_enabled = host.ssh_tunnel.as_ref().is_some_and(|s| s.enabled);
+    let mode = host.transport_mode.unwrap_or(NativeTransportMode::Auto);
+    let transport_timeout = if ssh_enabled {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(10)
+    };
+
+    if ssh_enabled {
+        if mode == NativeTransportMode::Quic {
+            return Err(
+                "QUIC (UDP) transport cannot be used over an SSH Jump Host tunnel (SSH forwards TCP only). Switch Transport to Auto or TCP."
+                    .into(),
+            );
+        }
+        return tokio::select! {
+            biased;
+            _ = wait_watch_true_or_closed(shutdown_rx) => Ok(None),
+            res = dial_tcp_tls_transport(host, clean_host, addr, transport_timeout) => res.map(Some),
+        };
+    }
+
+    match mode {
+        NativeTransportMode::Tcp => tokio::select! {
+            biased;
+            _ = wait_watch_true_or_closed(shutdown_rx) => Ok(None),
+            res = dial_tcp_tls_transport(host, clean_host, addr, transport_timeout) => res.map(Some),
+        },
+        NativeTransportMode::Quic => tokio::select! {
+            biased;
+            _ = wait_watch_true_or_closed(shutdown_rx) => Ok(None),
+            res = dial_quic_transport(clean_host, port, transport_timeout) => res.map(Some),
+        },
+        NativeTransportMode::Auto => {
+            let race_start = tokio::time::Instant::now();
+            let quic_fut = dial_quic_transport(clean_host, port, transport_timeout);
+            tokio::pin!(quic_fut);
+
+            // Phase 1: Happy-Eyeballs QUIC head-start (cancelled immediately on QUIC success or fast failure).
+            let mut quic_err: Option<String> = None;
+            let stagger = tokio::time::sleep(QUIC_AUTO_STAGGER_DELAY);
+            tokio::pin!(stagger);
+            tokio::select! {
+                biased;
+                _ = wait_watch_true_or_closed(shutdown_rx) => {
+                    return Ok(None);
+                }
+                res = &mut quic_fut => {
+                    match res {
+                        Ok(t) => return Ok(Some(t)),
+                        Err(err) => quic_err = Some(err),
+                    }
+                }
+                _ = &mut stagger => {}
+            }
+
+            // If QUIC already failed fast during the head-start, fall straight back to TCP+TLS.
+            if let Some(q_err) = quic_err {
+                return tokio::select! {
+                    biased;
+                    _ = wait_watch_true_or_closed(shutdown_rx) => Ok(None),
+                    res = dial_tcp_tls_transport(host, clean_host, addr, transport_timeout) => {
+                        res.map(Some)
+                            .map_err(|tcp_err| format!("{tcp_err} (QUIC also failed: {q_err})"))
+                    }
+                };
+            }
+
+            // Phase 2: Race TCP+TLS alongside the still-in-flight QUIC attempt; first winner drops loser.
+            // If TCP fails while QUIC is still silent (e.g. dead port where UDP Initials get no reply),
+            // grant QUIC a bounded grace window (250 ms loopback / 850 ms LAN & WAN) so dead ports
+            // fail promptly while UDP-only firewalls still complete 1-RTT handshakes.
+            let min_grace_on_tcp_err = if is_loopback_target(clean_host) {
+                QUIC_AUTO_MIN_GRACE_LOOPBACK_ON_TCP_ERR
+            } else {
+                QUIC_AUTO_MIN_GRACE_REMOTE_ON_TCP_ERR
+            };
+            let tcp_fut = dial_tcp_tls_transport(host, clean_host, addr, transport_timeout);
+            tokio::pin!(tcp_fut);
+            let mut quic_failed: Option<String> = None;
+            let mut tcp_failed: Option<String> = None;
+            let mut quic_grace_deadline: Option<tokio::time::Instant> = None;
+            loop {
+                let grace_sleep = async {
+                    if let Some(dl) = quic_grace_deadline {
+                        tokio::time::sleep_until(dl).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = wait_watch_true_or_closed(shutdown_rx) => {
+                        return Ok(None);
+                    }
+                    res = &mut quic_fut, if quic_failed.is_none() => {
+                        match res {
+                            Ok(t) => return Ok(Some(t)),
+                            Err(err) => {
+                                quic_failed = Some(err);
+                                if let Some(t_err) = tcp_failed {
+                                    return Err(format!(
+                                        "{t_err} (QUIC also failed: {})",
+                                        quic_failed.unwrap_or_default()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    res = &mut tcp_fut, if tcp_failed.is_none() => {
+                        match res {
+                            Ok(t) => return Ok(Some(t)),
+                            Err(err) => {
+                                tcp_failed = Some(err);
+                                if let Some(q_err) = quic_failed {
+                                    return Err(format!(
+                                        "{} (QUIC also failed: {q_err})",
+                                        tcp_failed.unwrap_or_default()
+                                    ));
+                                }
+                                let min_dl = race_start + min_grace_on_tcp_err;
+                                if tokio::time::Instant::now() >= min_dl {
+                                    return Err(format!(
+                                        "{} (QUIC handshake timed out)",
+                                        tcp_failed.unwrap_or_default()
+                                    ));
+                                }
+                                quic_grace_deadline = Some(min_dl);
+                            }
+                        }
+                    }
+                    _ = grace_sleep, if quic_grace_deadline.is_some() => {
+                        return Err(format!(
+                            "{} (QUIC handshake timed out)",
+                            tcp_failed.unwrap_or_default()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_direct_native_loop(
     host: HostConfig,
@@ -1530,56 +2424,71 @@ async fn run_direct_native_loop(
         Ok(ip) => std::net::SocketAddr::new(ip, port).to_string(),
         Err(_) => format!("{clean_host}:{port}"),
     };
-    let transport_timeout = if host.ssh_tunnel.as_ref().is_some_and(|s| s.enabled) {
-        Duration::from_secs(15)
-    } else {
-        Duration::from_secs(10)
-    };
-    let transport = connect_host_transport(&host, transport_timeout)
-        .await
-        .map_err(|e| format!("Failed connecting to VersyxDesk Native host at {addr}: {e}"))?;
 
-    let tls_cfg = build_client_tls_config();
-    let connector = TlsConnector::from(tls_cfg);
-    let server_name = if let Ok(ip) = clean_host.parse::<IpAddr>() {
-        ServerName::IpAddress(ip.into())
-    } else {
-        ServerName::try_from(clean_host.to_string())
-            .unwrap_or_else(|_| ServerName::try_from("versyxdesk.local".to_string()).unwrap())
+    let Some(established) =
+        connect_native_transport_with_mode(&host, clean_host, &addr, port, &mut shutdown_rx).await?
+    else {
+        return Ok(());
     };
 
-    let tls_stream = tokio::time::timeout(
-        Duration::from_secs(10),
-        connector.connect(server_name, transport),
-    )
-    .await
-    .map_err(|_| format!("TLS handshake timed out with {addr}"))?
-    .map_err(|e| format!("TLS handshake failed with {addr}: {e}"))?;
-
-    // Extract exact negotiated TLS server certificate SHA-256 for pinning & channel-bound mutual auth
-    let server_cert_sha256 = {
-        let (_, tls_conn) = tls_stream.get_ref();
-        let leaf = tls_conn
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .ok_or_else(|| "VersyxDesk Native host presented no TLS certificate".to_string())?;
-        cert_sha256_bytes(leaf.as_ref())
-    };
-
-    // Enforce pre-auth TLS certificate pinning (e.g. from versyxdesk:// pairing URI) BEFORE sending ClientAuth.
-    if let Some(ref pinned) = host.pinned_cert_sha256
-        && !pinned.trim().is_empty()
-    {
-        crate::desktop::discovery::verify_pinned_cert_sha256(pinned, &server_cert_sha256)?;
-    }
-
-    let (raw_reader, mut writer) = tokio::io::split(tls_stream);
-    let mut reader = BufReader::with_capacity(64 * 1024, raw_reader);
+    let (active_transport_kind, server_cert_sha256, _quic_ep_guard, quic_conn, mut reader, mut writer) =
+        match established {
+            ClientNativeTransport::TcpTls {
+                tls_stream,
+                cert_sha256,
+                kind,
+            } => {
+                // Enforce pre-auth TLS certificate pinning BEFORE sending ClientAuth.
+                if let Some(ref pinned) = host.pinned_cert_sha256
+                    && !pinned.trim().is_empty()
+                {
+                    crate::desktop::discovery::verify_pinned_cert_sha256(pinned, &cert_sha256)?;
+                }
+                let (raw_reader, raw_writer) = tokio::io::split(*tls_stream);
+                (
+                    kind,
+                    cert_sha256,
+                    QuicEndpointDropGuard::new(None),
+                    None,
+                    ClientControlRead::Tcp(BufReader::with_capacity(64 * 1024, raw_reader)),
+                    ClientControlWrite::Tcp(raw_writer),
+                )
+            }
+            ClientNativeTransport::Quic {
+                endpoint,
+                conn,
+                cert_sha256,
+            } => {
+                let ep_guard = QuicEndpointDropGuard::new(Some(endpoint));
+                // Enforce pre-auth TLS certificate pinning BEFORE opening any QUIC stream or sending ClientAuth.
+                if let Some(ref pinned) = host.pinned_cert_sha256
+                    && !pinned.trim().is_empty()
+                {
+                    crate::desktop::discovery::verify_pinned_cert_sha256(pinned, &cert_sha256)?;
+                }
+                let (mut ctrl_send, ctrl_recv) = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    conn.open_bi(),
+                )
+                .await
+                .map_err(|_| format!("Timed out opening QUIC control stream with {addr}"))?
+                .map_err(|e| format!("Failed opening QUIC control stream with {addr}: {e}"))?;
+                write_lane_header(&mut ctrl_send, QuicLaneId::Control).await?;
+                (
+                    ActiveTransportKind::Quic,
+                    cert_sha256,
+                    ep_guard,
+                    Some(conn),
+                    ClientControlRead::Quic(BufReader::with_capacity(64 * 1024, ctrl_recv)),
+                    ClientControlWrite::Quic(ctrl_send),
+                )
+            }
+        };
 
     // 1. Read ServerHello (strict pre-auth packet size cap)
     let hello = match tokio::time::timeout(
         Duration::from_secs(10),
-        read_native_message_with_limit(&mut reader, MAX_PREAUTH_PACKET_BYTES * 8),
+        reader.read_msg_with_limit(MAX_PREAUTH_PACKET_BYTES * 8),
     )
     .await
     .map_err(|_| "Timed out waiting for VersyxDesk Native ServerHello".to_string())??
@@ -1613,9 +2522,8 @@ async fn run_direct_native_loop(
     let client_video_caps = tokio::task::spawn_blocking(|| probe_client_video_capabilities().clone())
         .await
         .unwrap_or_default();
-    write_native_message(
-        &mut writer,
-        &NativeMessage::ClientAuth(ClientAuthPayload {
+    writer
+        .write_msg(&NativeMessage::ClientAuth(ClientAuthPayload {
             hmac_sha256: proof,
             client_nonce,
             client_name: "VersyxDesk".to_string(),
@@ -1643,9 +2551,8 @@ async fn run_direct_native_loop(
             attended_support_capable: true,
             remote_shell_capable: true,
             file_browser_capable: true,
-        }),
-    )
-    .await?;
+        }))
+        .await?;
 
     // 3. Read optional single `0x41 AuthPending` (Attended Knock-to-Connect) then `0x03 AuthResult`
     //    & verify mutual server proof (post-auth host metadata lives strictly in AuthResult).
@@ -1654,16 +2561,13 @@ async fn run_direct_native_loop(
     let auth = loop {
         let next_msg = tokio::select! {
             biased;
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    let _ = tokio::time::timeout(Duration::from_millis(200), writer.shutdown()).await;
-                    return Ok(());
-                }
-                continue;
+            _ = wait_watch_true_or_closed(&mut shutdown_rx) => {
+                writer.shutdown_graceful().await;
+                return Ok(());
             }
             res = tokio::time::timeout(
                 auth_read_timeout,
-                read_native_message_with_limit(&mut reader, MAX_PREAUTH_PACKET_BYTES * 8),
+                reader.read_msg_with_limit(MAX_PREAUTH_PACKET_BYTES * 8),
             ) => {
                 res.map_err(|_| {
                     if saw_auth_pending {
@@ -1936,6 +2840,7 @@ async fn run_direct_native_loop(
             remote_shell_allowed: host_remote_shell_allowed,
             file_browser_supported: host_file_browser_supported,
             file_browser_allowed: host_file_browser_allowed,
+            active_transport: active_transport_kind,
         })
         .await;
 
@@ -1946,13 +2851,62 @@ async fn run_direct_native_loop(
     let subscribed_monitors_gen = Arc::new(AtomicU64::new(0));
     let last_configured_max_bitrate_kbps = Arc::new(AtomicU32::new(0));
 
+    // When running over QUIC, eagerly open the `Bulk` bidi lane (`0x06`, priority -10) right after
+    // auth if the host supports v2 chunked transfers so downloads & uploads never wait on lazy
+    // stream setup; otherwise `Bulk` opens lazily on the first legacy `FileUpload` (`0x25`).
+    // Oneshot handoffs pass the Bulk and lazily-opened Shell bidi recv halves to the inbound tasks.
+    let (quic_bulk_recv_tx, quic_bulk_recv_rx) = oneshot::channel::<QuicRecvStream>();
+    let (quic_bulk_send_init, quic_bulk_recv_tx_lazy) = match (
+        &quic_conn,
+        host_file_transfer_v2_supported,
+    ) {
+        (Some(conn), true) => {
+            let (mut b_send, b_recv) = tokio::time::timeout(Duration::from_secs(5), conn.open_bi())
+                .await
+                .map_err(|_| "Timed out opening QUIC Bulk stream".to_string())?
+                .map_err(|e| format!("Failed opening QUIC Bulk stream: {e}"))?;
+            write_lane_header(&mut b_send, QuicLaneId::Bulk).await?;
+            let _ = quic_bulk_recv_tx.send(b_recv);
+            (Some(b_send), None)
+        }
+        (Some(_), false) => (None, Some(quic_bulk_recv_tx)),
+        (None, _) => (None, None),
+    };
+    let (quic_shell_recv_tx, quic_shell_recv_rx) = oneshot::channel::<QuicRecvStream>();
+    let quic_extra_rx_bytes = Arc::new(AtomicU64::new(0));
+    let quic_extra_audio_bytes = Arc::new(AtomicU64::new(0));
+
+    let outbound_caps = OutboundCapabilityMask {
+        audio: host_audio_supported,
+        clipboard_image: host_clipboard_image_supported,
+        ui_automation: host_ui_automation_supported,
+        remote_update: host_remote_update_supported,
+        multi_monitor: host_multi_monitor_supported,
+        file_transfer_v2: host_file_transfer_v2_supported,
+        power_actions: host_power_actions_supported,
+        display_resize: host_display_resize_supported,
+        privacy_curtain: host_privacy_curtain_supported,
+        video_codec: host_video_codec_supported,
+        window_control: host_window_control_supported,
+        relative_mouse: host_relative_mouse_supported,
+        pen_input: host_pen_input_supported,
+        precision_gesture: host_precision_gesture_supported,
+        annotations: host_annotations_supported,
+        support_chat: host_support_chat_supported,
+        remote_shell_and_owner: host_remote_shell_supported && host_is_owner_token,
+        file_browser: host_file_browser_supported,
+    };
+
     // Dedicated writer task (never shares select! with read_native_message so large multi-chunk
-    // TLS frames can NEVER be cancelled mid-packet by keepalives or mouse input!).
+    // frames can NEVER be cancelled mid-packet by keepalives or mouse input!).
+    // Over QUIC, dispatches onto 4 independent prioritized lanes (Control +30, Input +25,
+    // Shell 0, Bulk -10) so 2 GiB uploads or clipboard images never delay mouse/keyboard input.
     let mut writer_shutdown = shutdown_rx.clone();
     let writer_last_ping_us = last_ping_us.clone();
     let writer_subscribed_list = subscribed_monitors_list.clone();
     let writer_subscribed_gen = subscribed_monitors_gen.clone();
     let writer_max_bitrate_kbps = last_configured_max_bitrate_kbps.clone();
+    let writer_quic_conn = quic_conn.clone();
     let writer_task = tokio::spawn(async move {
         // Send an initial ping quickly (~250ms) so live RTT populates immediately, then every 2s.
         let first_tick = tokio::time::Instant::now() + Duration::from_millis(250);
@@ -1963,388 +2917,500 @@ async fn run_direct_native_loop(
         let mut bulk_closed = false;
         let mut last_rel_button_mask: u8 = 0;
 
-        loop {
-            tokio::select! {
-                biased;
-                _ = writer_shutdown.changed() => {
-                    if *writer_shutdown.borrow() {
-                        break;
+        match writer {
+            ClientControlWrite::Tcp(mut tcp_writer) => {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = wait_watch_true_or_closed(&mut writer_shutdown) => {
+                            break;
+                        }
+                        _ = keepalive.tick() => {
+                            let sent_us = (conn_epoch.elapsed().as_micros() as u64).max(1);
+                            writer_last_ping_us.store(sent_us, Ordering::Release);
+                            write_native_message(&mut tcp_writer, &NativeMessage::Ping(sent_us)).await?;
+                        }
+                        maybe_out = out_rx.recv() => {
+                            let Some(cmd) = maybe_out else {
+                                break;
+                            };
+                            let mut pending =
+                                coalesce_native_outbound(cmd, &mut out_rx, last_rel_button_mask);
+                            for slot in &mut pending {
+                                let Some(item) = slot.take() else { continue };
+                                match convert_outbound_to_wire(
+                                    item,
+                                    outbound_caps,
+                                    &mut last_rel_button_mask,
+                                    &writer_subscribed_list,
+                                    &writer_subscribed_gen,
+                                    &writer_max_bitrate_kbps,
+                                ) {
+                                    ConvertedOutbound::Message(wire_msg) => {
+                                        write_native_message(&mut tcp_writer, &wire_msg).await?;
+                                    }
+                                    ConvertedOutbound::ClipboardImage(img) => {
+                                        write_clipboard_image_set(&mut tcp_writer, &img).await?;
+                                    }
+                                    ConvertedOutbound::Skip => continue,
+                                    ConvertedOutbound::Close => {
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_millis(250),
+                                            tcp_writer.shutdown(),
+                                        )
+                                        .await;
+                                        return Ok::<(), String>(());
+                                    }
+                                }
+                            }
+                        }
+                        maybe_shell = shell_in_rx.recv(), if !shell_in_closed => {
+                            match maybe_shell {
+                                Some(io) => {
+                                    if outbound_caps.remote_shell_and_owner {
+                                        write_native_message(&mut tcp_writer, &NativeMessage::ShellInput(io))
+                                            .await?;
+                                    }
+                                }
+                                None => {
+                                    shell_in_closed = true;
+                                }
+                            }
+                        }
+                        maybe_chunk = bulk_rx.recv(), if !bulk_closed => {
+                            match maybe_chunk {
+                                Some(chunk) => {
+                                    if outbound_caps.file_transfer_v2 {
+                                        write_native_message(
+                                            &mut tcp_writer,
+                                            &NativeMessage::FileChunkUpload(chunk),
+                                        )
+                                        .await?;
+                                    }
+                                }
+                                None => {
+                                    bulk_closed = true;
+                                }
+                            }
+                        }
                     }
                 }
-                _ = keepalive.tick() => {
-                    let sent_us = (conn_epoch.elapsed().as_micros() as u64).max(1);
-                    writer_last_ping_us.store(sent_us, Ordering::Release);
-                    write_native_message(&mut writer, &NativeMessage::Ping(sent_us)).await?;
+                // Send TLS close_notify so the host sees a clean EOF instead of unexpected-eof.
+                let _ = tokio::time::timeout(Duration::from_millis(250), tcp_writer.shutdown()).await;
+                Ok::<(), String>(())
+            }
+            ClientControlWrite::Quic(mut ctrl_send) => {
+                let conn = writer_quic_conn.expect("quic_conn present for Quic writer");
+                let (q_ctrl_tx, mut q_ctrl_rx) = mpsc::channel::<QuicClientCtrlItem>(64);
+                let (q_input_tx, mut q_input_rx) = mpsc::channel::<Box<NativeMessage>>(64);
+                let (q_shell_ctrl_tx, mut q_shell_ctrl_rx) = mpsc::channel::<Box<NativeMessage>>(32);
+                let (q_bulk_tx, mut q_bulk_rx) = mpsc::channel::<Box<NativeMessage>>(8);
+                let (q_err_tx, mut q_err_rx) = mpsc::channel::<String>(4);
+                let (sub_stop_tx, sub_stop_rx) = watch::channel(false);
+                let mut lane_writers = ClientAbortOnDrop::new();
+
+                // Control lane writer (+30): keepalive Pings + Control + ClipboardImage
+                {
+                    let c_conn = conn.clone();
+                    let c_err = q_err_tx.clone();
+                    let c_ping_us = writer_last_ping_us.clone();
+                    let mut stop_rx = sub_stop_rx.clone();
+                    lane_writers.push(tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = wait_watch_true_or_closed(&mut stop_rx) => {
+                                    break;
+                                }
+                                _ = keepalive.tick() => {
+                                    let sent_us = (conn_epoch.elapsed().as_micros() as u64).max(1);
+                                    c_ping_us.store(sent_us, Ordering::Release);
+                                    if let Err(err) = write_native_message(
+                                        &mut ctrl_send,
+                                        &NativeMessage::Ping(sent_us),
+                                    )
+                                    .await
+                                    {
+                                        if !is_graceful_quic_close(&c_conn) {
+                                            let _ = c_err.send(err).await;
+                                        }
+                                        break;
+                                    }
+                                }
+                                item_opt = q_ctrl_rx.recv() => {
+                                    let Some(item) = item_opt else {
+                                        break;
+                                    };
+                                    let res = match item {
+                                        QuicClientCtrlItem::Message(m) => {
+                                            write_native_message(&mut ctrl_send, &m).await
+                                        }
+                                        QuicClientCtrlItem::ClipboardImage(img) => {
+                                            write_clipboard_image_set(&mut ctrl_send, &img).await
+                                        }
+                                    };
+                                    if let Err(err) = res {
+                                        if !is_graceful_quic_close(&c_conn) {
+                                            let _ = c_err.send(err).await;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = ctrl_send.finish();
+                    }));
                 }
-                maybe_out = out_rx.recv() => {
-                    let Some(mut cmd) = maybe_out else {
-                        break;
-                    };
-                    // Coalesce burst pure-motion mouse moves (same button_mask, zero wheel) into latest coords!
-                    let mut trailing_cmd: Option<NativeOutbound> = None;
-                    if let NativeOutbound::Mouse { button_mask: mask0, wheel_delta_y: 0, wheel_delta_x: 0, .. } = cmd {
-                        while let Ok(next_cmd) = out_rx.try_recv() {
-                            if let NativeOutbound::Mouse { button_mask: m2, wheel_delta_y: 0, wheel_delta_x: 0, .. } = next_cmd
-                                && m2 == mask0
+
+                // Input Uni lane writer (+25, lazily opened on first mouse/key/pen/pinch)
+                {
+                    let i_conn = conn.clone();
+                    let i_err = q_err_tx.clone();
+                    let mut stop_rx = sub_stop_rx.clone();
+                    lane_writers.push(tokio::spawn(async move {
+                        let mut input_stream: Option<QuicSendStream> = None;
+                        loop {
+                            let msg = tokio::select! {
+                                biased;
+                                _ = wait_watch_true_or_closed(&mut stop_rx) => {
+                                    break;
+                                }
+                                opt = q_input_rx.recv() => match opt {
+                                    Some(m) => m,
+                                    None => break,
+                                },
+                            };
+                            if input_stream.is_none() {
+                                match i_conn.open_uni().await {
+                                    Ok(mut s) => {
+                                        if let Err(err) =
+                                            write_lane_header(&mut s, QuicLaneId::Input).await
+                                        {
+                                            if !is_graceful_quic_close(&i_conn) {
+                                                let _ = i_err.send(err).await;
+                                            }
+                                            break;
+                                        }
+                                        input_stream = Some(s);
+                                    }
+                                    Err(err) => {
+                                        if !is_graceful_quic_close(&i_conn) {
+                                            let _ = i_err
+                                                .send(format!("QUIC Input open_uni failed: {err}"))
+                                                .await;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(ref mut s) = input_stream
+                                && let Err(err) = write_native_message(s, &msg).await
                             {
-                                cmd = next_cmd;
-                                continue;
+                                if !is_graceful_quic_close(&i_conn) {
+                                    let _ = i_err.send(err).await;
+                                }
+                                break;
                             }
-                            trailing_cmd = Some(next_cmd);
-                            break;
                         }
-                    } else if let NativeOutbound::MonitorMouse {
-                        monitor_index: mon0,
-                        button_mask: mask0,
-                        wheel_delta_y: 0,
-                        wheel_delta_x: 0,
-                        ..
-                    } = cmd
-                    {
-                        while let Ok(next_cmd) = out_rx.try_recv() {
-                            if let NativeOutbound::MonitorMouse {
-                                monitor_index: mon2,
-                                button_mask: m2,
-                                wheel_delta_y: 0,
-                                wheel_delta_x: 0,
-                                ..
-                            } = next_cmd
-                                && mon2 == mon0
-                                && m2 == mask0
-                            {
-                                cmd = next_cmd;
-                                continue;
-                            }
-                            trailing_cmd = Some(next_cmd);
-                            break;
+                        if let Some(mut s) = input_stream {
+                            let _ = s.finish();
                         }
-                    } else if let NativeOutbound::RelativeMouse {
-                        dx: mut acc_dx,
-                        dy: mut acc_dy,
-                        button_mask: mask0,
-                        wheel_delta_y: 0,
-                        wheel_delta_x: 0,
-                    } = cmd
-                        && mask0 == last_rel_button_mask
-                    {
-                        while let Ok(next_cmd) = out_rx.try_recv() {
-                            if let NativeOutbound::RelativeMouse {
-                                dx: dx2,
-                                dy: dy2,
-                                button_mask: m2,
-                                wheel_delta_y: 0,
-                                wheel_delta_x: 0,
-                            } = next_cmd
-                                && m2 == mask0
-                            {
-                                let (nx, ny) =
-                                    coalesce_relative_mouse_deltas(acc_dx, acc_dy, dx2, dy2);
-                                acc_dx = nx;
-                                acc_dy = ny;
-                                continue;
+                    }));
+                }
+
+                // Shell Bidi lane writer (priority 0, lazily opened on first ShellControl/ShellInput)
+                {
+                    let s_conn = conn.clone();
+                    let s_err = q_err_tx.clone();
+                    let mut stop_rx = sub_stop_rx.clone();
+                    let mut shell_recv_tx_slot = Some(quic_shell_recv_tx);
+                    lane_writers.push(tokio::spawn(async move {
+                        let mut shell_send: Option<QuicSendStream> = None;
+                        let mut ctrl_closed = false;
+                        loop {
+                            if ctrl_closed && shell_in_closed {
+                                break;
                             }
-                            trailing_cmd = Some(next_cmd);
-                            break;
-                        }
-                        cmd = NativeOutbound::RelativeMouse {
-                            dx: acc_dx,
-                            dy: acc_dy,
-                            button_mask: mask0,
-                            wheel_delta_y: 0,
-                            wheel_delta_x: 0,
-                        };
-                    } else if let NativeOutbound::PenEvent(ref pe0) = cmd
-                        && pe0.phase == PenPhase::HoverMove
-                    {
-                        let mon0 = pe0.monitor_index;
-                        let flags0 = pe0.pen_flags;
-                        while let Ok(next_cmd) = out_rx.try_recv() {
-                            if let NativeOutbound::PenEvent(pe2) = next_cmd
-                                && pe2.phase == PenPhase::HoverMove
-                                && pe2.monitor_index == mon0
-                                && pe2.pen_flags == flags0
-                            {
-                                cmd = NativeOutbound::PenEvent(pe2);
-                                continue;
-                            }
-                            trailing_cmd = Some(next_cmd);
-                            break;
-                        }
-                    } else if let NativeOutbound::PinchGesture(mut pg0) = cmd
-                        && pg0.phase == PinchPhase::Update
-                    {
-                        while let Ok(next_cmd) = out_rx.try_recv() {
-                            if let NativeOutbound::PinchGesture(pg2) = next_cmd
-                                && pg2.phase == PinchPhase::Update
-                                && pg2.monitor_index == pg0.monitor_index
-                                && pg2.flags == pg0.flags
-                            {
-                                pg0.x = pg2.x;
-                                pg0.y = pg2.y;
-                                pg0.scale_delta_ppm = coalesce_pinch_scale_ppm(
-                                    pg0.scale_delta_ppm,
-                                    pg2.scale_delta_ppm,
-                                );
-                                continue;
-                            }
-                            trailing_cmd = Some(next_cmd);
-                            break;
-                        }
-                        cmd = NativeOutbound::PinchGesture(pg0);
-                    }
-                    let mut pending = [Some(cmd), trailing_cmd];
-                    for slot in &mut pending {
-                        let Some(item) = slot.take() else { continue };
-                        let wire_msg = match item {
-                            NativeOutbound::Mouse { x, y, button_mask, wheel_delta_y, wheel_delta_x } => {
-                                NativeMessage::MouseEvent { x, y, button_mask, wheel_delta_y, wheel_delta_x }
-                            }
-                            NativeOutbound::MonitorMouse {
-                                monitor_index,
-                                x,
-                                y,
-                                button_mask,
-                                wheel_delta_y,
-                                wheel_delta_x,
-                            } => {
-                                // Never send 0x2C MonitorMouseEvent to legacy <= v0.1.13 hosts.
-                                if !host_multi_monitor_supported {
-                                    continue;
+                            let msg = tokio::select! {
+                                biased;
+                                _ = wait_watch_true_or_closed(&mut stop_rx) => {
+                                    break;
                                 }
-                                NativeMessage::MonitorMouseEvent {
-                                    monitor_index,
-                                    x,
-                                    y,
-                                    button_mask,
-                                    wheel_delta_y,
-                                    wheel_delta_x,
-                                }
-                            }
-                            NativeOutbound::RelativeMouse {
-                                dx,
-                                dy,
-                                button_mask,
-                                wheel_delta_y,
-                                wheel_delta_x,
-                            } => {
-                                // Never send 0x36 RelativeMouseEvent to legacy <= v0.1.25 hosts.
-                                if !host_relative_mouse_supported {
-                                    continue;
-                                }
-                                let clean_mask = button_mask & RELATIVE_MOUSE_BUTTON_MASK;
-                                last_rel_button_mask = clean_mask;
-                                NativeMessage::RelativeMouseEvent {
-                                    dx: dx.clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX),
-                                    dy: dy.clamp(-RELATIVE_MOUSE_DELTA_MAX, RELATIVE_MOUSE_DELTA_MAX),
-                                    button_mask: clean_mask,
-                                    wheel_delta_y,
-                                    wheel_delta_x,
-                                }
-                            }
-                            NativeOutbound::PenEvent(ev) => {
-                                // Never send 0x37 PenEvent to legacy <= v0.1.25 hosts.
-                                if !host_pen_input_supported {
-                                    continue;
-                                }
-                                NativeMessage::PenEvent(ev.sanitized())
-                            }
-                            NativeOutbound::PinchGesture(ev) => {
-                                // Never send 0x38 PinchGestureEvent to legacy <= v0.1.25 hosts.
-                                if !host_precision_gesture_supported {
-                                    continue;
-                                }
-                                NativeMessage::PinchGestureEvent(ev.sanitized())
-                            }
-                            NativeOutbound::AnnotationEvent(ev) => {
-                                // Never send 0x39 AnnotationEvent to legacy <= v0.1.26 hosts.
-                                if !host_annotations_supported {
-                                    continue;
-                                }
-                                NativeMessage::AnnotationEvent(ev.sanitized())
-                            }
-                            NativeOutbound::SupportChatMessage(msg) => {
-                                // Never send 0x3A SupportChatMessage to legacy <= v0.1.26 hosts.
-                                if !host_support_chat_supported {
-                                    continue;
-                                }
-                                let Ok(clean) = msg.validated() else {
-                                    continue;
-                                };
-                                NativeMessage::SupportChatMessage(clean)
-                            }
-                            NativeOutbound::Key { keysym, pressed } => NativeMessage::KeyEvent { keysym, pressed },
-                            NativeOutbound::Clipboard(text) => NativeMessage::ClipboardSet(text),
-                            NativeOutbound::ClipboardImage(img) => {
-                                // Never send 0x28 ClipboardImageSet to legacy <= v0.1.7 hosts.
-                                if host_clipboard_image_supported {
-                                    write_clipboard_image_set(&mut writer, &img).await?;
-                                }
-                                continue;
-                            }
-                            NativeOutbound::SelectMonitor(idx) => NativeMessage::SelectMonitor(idx),
-                            NativeOutbound::SubscribeMonitors(monitors) => {
-                                // Never send 0x2B SubscribeMonitors to legacy <= v0.1.13 hosts.
-                                if !host_multi_monitor_supported {
-                                    continue;
-                                }
-                                let payload = SubscribeMonitorsPayload::new(monitors);
-                                {
-                                    let mut guard = writer_subscribed_list
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    *guard = payload.monitors.clone();
-                                }
-                                writer_subscribed_gen.fetch_add(1, Ordering::Release);
-                                NativeMessage::SubscribeMonitors(payload)
-                            }
-                            NativeOutbound::RequestKeyframe => NativeMessage::RequestKeyframe,
-                            NativeOutbound::FileUpload { filename, data } => NativeMessage::FileUpload { filename, data },
-                            NativeOutbound::SetAudio(enabled) => {
-                                // Never send 0x27 SetAudio to legacy hosts that did not advertise audio support.
-                                if !host_audio_supported {
-                                    continue;
-                                }
-                                NativeMessage::SetAudio(enabled)
-                            }
-                            NativeOutbound::UiTreeRequest(req) => {
-                                // Never send 0x29 UiTreeRequest to legacy <= v0.1.8 hosts.
-                                if !host_ui_automation_supported {
-                                    continue;
-                                }
-                                NativeMessage::UiTreeRequest(req)
-                            }
-                            NativeOutbound::HostUpdateRequest(req) => {
-                                // Never send 0x2A HostUpdateRequest to legacy <= v0.1.9 hosts.
-                                if !host_remote_update_supported {
-                                    continue;
-                                }
-                                NativeMessage::HostUpdateRequest(req)
-                            }
-                            NativeOutbound::FileListRequest(req) => {
-                                // Never send 0x2D FileListRequest to legacy <= v0.1.15 hosts.
-                                if !host_file_transfer_v2_supported {
-                                    continue;
-                                }
-                                NativeMessage::FileListRequest(req)
-                            }
-                            NativeOutbound::FileTransferBegin(mut req) => {
-                                if !host_file_transfer_v2_supported {
-                                    continue;
-                                }
-                                // Defense-in-depth legacy <= v0.1.27 guard: never leak M15
-                                // extended fields (`relative_path`/`remote_dir`/`resume_*`) to
-                                // hosts that did not negotiate `file_browser_supported`.
-                                if !host_file_browser_supported {
-                                    if req.relative_path.is_some() || req.remote_dir.is_some() {
+                                opt = q_shell_ctrl_rx.recv(), if !ctrl_closed => match opt {
+                                    Some(m) => *m,
+                                    None => {
+                                        ctrl_closed = true;
                                         continue;
                                     }
-                                    req.resume_key = None;
-                                    req.resume_offset = None;
-                                    req.resume_prefix_sha256 = None;
+                                },
+                                opt = shell_in_rx.recv(), if !shell_in_closed => match opt {
+                                    Some(io) => {
+                                        if !outbound_caps.remote_shell_and_owner {
+                                            continue;
+                                        }
+                                        NativeMessage::ShellInput(io)
+                                    }
+                                    None => {
+                                        shell_in_closed = true;
+                                        continue;
+                                    }
+                                },
+                            };
+                            if shell_send.is_none() {
+                                match s_conn.open_bi().await {
+                                    Ok((mut send, recv)) => {
+                                        if let Err(err) =
+                                            write_lane_header(&mut send, QuicLaneId::Shell).await
+                                        {
+                                            if !is_graceful_quic_close(&s_conn) {
+                                                let _ = s_err.send(err).await;
+                                            }
+                                            break;
+                                        }
+                                        if let Some(tx) = shell_recv_tx_slot.take() {
+                                            let _ = tx.send(recv);
+                                        }
+                                        shell_send = Some(send);
+                                    }
+                                    Err(err) => {
+                                        if !is_graceful_quic_close(&s_conn) {
+                                            let _ = s_err
+                                                .send(format!("QUIC Shell open_bi failed: {err}"))
+                                                .await;
+                                        }
+                                        break;
+                                    }
                                 }
-                                NativeMessage::FileTransferBegin(req)
                             }
-                            NativeOutbound::FileTransferCancel(req) => {
-                                if !host_file_transfer_v2_supported {
-                                    continue;
+                            if let Some(ref mut s) = shell_send
+                                && let Err(err) = write_native_message(s, &msg).await
+                            {
+                                if !is_graceful_quic_close(&s_conn) {
+                                    let _ = s_err.send(err).await;
                                 }
-                                NativeMessage::FileTransferCancel(req)
+                                break;
                             }
-                            NativeOutbound::PowerActionRequest(req) => {
-                                if !host_power_actions_supported {
-                                    continue;
+                        }
+                        if let Some(mut s) = shell_send {
+                            let _ = s.finish();
+                        }
+                    }));
+                }
+
+                // Bulk Bidi lane writer (lowest priority -10): isolates both v2 FileChunkUpload
+                // and legacy v1 FileUpload (`0x25`) from interactive Control & Input lanes.
+                {
+                    let b_conn = conn.clone();
+                    let b_err = q_err_tx.clone();
+                    let mut stop_rx = sub_stop_rx.clone();
+                    let mut b_send_opt = quic_bulk_send_init;
+                    let mut bulk_recv_tx_slot = quic_bulk_recv_tx_lazy;
+                    let mut legacy_closed = false;
+                    lane_writers.push(tokio::spawn(async move {
+                        loop {
+                            if legacy_closed && bulk_closed {
+                                break;
+                            }
+                            let msg = tokio::select! {
+                                biased;
+                                _ = wait_watch_true_or_closed(&mut stop_rx) => {
+                                    break;
                                 }
-                                NativeMessage::PowerActionRequest(req)
-                            }
-                            NativeOutbound::DisplayModeRequest(req) => {
-                                if !host_display_resize_supported {
-                                    continue;
+                                opt = q_bulk_rx.recv(), if !legacy_closed => match opt {
+                                    Some(m) => *m,
+                                    None => {
+                                        legacy_closed = true;
+                                        continue;
+                                    }
+                                },
+                                opt = bulk_rx.recv(), if !bulk_closed => match opt {
+                                    Some(chunk) => {
+                                        if !outbound_caps.file_transfer_v2 {
+                                            continue;
+                                        }
+                                        NativeMessage::FileChunkUpload(chunk)
+                                    }
+                                    None => {
+                                        bulk_closed = true;
+                                        continue;
+                                    }
+                                },
+                            };
+                            if b_send_opt.is_none() {
+                                match b_conn.open_bi().await {
+                                    Ok((mut send, recv)) => {
+                                        if let Err(err) =
+                                            write_lane_header(&mut send, QuicLaneId::Bulk).await
+                                        {
+                                            if !is_graceful_quic_close(&b_conn) {
+                                                let _ = b_err.send(err).await;
+                                            }
+                                            break;
+                                        }
+                                        if let Some(tx) = bulk_recv_tx_slot.take() {
+                                            let _ = tx.send(recv);
+                                        }
+                                        b_send_opt = Some(send);
+                                    }
+                                    Err(err) => {
+                                        if !is_graceful_quic_close(&b_conn) {
+                                            let _ = b_err
+                                                .send(format!("QUIC Bulk open_bi failed: {err}"))
+                                                .await;
+                                        }
+                                        break;
+                                    }
                                 }
-                                NativeMessage::DisplayModeRequest(req)
                             }
-                            NativeOutbound::PrivacyCurtainRequest(req) => {
-                                if !host_privacy_curtain_supported {
-                                    continue;
+                            if let Some(ref mut s) = b_send_opt
+                                && let Err(err) = write_native_message(s, &msg).await
+                            {
+                                if !is_graceful_quic_close(&b_conn) {
+                                    let _ = b_err.send(err).await;
                                 }
-                                NativeMessage::PrivacyCurtainRequest(req)
+                                break;
                             }
-                            NativeOutbound::VideoCodecConfig(cfg) => {
-                                if !host_video_codec_supported {
-                                    continue;
+                        }
+                        if let Some(mut s) = b_send_opt {
+                            let _ = s.finish();
+                        }
+                    }));
+                }
+
+                // Outbound command coalescer & lane router
+                let mut fatal_err: Option<String> = None;
+                let mut local_close_requested = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = wait_watch_true_or_closed(&mut writer_shutdown) => {
+                            local_close_requested = true;
+                            break;
+                        }
+                        err_opt = q_err_rx.recv() => {
+                            if let Some(err) = err_opt {
+                                fatal_err = Some(err);
+                            }
+                            break;
+                        }
+                        maybe_out = out_rx.recv() => {
+                            let Some(cmd) = maybe_out else {
+                                local_close_requested = true;
+                                break;
+                            };
+                            let mut pending =
+                                coalesce_native_outbound(cmd, &mut out_rx, last_rel_button_mask);
+                            let mut should_close = false;
+                            for slot in &mut pending {
+                                let Some(item) = slot.take() else { continue };
+                                let send_ok = match convert_outbound_to_wire(
+                                    item,
+                                    outbound_caps,
+                                    &mut last_rel_button_mask,
+                                    &writer_subscribed_list,
+                                    &writer_subscribed_gen,
+                                    &writer_max_bitrate_kbps,
+                                ) {
+                                    ConvertedOutbound::Skip => true,
+                                    ConvertedOutbound::Close => {
+                                        local_close_requested = true;
+                                        should_close = true;
+                                        break;
+                                    }
+                                    ConvertedOutbound::ClipboardImage(img) => {
+                                        send_quic_lane_or_abort(
+                                            &q_ctrl_tx,
+                                            QuicClientCtrlItem::ClipboardImage(img),
+                                            &mut writer_shutdown,
+                                            &mut q_err_rx,
+                                            &mut fatal_err,
+                                        )
+                                        .await
+                                    }
+                                    ConvertedOutbound::Message(wire_msg) => {
+                                        match client_outbound_lane_for_message(&wire_msg) {
+                                            Some(QuicLaneId::Control) => {
+                                                send_quic_lane_or_abort(
+                                                    &q_ctrl_tx,
+                                                    QuicClientCtrlItem::Message(wire_msg),
+                                                    &mut writer_shutdown,
+                                                    &mut q_err_rx,
+                                                    &mut fatal_err,
+                                                )
+                                                .await
+                                            }
+                                            Some(QuicLaneId::Input) => {
+                                                send_quic_lane_or_abort(
+                                                    &q_input_tx,
+                                                    wire_msg,
+                                                    &mut writer_shutdown,
+                                                    &mut q_err_rx,
+                                                    &mut fatal_err,
+                                                )
+                                                .await
+                                            }
+                                            Some(QuicLaneId::Shell) => {
+                                                send_quic_lane_or_abort(
+                                                    &q_shell_ctrl_tx,
+                                                    wire_msg,
+                                                    &mut writer_shutdown,
+                                                    &mut q_err_rx,
+                                                    &mut fatal_err,
+                                                )
+                                                .await
+                                            }
+                                            Some(QuicLaneId::Bulk) => {
+                                                send_quic_lane_or_abort(
+                                                    &q_bulk_tx,
+                                                    wire_msg,
+                                                    &mut writer_shutdown,
+                                                    &mut q_err_rx,
+                                                    &mut fatal_err,
+                                                )
+                                                .await
+                                            }
+                                            _ => true,
+                                        }
+                                    }
+                                };
+                                if !send_ok {
+                                    should_close = true;
+                                    break;
                                 }
-                                writer_max_bitrate_kbps
-                                    .store(cfg.max_bitrate_kbps, Ordering::Release);
-                                NativeMessage::VideoCodecConfig(cfg)
                             }
-                            NativeOutbound::WindowControlRequest(req) => {
-                                if !host_window_control_supported {
-                                    continue;
-                                }
-                                NativeMessage::WindowControlRequest(req)
+                            if should_close {
+                                break;
                             }
-                            NativeOutbound::ShellControl(ctrl) => {
-                                if !host_remote_shell_supported || !host_is_owner_token {
-                                    continue;
-                                }
-                                NativeMessage::ShellControl(ctrl)
-                            }
-                            NativeOutbound::FileBrowserRequest(req) => {
-                                if !host_file_browser_supported {
-                                    continue;
-                                }
-                                NativeMessage::FileBrowserRequest(req)
-                            }
-                            NativeOutbound::Close => {
-                                let _ = tokio::time::timeout(
-                                    Duration::from_millis(250),
-                                    writer.shutdown(),
-                                )
-                                .await;
-                                return Ok::<(), String>(());
-                            }
-                        };
-                        write_native_message(&mut writer, &wire_msg).await?;
+                        }
                     }
                 }
-                maybe_shell = shell_in_rx.recv(), if !shell_in_closed => {
-                    match maybe_shell {
-                        Some(io) => {
-                            if host_remote_shell_supported && host_is_owner_token {
-                                write_native_message(&mut writer, &NativeMessage::ShellInput(io))
-                                    .await?;
-                            }
-                        }
-                        None => {
-                            shell_in_closed = true;
-                        }
-                    }
+                let _ = sub_stop_tx.send(true);
+                drop(q_ctrl_tx);
+                drop(q_input_tx);
+                drop(q_shell_ctrl_tx);
+                drop(q_bulk_tx);
+                lane_writers.finish_or_abort(Duration::from_millis(80)).await;
+                // Only close the QUIC connection locally on client-initiated close so a racing
+                // write failure during host-initiated kick/revoke/shutdown never tears down `conn`
+                // before `reader_task` finishes draining `0x19 DisconnectNotice`.
+                if local_close_requested && fatal_err.is_none() && !is_graceful_quic_close(&conn) {
+                    conn.close(
+                        QuicVarInt::from_u32(QUIC_ERR_GRACEFUL_CLOSE),
+                        b"client closed",
+                    );
                 }
-                maybe_chunk = bulk_rx.recv(), if !bulk_closed => {
-                    match maybe_chunk {
-                        Some(chunk) => {
-                            if host_file_transfer_v2_supported {
-                                write_native_message(
-                                    &mut writer,
-                                    &NativeMessage::FileChunkUpload(chunk),
-                                )
-                                .await?;
-                            }
-                        }
-                        None => {
-                            bulk_closed = true;
-                        }
-                    }
+                if let Some(err) = fatal_err {
+                    Err(err)
+                } else {
+                    Ok(())
                 }
             }
         }
-        // Send TLS close_notify so the host sees a clean EOF instead of unexpected-eof.
-        let _ = tokio::time::timeout(Duration::from_millis(250), writer.shutdown()).await;
-        Ok::<(), String>(())
     });
 
-    // Dedicated cancel-safe reader task: ONLY calls read_native_message_or_eof_with_size in a tight loop.
-    // Client sends Ping every 2s and host replies Pong immediately, so 30s of total silence indicates
-    // a dead/half-open TCP link and cleanly drops the stale session instead of hanging forever.
+    // Dedicated cancel-safe reader task: on TCP reads from the single TLS stream; on QUIC
+    // multiplexes Control + Media Uni while Audio datagrams/Uni, Shell Bidi, and Bulk Bidi bypass
+    // the video loop directly into their lock-free sinks for zero cross-lane head-of-line blocking!
     let reader_ev_tx = ev_tx.clone();
     let reader_shutdown = shutdown_rx.clone();
     let reader_last_ping_us = last_ping_us.clone();
@@ -2359,6 +3425,500 @@ async fn run_direct_native_loop(
     let reader_subscribed_list = subscribed_monitors_list.clone();
     let reader_subscribed_gen = subscribed_monitors_gen.clone();
     let reader_max_bitrate_kbps = last_configured_max_bitrate_kbps.clone();
+    let reader_quic_conn = quic_conn.clone();
+    let reader_extra_rx_bytes = quic_extra_rx_bytes.clone();
+    let reader_extra_audio_bytes = quic_extra_audio_bytes.clone();
+
+    let mut inbound_source = match reader {
+        ClientControlRead::Tcp(tcp_reader) => ClientInboundSource::Tcp(tcp_reader),
+        ClientControlRead::Quic(mut ctrl_recv) => {
+            let conn = quic_conn.expect("quic_conn present for Quic reader");
+            let (ctrl_in_tx, ctrl_in_rx) = mpsc::channel::<(NativeMessage, usize)>(32);
+            let (media_in_tx, media_in_rx) = mpsc::channel::<(NativeMessage, usize)>(4);
+            let (lane_err_tx, lane_err_rx) = mpsc::channel::<String>(4);
+            let mut lane_tasks = ClientAbortOnDrop::new();
+
+            // Lane 1: Control bidi inbound reader
+            {
+                let c_conn = conn.clone();
+                let c_err = lane_err_tx.clone();
+                lane_tasks.push(tokio::spawn(async move {
+                    loop {
+                        match read_native_message_or_eof_with_size(
+                            &mut ctrl_recv,
+                            MAX_NATIVE_PACKET_BYTES,
+                        )
+                        .await
+                        {
+                            Ok(None) => break,
+                            Ok(Some((msg, wire_bytes))) => {
+                                if !is_allowed_on_host_to_client_lane(QuicLaneId::Control, &msg) {
+                                    let _ = c_err
+                                        .send("Host sent disallowed message on QUIC Control lane".into())
+                                        .await;
+                                    c_conn.close(
+                                        QuicVarInt::from_u32(QUIC_ERR_DISALLOWED_MESSAGE),
+                                        b"disallowed host control message",
+                                    );
+                                    break;
+                                }
+                                if ctrl_in_tx.send((msg, wire_bytes)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                if !is_graceful_quic_close(&c_conn) {
+                                    let _ = c_err.send(err).await;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }));
+            }
+
+            // Host-initiated Uni lane acceptor: Media (0x03) and optional fallback Audio (0x04)
+            {
+                let u_conn = conn.clone();
+                let u_err = lane_err_tx.clone();
+                let u_audio_sink = audio_sink.clone();
+                let u_recording_tap = recording_tap.clone();
+                let u_rx_bytes = quic_extra_rx_bytes.clone();
+                let u_audio_bytes = quic_extra_audio_bytes.clone();
+                lane_tasks.push(tokio::spawn(async move {
+                    let mut media_opened = false;
+                    let mut audio_opened = false;
+                    let mut child_readers = ClientAbortOnDrop::new();
+                    loop {
+                        let Ok(mut recv) = u_conn.accept_uni().await else {
+                            break;
+                        };
+                        let lane = match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            read_lane_header(&mut recv),
+                        )
+                        .await
+                        {
+                            Ok(Ok(l)) => l,
+                            Ok(Err(err)) => {
+                                if !is_graceful_quic_close(&u_conn) {
+                                    let _ = u_err.send(err).await;
+                                    u_conn.close(
+                                        QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
+                                        b"invalid host uni lane header",
+                                    );
+                                }
+                                break;
+                            }
+                            Err(_) => {
+                                let _ = u_err
+                                    .send("Timed out reading host QUIC uni lane header".into())
+                                    .await;
+                                u_conn.close(
+                                    QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
+                                    b"host uni lane header timeout",
+                                );
+                                break;
+                            }
+                        };
+                        match lane {
+                            QuicLaneId::Media if !media_opened => {
+                                media_opened = true;
+                                let m_conn = u_conn.clone();
+                                let m_tx = media_in_tx.clone();
+                                let m_err = u_err.clone();
+                                child_readers.push(tokio::spawn(async move {
+                                    let mut r = BufReader::with_capacity(64 * 1024, recv);
+                                    loop {
+                                        match read_native_message_or_eof_with_size(
+                                            &mut r,
+                                            MAX_NATIVE_PACKET_BYTES,
+                                        )
+                                        .await
+                                        {
+                                            Ok(None) => break,
+                                            Ok(Some((msg, wire_bytes))) => {
+                                                if !is_allowed_on_host_to_client_lane(
+                                                    QuicLaneId::Media,
+                                                    &msg,
+                                                ) {
+                                                    let _ = m_err
+                                                        .send(
+                                                            "Host sent disallowed message on QUIC Media lane"
+                                                                .into(),
+                                                        )
+                                                        .await;
+                                                    m_conn.close(
+                                                        QuicVarInt::from_u32(
+                                                            QUIC_ERR_DISALLOWED_MESSAGE,
+                                                        ),
+                                                        b"disallowed host media message",
+                                                    );
+                                                    break;
+                                                }
+                                                if m_tx.send((msg, wire_bytes)).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                if !is_graceful_quic_close(&m_conn) {
+                                                    let _ = m_err.send(err).await;
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }));
+                            }
+                            QuicLaneId::Audio if !audio_opened => {
+                                audio_opened = true;
+                                let a_conn = u_conn.clone();
+                                let a_err = u_err.clone();
+                                let a_sink = u_audio_sink.clone();
+                                let a_tap = u_recording_tap.clone();
+                                let a_rx = u_rx_bytes.clone();
+                                let a_ab = u_audio_bytes.clone();
+                                child_readers.push(tokio::spawn(async move {
+                                    let mut r = BufReader::with_capacity(16 * 1024, recv);
+                                    loop {
+                                        match read_native_message_or_eof_with_size(
+                                            &mut r,
+                                            MAX_NATIVE_PACKET_BYTES,
+                                        )
+                                        .await
+                                        {
+                                            Ok(None) => break,
+                                            Ok(Some((msg, wire_bytes))) => {
+                                                if !is_allowed_on_host_to_client_lane(
+                                                    QuicLaneId::Audio,
+                                                    &msg,
+                                                ) {
+                                                    let _ = a_err
+                                                        .send(
+                                                            "Host sent disallowed message on QUIC Audio lane"
+                                                                .into(),
+                                                        )
+                                                        .await;
+                                                    a_conn.close(
+                                                        QuicVarInt::from_u32(
+                                                            QUIC_ERR_DISALLOWED_MESSAGE,
+                                                        ),
+                                                        b"disallowed host audio message",
+                                                    );
+                                                    break;
+                                                }
+                                                a_rx.fetch_add(
+                                                    wire_bytes as u64,
+                                                    Ordering::Relaxed,
+                                                );
+                                                a_ab.fetch_add(
+                                                    wire_bytes as u64,
+                                                    Ordering::Relaxed,
+                                                );
+                                                if host_audio_supported
+                                                    && let NativeMessage::AudioFrame(audio_frame) =
+                                                        msg
+                                                {
+                                                    if audio_frame.codec == AudioCodec::Opus
+                                                        && let Some(ref tap) = a_tap
+                                                    {
+                                                        tap.try_push_audio(
+                                                            audio_frame.sample_rate,
+                                                            audio_frame.channels,
+                                                            &audio_frame.payload,
+                                                        );
+                                                    }
+                                                    if let Some(ref sink) = a_sink {
+                                                        sink.try_push(audio_frame);
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                if !is_graceful_quic_close(&a_conn) {
+                                                    let _ = a_err.send(err).await;
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }));
+                            }
+                            other => {
+                                let _ = u_err
+                                    .send(format!(
+                                        "Unexpected or duplicate host QUIC uni lane: {other:?}"
+                                    ))
+                                    .await;
+                                u_conn.close(
+                                    QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
+                                    b"unexpected or duplicate host uni lane",
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    drop(child_readers);
+                }));
+            }
+
+            // Reject unsolicited host-initiated bidi streams
+            {
+                let b_conn = conn.clone();
+                let b_err = lane_err_tx.clone();
+                lane_tasks.push(tokio::spawn(async move {
+                    if b_conn.accept_bi().await.is_ok() {
+                        let _ = b_err
+                            .send("Host opened unexpected QUIC bidirectional stream".into())
+                            .await;
+                        b_conn.close(
+                            QuicVarInt::from_u32(QUIC_ERR_INVALID_LANE),
+                            b"unexpected host bidi stream",
+                        );
+                    }
+                }));
+            }
+
+            // Unreliable QUIC Audio Datagram reader (zero HOL blocking, direct to AudioSinkSlot)
+            {
+                let d_conn = conn.clone();
+                let d_err = lane_err_tx.clone();
+                let d_sink = audio_sink.clone();
+                let d_tap = recording_tap.clone();
+                let d_rx = quic_extra_rx_bytes.clone();
+                let d_ab = quic_extra_audio_bytes.clone();
+                lane_tasks.push(tokio::spawn(async move {
+                    let mut bad_datagrams: u32 = 0;
+                    loop {
+                        let Ok(dgram) = d_conn.read_datagram().await else {
+                            break;
+                        };
+                        let dlen = dgram.len() as u64;
+                        match decode_audio_datagram(&dgram) {
+                            Ok(audio_frame) => {
+                                bad_datagrams = 0;
+                                d_rx.fetch_add(dlen, Ordering::Relaxed);
+                                d_ab.fetch_add(dlen, Ordering::Relaxed);
+                                if host_audio_supported {
+                                    if audio_frame.codec == AudioCodec::Opus
+                                        && let Some(ref tap) = d_tap
+                                    {
+                                        tap.try_push_audio(
+                                            audio_frame.sample_rate,
+                                            audio_frame.channels,
+                                            &audio_frame.payload,
+                                        );
+                                    }
+                                    if let Some(ref sink) = d_sink {
+                                        sink.try_push(audio_frame);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                bad_datagrams = bad_datagrams.saturating_add(1);
+                                tracing::debug!("Ignored malformed QUIC audio datagram: {err}");
+                                if bad_datagrams >= 16 {
+                                    let _ = d_err
+                                        .send(format!(
+                                            "Host sent repeated invalid QUIC datagrams: {err}"
+                                        ))
+                                        .await;
+                                    d_conn.close(
+                                        QuicVarInt::from_u32(QUIC_ERR_PROTOCOL_ERROR),
+                                        b"repeated invalid datagrams",
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+
+            // Lane 5: Shell Bidi inbound reader (strict FIFO Opened -> Output* -> Exited/Error)
+            {
+                let s_conn = conn.clone();
+                let s_err = lane_err_tx.clone();
+                let s_sink = shell_sink.clone();
+                let s_rx_bytes = quic_extra_rx_bytes.clone();
+                lane_tasks.push(tokio::spawn(async move {
+                    let Ok(shell_recv) = quic_shell_recv_rx.await else {
+                        return;
+                    };
+                    let mut r = BufReader::with_capacity(32 * 1024, shell_recv);
+                    loop {
+                        match read_native_message_or_eof_with_size(&mut r, MAX_NATIVE_PACKET_BYTES)
+                            .await
+                        {
+                            Ok(None) => break,
+                            Ok(Some((msg, wire_bytes))) => {
+                                if !is_allowed_on_host_to_client_lane(QuicLaneId::Shell, &msg) {
+                                    let _ = s_err
+                                        .send("Host sent disallowed message on QUIC Shell lane".into())
+                                        .await;
+                                    s_conn.close(
+                                        QuicVarInt::from_u32(QUIC_ERR_DISALLOWED_MESSAGE),
+                                        b"disallowed host shell message",
+                                    );
+                                    break;
+                                }
+                                s_rx_bytes.fetch_add(wire_bytes as u64, Ordering::Relaxed);
+                                if !host_remote_shell_supported || !host_is_owner_token {
+                                    continue;
+                                }
+                                match msg {
+                                    NativeMessage::ShellOutput(io) => {
+                                        if let Some(ref sink) = s_sink {
+                                            sink.publish(RemoteShellUpdate::Output {
+                                                shell_id: io.shell_id,
+                                                data: io.data,
+                                            });
+                                        }
+                                    }
+                                    NativeMessage::ShellEvent(ev) => {
+                                        if let Some(ref sink) = s_sink {
+                                            match ev.sanitized() {
+                                                ShellEventPayload::Opened {
+                                                    shell_id,
+                                                    shell_kind,
+                                                    shell_label,
+                                                    cwd,
+                                                } => sink.publish(RemoteShellUpdate::Opened {
+                                                    shell_id,
+                                                    shell_kind,
+                                                    shell_label,
+                                                    cwd,
+                                                }),
+                                                ShellEventPayload::Exited {
+                                                    shell_id,
+                                                    exit_code,
+                                                    reason,
+                                                } => sink.publish(RemoteShellUpdate::Exited {
+                                                    shell_id,
+                                                    exit_code,
+                                                    reason,
+                                                }),
+                                                ShellEventPayload::Error { shell_id, message } => {
+                                                    sink.publish(RemoteShellUpdate::Error {
+                                                        shell_id,
+                                                        message,
+                                                    });
+                                                }
+                                                ShellEventPayload::PolicyChanged { .. } => {}
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Err(err) => {
+                                if !is_graceful_quic_close(&s_conn) {
+                                    let _ = s_err.send(err).await;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }));
+            }
+
+            // Lane 6: Bulk Bidi inbound reader (strict FIFO Download Accepted -> Chunks* -> Completed)
+            {
+                let bk_conn = conn;
+                let bk_err = lane_err_tx;
+                let bk_sinks = reader_transfer_sinks.clone();
+                let bk_rx_bytes = quic_extra_rx_bytes;
+                lane_tasks.push(tokio::spawn(async move {
+                    let Ok(bulk_recv) = quic_bulk_recv_rx.await else {
+                        return;
+                    };
+                    let mut r = BufReader::with_capacity(64 * 1024, bulk_recv);
+                    loop {
+                        match read_native_message_or_eof_with_size(&mut r, MAX_NATIVE_PACKET_BYTES)
+                            .await
+                        {
+                            Ok(None) => break,
+                            Ok(Some((msg, wire_bytes))) => {
+                                if !is_allowed_on_host_to_client_lane(QuicLaneId::Bulk, &msg) {
+                                    let _ = bk_err
+                                        .send("Host sent disallowed message on QUIC Bulk lane".into())
+                                        .await;
+                                    bk_conn.close(
+                                        QuicVarInt::from_u32(QUIC_ERR_DISALLOWED_MESSAGE),
+                                        b"disallowed host bulk message",
+                                    );
+                                    break;
+                                }
+                                bk_rx_bytes.fetch_add(wire_bytes as u64, Ordering::Relaxed);
+                                if !host_file_transfer_v2_supported {
+                                    continue;
+                                }
+                                match msg {
+                                    NativeMessage::FileChunkData(chunk) => {
+                                        let tid = chunk.transfer_id;
+                                        let tx = bk_sinks
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .get(&tid)
+                                            .cloned();
+                                        if let Some(tx) = tx
+                                            && tx
+                                                .send(FileTransferWireMessage::Chunk(chunk))
+                                                .await
+                                                .is_err()
+                                        {
+                                            bk_sinks
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .remove(&tid);
+                                        }
+                                    }
+                                    NativeMessage::FileTransferEvent(evt) => {
+                                        let clean = evt.sanitized();
+                                        let tid = clean.transfer_id;
+                                        let tx = bk_sinks
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .get(&tid)
+                                            .cloned();
+                                        if let Some(tx) = tx
+                                            && tx
+                                                .send(FileTransferWireMessage::Event(clean))
+                                                .await
+                                                .is_err()
+                                        {
+                                            bk_sinks
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .remove(&tid);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Err(err) => {
+                                if !is_graceful_quic_close(&bk_conn) {
+                                    let _ = bk_err.send(err).await;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }));
+            }
+
+            ClientInboundSource::Quic {
+                ctrl_rx: ctrl_in_rx,
+                media_rx: media_in_rx,
+                lane_err_rx,
+                pending_lane_err: None,
+                ctrl_closed: false,
+                media_closed: false,
+                lane_err_closed: false,
+                _lane_tasks: lane_tasks,
+            }
+        }
+    };
+
     let reader_task = tokio::spawn(async move {
         struct SecondaryMonitorState {
             rgba_buf: Arc<Vec<u8>>,
@@ -2425,13 +3985,13 @@ async fn run_direct_native_loop(
         loop {
             let next_msg = match tokio::time::timeout(
                 Duration::from_secs(30),
-                read_native_message_or_eof_with_size(&mut reader, MAX_NATIVE_PACKET_BYTES),
+                inbound_source.next_message(),
             )
             .await
             {
                 Ok(res) => res,
                 Err(_) => {
-                    if *reader_shutdown.borrow() {
+                    if is_watch_true_or_closed(&reader_shutdown) {
                         return Ok::<(), String>(());
                     }
                     return Err("Connection timed out (host stopped responding to keepalive).".into());
@@ -2439,21 +3999,25 @@ async fn run_direct_native_loop(
             };
             let (msg, wire_bytes) = match next_msg {
                 Ok(Some(pair)) => {
-                    if *reader_shutdown.borrow() {
+                    if is_watch_true_or_closed(&reader_shutdown) {
                         return Ok::<(), String>(());
                     }
                     pair
                 }
                 Ok(None) => return Ok::<(), String>(()),
                 Err(err) => {
-                    if *reader_shutdown.borrow() {
+                    if is_watch_true_or_closed(&reader_shutdown) {
                         return Ok::<(), String>(());
                     }
                     return Err(err);
                 }
             };
 
-            win_rx_bytes = win_rx_bytes.saturating_add(wire_bytes as u64);
+            win_rx_bytes = win_rx_bytes
+                .saturating_add(wire_bytes as u64)
+                .saturating_add(reader_extra_rx_bytes.swap(0, Ordering::AcqRel));
+            win_audio_bytes = win_audio_bytes
+                .saturating_add(reader_extra_audio_bytes.swap(0, Ordering::AcqRel));
             let mut force_telemetry_emit = false;
 
             // Prune unsubscribed secondary buffers & MF decoder slots promptly whenever
@@ -2992,6 +4556,12 @@ async fn run_direct_native_loop(
                     }
                 }
                 NativeMessage::VideoFrame(vf) => {
+                    if last_active_video_codec == Some(ActiveVideoCodec::Tiles) {
+                        // Over QUIC, `VideoCodecStatus(Tiles)` arrives on Control (+30) ahead of
+                        // trailing `VideoFrame` packets still draining on Media (+10). Drop them
+                        // so they never respawn `VideoDecodeWorker` after Tile-mode teardown!
+                        continue;
+                    }
                     let primary_mon = reader_primary_mon.load(Ordering::SeqCst);
                     let codec_allowed = match vf.codec {
                         ActiveVideoCodec::H264 => host_video_h264_supported,
@@ -3434,8 +5004,9 @@ async fn run_direct_native_loop(
                     let a = (win_audio_bytes as f64 / denom).round() as u64;
                     (f, r, a)
                 };
+                let quic_stats = reader_quic_conn.as_ref().map(read_quic_connection_telemetry);
                 let snap = SessionTelemetry {
-                    rtt_ms: last_rtt_ms,
+                    rtt_ms: last_rtt_ms.or_else(|| quic_stats.map(|s| s.rtt_ms)),
                     fps,
                     rx_bytes_per_sec: rx_bps,
                     audio_bytes_per_sec: audio_bps,
@@ -3443,8 +5014,8 @@ async fn run_direct_native_loop(
                     host_ram_used_mb: last_host_tel.map(|t| t.ram_used_mb),
                     host_ram_total_mb: last_host_tel.map(|t| t.ram_total_mb),
                     host_ram_percent: last_host_tel.map(|t| t.ram_percent),
-                    quic_lost_packets: None,
-                    quic_cwnd_bytes: None,
+                    quic_lost_packets: quic_stats.map(|s| s.lost_packets),
+                    quic_cwnd_bytes: quic_stats.map(|s| s.cwnd_bytes),
                 };
                 let _ = reader_ev_tx.try_send(DirectNativeEvent::Telemetry(snap));
             }
@@ -3463,15 +5034,29 @@ async fn run_direct_native_loop(
             }
         }
         res = &mut writer_task => {
-            reader_task.abort();
-            match res {
-                Ok(inner) => inner,
-                Err(_) => Ok(()),
+            // If the host initiated disconnect while the client was actively sending (e.g.
+            // 60-125 Hz mouse input on QUIC), `writer_task` can observe peer teardown before
+            // `reader_task` finishes draining `0x19 DisconnectNotice`. Allow a short drain window
+            // unless client shutdown was already requested!
+            if !is_watch_true_or_closed(&shutdown_rx)
+                && let Ok(r_res) =
+                    tokio::time::timeout(Duration::from_millis(250), &mut reader_task).await
+            {
+                match r_res {
+                    Ok(inner) => inner,
+                    Err(_) => Ok(()),
+                }
+            } else {
+                reader_task.abort();
+                match res {
+                    Ok(inner) => inner,
+                    Err(_) => Ok(()),
+                }
             }
         }
-        _ = shutdown_rx.changed() => {
+        _ = wait_watch_true_or_closed(&mut shutdown_rx) => {
             // Abort reader immediately so stale audio/video frames can never race with reconnect(),
-            // then allow writer_task to flush TLS close_notify cleanly before tearing down.
+            // then allow writer_task to flush TLS close_notify / QUIC FIN cleanly before tearing down.
             reader_task.abort();
             let _ = tokio::time::timeout(Duration::from_millis(300), &mut writer_task).await;
             writer_task.abort();

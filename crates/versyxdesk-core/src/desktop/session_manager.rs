@@ -245,6 +245,7 @@ pub fn is_non_recoverable_disconnect_error(err: &str) -> bool {
         "certificate mismatch",
         "fingerprint mismatch",
         "invalid pinned tls certificate",
+        "quic (udp) transport cannot be used over an ssh jump host",
         "invalid peer certificate",
         "certificate verify",
         "certificate chain",
@@ -2798,6 +2799,7 @@ impl DesktopSession {
                         remote_shell_allowed,
                         file_browser_supported,
                         file_browser_allowed,
+                        active_transport,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
@@ -2851,6 +2853,7 @@ impl DesktopSession {
                                 st.file_browser_supported = file_browser_supported;
                                 st.file_browser_allowed =
                                     file_browser_supported && file_browser_allowed && is_owner_token;
+                                st.active_transport = Some(active_transport);
                                 st.remote_update_supported = remote_update_supported;
                                 st.remote_update_allowed =
                                     remote_update_supported && remote_update_allowed;

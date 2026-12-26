@@ -1018,6 +1018,7 @@ mod win_scm {
     }
 
     const FIREWALL_RULE_TCP_NAME: &str = "VersyxDesk Native Host (Service)";
+    const FIREWALL_RULE_QUIC_NAME: &str = "VersyxDesk Native Host QUIC (Service)";
     const FIREWALL_RULE_MDNS_NAME: &str = "VersyxDesk Native Host mDNS (Service)";
 
     fn remove_firewall_rules() {
@@ -1025,7 +1026,11 @@ mod win_scm {
         if !netsh.is_file() {
             return;
         }
-        for rule_name in [FIREWALL_RULE_TCP_NAME, FIREWALL_RULE_MDNS_NAME] {
+        for rule_name in [
+            FIREWALL_RULE_TCP_NAME,
+            FIREWALL_RULE_QUIC_NAME,
+            FIREWALL_RULE_MDNS_NAME,
+        ] {
             let name_arg = format!("name={rule_name}");
             let _ = std::process::Command::new(&netsh)
                 .args(["advfirewall", "firewall", "delete", "rule", &name_arg])
@@ -1057,6 +1062,28 @@ mod win_scm {
                 "dir=in",
                 "action=allow",
                 "protocol=TCP",
+                &port_arg,
+                "profile=private",
+                &program_arg,
+            ])
+            .creation_flags(CREATE_NO_WINDOW_U32)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+
+        // Companion Private-profile inbound rule for optional QUIC (UDP + TLS 1.3) transport on
+        // the same host port so non-interactive SYSTEM services accept QUIC clients seamlessly.
+        let quic_name_arg = format!("name={FIREWALL_RULE_QUIC_NAME}");
+        let _ = std::process::Command::new(&netsh)
+            .args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &quic_name_arg,
+                "dir=in",
+                "action=allow",
+                "protocol=UDP",
                 &port_arg,
                 "profile=private",
                 &program_arg,
@@ -1744,7 +1771,7 @@ mod win_scm {
         }
 
         // Phase 4: Record installed version, re-lock `%ProgramData%`, prune staging & `.old`.
-        // (Phase 3's `configure_and_start_service` already refreshed both TCP and UDP 5353 firewall rules.)
+        // (Phase 3's `configure_and_start_service` already refreshed TCP, QUIC UDP, and UDP 5353 firewall rules.)
         if let Err(err) = write_installed_service_version(&data_dir, &target_ver.to_string()) {
             append_service_log(
                 &data_dir,

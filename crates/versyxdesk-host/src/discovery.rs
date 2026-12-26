@@ -67,6 +67,7 @@ pub fn build_host_mdns_record(
     listen_port: u16,
     host_version: &str,
     cert_fp: &str,
+    quic_enabled: bool,
 ) -> MdnsServiceRecord {
     let instance_name = sanitize_mdns_instance_label(host_name);
     let hostname_local = build_mdns_local_hostname(&instance_name);
@@ -78,7 +79,7 @@ pub fn build_host_mdns_record(
         port: listen_port,
         host_version: host_version.to_string(),
         cert_fp_prefix,
-        quic_enabled: false,
+        quic_enabled,
     }
 }
 
@@ -188,25 +189,28 @@ async fn run_host_mdns_loop(
         };
         logged_bind_failure = false;
 
+        let mut last_quic_advertised = shared.quic_active.load(Ordering::Acquire);
         let record = build_host_mdns_record(
             &shared.host_name,
             lan_ip,
             shared.listen_port,
             env!("CARGO_PKG_VERSION"),
             &shared.cert_fp,
+            last_quic_advertised,
         );
-        let Ok(announce_pkt) = build_mdns_service_announcement(&record, MDNS_RECORD_TTL_SECS) else {
+        let Ok(mut announce_pkt) = build_mdns_service_announcement(&record, MDNS_RECORD_TTL_SECS) else {
             break;
         };
-        let goodbye_pkt = build_mdns_service_announcement(&record, 0).ok();
+        let mut goodbye_pkt = build_mdns_service_announcement(&record, 0).ok();
 
         // Emit one unsolicited announcement on enable so active discovery modals see us immediately.
         let _ = sock.send_to(&announce_pkt, multicast_dest).await;
         tracing::info!(
-            "LAN mDNS discovery active for {} ({}:{})",
+            "LAN mDNS discovery active for {} ({}:{}, quic={})",
             record.instance_name,
             lan_ip,
-            shared.listen_port
+            shared.listen_port,
+            last_quic_advertised
         );
 
         let mut buf = vec![0u8; MDNS_RECV_BUF_BYTES];
@@ -224,6 +228,23 @@ async fn run_host_mdns_loop(
             if *shutdown_rx.borrow() || !shared.allow_discovery.load(Ordering::Acquire) {
                 break;
             }
+            let cur_quic = shared.quic_active.load(Ordering::Acquire);
+            if cur_quic != last_quic_advertised {
+                last_quic_advertised = cur_quic;
+                let updated = build_host_mdns_record(
+                    &shared.host_name,
+                    lan_ip,
+                    shared.listen_port,
+                    env!("CARGO_PKG_VERSION"),
+                    &shared.cert_fp,
+                    cur_quic,
+                );
+                if let Ok(pkt) = build_mdns_service_announcement(&updated, MDNS_RECORD_TTL_SECS) {
+                    announce_pkt = pkt;
+                    goodbye_pkt = build_mdns_service_announcement(&updated, 0).ok();
+                    let _ = sock.send_to(&announce_pkt, multicast_dest).await;
+                }
+            }
 
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -235,6 +256,7 @@ async fn run_host_mdns_loop(
                     if !shared.allow_discovery.load(Ordering::Acquire) {
                         break;
                     }
+                    // Loop top checks `quic_active != last_quic_advertised` and re-announces once.
                 }
                 recv = sock.recv_from(&mut buf) => {
                     match recv {
@@ -393,8 +415,9 @@ mod tests {
             "STUDIO-PC",
             Ipv4Addr::new(10, 0, 0, 42),
             4685,
-            "0.1.10",
+            "0.1.29",
             &full_fp,
+            true,
         );
         let pkt = build_mdns_service_announcement(&rec, MDNS_RECORD_TTL_SECS).unwrap();
         // Verify access token / secret strings never appear in mDNS packet
@@ -407,8 +430,9 @@ mod tests {
         assert_eq!(parsed[0].name, "STUDIO-PC");
         assert_eq!(parsed[0].ip, "10.0.0.42");
         assert_eq!(parsed[0].port, 4685);
-        assert_eq!(parsed[0].host_version.as_deref(), Some("0.1.10"));
+        assert_eq!(parsed[0].host_version.as_deref(), Some("0.1.29"));
         assert_eq!(parsed[0].cert_fp_prefix.as_deref(), Some("abababababababab"));
+        assert!(parsed[0].quic_enabled);
     }
 
     #[test]

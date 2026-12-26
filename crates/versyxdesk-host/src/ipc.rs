@@ -9,7 +9,7 @@ use tokio::sync::watch;
 use versyxdesk_core::desktop::native_proto::{
     HeadlessDisplayStatus, SupportChatEventPayload, TokenPermissions, TokenRole,
 };
-use versyxdesk_core::types::MonitorInfo;
+use versyxdesk_core::types::{ActiveTransportKind, MonitorInfo};
 
 pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\VersyxDeskHostControl";
 pub const DEFAULT_LOG_IPC_READ_BYTES: usize = 256 * 1024;
@@ -38,6 +38,7 @@ pub enum PermissionKind {
     AttendedSupport,
     RemoteShell,
     FileBrowser,
+    Quic,
     PauseScreen,
 }
 
@@ -67,6 +68,8 @@ pub struct ConnectedClientDto {
     pub token_label: Option<String>,
     #[serde(default)]
     pub token_role: TokenRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<ActiveTransportKind>,
 }
 
 /// Non-secret metadata for an active scoped / expiring guest access token.
@@ -136,6 +139,10 @@ pub struct HostSnapshot {
     pub allow_remote_shell: bool,
     #[serde(default)]
     pub allow_file_browser: bool,
+    #[serde(default = "default_true")]
+    pub allow_quic: bool,
+    #[serde(default)]
+    pub quic_active: bool,
     #[serde(default)]
     pub active_shells: u32,
     #[serde(default)]
@@ -175,6 +182,7 @@ impl HostSnapshot {
                 token_id: c.token_id,
                 token_label: c.token_label,
                 token_role: c.token_role,
+                transport: Some(c.transport),
             })
             .collect();
 
@@ -216,6 +224,8 @@ impl HostSnapshot {
             allow_attended_support: shared.allow_attended_support.load(Ordering::Relaxed),
             allow_remote_shell: shared.allow_remote_shell.load(Ordering::Relaxed),
             allow_file_browser: shared.allow_file_browser.load(Ordering::Relaxed),
+            allow_quic: shared.allow_quic.load(Ordering::Relaxed),
+            quic_active: shared.quic_active.load(Ordering::Relaxed),
             active_shells: shared.shell_registry.active_count(),
             annotations_active: shared.annotation_manager.is_active(),
             support_chat_messages,
@@ -384,6 +394,7 @@ fn dispatch_ipc_request(shared: &SharedHostState, req: IpcRequest) -> IpcRespons
                 PermissionKind::AttendedSupport => shared.set_allow_attended_support(value),
                 PermissionKind::RemoteShell => shared.set_allow_remote_shell(value),
                 PermissionKind::FileBrowser => shared.set_allow_file_browser(value),
+                PermissionKind::Quic => shared.set_allow_quic(value),
                 PermissionKind::PauseScreen => shared.set_pause_screen(value),
             }
             shared.ui_notify.notify_waiters();

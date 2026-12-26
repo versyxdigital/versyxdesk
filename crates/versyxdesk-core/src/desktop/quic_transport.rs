@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
-pub use quinn::{Connection, Endpoint, Incoming, RecvStream, SendStream, VarInt};
+pub use quinn::{Connection, ConnectionError, Endpoint, Incoming, RecvStream, SendStream, VarInt};
 
 /// Dedicated ALPN identifier for Versyx Native v2 over QUIC (UDP + TLS 1.3).
 /// Prevents cross-protocol confusion with HTTP/3 or other UDP/QUIC services.

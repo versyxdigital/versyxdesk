@@ -5,6 +5,7 @@ use crate::state::{
     RecorderUiMode, VersyxDeskWorkbench,
 };
 use crate::theme::{self, SidebarTab};
+use crate::{AgentChatCopyContextRun, AgentChatCopyConversation};
 use versyxdesk_core::agent::runner::AGENT_RUNNER;
 use versyxdesk_core::desktop::coop::sanitize_single_line_text;
 use versyxdesk_core::fleet::MAX_FLEET_TARGETS;
@@ -16,15 +17,170 @@ use versyxdesk_core::types::{
     SessionLeaseSnapshot,
 };
 use gpui::{
-    Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
     rgba,
 };
+use gpui_component::input::Copy as TextCopyAction;
+use gpui_component::label::Label;
+use gpui_component::native_menu::NativeMenu;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Icon, IconName};
+use gpui_component::{ElementExt as _, GlobalState, Icon, IconName};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
+
+/// Formats a single agent run (prompt, final response or step outputs, and error if any) into clean
+/// Markdown suitable for pasting into docs, tickets, or external chat windows.
+pub fn format_run_markdown(run: &AgentRunState) -> String {
+    let mut out = String::new();
+    let goal = run.goal.trim();
+    let agent_lbl = run
+        .agent_label
+        .as_deref()
+        .map(|s| sanitize_single_line_text(s, 32))
+        .filter(|s| !s.is_empty());
+    let model_short = run.model.strip_prefix("harness:").unwrap_or(&run.model);
+
+    if !goal.is_empty() {
+        out.push_str("### User\n\n");
+        out.push_str(goal);
+    }
+
+    let summary = run
+        .final_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let header_name = match agent_lbl {
+        Some(lbl) if !model_short.is_empty() => format!("Assistant ({lbl} · {model_short})"),
+        Some(lbl) => format!("Assistant ({lbl})"),
+        None if !model_short.is_empty() => format!("Assistant ({model_short})"),
+        None => "Assistant".to_string(),
+    };
+
+    if let Some(summary) = summary {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format!("### {header_name}\n\n"));
+        out.push_str(summary);
+    } else {
+        // When a run is still streaming or finished without a final summary, include any
+        // non-empty step outputs/thoughts (and step errors if run.error is absent) so partial
+        // conversations copy cleanly too.
+        let mut fragments: Vec<String> = Vec::new();
+        let has_run_err = run
+            .error
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        for step in &run.steps {
+            if let Some(out_txt) = distinct_step_output(step, None) {
+                fragments.push(out_txt.to_string());
+            } else if let Some(thought) = step
+                .thought
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                fragments.push(thought.to_string());
+            }
+            if !has_run_err
+                && let Some(step_err) = step
+                    .error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                fragments.push(format!("Step #{} error: {step_err}", step.step_number));
+            }
+        }
+        if !fragments.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(&format!("### {header_name}\n\n"));
+            out.push_str(&fragments.join("\n\n"));
+        }
+    }
+
+    if let Some(err) = run
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str("### Error\n\n");
+        out.push_str(err);
+    }
+
+    out
+}
+
+/// Formats multiple agent runs into a single chronological Markdown conversation transcript
+/// (`oldest -> newest`, matching natural reading order even though the sidebar renders newest-first).
+pub fn format_conversation_markdown(runs: &[&AgentRunState]) -> String {
+    if runs.is_empty() {
+        return String::new();
+    }
+    let mut ordered: Vec<&AgentRunState> = runs.to_vec();
+    // Feed order is newest-first; reverse first so equal/missing timestamps keep oldest-first order,
+    // then stably sort by parsed RFC-3339 `started_at` using a strict total order.
+    ordered.reverse();
+    ordered.sort_by(|a, b| {
+        let ta = chrono::DateTime::parse_from_rfc3339(&a.started_at).ok();
+        let tb = chrono::DateTime::parse_from_rfc3339(&b.started_at).ok();
+        match (ta, tb) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+    });
+
+    ordered
+        .into_iter()
+        .map(format_run_markdown)
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n---\n\n")
+}
+
+fn show_agent_chat_context_menu(
+    this: &mut VersyxDeskWorkbench,
+    run_id: Option<String>,
+    position: gpui::Point<gpui::Pixels>,
+    window: &mut Window,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) {
+    // Always focus `agent_feed_focus` so `Copy` routes to `Root`'s window-selection copy
+    // (never to a previously focused `Input` inside the Co-Agent / Playbook / Coop Board area).
+    // Focusing does not clear `TextSelection`.
+    window.focus(&this.agent_feed_focus, cx);
+    this.agent_chat_context_run_id = run_id.clone();
+    let has_selection = !gpui_base::TextSelection::selected_text(window, cx)
+        .trim()
+        .is_empty();
+    let has_runs = !this.visible_agent_runs().is_empty();
+    let mut menu = NativeMenu::new().menu_with_disabled(
+        "Copy Selection",
+        !has_selection,
+        Box::new(TextCopyAction),
+    );
+    if run_id.is_some() {
+        menu = menu.menu("Copy This Turn", Box::new(AgentChatCopyContextRun));
+    }
+    menu = menu.separator().menu_with_disabled(
+        "Copy Whole Conversation",
+        !has_runs,
+        Box::new(AgentChatCopyConversation),
+    );
+    menu.show(position, window, cx);
+}
 
 fn stable_hash_id(s: &str) -> usize {
     let mut h = DefaultHasher::new();
@@ -115,42 +271,7 @@ pub fn render_agent_tab(
                 .any(|r| active_sid.is_some_and(|sid| r.session_id != sid)));
 
     // Borrow runs directly without deep-cloning step histories on every render.
-    // When a specific agent pill is selected in the Roster Bar, pin it first so its transcript
-    // and approval controls jump straight to the top of the session feed.
-    let mut all_runs: Vec<&AgentRunState> = Vec::new();
-    let mut seen_run_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    if wb.agent_runs_scope_all || active_sid.is_none() {
-        for r in &wb.active_runs {
-            if seen_run_ids.insert(r.run_id.as_str()) {
-                all_runs.push(r);
-            }
-        }
-        for r in &wb.run_history {
-            if seen_run_ids.insert(r.run_id.as_str()) {
-                all_runs.push(r);
-            }
-        }
-    } else if let Some(sid) = active_sid {
-        if let Some(sel_id) = wb.selected_agent_run_id.as_deref()
-            && let Some(sel_run) = wb
-                .active_runs
-                .iter()
-                .find(|r| r.session_id == sid && r.run_id == sel_id)
-            && seen_run_ids.insert(sel_run.run_id.as_str())
-        {
-            all_runs.push(sel_run);
-        }
-        for r in &wb.active_runs {
-            if r.session_id == sid && seen_run_ids.insert(r.run_id.as_str()) {
-                all_runs.push(r);
-            }
-        }
-        for r in &wb.run_history {
-            if r.session_id == sid && seen_run_ids.insert(r.run_id.as_str()) {
-                all_runs.push(r);
-            }
-        }
-    }
+    let all_runs: Vec<&AgentRunState> = wb.visible_agent_runs();
 
     let has_session = active_info.is_some();
     let show_roster_bar = has_session && (live_count > 0 || max_agents > 1);
@@ -343,6 +464,16 @@ pub fn render_agent_tab(
                 .child(
                     div()
                         .id("agent-feed-scroll")
+                        .key_context("AgentChatFeed")
+                        .track_focus(&wb.agent_feed_focus)
+                        .on_action(cx.listener(|this, _: &AgentChatCopyContextRun, _, cx| {
+                            if let Some(run_id) = this.agent_chat_context_run_id.clone() {
+                                this.copy_agent_run_by_id(&run_id, cx);
+                            }
+                        }))
+                        .on_action(cx.listener(|this, _: &AgentChatCopyConversation, _, cx| {
+                            this.copy_visible_agent_conversation(cx);
+                        }))
                         .size_full()
                         .flex()
                         .flex_col()
@@ -762,14 +893,16 @@ pub fn render_agent_tab(
                                     window,
                                     cx,
                                 ))
-                                // Multi-Session Run Scope Filter (`This Session` | `All Sessions`)
-                                .when(show_scope_toggle, |col| {
+                                // Multi-Session Run Scope Filter (`This Session` | `All Sessions`) + Copy Whole Conversation
+                                .when(show_scope_toggle || !all_runs.is_empty(), |col| {
                                     let all_scope = wb.agent_runs_scope_all;
                                     let all_label = if total_active_runs > 0 {
                                         format!("All ({total_active_runs} active)")
                                     } else {
                                         "All Sessions".to_string()
                                     };
+                                    let conv_copied = wb.is_copied("agent-conv");
+                                    let has_runs = !all_runs.is_empty();
                                     col.child(
                                         div()
                                             .w_full()
@@ -789,72 +922,202 @@ pub fn render_agent_tab(
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(2.))
-                                                    .p(px(2.))
-                                                    .rounded(px(theme::RADIUS_SM))
-                                                    .bg(theme::bg_input())
-                                                    .border_1()
-                                                    .border_color(theme::border_subtle())
-                                                    .child(
-                                                        div()
-                                                            .id("ag-runs-scope-session")
-                                                            .px(px(6.))
-                                                            .py(px(1.5))
-                                                            .rounded(px(theme::RADIUS_XS))
-                                                            .bg(if !all_scope {
-                                                                theme::bg_selected()
-                                                            } else {
-                                                                rgba(0x00000000).into()
-                                                            })
-                                                            .text_size(px(10.))
-                                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                                            .text_color(if !all_scope {
-                                                                theme::text_white()
-                                                            } else {
-                                                                theme::text_muted()
-                                                            })
-                                                            .cursor_pointer()
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.agent_runs_scope_all = false;
-                                                                cx.notify();
-                                                            }))
-                                                            .child("This Session"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id("ag-runs-scope-all")
-                                                            .px(px(6.))
-                                                            .py(px(1.5))
-                                                            .rounded(px(theme::RADIUS_XS))
-                                                            .bg(if all_scope {
-                                                                theme::bg_selected()
-                                                            } else {
-                                                                rgba(0x00000000).into()
-                                                            })
-                                                            .text_size(px(10.))
-                                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                                            .text_color(if all_scope {
-                                                                theme::text_white()
-                                                            } else {
-                                                                theme::text_muted()
-                                                            })
-                                                            .cursor_pointer()
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.agent_runs_scope_all = true;
-                                                                cx.notify();
-                                                            }))
-                                                            .child(all_label),
-                                                    ),
+                                                    .gap(px(4.))
+                                                    .when(has_runs, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .id("ag-copy-conversation")
+                                                                .px(px(6.))
+                                                                .py(px(2.))
+                                                                .rounded(px(theme::RADIUS_SM))
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(4.))
+                                                                .text_size(px(theme::TEXT_2XS))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(if conv_copied {
+                                                                    theme::signal_live_text()
+                                                                } else {
+                                                                    theme::text_muted()
+                                                                })
+                                                                .cursor_pointer()
+                                                                .hover(|s| {
+                                                                    s.bg(theme::bg_hover())
+                                                                        .text_color(
+                                                                            theme::text_white(),
+                                                                        )
+                                                                })
+                                                                .tooltip(move |window, cx| {
+                                                                    Tooltip::new(if conv_copied {
+                                                                        "Conversation copied!"
+                                                                    } else {
+                                                                        "Copy whole conversation as Markdown"
+                                                                    })
+                                                                    .build(window, cx)
+                                                                })
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    |_, _, cx| {
+                                                                        GlobalState::suppress_text_selection(cx);
+                                                                    },
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.copy_visible_agent_conversation(cx);
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    Icon::new(if conv_copied {
+                                                                        IconName::Check
+                                                                    } else {
+                                                                        IconName::Copy
+                                                                    })
+                                                                    .size(px(11.5))
+                                                                    .text_color(if conv_copied {
+                                                                        theme::signal_live_text()
+                                                                    } else {
+                                                                        theme::text_muted()
+                                                                    }),
+                                                                )
+                                                                .child(if conv_copied {
+                                                                    "Copied"
+                                                                } else {
+                                                                    "Copy Chat"
+                                                                }),
+                                                        )
+                                                    })
+                                                    .when(show_scope_toggle, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(2.))
+                                                                .p(px(2.))
+                                                                .rounded(px(theme::RADIUS_SM))
+                                                                .bg(theme::bg_input())
+                                                                .border_1()
+                                                                .border_color(
+                                                                    theme::border_subtle(),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id("ag-runs-scope-session")
+                                                                        .px(px(6.))
+                                                                        .py(px(1.5))
+                                                                        .rounded(px(
+                                                                            theme::RADIUS_XS,
+                                                                        ))
+                                                                        .bg(if !all_scope {
+                                                                            theme::bg_selected()
+                                                                        } else {
+                                                                            rgba(0x00000000).into()
+                                                                        })
+                                                                        .text_size(px(10.))
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(if !all_scope {
+                                                                            theme::text_white()
+                                                                        } else {
+                                                                            theme::text_muted()
+                                                                        })
+                                                                        .cursor_pointer()
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            |_, _, cx| {
+                                                                                GlobalState::suppress_text_selection(cx);
+                                                                            },
+                                                                        )
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.agent_runs_scope_all = false;
+                                                                                cx.notify();
+                                                                            },
+                                                                        ))
+                                                                        .child("This Session"),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id("ag-runs-scope-all")
+                                                                        .px(px(6.))
+                                                                        .py(px(1.5))
+                                                                        .rounded(px(
+                                                                            theme::RADIUS_XS,
+                                                                        ))
+                                                                        .bg(if all_scope {
+                                                                            theme::bg_selected()
+                                                                        } else {
+                                                                            rgba(0x00000000).into()
+                                                                        })
+                                                                        .text_size(px(10.))
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(if all_scope {
+                                                                            theme::text_white()
+                                                                        } else {
+                                                                            theme::text_muted()
+                                                                        })
+                                                                        .cursor_pointer()
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            |_, _, cx| {
+                                                                                GlobalState::suppress_text_selection(cx);
+                                                                            },
+                                                                        )
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.agent_runs_scope_all = true;
+                                                                                cx.notify();
+                                                                            },
+                                                                        ))
+                                                                        .child(all_label),
+                                                                ),
+                                                        )
+                                                    }),
                                             ),
                                     )
                                 })
-                                // Run History Cards (keyed by stable run_id hash, not shifting list index!)
-                                .children(all_runs.into_iter().map(|run| {
-                                    let show_host = wb.agent_runs_scope_all
-                                        || active_sid.is_none()
-                                        || active_sid.is_some_and(|sid| sid != run.session_id);
-                                    render_run_card(wb, run, show_host, cx)
-                                })),
+                                // Run History Cards (keyed by stable run_id hash; contained selection
+                                // lets users highlight & copy across parts of or whole conversations!)
+                                .when(!all_runs.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(12.))
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                cx.listener(
+                                                    |this,
+                                                     evt: &MouseDownEvent,
+                                                     window,
+                                                     cx| {
+                                                        show_agent_chat_context_menu(
+                                                            this,
+                                                            None,
+                                                            evt.position,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    },
+                                                ),
+                                            )
+                                            .children(all_runs.into_iter().map(|run| {
+                                                let show_host = wb.agent_runs_scope_all
+                                                    || active_sid.is_none()
+                                                    || active_sid
+                                                        .is_some_and(|sid| sid != run.session_id);
+                                                render_run_card(wb, run, show_host, cx)
+                                            }))
+                                            .contain_text_selection("agent-chat-runs"),
+                                    )
+                                }),
                         ),
                 )
                 .vertical_scrollbar(&wb.agent_feed_scroll),
@@ -1332,7 +1595,9 @@ fn render_run_card(
         format!("{step_count_label} · {last_action}")
     };
 
-    let run_id_for_collapse = run.run_id.clone();
+    let run_id_for_collapse_btn = run.run_id.clone();
+    let run_id_for_collapse_meta = run.run_id.clone();
+    let run_id_for_ctx = run.run_id.clone();
     let run_id_for_steps = run.run_id.clone();
 
     let model_short = run
@@ -1374,20 +1639,24 @@ fn render_run_card(
         .flex()
         .flex_col()
         .gap(px(9.))
-        // Clickable Run Header (collapses/expands entire run card)
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
+                show_agent_chat_context_menu(
+                    this,
+                    Some(run_id_for_ctx.clone()),
+                    evt.position,
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        )
+        // Run Header (collapse toggle on chevron + metadata row so prompt text stays freely selectable!)
         .child(
             div()
                 .id(("run-hdr", run_key))
                 .w_full()
-                .rounded(px(theme::RADIUS_SM))
-                .cursor_pointer()
-                .hover(|s| s.bg(theme::bg_white_03()))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.collapsed_runs.remove(&run_id_for_collapse) {
-                        this.collapsed_runs.insert(run_id_for_collapse.clone());
-                    }
-                    cx.notify();
-                }))
                 .flex()
                 .flex_col()
                 .gap(px(3.))
@@ -1401,15 +1670,41 @@ fn render_run_card(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .overflow_hidden()
                                 .pr(px(4.))
                                 .flex()
                                 .items_start()
-                                .gap(px(6.))
+                                .gap(px(4.))
                                 .child(
                                     div()
+                                        .id(("run-collapse", run_key))
                                         .flex_none()
-                                        .pt(px(3.))
+                                        .mt(px(1.))
+                                        .size(px(18.))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme::bg_hover()))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(if run_collapsed {
+                                                "Expand turn"
+                                            } else {
+                                                "Collapse turn"
+                                            })
+                                            .build(window, cx)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.collapsed_runs.remove(&run_id_for_collapse_btn)
+                                            {
+                                                this.collapsed_runs
+                                                    .insert(run_id_for_collapse_btn.clone());
+                                            }
+                                            cx.notify();
+                                        }))
                                         .child(
                                             Icon::new(if run_collapsed {
                                                 IconName::ChevronRight
@@ -1420,17 +1715,47 @@ fn render_run_card(
                                             .text_color(theme::text_dim()),
                                         ),
                                 )
-                                .child(
+                                .child(if run_collapsed {
                                     div()
+                                        .id(("run-goal-collapsed", run_key))
                                         .flex_1()
                                         .min_w_0()
+                                        .truncate()
                                         .text_size(px(theme::TEXT_SM))
                                         .line_height(px(19.))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::text_white())
-                                        .when(run_collapsed, |d| d.truncate())
-                                        .child(run.goal.clone()),
-                                ),
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            GlobalState::suppress_text_selection(cx);
+                                        })
+                                        .on_click({
+                                            let rid = run.run_id.clone();
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.collapsed_runs.remove(&rid);
+                                                cx.notify();
+                                            })
+                                        })
+                                        .child(run.goal.clone())
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .cursor_text()
+                                        .child(
+                                            Label::new(run.goal.clone())
+                                                .id(("run-goal", run_key))
+                                                .selectable(true)
+                                                .w_full()
+                                                .min_w_0()
+                                                .text_size(px(theme::TEXT_SM))
+                                                .line_height(px(19.))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::text_white()),
+                                        )
+                                        .into_any_element()
+                                }),
                         )
                         .child(
                             div()
@@ -1459,7 +1784,7 @@ fn render_run_card(
                                                 .build(window, cx)
                                         })
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
+                                            cx.stop_propagation();
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
@@ -1497,7 +1822,7 @@ fn render_run_card(
                                                     .text_color(theme::text_white())
                                             })
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
+                                                cx.stop_propagation();
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -1523,9 +1848,22 @@ fn render_run_card(
                 )
                 .child(
                     div()
-                        .pl(px(19.))
+                        .id(("run-meta-toggle", run_key))
+                        .pl(px(22.))
                         .w_full()
                         .min_w_0()
+                        .rounded(px(theme::RADIUS_XS))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_white_03()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            GlobalState::suppress_text_selection(cx);
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.collapsed_runs.remove(&run_id_for_collapse_meta) {
+                                this.collapsed_runs.insert(run_id_for_collapse_meta.clone());
+                            }
+                            cx.notify();
+                        }))
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -1616,7 +1954,7 @@ fn render_run_card(
                                                     .text_color(theme::text_white())
                                             })
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
+                                                cx.stop_propagation();
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 cx.stop_propagation();
@@ -1667,6 +2005,9 @@ fn render_run_card(
                             .gap_2()
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::bg_card_hover()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                GlobalState::suppress_text_selection(cx);
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let next = !steps_open;
                                 this.steps_expanded_overrides
@@ -1741,11 +2082,9 @@ fn render_run_card(
                                 .min_w_0()
                                 .px(px(2.))
                                 .child(render_markdown(
-                                    wb,
                                     run_key,
                                     msg,
                                     MarkdownVariant::Response,
-                                    cx,
                                 )),
                         )
                         .child(
@@ -1789,10 +2128,17 @@ fn render_run_card(
                                 .border_1()
                                 .border_color(theme::rose_border())
                                 .p(px(9.))
-                                .text_size(px(theme::TEXT_XS))
-                                .line_height(px(18.))
-                                .text_color(theme::rose_200())
-                                .child(err),
+                                .cursor_text()
+                                .child(
+                                    Label::new(err)
+                                        .id(("run-err-txt", run_key))
+                                        .selectable(true)
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .line_height(px(18.))
+                                        .text_color(theme::rose_200()),
+                                ),
                         )
                         .when(!has_summary, |d| {
                             d.child(
@@ -1903,11 +2249,15 @@ fn render_step_box(
                 .justify_between()
                 .gap_2()
                 .when(has_details, |hdr| {
-                    hdr.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                        this.step_detail_overrides
-                            .insert(step_key_toggle.clone(), !step_open);
-                        cx.notify();
-                    }))
+                    hdr.cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            GlobalState::suppress_text_selection(cx);
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.step_detail_overrides
+                                .insert(step_key_toggle.clone(), !step_open);
+                            cx.notify();
+                        }))
                 })
                 .child(
                     div()
@@ -2022,11 +2372,9 @@ fn render_step_box(
                                     )
                                 })
                                 .child(render_markdown(
-                                    wb,
                                     step_hash.wrapping_add(six * 17 + 1),
                                     thought,
                                     MarkdownVariant::Compact,
-                                    cx,
                                 )),
                         )
                     })
@@ -2048,11 +2396,9 @@ fn render_step_box(
                                     )
                                 })
                                 .child(render_markdown(
-                                    wb,
                                     step_hash.wrapping_add(six * 17 + 2),
                                     out,
                                     MarkdownVariant::Compact,
-                                    cx,
                                 )),
                         )
                     })
@@ -2061,10 +2407,17 @@ fn render_step_box(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(px(theme::TEXT_XS))
-                                .line_height(px(17.))
-                                .text_color(theme::rose_300())
-                                .child(err.to_string()),
+                                .cursor_text()
+                                .child(
+                                    Label::new(err.to_string())
+                                        .id(("ag-step-err", step_hash))
+                                        .selectable(true)
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .line_height(px(17.))
+                                        .text_color(theme::rose_300()),
+                                ),
                         )
                     }),
             )
@@ -2095,6 +2448,9 @@ fn render_step_box(
                             .text_color(theme::signal_live_text())
                             .cursor_pointer()
                             .hover(|s| s.bg(rgba(0x22c55e33)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                GlobalState::suppress_text_selection(cx);
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 AGENT_RUNNER.resolve_approval(&approve_step_id, true);
                                 this.refresh_all_snapshots(cx);
@@ -2119,6 +2475,9 @@ fn render_step_box(
                             .hover(|s| {
                                 s.bg(rgba(0xef444438))
                                     .text_color(theme::rose_200())
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                GlobalState::suppress_text_selection(cx);
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 AGENT_RUNNER.resolve_approval(&deny_step_id, false);
@@ -6444,5 +6803,102 @@ mod tests {
             process_name: Some("notepad.exe".into()),
         });
         assert_eq!(describe_run_scope_badge(&run).as_deref(), Some("Win: Notepad"));
+    }
+
+    #[test]
+    fn format_run_and_conversation_markdown_orders_chronologically_and_includes_errors() {
+        let older = AgentRunState {
+            run_id: "r1".into(),
+            session_id: "s1".into(),
+            goal: "Check disk space on C:".into(),
+            autonomy_mode: AutonomyMode::Autonomous,
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-4".into(),
+            status: AgentRunStatus::Completed,
+            max_steps: 10,
+            steps: vec![],
+            started_at: "2026-12-26T10:00:00Z".into(),
+            ended_at: Some("2026-12-26T10:00:05Z".into()),
+            final_summary: Some("`C:` has **97.6 GiB** free.".into()),
+            error: None,
+            pending_approval_step_id: None,
+            agent_label: Some("Agent 1".into()),
+            agent_color: Some("#22c55e".into()),
+            parent_run_id: None,
+            workspace_region: None,
+            workspace_region_name: None,
+            target_window: None,
+            stale_retries: 0,
+        };
+        let newer = AgentRunState {
+            run_id: "r2".into(),
+            session_id: "s1".into(),
+            goal: "Restart spooler service".into(),
+            autonomy_mode: AutonomyMode::Confirm,
+            provider: ProviderId::LocalHarness,
+            model: "harness:codex".into(),
+            status: AgentRunStatus::Error,
+            max_steps: 10,
+            steps: vec![AgentStepRecord {
+                id: "st1".into(),
+                step_number: 1,
+                timestamp: "2026-12-26T10:01:01Z".into(),
+                status: AgentStepStatus::Error,
+                thought: Some("Checking service privileges.".into()),
+                action: None,
+                action_summary: Some("Inspect".into()),
+                assistant_text: None,
+                error: Some("Access denied".into()),
+                screenshot_data_url: None,
+                duration_ms: Some(420),
+            }],
+            started_at: "2026-12-26T10:01:00Z".into(),
+            ended_at: Some("2026-12-26T10:01:02Z".into()),
+            final_summary: None,
+            error: Some("Elevation required".into()),
+            pending_approval_step_id: None,
+            agent_label: None,
+            agent_color: None,
+            parent_run_id: None,
+            workspace_region: None,
+            workspace_region_name: None,
+            target_window: None,
+            stale_retries: 0,
+        };
+
+        // Feed order is newest-first (`[newer, older]`); formatted conversation MUST be oldest-first.
+        let conv = format_conversation_markdown(&[&newer, &older]);
+        let idx_old = conv.find("Check disk space on C:").expect("older prompt");
+        let idx_new = conv.find("Restart spooler service").expect("newer prompt");
+        assert!(idx_old < idx_new, "conversation should be chronological");
+        assert!(conv.contains("### Assistant (Agent 1 · claude-sonnet-4)"));
+        assert!(conv.contains("`C:` has **97.6 GiB** free."));
+        assert!(conv.contains("### Assistant (codex)"));
+        assert!(conv.contains("Checking service privileges."));
+        assert!(conv.contains("### Error\n\nElevation required"));
+        assert!(conv.contains("\n\n---\n\n"));
+        assert!(format_conversation_markdown(&[]).is_empty());
+
+        // Regression test (B5 & N4): mixed valid, empty, and malformed timestamps must never
+        // panic in `sort_by`, and failed steps without `run.error` still surface their error text.
+        let mut unparseable = newer.clone();
+        unparseable.run_id = "r3".into();
+        unparseable.goal = "Run unparseable timestamp check".into();
+        unparseable.started_at = "not-a-timestamp".into();
+        unparseable.error = None;
+        let mut empty_ts = older.clone();
+        empty_ts.run_id = "r4".into();
+        empty_ts.goal = "Run empty timestamp check".into();
+        empty_ts.started_at = String::new();
+
+        let mixed = format_conversation_markdown(&[&unparseable, &newer, &empty_ts, &older]);
+        let pos_old = mixed.find("Check disk space on C:").expect("old");
+        let pos_new = mixed.find("Restart spooler service").expect("new");
+        let pos_empty = mixed.find("Run empty timestamp check").expect("empty");
+        let pos_bad = mixed.find("Run unparseable timestamp check").expect("bad");
+        assert!(pos_old < pos_new);
+        assert!(pos_new < pos_empty);
+        assert!(pos_empty < pos_bad);
+        assert!(mixed.contains("Step #1 error: Access denied"));
     }
 }

@@ -39,6 +39,10 @@ use std::sync::Arc;
 
 actions!(versyxdesk_viewport, [ViewportTab, ViewportShiftTab]);
 actions!(versyxdesk_shell, [ShellTab, ShellShiftTab]);
+actions!(
+    versyxdesk_agent_chat,
+    [AgentChatCopyContextRun, AgentChatCopyConversation]
+);
 
 impl Render for VersyxDeskWorkbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

@@ -8,7 +8,7 @@ use gpui::{
     prelude::FluentBuilder as _, px, relative, rgba,
 };
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{Icon, IconName};
+use gpui_component::{ElementExt as _, Icon, IconName};
 use versyxdesk_core::updater::{
     DEFAULT_RELEASES_PAGE_URL, DownloadProgress, DownloadStage, InstallEligibility, SemVer,
     StagedUpdate, UpdateReleaseInfo,
@@ -63,29 +63,43 @@ pub fn render_update_modal(
 
     Some(
         div()
-            .id("update-modal-backdrop")
+            .id("update-modal-root")
             .absolute()
             .inset_0()
-            .bg(rgba(0x000000cc))
             .flex()
             .items_center()
             .justify_center()
             .p_6()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.close_update_modal(window, cx);
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, _, window, cx| {
-                    this.close_update_modal(window, cx);
-                }),
+            // Separate backdrop sibling behind the occluded card so outside clicks close the
+            // modal while left-mouse drags inside release notes bubble to `TextSelectionLayer`.
+            .child(
+                div()
+                    .id("update-modal-backdrop")
+                    .occlude()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x000000cc))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_update_modal(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_update_modal(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
             )
             .child(
                 div()
                     .id("update-modal-card")
+                    .relative()
+                    .occlude()
+                    .track_focus(&wb.update_modal_focus)
                     .w(px(520.))
                     .max_w_full()
                     .max_h(px(max_modal_h))
@@ -97,8 +111,6 @@ pub fn render_update_modal(
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     // Header
                     .child(
                         div()
@@ -402,13 +414,16 @@ fn render_available_content(
             .child("No release notes were provided for this version.")
             .into_any_element()
     } else {
-        markdown::render_markdown(
-            wb,
-            UPDATE_NOTES_MD_SCOPE,
-            &release.body,
-            MarkdownVariant::Compact,
-            cx,
-        )
+        div()
+            .w_full()
+            .min_w_0()
+            .child(markdown::render_markdown(
+                UPDATE_NOTES_MD_SCOPE,
+                &release.body,
+                MarkdownVariant::Compact,
+            ))
+            .contain_text_selection("update-notes")
+            .into_any_element()
     };
 
     let body = div()

@@ -21,9 +21,10 @@ use gpui::{
     TouchPhase, Window, canvas, div, fill, point, prelude::FluentBuilder as _, px, rgba, size,
 };
 use gpui_component::input::Input;
+use gpui_component::label::Label;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Icon, IconName};
+use gpui_component::{ElementExt as _, GlobalState, Icon, IconName};
 
 #[derive(Debug, Clone, Copy)]
 #[allow(dead_code)]
@@ -6086,6 +6087,7 @@ pub fn render_viewport(
                         .id("vp-support-chat-drawer")
                         .occlude()
                         .cursor_default()
+                        .track_focus(&wb.support_chat_focus)
                         .absolute()
                         .bottom(px(chat_bottom))
                         .right(px(14.))
@@ -6104,22 +6106,31 @@ pub fn render_viewport(
                                 this.update_remote_cursor_local_pos(None, cx);
                             }
                         }))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                // Only block propagation during interactive Draw Mode so normal
+                                // drags inside Host Chat messages bubble to `Root`'s text selection.
+                                if this.viewport_draw.is_some() {
+                                    cx.stop_propagation();
+                                }
+                            }),
+                        )
                         .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                if this.viewport_draw.is_some() {
+                                    cx.stop_propagation();
+                                }
+                            }),
+                        )
                         .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                         .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                         .on_scroll(|_, _, cx| cx.stop_propagation())
                         .on_action(|_: &ViewportTab, _, cx| cx.stop_propagation())
                         .on_action(|_: &ViewportShiftTab, _, cx| cx.stop_propagation())
-                        .on_key_down(|evt: &gpui::KeyDownEvent, _, cx| {
-                            if !evt.keystroke.key.eq_ignore_ascii_case("escape") {
-                                cx.stop_propagation();
-                            }
-                        })
-                        .on_key_up(|_, _, cx| cx.stop_propagation())
-                        .on_modifiers_changed(|_, _, cx| cx.stop_propagation())
                         // Header
                         .child(
                             div()
@@ -6176,6 +6187,9 @@ pub fn render_viewport(
                                             s.bg(theme::bg_hover())
                                                 .text_color(theme::text_white())
                                         })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            GlobalState::suppress_text_selection(cx);
+                                        })
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.toggle_support_chat(window, cx);
                                         }))
@@ -6230,7 +6244,7 @@ pub fn render_viewport(
                                                 .flex()
                                                 .flex_col()
                                                 .gap(px(6.))
-                                                .children(msgs.into_iter().map(|m| {
+                                                .children(msgs.into_iter().enumerate().map(|(mix, m)| {
                                                     let is_own_client = m.sender
                                                         == SupportChatSender::Client
                                                         && m.client_msg_id
@@ -6244,6 +6258,18 @@ pub fn render_viewport(
                                                         && !is_own_client;
                                                     let is_system =
                                                         m.sender == SupportChatSender::System;
+                                                    let msg_key = {
+                                                        use std::hash::{Hash as _, Hasher as _};
+                                                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                                                        info.id.hash(&mut h);
+                                                        m.id.hash(&mut h);
+                                                        m.timestamp_ms.hash(&mut h);
+                                                        m.client_msg_id.hash(&mut h);
+                                                        if m.id == 0 && m.client_msg_id.is_none() {
+                                                            mix.hash(&mut h);
+                                                        }
+                                                        h.finish() as usize
+                                                    };
                                                     let time_str =
                                                         chrono::DateTime::from_timestamp_millis(
                                                             m.timestamp_ms,
@@ -6348,16 +6374,30 @@ pub fn render_viewport(
                                                                 .child(
                                                                     div()
                                                                         .w_full()
-                                                                        .text_size(px(theme::TEXT_XS))
-                                                                        .text_color(
-                                                                            theme::text_primary(),
-                                                                        )
-                                                                        .child(m.text),
+                                                                        .min_w_0()
+                                                                        .cursor_text()
+                                                                        .child(
+                                                                            Label::new(m.text)
+                                                                                .id((
+                                                                                    "vp-sc-msg",
+                                                                                    msg_key,
+                                                                                ))
+                                                                                .selectable(true)
+                                                                                .w_full()
+                                                                                .min_w_0()
+                                                                                .text_size(px(
+                                                                                    theme::TEXT_XS,
+                                                                                ))
+                                                                                .text_color(
+                                                                                    theme::text_primary(),
+                                                                                ),
+                                                                        ),
                                                                 ),
                                                         )
                                                 }))
                                                 .into_any_element()
-                                        }),
+                                        })
+                                        .contain_text_selection("vp-support-chat-messages"),
                                 )
                                 .vertical_scrollbar(&wb.support_chat_scroll),
                         )
@@ -6383,7 +6423,12 @@ pub fn render_viewport(
                                                     .disabled(!chat_allowed),
                                                 px(28.),
                                             )
+                                            .min_w_0()
+                                            .px(px(7.))
+                                            .py(px(3.))
+                                            .rounded(px(theme::RADIUS_SM))
                                             .bg(theme::bg_input())
+                                            .overflow_hidden()
                                             .text_size(px(theme::TEXT_XS))
                                             .text_color(theme::text_primary()),
                                         ),
@@ -6419,6 +6464,9 @@ pub fn render_viewport(
                                         .when(chat_allowed, |btn| {
                                             btn.cursor_pointer()
                                                 .hover(|s| s.bg(theme::bg_white_06()))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    GlobalState::suppress_text_selection(cx);
+                                                })
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.send_support_chat_message(window, cx);
                                                 }))

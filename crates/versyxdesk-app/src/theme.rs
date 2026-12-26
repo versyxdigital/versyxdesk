@@ -329,54 +329,61 @@ pub fn register_versyx_fonts(cx: &mut App) {
 /// Applies the official Versyx Digital dark greyscale theme to `gpui-component`'s global `Theme`.
 pub fn apply_versyx_theme(window: &mut Window, cx: &mut App) {
     Theme::change(ThemeMode::Dark, Some(window), cx);
-    let theme = Theme::global_mut(cx);
-    theme.font_family = UI_FONT.into();
-    theme.font_size = px(TEXT_SM);
-    theme.mono_font_family = MONO_FONT.into();
-    theme.mono_font_size = px(TEXT_XS);
-    theme.radius = px(RADIUS_SM);
-    theme.radius_lg = px(RADIUS_MD);
+    Theme::update(cx, |theme| {
+        theme.font_family = UI_FONT.into();
+        theme.font_size = px(TEXT_SM);
+        theme.mono_font_family = MONO_FONT.into();
+        theme.mono_font_size = px(TEXT_XS);
+        theme.radius = px(RADIUS_SM);
+        theme.radius_lg = px(RADIUS_MD);
 
-    let c = &mut theme.colors;
-    c.background = bg_input();
-    c.foreground = text_primary();
-    c.border = border_hairline();
-    c.input = border_hairline();
-    c.ring = accent_border();
-    c.caret = text_white();
+        let c = &mut theme.colors;
+        c.background = bg_input();
+        c.foreground = text_primary();
+        c.border = border_hairline();
+        c.input = border_hairline();
+        c.ring = accent_border();
+        c.caret = text_white();
+        c.selection = rgba(0x38bdf844).into();
+        c.link = rgba(0x93c5fdff).into();
+        c.link_hover = rgba(0xbfdbfeff).into();
+        c.table_head = rgba(0xffffff08).into();
+        c.table_head_foreground = text_secondary();
+        c.table_hover = rgba(0xffffff05).into();
 
-    c.primary = accent_solid();
-    c.primary_hover = accent_solid_hover();
-    c.primary_active = text_secondary();
-    c.primary_foreground = accent_fg();
+        c.primary = accent_solid();
+        c.primary_hover = accent_solid_hover();
+        c.primary_active = text_secondary();
+        c.primary_foreground = accent_fg();
 
-    c.secondary = bg_pill();
-    c.secondary_hover = bg_pill_hover();
-    c.secondary_active = bg_tab_active();
-    c.secondary_foreground = text_primary();
+        c.secondary = bg_pill();
+        c.secondary_hover = bg_pill_hover();
+        c.secondary_active = bg_tab_active();
+        c.secondary_foreground = text_primary();
 
-    c.muted = bg_card();
-    c.muted_foreground = text_muted();
+        c.muted = bg_card();
+        c.muted_foreground = text_muted();
 
-    c.accent = bg_white_06();
-    c.accent_foreground = text_primary();
+        c.accent = bg_white_06();
+        c.accent_foreground = text_primary();
 
-    c.popover = bg_elevated();
-    c.popover_foreground = text_primary();
+        c.popover = bg_elevated();
+        c.popover_foreground = text_primary();
 
-    c.danger = rose_500();
-    c.danger_hover = rose_400();
-    c.danger_active = rose_500();
-    c.danger_foreground = text_white();
+        c.danger = rose_500();
+        c.danger_hover = rose_400();
+        c.danger_active = rose_500();
+        c.danger_foreground = text_white();
 
-    c.info = accent_solid();
-    c.info_hover = accent_solid_hover();
-    c.info_active = text_secondary();
-    c.info_foreground = accent_fg();
+        c.info = accent_solid();
+        c.info_hover = accent_solid_hover();
+        c.info_active = text_secondary();
+        c.info_foreground = accent_fg();
 
-    c.scrollbar = rgba(0x00000000).into();
-    c.scrollbar_thumb = rgba(0xffffff26).into();
-    c.scrollbar_thumb_hover = rgba(0xffffff48).into();
+        c.scrollbar = rgba(0x00000000).into();
+        c.scrollbar_thumb = rgba(0xffffff26).into();
+        c.scrollbar_thumb_hover = rgba(0xffffff48).into();
+    });
 
     window.refresh();
 }

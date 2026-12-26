@@ -9,35 +9,46 @@
 //! - Pie Charts (`pie`, `pie showData`, `title ...`) with vector wedges and percentage legend
 //! - Class & Entity-Relationship Diagrams (`classDiagram`, `erDiagram`)
 
-use crate::markdown::scrollable_x_container;
-use crate::state::VersyxDeskWorkbench;
+use crate::markdown::scrollable_x_container_with_handle;
 use crate::theme;
 use gpui::{
-    AnyElement, Bounds, Context, Corners, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, PathBuilder, Pixels, Point,
-    StatefulInteractiveElement as _, Styled as _, canvas, div, fill, point,
+    AnyElement, App, Bounds, ClipboardItem, Corners, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement as _, MouseButton, ParentElement as _, PathBuilder, Pixels, Point, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, fill, point,
     prelude::FluentBuilder as _, px, rgba, size,
 };
-use gpui_component::{Icon, IconName};
+use gpui_component::{GlobalState, Icon, IconName};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct MermaidBlockUiState {
+    show_source: bool,
+    copied_until: Option<Instant>,
+    scroll_handle: ScrollHandle,
+}
 
 // ==================== Public Entry Point ====================
 
-pub fn render_mermaid_block(
-    wb: &VersyxDeskWorkbench,
+pub fn render_mermaid_block_view(
     block_id: usize,
     raw_source: &str,
-    cx: &mut Context<VersyxDeskWorkbench>,
+    parsed: Option<&MermaidDiagram>,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
-    let parsed = parse_mermaid(raw_source);
-    let show_source = wb.mermaid_source_blocks.contains(&block_id) || parsed.is_none();
+    let ui_state = window.use_keyed_state(("mmd-ui", block_id), cx, |_, _| {
+        MermaidBlockUiState::default()
+    });
+    let (show_source, copied, scroll_handle) = {
+        let st = ui_state.read(cx);
+        let copied = st.copied_until.is_some_and(|exp| Instant::now() < exp);
+        (st.show_source || parsed.is_none(), copied, st.scroll_handle.clone())
+    };
 
-    let copy_tag = format!("md-mmd:{block_id}");
-    let copied = wb.is_copied(&copy_tag);
     let copy_src = raw_source.to_string();
-    let copy_tag_click = copy_tag.clone();
 
-    let header_title = match &parsed {
+    let header_title = match parsed {
         Some(diag) => format!("MERMAID · {}", diag.kind_label()),
         None => "MERMAID · Source".to_string(),
     };
@@ -49,9 +60,12 @@ pub fn render_mermaid_block(
             .map(|l| l.chars().count())
             .max()
             .unwrap_or(0);
-        scrollable_x_container(
-            wb,
+        // Plain text (not a nested `SelectableText` participant): the enclosing
+        // `TextView` custom block owns cross-boundary selection & copy text, preventing
+        // duplicate clipboard output when dragging across a Mermaid block in Source mode.
+        scrollable_x_container_with_handle(
             block_id,
+            scroll_handle,
             longest_line > 42,
             div()
                 .min_w_full()
@@ -66,12 +80,17 @@ pub fn render_mermaid_block(
         )
     } else {
         match parsed {
-            Some(MermaidDiagram::Graph(g)) => render_graph_diagram(wb, block_id, &g),
-            Some(MermaidDiagram::Sequence(s)) => render_sequence_diagram(wb, block_id, &s),
-            Some(MermaidDiagram::Pie(p)) => render_pie_diagram(wb, block_id, &p),
+            Some(MermaidDiagram::Graph(g)) => render_graph_diagram(block_id, scroll_handle, g),
+            Some(MermaidDiagram::Sequence(s)) => {
+                render_sequence_diagram(block_id, scroll_handle, s)
+            }
+            Some(MermaidDiagram::Pie(p)) => render_pie_diagram(block_id, scroll_handle, p),
             None => div().into_any_element(),
         }
     };
+
+    let ui_toggle = ui_state.clone();
+    let ui_copy = ui_state.clone();
 
     div()
         .w_full()
@@ -126,12 +145,16 @@ pub fn render_mermaid_block(
                                     .hover(|s| {
                                         s.bg(theme::bg_hover()).text_color(theme::text_white())
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !this.mermaid_source_blocks.remove(&block_id) {
-                                            this.mermaid_source_blocks.insert(block_id);
-                                        }
-                                        cx.notify();
-                                    }))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        GlobalState::suppress_text_selection(cx);
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        ui_toggle.update(cx, |st, cx| {
+                                            st.show_source = !st.show_source;
+                                            cx.notify();
+                                        });
+                                        window.refresh();
+                                    })
                                     .child(if show_source { "Diagram" } else { "Source" }),
                             )
                         })
@@ -154,9 +177,40 @@ pub fn render_mermaid_block(
                                 .hover(|s| {
                                     s.bg(theme::bg_hover()).text_color(theme::text_white())
                                 })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.copy_to_local(&copy_tag_click, &copy_src, cx);
-                                }))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    GlobalState::suppress_text_selection(cx);
+                                })
+                                .on_click(move |_, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_src.clone(),
+                                    ));
+                                    let exp = Instant::now() + Duration::from_millis(1800);
+                                    ui_copy.update(cx, |st, cx| {
+                                        st.copied_until = Some(exp);
+                                        cx.notify();
+                                    });
+                                    window.refresh();
+                                    let ui_reset = ui_copy.downgrade();
+                                    window
+                                        .spawn(cx, async move |cx| {
+                                            cx.background_executor()
+                                                .timer(Duration::from_millis(1850))
+                                                .await;
+                                            let _ = cx.update(|window, cx| {
+                                                let _ = ui_reset.update(cx, |st, cx| {
+                                                    if st
+                                                        .copied_until
+                                                        .is_some_and(|t| Instant::now() >= t)
+                                                    {
+                                                        st.copied_until = None;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                                window.refresh();
+                                            });
+                                        })
+                                        .detach();
+                                })
                                 .child(
                                     Icon::new(if copied {
                                         IconName::Check
@@ -1667,8 +1721,8 @@ fn barycenter(neighbors: &[usize], pos_in_layer: &[usize]) -> f32 {
 // ==================== Graph Vector + DirectWrite Renderer ====================
 
 fn render_graph_diagram(
-    wb: &VersyxDeskWorkbench,
     block_id: usize,
+    scroll_handle: ScrollHandle,
     diagram: &GraphDiagram,
 ) -> AnyElement {
     let layout = layout_graph(diagram);
@@ -2134,9 +2188,9 @@ fn render_graph_diagram(
         }
     }
 
-    scrollable_x_container(
-        wb,
+    scrollable_x_container_with_handle(
         block_id,
+        scroll_handle,
         true,
         div()
             .min_w_full()
@@ -2151,8 +2205,8 @@ fn render_graph_diagram(
 // ==================== Sequence Diagram Renderer ====================
 
 fn render_sequence_diagram(
-    wb: &VersyxDeskWorkbench,
     block_id: usize,
+    scroll_handle: ScrollHandle,
     seq: &SequenceDiagram,
 ) -> AnyElement {
     let p_count = seq.participants.len();
@@ -2521,9 +2575,9 @@ fn render_sequence_diagram(
         }
     }
 
-    scrollable_x_container(
-        wb,
+    scrollable_x_container_with_handle(
         block_id,
+        scroll_handle,
         true,
         div()
             .min_w_full()
@@ -2549,8 +2603,8 @@ const PIE_COLORS: [u32; 8] = [
 ];
 
 fn render_pie_diagram(
-    wb: &VersyxDeskWorkbench,
     block_id: usize,
+    scroll_handle: ScrollHandle,
     pie: &PieDiagram,
 ) -> AnyElement {
     let total: f64 = pie.slices.iter().map(|s| s.value).sum();
@@ -2684,7 +2738,7 @@ fn render_pie_diagram(
                 ),
         );
 
-    scrollable_x_container(wb, block_id, false, body)
+    scrollable_x_container_with_handle(block_id, scroll_handle, false, body)
 }
 
 fn format_num(v: f64) -> String {

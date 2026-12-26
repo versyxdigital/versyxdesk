@@ -1,24 +1,41 @@
 use crate::state::VersyxDeskWorkbench;
 use crate::theme;
 use gpui::{
-    AnyElement, Context, Font, FontFeatures, FontStyle, FontWeight, Hsla,
-    InteractiveElement as _, InteractiveText, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, StyledText, TextRun,
-    UnderlineStyle, div, prelude::FluentBuilder as _, px, rgba,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, FontWeight, HighlightStyle, ImageSource,
+    InteractiveElement as _, IntoElement, MouseButton, Overflow, ParentElement as _, RenderOnce,
+    ScrollHandle, SharedUri, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, rems, rgba,
 };
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_component::text::{
+    InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext,
+    MarkdownPlugin, SelectionFormat, TextView, TextViewStyle,
+};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Icon, IconName};
-use markdown::ParseOptions;
-use markdown::mdast::{self, AlignKind, Node};
-use std::collections::HashMap;
-use std::ops::Range;
+use gpui_component::{GlobalState, Icon, IconName};
+use markdown::mdast::Node;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash as _, Hasher as _};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// Delegates to `versyxdesk_core::updater::sanitize_external_url` so only canonical
 /// `http://` or `https://` URLs without raw quotes, backslashes, userinfo, or control
 /// characters can be passed to `cx.open_url`.
 pub(crate) fn sanitize_external_url(raw: &str) -> Option<String> {
     versyxdesk_core::updater::sanitize_external_url(raw)
+}
+
+/// Only primary/middle mouse clicks, keyboard activations, and non-long-press taps should open
+/// external Markdown links — never right-clicks (which open the chat context menu).
+pub(crate) fn should_open_markdown_link_click(evt: &ClickEvent) -> bool {
+    match evt {
+        ClickEvent::Mouse(click) => {
+            matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+        }
+        ClickEvent::Keyboard(_) => true,
+        ClickEvent::Touch(click) => !click.long_press,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,680 +46,402 @@ pub enum MarkdownVariant {
     Compact,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct InlineStyle {
-    bold: bool,
-    italic: bool,
-    strike: bool,
-    code: bool,
-    link: bool,
-    base_color: Hsla,
-    base_weight: FontWeight,
+struct MermaidBlockData {
+    block_id: usize,
+    source: String,
+    parsed: Option<crate::mermaid::MermaidDiagram>,
 }
 
-struct InlineBuilder {
-    text: String,
-    runs: Vec<TextRun>,
-    links: Vec<(Range<usize>, String)>,
-}
-
-impl InlineBuilder {
-    fn new() -> Self {
-        Self {
-            text: String::new(),
-            runs: Vec::new(),
-            links: Vec::new(),
-        }
+fn parse_mermaid_mdast_node(node: &Node) -> Option<MarkdownNode> {
+    let Node::Code(code) = node else {
+        return None;
+    };
+    let is_mermaid = code
+        .lang
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|l| l.eq_ignore_ascii_case("mermaid"));
+    if !is_mermaid {
+        return None;
     }
-
-    fn push_chunk(&mut self, s: &str, style: InlineStyle, link_url: Option<&str>) {
-        if s.is_empty() {
-            return;
-        }
-        let start = self.text.len();
-        self.text.push_str(s);
-        let end = self.text.len();
-
-        let family = if style.code {
-            theme::MONO_FONT
-        } else {
-            theme::UI_FONT
-        };
-
-        let weight = if style.bold {
-            FontWeight::SEMIBOLD
-        } else {
-            style.base_weight
-        };
-
-        let font_style = if style.italic && !style.code {
-            FontStyle::Italic
-        } else {
-            FontStyle::Normal
-        };
-
-        let color = if style.link {
-            rgba(0x93c5fdff).into()
-        } else if style.strike {
-            theme::text_dim()
-        } else if style.code || style.bold {
-            theme::text_white()
-        } else if style.italic {
-            theme::text_secondary()
-        } else {
-            style.base_color
-        };
-
-        let background_color = if style.code {
-            Some(rgba(0xffffff14).into())
-        } else {
-            None
-        };
-
-        let underline = if style.link {
-            Some(UnderlineStyle {
-                thickness: px(1.),
-                color: Some(rgba(0x93c5fd88).into()),
-                wavy: false,
-            })
-        } else {
-            None
-        };
-
-        let strikethrough = if style.strike {
-            Some(StrikethroughStyle {
-                thickness: px(1.),
-                color: Some(theme::text_dim()),
-            })
-        } else {
-            None
-        };
-
-        self.runs.push(TextRun {
-            len: end - start,
-            font: Font {
-                family: family.into(),
-                features: FontFeatures::default(),
-                fallbacks: None,
-                weight,
-                style: font_style,
+    let mut h = DefaultHasher::new();
+    code.value.hash(&mut h);
+    if let Some(pos) = node.position() {
+        pos.start.offset.hash(&mut h);
+        pos.end.offset.hash(&mut h);
+    }
+    let block_id = h.finish() as usize;
+    let raw = code.value.clone();
+    let parsed = crate::mermaid::parse_mermaid(&raw);
+    let fenced = format!("```mermaid\n{raw}\n```");
+    Some(
+        MarkdownNode::new(
+            "mermaid",
+            MermaidBlockData {
+                block_id,
+                source: raw.clone(),
+                parsed,
             },
-            color,
-            background_color,
-            underline,
-            strikethrough,
-        });
-
-        if let Some(url) = link_url {
-            self.links.push((start..end, url.to_string()));
-        }
-    }
-
-    fn push_nodes(
-        &mut self,
-        nodes: &[Node],
-        style: InlineStyle,
-        link_url: Option<&str>,
-        defs: &HashMap<String, String>,
-    ) {
-        for node in nodes {
-            match node {
-                Node::Text(t) => {
-                    self.push_chunk(&t.value, style, link_url);
-                }
-                Node::InlineCode(c) => {
-                    let mut code_style = style;
-                    code_style.code = true;
-                    // Thin hair-spaces give inline code spans clean horizontal padding inside their pill
-                    let padded = format!("\u{2009}{}\u{2009}", c.value);
-                    self.push_chunk(&padded, code_style, link_url);
-                }
-                Node::Strong(s) => {
-                    let mut next = style;
-                    next.bold = true;
-                    self.push_nodes(&s.children, next, link_url, defs);
-                }
-                Node::Emphasis(e) => {
-                    let mut next = style;
-                    next.italic = true;
-                    self.push_nodes(&e.children, next, link_url, defs);
-                }
-                Node::Delete(d) => {
-                    let mut next = style;
-                    next.strike = true;
-                    self.push_nodes(&d.children, next, link_url, defs);
-                }
-                Node::Link(l) => {
-                    let mut next = style;
-                    next.link = true;
-                    self.push_nodes(&l.children, next, Some(&l.url), defs);
-                }
-                Node::LinkReference(lr) => {
-                    let url = defs.get(&lr.identifier.to_lowercase()).map(String::as_str);
-                    let mut next = style;
-                    if url.is_some() {
-                        next.link = true;
-                    }
-                    self.push_nodes(&lr.children, next, url, defs);
-                }
-                Node::Break(_) => {
-                    self.push_chunk("\n", style, link_url);
-                }
-                Node::Image(img) => {
-                    let label = if img.alt.trim().is_empty() {
-                        img.url.as_str()
-                    } else {
-                        img.alt.as_str()
-                    };
-                    let mut next = style;
-                    next.italic = true;
-                    self.push_chunk(&format!("[{label}]"), next, Some(&img.url));
-                }
-                Node::Html(h) => {
-                    let cleaned = h.value.trim();
-                    if cleaned.eq_ignore_ascii_case("<br>")
-                        || cleaned.eq_ignore_ascii_case("<br/>")
-                        || cleaned.eq_ignore_ascii_case("<br />")
-                    {
-                        self.push_chunk("\n", style, link_url);
-                    } else if !cleaned.is_empty() {
-                        self.push_chunk(cleaned, style, link_url);
-                    }
-                }
-                Node::InlineMath(m) => {
-                    let mut next = style;
-                    next.code = true;
-                    self.push_chunk(&format!("\u{2009}{}\u{2009}", m.value), next, link_url);
-                }
-                Node::Paragraph(p) => {
-                    self.push_nodes(&p.children, style, link_url, defs);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn into_element(self, id: (&'static str, usize)) -> AnyElement {
-        if self.text.is_empty() || self.runs.is_empty() {
-            return div().into_any_element();
-        }
-        let styled = StyledText::new(self.text).with_runs(self.runs);
-        if self.links.is_empty() {
-            styled.into_any_element()
-        } else {
-            let (ranges, urls): (Vec<_>, Vec<_>) = self.links.into_iter().unzip();
-            InteractiveText::new(id, styled)
-                .on_click(ranges, move |ix, _, cx| {
-                    if let Some(url) = urls.get(ix) {
-                        if let Some(safe_url) = sanitize_external_url(url) {
-                            cx.open_url(&safe_url);
-                        } else {
-                            tracing::warn!(url = %url.trim(), "Blocked unsafe markdown link URL");
-                        }
-                    }
-                })
-                .into_any_element()
-        }
-    }
+        )
+        .text(raw)
+        .markdown(fenced),
+    )
 }
 
-struct RenderCtx<'a> {
-    wb: &'a VersyxDeskWorkbench,
-    scope_id: usize,
-    variant: MarkdownVariant,
-    defs: HashMap<String, String>,
-    counter: usize,
-}
+/// Neutralizes untrusted Markdown images (`![alt](url)` / `![alt][ref]`) into safe plain `[alt]`
+/// inline text so neither inline `data:image/*` payloads (unbounded base64/SVG decoding) nor
+/// remote URLs can ever decode untrusted bytes or leak data via network image requests.
+struct SafeImageFallbackPlugin;
 
-impl<'a> RenderCtx<'a> {
-    fn next_id(&mut self) -> usize {
-        self.counter = self.counter.wrapping_add(1);
-        self.scope_id
-            .wrapping_mul(31)
-            .wrapping_add(self.counter)
-    }
-
-    fn body_size(&self) -> f32 {
-        match self.variant {
-            MarkdownVariant::Response => theme::TEXT_SM,
-            MarkdownVariant::Compact => theme::TEXT_XS,
-        }
-    }
-
-    fn body_line_height(&self) -> f32 {
-        match self.variant {
-            MarkdownVariant::Response => 21.0,
-            MarkdownVariant::Compact => 18.0,
-        }
-    }
-
-    fn block_gap(&self) -> f32 {
-        match self.variant {
-            MarkdownVariant::Response => 10.0,
-            MarkdownVariant::Compact => 6.0,
-        }
-    }
-
-    fn prose_color(&self) -> Hsla {
-        match self.variant {
-            MarkdownVariant::Response => rgba(0xe6e6e6ff).into(),
-            MarkdownVariant::Compact => theme::text_secondary(),
-        }
-    }
-}
-
-fn collect_definitions(node: &Node, out: &mut HashMap<String, String>) {
+fn parse_safe_image_node(node: &Node) -> Option<MarkdownNode> {
     match node {
-        Node::Definition(def) => {
-            out.insert(def.identifier.to_lowercase(), def.url.clone());
+        Node::Image(img) => {
+            let label = if img.alt.trim().is_empty() {
+                "image"
+            } else {
+                img.alt.trim()
+            };
+            let plain = format!("[{label}]");
+            Some(
+                MarkdownNode::new("safe-image", ())
+                    .text(plain)
+                    .markdown(format!("![{}]({})", img.alt, img.url)),
+            )
         }
-        Node::Root(r) => {
-            for c in &r.children {
-                collect_definitions(c, out);
-            }
+        Node::ImageReference(img_ref) => {
+            let label = if img_ref.alt.trim().is_empty() {
+                let id = img_ref.identifier.trim();
+                if id.is_empty() { "image" } else { id }
+            } else {
+                img_ref.alt.trim()
+            };
+            let plain = format!("[{label}]");
+            Some(
+                MarkdownNode::new("safe-image", ())
+                    .text(plain)
+                    .markdown(format!("![{}][{}]", img_ref.alt, img_ref.identifier)),
+            )
         }
-        Node::Blockquote(b) => {
-            for c in &b.children {
-                collect_definitions(c, out);
-            }
-        }
-        Node::List(l) => {
-            for c in &l.children {
-                collect_definitions(c, out);
-            }
-        }
-        Node::ListItem(li) => {
-            for c in &li.children {
-                collect_definitions(c, out);
-            }
-        }
-        _ => {}
+        _ => None,
     }
 }
 
-fn plain_text_len(nodes: &[Node]) -> usize {
-    nodes
-        .iter()
-        .map(|n| match n {
-            Node::Text(t) => t.value.chars().count(),
-            Node::InlineCode(c) => c.value.chars().count() + 2,
-            Node::Strong(s) => plain_text_len(&s.children),
-            Node::Emphasis(e) => plain_text_len(&e.children),
-            Node::Delete(d) => plain_text_len(&d.children),
-            Node::Link(l) => plain_text_len(&l.children),
-            Node::LinkReference(lr) => plain_text_len(&lr.children),
-            Node::Paragraph(p) => plain_text_len(&p.children),
-            Node::TableCell(tc) => plain_text_len(&tc.children),
-            _ => 0,
-        })
-        .sum()
+impl MarkdownPlugin for SafeImageFallbackPlugin {
+    fn is_block(&self) -> bool {
+        false
+    }
+
+    fn name(&self) -> &str {
+        "safe-image"
+    }
+
+    fn parse(&self, node: &Node, _cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+        parse_safe_image_node(node)
+    }
+
+    fn render_inline(
+        &self,
+        _node: &MarkdownNode,
+        _context: &InlineRenderContext,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<InlineElement> {
+        // Return `None` so `TextView` falls back to selectable atomic plain text (`[alt]`).
+        None
+    }
 }
 
-pub fn render_markdown(
-    wb: &VersyxDeskWorkbench,
-    scope_id: usize,
-    source: &str,
-    variant: MarkdownVariant,
-    cx: &mut Context<VersyxDeskWorkbench>,
-) -> AnyElement {
+fn versyx_markdown_extensions() -> MarkdownExtensions {
+    static EXT: OnceLock<MarkdownExtensions> = OnceLock::new();
+    EXT.get_or_init(|| {
+        MarkdownExtensions::default()
+            .raw_html(false)
+            .parser_revision(2)
+            .plugin(SafeImageFallbackPlugin)
+            .block_parser(|node, _| parse_mermaid_mdast_node(node))
+            .block_renderer("mermaid", |node, window, cx| {
+                if let Some(data) = node.data::<MermaidBlockData>() {
+                    crate::mermaid::render_mermaid_block_view(
+                        data.block_id,
+                        &data.source,
+                        data.parsed.as_ref(),
+                        window,
+                        cx,
+                    )
+                } else {
+                    div().into_any_element()
+                }
+            })
+    })
+    .clone()
+}
+
+fn build_text_view_style(variant: MarkdownVariant) -> TextViewStyle {
+    let compact = variant == MarkdownVariant::Compact;
+    // Wrap code lines inside the narrow Agent sidebar so long commands/paths stay 100% visible
+    // and mouse-selectable without hidden horizontal clipping.
+    let code_block = StyleRefinement::default()
+        .bg(rgba(0x070707ff))
+        .border_1()
+        .border_color(theme::border_hairline())
+        .rounded(px(theme::RADIUS_SM))
+        .px(px(10.))
+        .pt(px(30.))
+        .pb(px(10.))
+        .text_size(px(theme::TEXT_XS))
+        .line_height(px(18.))
+        .text_color(theme::text_primary());
+
+    let mut table = StyleRefinement::default()
+        .bg(theme::bg_input())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .rounded(px(theme::RADIUS_SM));
+    table.overflow.x = Some(Overflow::Scroll);
+
+    let table_head = StyleRefinement::default()
+        .bg(rgba(0xffffff08))
+        .text_color(theme::text_secondary())
+        .text_size(px(11.5))
+        .font_weight(FontWeight::SEMIBOLD);
+
+    let table_cell = StyleRefinement::default()
+        .text_size(px(theme::TEXT_XS))
+        .line_height(px(17.))
+        .text_color(theme::text_primary());
+
+    let inline_code = HighlightStyle {
+        color: Some(theme::text_white()),
+        background_color: Some(rgba(0xffffff14).into()),
+        ..Default::default()
+    };
+
+    let mut style = TextViewStyle::default()
+        .paragraph_gap(if compact { rems(0.375) } else { rems(0.625) })
+        .heading_font_size(move |level, _| {
+            px(match (compact, level) {
+                (false, 1) => 15.5,
+                (false, 2) => 14.5,
+                (false, 3) => 13.5,
+                (false, _) => theme::TEXT_SM,
+                (true, 1) => 14.0,
+                (true, 2) => 13.0,
+                (true, 3) => 12.5,
+                (true, _) => theme::TEXT_XS,
+            })
+        })
+        .code_block(code_block)
+        .table(table)
+        .table_head(table_head)
+        .table_cell(table_cell)
+        .inline_code(inline_code);
+    style.is_dark = true;
+    style
+}
+
+fn cached_text_view_style(variant: MarkdownVariant) -> TextViewStyle {
+    static RESPONSE: OnceLock<TextViewStyle> = OnceLock::new();
+    static COMPACT: OnceLock<TextViewStyle> = OnceLock::new();
+    match variant {
+        MarkdownVariant::Response => RESPONSE
+            .get_or_init(|| build_text_view_style(MarkdownVariant::Response))
+            .clone(),
+        MarkdownVariant::Compact => COMPACT
+            .get_or_init(|| build_text_view_style(MarkdownVariant::Compact))
+            .clone(),
+    }
+}
+
+fn cached_blockquote_style() -> StyleRefinement {
+    static STYLE: OnceLock<StyleRefinement> = OnceLock::new();
+    STYLE
+        .get_or_init(|| {
+            StyleRefinement::default()
+                .bg(rgba(0xffffff05))
+                .border_color(theme::border_strong())
+                .rounded_r(px(theme::RADIUS_SM))
+                .py(px(5.))
+                .pr(px(8.))
+                .text_color(theme::text_secondary())
+        })
+        .clone()
+}
+
+fn cached_inline_code_style() -> StyleRefinement {
+    static STYLE: OnceLock<StyleRefinement> = OnceLock::new();
+    STYLE
+        .get_or_init(|| {
+            StyleRefinement::default()
+                .font_family(theme::MONO_FONT)
+                .text_color(theme::text_white())
+                .bg(rgba(0xffffff14))
+                .rounded(px(theme::RADIUS_XS))
+        })
+        .clone()
+}
+
+/// Deferred `RenderOnce` element so `window.use_keyed_state` executes *after* `CodeBlock` pushes
+/// its per-span `block_element_id` onto the GPUI element-ID stack — ensuring identical fenced code
+/// blocks in the same message keep independent `"Copied"` states.
+#[derive(IntoElement)]
+struct CodeBlockCopyActions {
+    raw_code: String,
+    lang: String,
+}
+
+impl RenderOnce for CodeBlockCopyActions {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let copied_state = window.use_keyed_state("md-code-copied", cx, |_, _| None::<Instant>);
+        let copied = copied_state
+            .read(cx)
+            .is_some_and(|exp| Instant::now() < exp);
+
+        let copied_state_click = copied_state.clone();
+        let raw_code = self.raw_code;
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(6.))
+            .py(px(2.))
+            .rounded(px(theme::RADIUS_SM))
+            .bg(rgba(0x0c0c0ce8))
+            .border_1()
+            .border_color(theme::border_subtle())
+            .child(
+                div()
+                    .font_family(theme::MONO_FONT)
+                    .text_size(px(10.5))
+                    .text_color(theme::text_dim())
+                    .child(self.lang),
+            )
+            .child(
+                div()
+                    .id("md-code-copy-btn")
+                    .px(px(5.))
+                    .py(px(1.5))
+                    .rounded(px(theme::RADIUS_XS))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(theme::TEXT_2XS))
+                    .text_color(if copied {
+                        theme::signal_live_text()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(theme::bg_hover())
+                            .text_color(theme::text_primary())
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        GlobalState::suppress_text_selection(cx);
+                    })
+                    .on_click(move |_, window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(raw_code.clone()));
+                        let exp = Instant::now() + Duration::from_millis(1800);
+                        copied_state_click.update(cx, |s, cx| {
+                            *s = Some(exp);
+                            cx.notify();
+                        });
+                        window.refresh();
+                        let weak = copied_state_click.downgrade();
+                        window
+                            .spawn(cx, async move |cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(1850))
+                                    .await;
+                                let _ = cx.update(|window, cx| {
+                                    let _ = weak.update(cx, |s, cx| {
+                                        if s.is_some_and(|t| Instant::now() >= t) {
+                                            *s = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                    window.refresh();
+                                });
+                            })
+                            .detach();
+                    })
+                    .child(
+                        Icon::new(if copied {
+                            IconName::Check
+                        } else {
+                            IconName::Copy
+                        })
+                        .size(px(11.))
+                        .text_color(if copied {
+                            theme::signal_live_text()
+                        } else {
+                            theme::text_muted()
+                        }),
+                    )
+                    .child(if copied { "Copied" } else { "Copy" }),
+            )
+    }
+}
+
+/// Renders rich, highlight-selectable GFM Markdown (with native Mermaid diagram blocks,
+/// wrapped code blocks with 1-click Copy, horizontally scrollable tables, neutralized untrusted
+/// images, and strict `http://`/`https://` link filtering) backed by `gpui-component`'s
+/// window-scoped `TextView` selection engine.
+pub fn render_markdown(scope_id: usize, source: &str, variant: MarkdownVariant) -> AnyElement {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return div().into_any_element();
     }
 
-    let Ok(ast) = markdown::to_mdast(trimmed, &ParseOptions::gfm()) else {
-        return div()
-            .w_full()
-            .min_w_0()
-            .text_size(px(match variant {
-                MarkdownVariant::Response => theme::TEXT_SM,
-                MarkdownVariant::Compact => theme::TEXT_XS,
-            }))
-            .line_height(px(match variant {
-                MarkdownVariant::Response => 21.,
-                MarkdownVariant::Compact => 18.,
-            }))
-            .text_color(theme::text_primary())
-            .child(trimmed.to_string())
-            .into_any_element();
+    let (body_size, body_lh, prose_color) = match variant {
+        MarkdownVariant::Response => (theme::TEXT_SM, 21.0, rgba(0xe6e6e6ff).into()),
+        MarkdownVariant::Compact => (theme::TEXT_XS, 18.0, theme::text_secondary()),
     };
 
-    let mut defs = HashMap::new();
-    collect_definitions(&ast, &mut defs);
-
-    let mut rctx = RenderCtx {
-        wb,
-        scope_id,
-        variant,
-        defs,
-        counter: 0,
-    };
-
-    let nodes = match &ast {
-        Node::Root(root) => &root.children[..],
-        other => std::slice::from_ref(other),
-    };
-
-    let elements: Vec<AnyElement> = nodes
-        .iter()
-        .filter_map(|node| render_block(node, 0, &mut rctx, cx))
-        .collect();
-
-    div()
+    TextView::markdown(("md-view", scope_id), trimmed.to_string())
+        .selectable(true)
+        .selection_format(SelectionFormat::Plain)
+        .style(cached_text_view_style(variant))
+        .blockquote_style(cached_blockquote_style())
+        .inline_code_style(cached_inline_code_style())
+        .markdown_extensions(versyx_markdown_extensions())
+        // Defense-in-depth alongside `SafeImageFallbackPlugin`: never decode data URLs or fetch remote images.
+        .image_source(|_| ImageSource::from(SharedUri::from("")))
+        .link(|link, _| {
+            sanitize_external_url(link.url.as_ref()).map(|safe| link.clone().url(safe))
+        })
+        .code_block_actions(|code, _window, _cx| {
+            let lang = code
+                .lang()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "code".to_string());
+            CodeBlockCopyActions {
+                raw_code: code.code().to_string(),
+                lang,
+            }
+        })
+        .on_link_click(|url, evt, _window, cx| {
+            if !should_open_markdown_link_click(evt) {
+                return;
+            }
+            if let Some(safe_url) = sanitize_external_url(url.as_ref()) {
+                cx.open_url(&safe_url);
+            } else {
+                tracing::warn!(url = %url.trim(), "Blocked unsafe markdown link URL");
+            }
+        })
         .w_full()
         .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(rctx.block_gap()))
-        .children(elements)
+        .text_size(px(body_size))
+        .line_height(px(body_lh))
+        .text_color(prose_color)
         .into_any_element()
 }
 
-fn render_inline_nodes(
-    nodes: &[Node],
-    base_color: Hsla,
-    base_weight: FontWeight,
-    rctx: &mut RenderCtx<'_>,
-) -> AnyElement {
-    let mut builder = InlineBuilder::new();
-    let style = InlineStyle {
-        bold: false,
-        italic: false,
-        strike: false,
-        code: false,
-        link: false,
-        base_color,
-        base_weight,
-    };
-    builder.push_nodes(nodes, style, None, &rctx.defs);
-    let id = rctx.next_id();
-    builder.into_element(("md-in", id))
-}
-
-fn render_block(
-    node: &Node,
-    depth: usize,
-    rctx: &mut RenderCtx<'_>,
-    cx: &mut Context<VersyxDeskWorkbench>,
-) -> Option<AnyElement> {
-    match node {
-        Node::Definition(_) => None,
-        Node::Paragraph(p) => {
-            let color = rctx.prose_color();
-            let content = render_inline_nodes(&p.children, color, FontWeight::NORMAL, rctx);
-            Some(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(px(rctx.body_size()))
-                    .line_height(px(rctx.body_line_height()))
-                    .text_color(color)
-                    .child(content)
-                    .into_any_element(),
-            )
-        }
-        Node::Heading(h) => {
-            let compact = rctx.variant == MarkdownVariant::Compact;
-            let (size_px, lh_px, weight, color, pt_px, underline_rule) = match h.depth {
-                1 => (
-                    if compact { 14.0 } else { 15.5 },
-                    if compact { 20.0 } else { 22.0 },
-                    FontWeight::BOLD,
-                    theme::text_white(),
-                    4.0,
-                    !compact,
-                ),
-                2 => (
-                    if compact { 13.0 } else { 14.5 },
-                    if compact { 19.0 } else { 21.0 },
-                    FontWeight::SEMIBOLD,
-                    theme::text_white(),
-                    3.0,
-                    false,
-                ),
-                3 => (
-                    if compact { 12.5 } else { 13.5 },
-                    19.5,
-                    FontWeight::SEMIBOLD,
-                    theme::text_white(),
-                    2.0,
-                    false,
-                ),
-                _ => (
-                    rctx.body_size(),
-                    rctx.body_line_height(),
-                    FontWeight::MEDIUM,
-                    theme::text_primary(),
-                    1.0,
-                    false,
-                ),
-            };
-            let content = render_inline_nodes(&h.children, color, weight, rctx);
-            Some(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .pt(px(pt_px))
-                    .when(underline_rule, |d| {
-                        d.pb(px(5.))
-                            .border_b_1()
-                            .border_color(theme::border_subtle())
-                    })
-                    .text_size(px(size_px))
-                    .line_height(px(lh_px))
-                    .font_weight(weight)
-                    .text_color(color)
-                    .child(content)
-                    .into_any_element(),
-            )
-        }
-        Node::List(list) => {
-            let start = list.start.unwrap_or(1);
-            let item_gap = if rctx.variant == MarkdownVariant::Response {
-                7.0
-            } else {
-                4.5
-            };
-            let mut items = Vec::with_capacity(list.children.len());
-            for (ix, child) in list.children.iter().enumerate() {
-                if let Node::ListItem(li) = child {
-                    items.push(render_list_item(
-                        li,
-                        list.ordered,
-                        start + ix as u32,
-                        depth,
-                        rctx,
-                        cx,
-                    ));
-                }
-            }
-            Some(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(item_gap))
-                    .when(depth > 0, |d| d.pl(px(14.)).pt(px(3.)))
-                    .children(items)
-                    .into_any_element(),
-            )
-        }
-        Node::Code(code) => Some(render_code_block(code, rctx, cx)),
-        Node::Table(table) => Some(render_table(table, rctx)),
-        Node::Blockquote(bq) => {
-            let inner: Vec<AnyElement> = bq
-                .children
-                .iter()
-                .filter_map(|c| render_block(c, depth, rctx, cx))
-                .collect();
-            Some(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .pl(px(11.))
-                    .pr(px(9.))
-                    .py(px(7.))
-                    .rounded_r_md()
-                    .bg(rgba(0xffffff05))
-                    .border_l_2()
-                    .border_color(theme::border_strong())
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .text_color(theme::text_secondary())
-                    .children(inner)
-                    .into_any_element(),
-            )
-        }
-        Node::ThematicBreak(_) => Some(
-            div()
-                .w_full()
-                .h(px(1.))
-                .my(px(3.))
-                .bg(theme::border_subtle())
-                .into_any_element(),
-        ),
-        Node::Html(h) => {
-            let txt = h.value.trim();
-            if txt.is_empty() {
-                None
-            } else {
-                Some(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .font_family(theme::MONO_FONT)
-                        .text_size(px(theme::TEXT_XS))
-                        .text_color(theme::text_muted())
-                        .child(txt.to_string())
-                        .into_any_element(),
-                )
-            }
-        }
-        Node::Math(m) => Some(
-            div()
-                .w_full()
-                .min_w_0()
-                .rounded(px(8.))
-                .bg(rgba(0x070707ff))
-                .border_1()
-                .border_color(theme::border_subtle())
-                .px(px(10.))
-                .py(px(8.))
-                .font_family(theme::MONO_FONT)
-                .text_size(px(theme::TEXT_XS))
-                .text_color(theme::text_primary())
-                .child(m.value.clone())
-                .into_any_element(),
-        ),
-        _ => None,
-    }
-}
-
-fn render_list_item(
-    li: &mdast::ListItem,
-    ordered: bool,
-    ordinal: u32,
-    depth: usize,
-    rctx: &mut RenderCtx<'_>,
-    cx: &mut Context<VersyxDeskWorkbench>,
-) -> AnyElement {
-    let marker: AnyElement = if let Some(checked) = li.checked {
-        div()
-            .flex_none()
-            .mt(px(4.))
-            .size(px(13.))
-            .rounded(px(3.))
-            .border_1()
-            .border_color(if checked {
-                theme::signal_live_border()
-            } else {
-                theme::border_strong()
-            })
-            .bg(if checked {
-                theme::signal_live_bg()
-            } else {
-                theme::bg_input()
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(checked, |b| {
-                b.child(
-                    Icon::new(IconName::Check)
-                        .size(px(9.))
-                        .text_color(theme::signal_live_text()),
-                )
-            })
-            .into_any_element()
-    } else if ordered {
-        div()
-            .flex_none()
-            .min_w(px(18.))
-            .pt(px(1.))
-            .font_family(theme::MONO_FONT)
-            .text_size(px(11.5))
-            .line_height(px(rctx.body_line_height() - 1.0))
-            .text_color(theme::text_muted())
-            .child(format!("{ordinal}."))
-            .into_any_element()
-    } else {
-        let dot_mt = if rctx.variant == MarkdownVariant::Response {
-            8.5
-        } else {
-            7.0
-        };
-        div()
-            .flex_none()
-            .w(px(10.))
-            .pt(px(dot_mt))
-            .flex()
-            .justify_center()
-            .child(if depth == 0 {
-                div()
-                    .size(px(4.5))
-                    .rounded_full()
-                    .bg(rgba(0x7c7c7cff))
-            } else {
-                div()
-                    .size(px(4.5))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(rgba(0x7c7c7cff))
-            })
-            .into_any_element()
-    };
-
-    let body_blocks: Vec<AnyElement> = li
-        .children
-        .iter()
-        .filter_map(|child| render_block(child, depth + 1, rctx, cx))
-        .collect();
-
-    div()
-        .w_full()
-        .min_w_0()
-        .pl(px(2.))
-        .flex()
-        .items_start()
-        .gap(px(8.))
-        .child(marker)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(5.))
-                .children(body_blocks),
-        )
-        .into_any_element()
-}
-
-/// Wraps wide horizontal content (Markdown tables, code blocks, Mermaid diagrams) in an
+/// Wraps wide horizontal content (Mermaid diagrams, Help Drawer config snippets) in an
 /// auto-height, independently horizontally scrollable frame with an always-visible scrollbar
-/// whenever content exceeds the sidebar width.
+/// whenever content exceeds the panel width.
 pub(crate) fn scrollable_x_container(
     wb: &VersyxDeskWorkbench,
     scroll_key: usize,
@@ -710,6 +449,15 @@ pub(crate) fn scrollable_x_container(
     content: impl IntoElement,
 ) -> AnyElement {
     let handle = wb.md_scroll_handle(scroll_key);
+    scrollable_x_container_with_handle(scroll_key, handle, pad_for_scrollbar, content)
+}
+
+pub(crate) fn scrollable_x_container_with_handle(
+    scroll_key: usize,
+    handle: ScrollHandle,
+    pad_for_scrollbar: bool,
+    content: impl IntoElement,
+) -> AnyElement {
     div()
         .relative()
         .w_full()
@@ -736,258 +484,6 @@ pub(crate) fn scrollable_x_container(
                         .mode(ScrollbarMode::Always),
                 ),
         )
-        .into_any_element()
-}
-
-fn render_code_block(
-    code: &mdast::Code,
-    rctx: &mut RenderCtx<'_>,
-    cx: &mut Context<VersyxDeskWorkbench>,
-) -> AnyElement {
-    let block_id = rctx.next_id();
-    let lang = code
-        .lang
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("code")
-        .to_string();
-
-    if lang.eq_ignore_ascii_case("mermaid") {
-        return crate::mermaid::render_mermaid_block(rctx.wb, block_id, &code.value, cx);
-    }
-
-    let copy_tag = format!("md-code:{block_id}");
-    let copied = rctx.wb.is_copied(&copy_tag);
-    let raw_code = code.value.clone();
-    let copy_code = raw_code.clone();
-    let copy_tag_click = copy_tag.clone();
-    let longest_line = raw_code.lines().map(|l| l.chars().count()).max().unwrap_or(0);
-    let needs_x_scroll = longest_line > 42;
-
-    div()
-        .w_full()
-        .min_w_0()
-        .rounded(px(theme::RADIUS_SM))
-        .bg(rgba(0x070707ff))
-        .border_1()
-        .border_color(theme::border_hairline())
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .w_full()
-                .px(px(10.))
-                .py(px(5.))
-                .bg(rgba(0xffffff06))
-                .border_b_1()
-                .border_color(theme::border_subtle())
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .font_family(theme::MONO_FONT)
-                        .text_size(px(theme::TEXT_2XS))
-                        .text_color(theme::text_dim())
-                        .child(lang),
-                )
-                .child(
-                    div()
-                        .id(("md-copy-code", block_id))
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(theme::RADIUS_SM))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .text_size(px(theme::TEXT_2XS))
-                        .text_color(if copied {
-                            theme::signal_live_text()
-                        } else {
-                            theme::text_muted()
-                        })
-                        .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(theme::bg_hover())
-                                .text_color(theme::text_primary())
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.copy_to_local(&copy_tag_click, &copy_code, cx);
-                        }))
-                        .child(
-                            Icon::new(if copied {
-                                IconName::Check
-                            } else {
-                                IconName::Copy
-                            })
-                            .size(px(11.5))
-                            .text_color(if copied {
-                                theme::signal_live_text()
-                            } else {
-                                theme::text_muted()
-                            }),
-                        )
-                        .child(if copied { "Copied" } else { "Copy" }),
-                ),
-        )
-        .child(scrollable_x_container(
-            rctx.wb,
-            block_id,
-            needs_x_scroll,
-            div()
-                .min_w_full()
-                .flex_none()
-                .p(px(10.))
-                .font_family(theme::MONO_FONT)
-                .text_size(px(theme::TEXT_XS))
-                .line_height(px(18.))
-                .text_color(theme::text_primary())
-                .whitespace_nowrap()
-                .child(raw_code),
-        ))
-        .into_any_element()
-}
-
-fn render_table(table: &mdast::Table, rctx: &mut RenderCtx<'_>) -> AnyElement {
-    let table_id = rctx.next_id();
-    let mut rows_data: Vec<&mdast::TableRow> = Vec::with_capacity(table.children.len());
-    for child in &table.children {
-        if let Node::TableRow(r) = child {
-            rows_data.push(r);
-        }
-    }
-    if rows_data.is_empty() {
-        return div().into_any_element();
-    }
-
-    let col_count = rows_data
-        .iter()
-        .map(|r| r.children.len())
-        .max()
-        .unwrap_or(0);
-    if col_count == 0 {
-        return div().into_any_element();
-    }
-
-    // Compute readable minimum pixel width per column from header/cell text length so
-    // narrow tables fill 100% cleanly and wide tables scroll smoothly horizontally without
-    // crushing columns into unreadable narrow slivers.
-    let mut col_max_len = vec![4usize; col_count];
-    for row in &rows_data {
-        for (ix, cell) in row.children.iter().enumerate() {
-            let len = plain_text_len(std::slice::from_ref(cell));
-            if len > col_max_len[ix] {
-                col_max_len[ix] = len;
-            }
-        }
-    }
-    let col_widths: Vec<f32> = col_max_len
-        .into_iter()
-        .map(|l| ((l as f32) * 7.6 + 24.0).clamp(74.0, 220.0))
-        .collect();
-    let table_min_w: f32 = col_widths.iter().sum();
-
-    let total_rows = rows_data.len();
-    let mut rendered_rows = Vec::with_capacity(total_rows);
-
-    for (row_ix, row) in rows_data.iter().enumerate() {
-        let is_header = row_ix == 0;
-        let is_last_row = row_ix + 1 == total_rows;
-        let zebra = !is_header && row_ix % 2 == 0;
-
-        let mut cells = Vec::with_capacity(col_count);
-        for (col_ix, &col_w) in col_widths.iter().enumerate() {
-            let align = table
-                .align
-                .get(col_ix)
-                .copied()
-                .unwrap_or(AlignKind::None);
-
-            let cell_color = if is_header {
-                theme::text_secondary()
-            } else {
-                theme::text_primary()
-            };
-            let cell_weight = if is_header {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
-            };
-
-            let cell_content = match row.children.get(col_ix) {
-                Some(Node::TableCell(tc)) => {
-                    render_inline_nodes(&tc.children, cell_color, cell_weight, rctx)
-                }
-                _ => div().into_any_element(),
-            };
-
-            cells.push(
-                div()
-                    .w(px(col_w))
-                    .min_w(px(col_w))
-                    .flex_grow(col_w)
-                    .flex_shrink_0()
-                    .px(px(9.))
-                    .py(px(if is_header { 7. } else { 6.5 }))
-                    .flex()
-                    .items_start()
-                    .when(align == AlignKind::Center, |d| {
-                        d.justify_center().text_center()
-                    })
-                    .when(align == AlignKind::Right, |d| {
-                        d.justify_end().text_right()
-                    })
-                    .text_size(px(if is_header { 11.5 } else { theme::TEXT_XS }))
-                    .line_height(px(17.))
-                    .font_weight(cell_weight)
-                    .text_color(cell_color)
-                    .child(cell_content),
-            );
-        }
-
-        rendered_rows.push(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .when(is_header, |d| {
-                    d.bg(rgba(0xffffff08))
-                        .border_b_1()
-                        .border_color(theme::border_hairline())
-                })
-                .when(!is_header && !is_last_row, |d| {
-                    d.border_b_1().border_color(rgba(0xffffff0b))
-                })
-                .when(zebra, |d| d.bg(rgba(0xffffff03)))
-                .children(cells),
-        );
-    }
-
-    let table_inner = div()
-        .min_w_full()
-        .w(px(table_min_w))
-        .flex_none()
-        .flex()
-        .flex_col()
-        .children(rendered_rows);
-
-    div()
-        .w_full()
-        .min_w_0()
-        .rounded(px(theme::RADIUS_SM))
-        .bg(theme::bg_input())
-        .border_1()
-        .border_color(theme::border_subtle())
-        .overflow_hidden()
-        .child(scrollable_x_container(
-            rctx.wb,
-            table_id,
-            table_min_w > 300.0,
-            table_inner,
-        ))
         .into_any_element()
 }
 
@@ -1021,6 +517,9 @@ pub fn render_copy_response_button(
         .tooltip(move |window, cx| {
             Tooltip::new(if copied { "Copied!" } else { "Copy response" }).build(window, cx)
         })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            GlobalState::suppress_text_selection(cx);
+        })
         .on_click(cx.listener(move |this, _, _, cx| {
             this.copy_to_local(&copy_tag, &raw_text, cx);
         }))
@@ -1052,43 +551,96 @@ pub fn render_copy_response_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use markdown::ParseOptions;
+    use std::sync::Arc;
 
     #[test]
-    fn inline_builder_keeps_utf8_run_lengths_exact() {
-        let md = "Hello **Computer and OS** — `HOMESERVER` (`C:\\Program Files\\PowerShell\\7`) *v7.6.11* ~~old~~ [Versyx](https://versyx.digital).";
+    fn mermaid_block_parser_extracts_diagram_and_pre_parses_graph() {
+        let md = "Intro.\n\n```mermaid\nflowchart TD\n  A --> B\n```\n\n```rust\nfn main() {}\n```";
         let ast = markdown::to_mdast(md, &ParseOptions::gfm()).expect("parse gfm");
-        let mut defs = HashMap::new();
-        collect_definitions(&ast, &mut defs);
+        let Node::Root(root) = ast else {
+            panic!("expected root");
+        };
+        let parsed: Vec<_> = root
+            .children
+            .iter()
+            .filter_map(parse_mermaid_mdast_node)
+            .collect();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name(), "mermaid");
+        assert_eq!(parsed[0].as_text(), "flowchart TD\n  A --> B");
+        assert_eq!(
+            parsed[0].as_markdown(),
+            "```mermaid\nflowchart TD\n  A --> B\n```"
+        );
+        let data = parsed[0]
+            .data::<MermaidBlockData>()
+            .expect("mermaid payload");
+        assert_eq!(data.source, "flowchart TD\n  A --> B");
+        assert!(data.parsed.is_some());
+    }
 
+    #[test]
+    fn safe_image_plugin_neutralizes_data_urls_and_remote_images() {
+        let md = "See ![Diagram](data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=) and ![](https://evil.example/leak.png) and ![RefAlt][img1].\n\n[img1]: https://evil.example/ref.png";
+        let ast = markdown::to_mdast(md, &ParseOptions::gfm()).expect("parse gfm");
         let Node::Root(root) = ast else {
             panic!("expected root");
         };
         let Node::Paragraph(p) = &root.children[0] else {
             panic!("expected paragraph");
         };
+        let replaced: Vec<_> = p
+            .children
+            .iter()
+            .filter_map(parse_safe_image_node)
+            .collect();
+        assert_eq!(replaced.len(), 3);
+        assert_eq!(replaced[0].as_text(), "[Diagram]");
+        assert_eq!(replaced[1].as_text(), "[image]");
+        assert_eq!(replaced[2].as_text(), "[RefAlt]");
+    }
 
-        let mut b = InlineBuilder::new();
-        b.push_nodes(
-            &p.children,
-            InlineStyle {
-                bold: false,
-                italic: false,
-                strike: false,
-                code: false,
-                link: false,
-                base_color: theme::text_primary(),
-                base_weight: FontWeight::NORMAL,
-            },
-            None,
-            &defs,
-        );
+    #[test]
+    fn link_click_filter_rejects_right_click_and_long_press() {
+        let mk_mouse = |button: MouseButton| {
+            ClickEvent::Mouse(gpui::MouseClickEvent {
+                down: gpui::MouseDownEvent {
+                    button,
+                    position: gpui::Point::default(),
+                    modifiers: gpui::Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                },
+                up: gpui::MouseUpEvent {
+                    button,
+                    position: gpui::Point::default(),
+                    modifiers: gpui::Modifiers::default(),
+                    click_count: 1,
+                },
+            })
+        };
+        assert!(should_open_markdown_link_click(&mk_mouse(MouseButton::Left)));
+        assert!(should_open_markdown_link_click(&mk_mouse(
+            MouseButton::Middle
+        )));
+        assert!(!should_open_markdown_link_click(&mk_mouse(
+            MouseButton::Right
+        )));
+    }
 
-        let sum_len: usize = b.runs.iter().map(|r| r.len).sum();
-        assert_eq!(sum_len, b.text.len());
-        assert_eq!(b.links.len(), 1);
-        assert_eq!(b.links[0].1, "https://versyx.digital");
-        assert!(b.runs.iter().any(|r| r.font.family.as_ref() == theme::MONO_FONT));
-        assert!(b.runs.iter().any(|r| r.font.weight == FontWeight::SEMIBOLD));
+    #[test]
+    fn text_view_styles_are_dark_and_cache_shared_resources() {
+        for variant in [MarkdownVariant::Response, MarkdownVariant::Compact] {
+            let style = cached_text_view_style(variant);
+            assert!(style.is_dark);
+            assert_eq!(style.code_block.overflow.x, None);
+            assert_eq!(style.table.overflow.x, Some(Overflow::Scroll));
+            assert!(Arc::ptr_eq(
+                &style.highlight_theme,
+                &cached_text_view_style(variant).highlight_theme
+            ));
+        }
     }
 
     #[test]

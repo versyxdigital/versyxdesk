@@ -1168,13 +1168,6 @@ pub fn render_command_palette(
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_action(|_: &ViewportTab, _, cx| cx.stop_propagation())
             .on_action(|_: &ViewportShiftTab, _, cx| cx.stop_propagation())
-            .on_key_down(|evt: &gpui::KeyDownEvent, _, cx| {
-                if !evt.keystroke.key.eq_ignore_ascii_case("escape") {
-                    cx.stop_propagation();
-                }
-            })
-            .on_key_up(|_, _, cx| cx.stop_propagation())
-            .on_modifiers_changed(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .id("command-palette-card")

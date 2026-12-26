@@ -1942,8 +1942,10 @@ pub struct VersyxDeskWorkbench {
     pub own_support_chat_msg_ids: HashSet<String>,
     own_support_chat_msg_order: std::collections::VecDeque<String>,
     pub support_chat_scroll: ScrollHandle,
+    pub support_chat_focus: FocusHandle,
     pub support_chat_input: Entity<InputState>,
     pending_clear_support_chat_input: bool,
+    pub update_modal_focus: FocusHandle,
 
     // Opt-in ConPTY Integrated Remote Shell drawer & per-session terminal tabs
     pub shell_drawer_open: bool,
@@ -2031,10 +2033,13 @@ pub struct VersyxDeskWorkbench {
     pub step_detail_overrides: HashMap<String, bool>,
     /// Scroll handle for the Agent sidebar feed so opening the Playbook editor/runner brings it into view.
     pub agent_feed_scroll: ScrollHandle,
-    /// Independent horizontal scroll handles for markdown tables, code blocks, and Mermaid diagrams.
+    /// Focus handle for the Agent sidebar chat feed so `Ctrl+C` and right-click context menu actions
+    /// always route cleanly even when a selection starts in a `Label` or blank space.
+    pub agent_feed_focus: FocusHandle,
+    /// Run ID targeted by the most recent right-click context menu in the Agent chat feed.
+    pub agent_chat_context_run_id: Option<String>,
+    /// Independent horizontal scroll handles for Help Drawer snippets.
     pub md_scroll_handles: RefCell<HashMap<usize, ScrollHandle>>,
-    /// Mermaid block IDs currently toggled to show raw Mermaid source instead of rendered diagram.
-    pub mermaid_source_blocks: HashSet<usize>,
 
     // DVR state (lazy off-thread decode when DVR tab is visible)
     pub dvr_selected_index: Option<usize>,
@@ -2389,6 +2394,9 @@ impl VersyxDeskWorkbench {
 
         let clipboard_input = multi_input("Clipboard text to push to PC…", 4, window, cx);
         let support_chat_input = single_input("Message remote host user…", "", false, window, cx);
+        let support_chat_focus = cx.focus_handle();
+        let update_modal_focus = cx.focus_handle();
+        let agent_feed_focus = cx.focus_handle();
         let file_browser_filter_input =
             single_input("Filter files & folders…", "", false, window, cx);
         let file_browser_new_folder_input =
@@ -2859,8 +2867,10 @@ impl VersyxDeskWorkbench {
             own_support_chat_msg_ids: HashSet::new(),
             own_support_chat_msg_order: std::collections::VecDeque::new(),
             support_chat_scroll: ScrollHandle::new(),
+            support_chat_focus,
             support_chat_input,
             pending_clear_support_chat_input: false,
+            update_modal_focus,
             shell_drawer_open: false,
             shell_drawer_expanded: false,
             shell_focus,
@@ -2930,8 +2940,9 @@ impl VersyxDeskWorkbench {
             steps_expanded_overrides: HashMap::new(),
             step_detail_overrides: HashMap::new(),
             agent_feed_scroll: ScrollHandle::new(),
+            agent_feed_focus,
+            agent_chat_context_run_id: None,
             md_scroll_handles: RefCell::new(HashMap::new()),
-            mermaid_source_blocks: HashSet::new(),
             dvr_selected_index: None,
             dvr_playing: false,
             dvr_last_tick: Instant::now(),
@@ -7322,6 +7333,82 @@ impl VersyxDeskWorkbench {
         cx.notify();
     }
 
+    /// Returns the ordered list of agent runs currently visible in the Agent tab feed
+    /// (matching the active session scope and selected roster pill pinning).
+    pub fn visible_agent_runs(&self) -> Vec<&AgentRunState> {
+        let active_sid = self.active_session_id.as_deref();
+        let mut all_runs: Vec<&AgentRunState> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        if self.agent_runs_scope_all || active_sid.is_none() {
+            for r in &self.active_runs {
+                if seen.insert(r.run_id.as_str()) {
+                    all_runs.push(r);
+                }
+            }
+            for r in &self.run_history {
+                if seen.insert(r.run_id.as_str()) {
+                    all_runs.push(r);
+                }
+            }
+        } else if let Some(sid) = active_sid {
+            if let Some(sel_id) = self.selected_agent_run_id.as_deref()
+                && let Some(sel_run) = self
+                    .active_runs
+                    .iter()
+                    .find(|r| r.session_id == sid && r.run_id == sel_id)
+                && seen.insert(sel_run.run_id.as_str())
+            {
+                all_runs.push(sel_run);
+            }
+            for r in &self.active_runs {
+                if r.session_id == sid && seen.insert(r.run_id.as_str()) {
+                    all_runs.push(r);
+                }
+            }
+            for r in &self.run_history {
+                if r.session_id == sid && seen.insert(r.run_id.as_str()) {
+                    all_runs.push(r);
+                }
+            }
+        }
+        all_runs
+    }
+
+    pub fn copy_agent_run_by_id(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        let formatted = self
+            .active_runs
+            .iter()
+            .chain(self.run_history.iter())
+            .find(|r| r.run_id == run_id)
+            .map(crate::sidebar::agent_tab::format_run_markdown);
+        if let Some(text) = formatted
+            && !text.trim().is_empty()
+        {
+            self.copy_to_local(&format!("run-turn:{run_id}"), &text, cx);
+            self.show_toast("Copied agent turn to clipboard", "success", cx);
+        }
+    }
+
+    pub fn copy_visible_agent_conversation(&mut self, cx: &mut Context<Self>) {
+        let runs = self.visible_agent_runs();
+        let text = crate::sidebar::agent_tab::format_conversation_markdown(&runs);
+        if text.trim().is_empty() {
+            self.show_toast("No agent conversation to copy", "warning", cx);
+            return;
+        }
+        let count = runs.len();
+        self.copy_to_local("agent-conv", &text, cx);
+        self.show_toast(
+            if count == 1 {
+                "Copied 1 agent turn to clipboard".to_string()
+            } else {
+                format!("Copied {count} agent turns to clipboard")
+            },
+            "success",
+            cx,
+        );
+    }
+
     pub fn is_copied(&self, tag: &str) -> bool {
         self.copied_badge
             .as_ref()
@@ -9657,6 +9744,14 @@ impl VersyxDeskWorkbench {
             cx.notify();
             return true;
         }
+        if !self.viewport_focus.is_focused(window)
+            && gpui_base::TextSelection::has_selection(window, cx)
+        {
+            gpui_base::TextSelection::clear(window, cx);
+            self.suppressed_keyups.insert("escape".to_string());
+            cx.notify();
+            return true;
+        }
         false
     }
 
@@ -9983,6 +10078,7 @@ impl VersyxDeskWorkbench {
             && !event.keystroke.modifiers.alt
             && !event.keystroke.modifiers.platform
             && !self.has_blocking_modal_or_popover()
+            && !self.support_chat_focus.contains_focused(window, cx)
             && self
                 .viewport_draw
                 .as_ref()

@@ -702,10 +702,11 @@ fn walk_host_folder(
     if !root_meta.is_dir() {
         return Err(format!("'{clean_folder}' is not a folder."));
     }
-    if let Ok(canon_root) = fs::canonicalize(&root_folder)
-        && canon_root
-            .file_name()
-            .is_some_and(|n| is_reserved_temp_name(&n.to_string_lossy()))
+    let canon_root = fs::canonicalize(&root_folder)
+        .map_err(|e| format!("Failed resolving canonical folder path: {e}"))?;
+    if canon_root
+        .file_name()
+        .is_some_and(|n| is_reserved_temp_name(&n.to_string_lossy()))
     {
         return Err("Reserved temporary transfer folder prefix is not permitted.".into());
     }

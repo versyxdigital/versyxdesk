@@ -8429,12 +8429,18 @@ fn open_host_transfer_file_for_download_v2(
     #[cfg(target_os = "windows")]
     {
         // Re-check resolved canonical/handle-normalized components after open to defeat NTFS
-        // 8.3 short-name aliases of `.vxd-part-*` / `.vxd-resume-*` staging files.
-        let rel_after_base = final_path.strip_prefix(&canon_base).ok();
-        let has_reserved = if let Some(rel) = rel_after_base {
-            rel.components().any(|comp| {
-                is_reserved_transfer_temp_name(&comp.as_os_str().to_string_lossy())
-            })
+        // 8.3 short-name aliases of `.vxd-part-*` / `.vxd-resume-*` staging files (using a
+        // case-insensitive prefix strip on Windows paths).
+        let final_str = final_path.to_string_lossy();
+        let base_str = canon_base.to_string_lossy();
+        let base_trimmed = base_str.trim_end_matches('\\');
+        let final_lower = final_str.to_ascii_lowercase();
+        let base_prefix = format!("{}\\", base_trimmed.to_ascii_lowercase());
+        let has_reserved = if final_lower.starts_with(&base_prefix) {
+            let rel_tail = &final_lower[base_prefix.len()..];
+            rel_tail
+                .split('\\')
+                .any(is_reserved_transfer_temp_name)
         } else {
             final_path
                 .file_name()

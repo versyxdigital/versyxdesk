@@ -508,9 +508,9 @@ pub fn execute_file_browser_request(
                 );
             }
             // Fail closed if final canonicalization fails so 8.3 short-name canonical protection
-            // can never silently degrade on protected Windows system or profile directories.
-            let canonical_target_norm = match fs::canonicalize(&canon_src) {
-                Ok(c) => strip_verbatim_prefix(&c),
+            // can never silently degrade on protected Windows system, profile, or staging entries.
+            let canonical_src = match fs::canonicalize(&canon_src) {
+                Ok(c) => c,
                 Err(e) => {
                     return err_resp(
                         allow_file_browser,
@@ -518,6 +518,16 @@ pub fn execute_file_browser_request(
                     );
                 }
             };
+            if canonical_src
+                .file_name()
+                .is_some_and(|n| is_reserved_temp_name(&n.to_string_lossy()))
+            {
+                return err_resp(
+                    allow_file_browser,
+                    "Reserved temporary transfer file cannot be renamed.".into(),
+                );
+            }
+            let canonical_target_norm = strip_verbatim_prefix(&canonical_src);
             if is_protected_system_path_with_profile(
                 &canonical_target_norm,
                 profile_lower.as_deref(),
@@ -594,9 +604,9 @@ pub fn execute_file_browser_request(
                 );
             }
             // Fail closed if final canonicalization fails so 8.3 short-name canonical protection
-            // can never silently degrade on protected Windows system or profile directories.
-            let canonical_target_norm = match fs::canonicalize(&canon_target) {
-                Ok(c) => strip_verbatim_prefix(&c),
+            // can never silently degrade on protected Windows system, profile, or staging entries.
+            let canonical_target = match fs::canonicalize(&canon_target) {
+                Ok(c) => c,
                 Err(e) => {
                     return err_resp(
                         allow_file_browser,
@@ -604,6 +614,16 @@ pub fn execute_file_browser_request(
                     );
                 }
             };
+            if canonical_target
+                .file_name()
+                .is_some_and(|n| is_reserved_temp_name(&n.to_string_lossy()))
+            {
+                return err_resp(
+                    allow_file_browser,
+                    "Reserved temporary transfer file cannot be deleted via file browser.".into(),
+                );
+            }
+            let canonical_target_norm = strip_verbatim_prefix(&canonical_target);
             if is_protected_system_path_with_profile(
                 &canonical_target_norm,
                 profile_lower.as_deref(),
@@ -681,6 +701,13 @@ fn walk_host_folder(
         .map_err(|_| format!("Folder '{clean_folder}' was not found."))?;
     if !root_meta.is_dir() {
         return Err(format!("'{clean_folder}' is not a folder."));
+    }
+    if let Ok(canon_root) = fs::canonicalize(&root_folder)
+        && canon_root
+            .file_name()
+            .is_some_and(|n| is_reserved_temp_name(&n.to_string_lossy()))
+    {
+        return Err("Reserved temporary transfer folder prefix is not permitted.".into());
     }
 
     let mut all_files: Vec<RemoteWalkFileEntry> = Vec::new();

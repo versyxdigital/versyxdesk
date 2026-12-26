@@ -14045,6 +14045,9 @@ fn walk_local_folder_for_upload(
         .and_then(|s| s.to_str())
         .ok_or_else(|| "Selected folder has no valid name (cannot upload drive root).".to_string())?;
     let root_name = validate_strict_windows_segment(raw_root_name)?;
+    if is_reserved_transfer_temp_segment(&root_name) {
+        return Err("Reserved temporary folder prefix cannot be uploaded.".into());
+    }
 
     let mut files: Vec<LocalWalkFile> = Vec::new();
     let mut empty_dirs: Vec<String> = Vec::new();
@@ -14542,6 +14545,13 @@ mod tests {
         let walk = walk_local_folder_for_upload(&root, MAX_CHUNKED_FILE_BYTES).unwrap();
         let rels: Vec<String> = walk.files.into_iter().map(|f| f.relative_path).collect();
         assert_eq!(rels, vec!["UploadRoot/good.txt", "UploadRoot/sub/nested.txt"]);
+
+        let reserved_root = base.join(".VXD-PART-UPLOAD");
+        fs::create_dir_all(&reserved_root).unwrap();
+        assert!(
+            walk_local_folder_for_upload(&reserved_root, MAX_CHUNKED_FILE_BYTES).is_err(),
+            "reserved staging prefix folder root must be rejected upfront"
+        );
 
         #[cfg(target_os = "windows")]
         {

@@ -6782,7 +6782,7 @@ async fn handle_client(
             ctrl_tx.clone(),
             shutdown_rx.clone(),
             fb_rx,
-            shared.allow_file_browser.clone(),
+            shared.clone(),
         ))
     });
 
@@ -7860,6 +7860,14 @@ fn save_incoming_file(dir: &Path, raw_filename: &str, data: &[u8]) -> FileTransf
             };
         }
     };
+    if is_reserved_transfer_temp_name(&clean) {
+        return FileTransferAckPayload {
+            filename: clean,
+            ok: false,
+            saved_path: None,
+            error: Some("Reserved temporary filename prefix is not permitted.".into()),
+        };
+    }
     let _imp_guard = match ActiveUserImpersonationGuard::enter_for_transfers_dir(dir) {
         Ok(g) => g,
         Err(err) => {
@@ -8417,7 +8425,27 @@ fn open_host_transfer_file_for_download_v2(
         return Err("Refusing to read symlink, junction, or disallowed reparse point.".into());
     }
     let mut file = open_regular_file_reparse_safe(&candidate)?;
-    let _final_path = validate_opened_regular_file_under_base_dir(&file, &canon_base)?;
+    let final_path = validate_opened_regular_file_under_base_dir(&file, &canon_base)?;
+    #[cfg(target_os = "windows")]
+    {
+        // Re-check resolved canonical/handle-normalized components after open to defeat NTFS
+        // 8.3 short-name aliases of `.vxd-part-*` / `.vxd-resume-*` staging files.
+        let rel_after_base = final_path.strip_prefix(&canon_base).ok();
+        let has_reserved = if let Some(rel) = rel_after_base {
+            rel.components().any(|comp| {
+                is_reserved_transfer_temp_name(&comp.as_os_str().to_string_lossy())
+            })
+        } else {
+            final_path
+                .file_name()
+                .is_some_and(|n| is_reserved_transfer_temp_name(&n.to_string_lossy()))
+        };
+        if has_reserved {
+            return Err("Cannot download an in-progress temporary transfer file.".into());
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = final_path;
     let file_meta = file
         .metadata()
         .map_err(|e| format!("Failed reading file metadata: {e}"))?;
@@ -11019,7 +11047,7 @@ async fn run_client_file_browser_policy_event_task(
     ctrl_tx: mpsc::Sender<NativeMessage>,
     mut shutdown_rx: watch::Receiver<bool>,
     mut policy_rx: broadcast::Receiver<bool>,
-    allow_file_browser: Arc<AtomicBool>,
+    shared: Arc<SharedHostState>,
 ) {
     loop {
         tokio::select! {
@@ -11049,7 +11077,8 @@ async fn run_client_file_browser_policy_event_task(
                         let resp = FileBrowserResponsePayload {
                             request_id: 0,
                             ok: true,
-                            allowed: allow_file_browser.load(Ordering::Acquire),
+                            allowed: shared.allow_files.load(Ordering::Acquire)
+                                && shared.allow_file_browser.load(Ordering::Acquire),
                             ..Default::default()
                         };
                         if ctrl_tx
@@ -18773,6 +18802,27 @@ mod tests {
                 e
             );
         }
+
+        // Legacy `0x25 FileUpload` must also reject reserved staging prefixes case-insensitively.
+        let legacy_bad_resume = super::save_incoming_file(
+            &xfer_dir,
+            &secret_part.to_ascii_uppercase(),
+            b"overwrite-attempt",
+        );
+        assert!(
+            !legacy_bad_resume.ok,
+            "legacy v1 upload must reject reserved .vxd-resume- prefix"
+        );
+        let legacy_bad_part =
+            super::save_incoming_file(&xfer_dir, ".VXD-PART-LEGACY.TMP", b"overwrite-attempt");
+        assert!(
+            !legacy_bad_part.ok,
+            "legacy v1 upload must reject reserved .vxd-part- prefix"
+        );
+        assert_eq!(
+            std::fs::read(xfer_dir.join(&secret_part)).unwrap(),
+            b"paused-secret"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

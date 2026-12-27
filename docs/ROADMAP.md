@@ -255,10 +255,10 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ## 19. Agent Chat & File Transfer Bug Fixes *(Next Up)*
 
-- `[ ]` **Horizontal Scrollbar for Wide Markdown Tables in Agent Chat**
+- `[~]` **Horizontal Scrollbar for Wide Markdown Tables in Agent Chat**
   - **Target crates:** `versyxdesk-app`
   - **Scope:** Fix GFM Markdown tables in Agent Chat responses (and compact trace drawers) so tables wider than the sidebar render a visible, interactive horizontal scrollbar instead of silently clipping overflowing columns on the right, while preserving vertical scrolling, mouse text selection, and dark theme styling.
-- `[ ]` **Dismissible & Auto-Clearing Completed File Transfers**
+- `[~]` **Dismissible & Auto-Clearing Completed File Transfers**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Allow completed, cancelled, and failed file transfer cards in the Controls sidebar (`File Transfer (Direct to PC)`) to be dismissed individually (and/or cleared together) and automatically clear completed uploads after a brief confirmation window so finished transfers do not remain stuck in the list until a new session begins, while keeping active/paused controls (`Cancel`, `Resume`) and completed download `Open Folder` access intact.
 

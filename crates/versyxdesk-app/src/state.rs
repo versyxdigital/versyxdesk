@@ -6923,28 +6923,12 @@ impl VersyxDeskWorkbench {
                 SessionStreamEvent::FileTransferProgress { transfer } => {
                     let completed_upload = transfer.status == FileTransferState::Completed
                         && transfer.direction == FileTransferDirection::Upload;
-                    if let Some(existing) = self
-                        .active_transfers
-                        .iter_mut()
-                        .find(|t| t.transfer_id == transfer.transfer_id)
+                    if self.remote_transfers_dir.is_none()
+                        && let Some(dir) = infer_default_remote_transfers_dir(&transfer)
                     {
-                        *existing = *transfer;
-                    } else {
-                        self.active_transfers.insert(0, *transfer);
-                        // Evict ONLY the oldest terminal entries so active/paused transfers during
-                        // large recursive folder batches never vanish from UI controls.
-                        while self.active_transfers.len() > 32 {
-                            if let Some(pos) = self
-                                .active_transfers
-                                .iter()
-                                .rposition(|t| t.status.is_terminal())
-                            {
-                                self.active_transfers.remove(pos);
-                            } else {
-                                break;
-                            }
-                        }
+                        self.remote_transfers_dir = Some(dir);
                     }
+                    apply_transfer_progress_update(&mut self.active_transfers, *transfer);
                     if completed_upload {
                         need_remote_files_refresh = true;
                         if self.file_browser_open
@@ -6957,6 +6941,9 @@ impl VersyxDeskWorkbench {
                             self.refresh_remote_file_browser_headless(cx);
                         }
                     }
+                }
+                SessionStreamEvent::FileTransfersCleared { transfer_ids } => {
+                    apply_transfers_cleared(&mut self.active_transfers, &transfer_ids);
                 }
                 SessionStreamEvent::SessionUpdate { session } => {
                     saw_session_update = true;
@@ -18629,6 +18616,30 @@ impl VersyxDeskWorkbench {
         cx.notify();
     }
 
+    pub fn dismiss_file_transfer(&mut self, transfer_id: u64, cx: &mut Context<Self>) {
+        if self.vault_status.locked {
+            return;
+        }
+        let Some(ref sess) = self.active_session else {
+            return;
+        };
+        let _ = sess.dismiss_transfer(transfer_id);
+        self.active_transfers = sess.list_transfers();
+        cx.notify();
+    }
+
+    pub fn clear_finished_file_transfers(&mut self, cx: &mut Context<Self>) {
+        if self.vault_status.locked {
+            return;
+        }
+        let Some(ref sess) = self.active_session else {
+            return;
+        };
+        let _ = sess.clear_finished_transfers();
+        self.active_transfers = sess.list_transfers();
+        cx.notify();
+    }
+
     // ==================== Opt-In ConPTY Integrated Remote Shell ====================
 
     pub fn toggle_remote_shell_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -23356,6 +23367,87 @@ fn host_edit_needs_channel_reconnect(
     }
 }
 
+pub(crate) fn extract_remote_parent_dir(remote_path: &str) -> Option<String> {
+    remote_path
+        .rsplit_once(['\\', '/'])
+        .map(|(dir, _)| dir.trim())
+        .filter(|dir| !dir.is_empty())
+        .map(str::to_string)
+}
+
+/// Infers the host's default `VersyxDesk Transfers` folder from a transfer progress record ONLY
+/// when that transfer targeted the default transfers root (not an arbitrary Remote File Browser
+/// folder via `remote_dir` and not a nested subfolder via `relative_path`).
+pub(crate) fn infer_default_remote_transfers_dir(
+    transfer: &FileTransferProgressInfo,
+) -> Option<String> {
+    if transfer
+        .remote_dir
+        .as_deref()
+        .is_some_and(|d| !d.trim().is_empty())
+    {
+        return None;
+    }
+    if transfer
+        .relative_path
+        .as_deref()
+        .is_some_and(|r| r.contains('/') || r.contains('\\'))
+    {
+        return None;
+    }
+    transfer
+        .remote_path
+        .as_deref()
+        .and_then(extract_remote_parent_dir)
+}
+
+pub(crate) fn apply_transfer_progress_update(
+    transfers: &mut Vec<FileTransferProgressInfo>,
+    mut transfer: FileTransferProgressInfo,
+) {
+    if let Some(ref bid) = transfer.batch_id {
+        let max_done = transfers
+            .iter()
+            .filter(|t| t.batch_id.as_deref() == Some(bid.as_str()))
+            .map(|t| t.batch_files_done)
+            .max()
+            .unwrap_or(0)
+            .max(transfer.batch_files_done);
+        transfer.batch_files_done = max_done;
+        for t in transfers.iter_mut() {
+            if t.batch_id.as_deref() == Some(bid.as_str()) && t.batch_files_done < max_done {
+                t.batch_files_done = max_done;
+            }
+        }
+    }
+    if let Some(existing) = transfers
+        .iter_mut()
+        .find(|t| t.transfer_id == transfer.transfer_id)
+    {
+        *existing = transfer;
+    } else {
+        transfers.insert(0, transfer);
+        // Evict ONLY the oldest terminal entries so active/paused transfers during large
+        // recursive folder batches never vanish from UI controls.
+        while transfers.len() > 32 {
+            if let Some(pos) = transfers.iter().rposition(|t| t.status.is_terminal()) {
+                transfers.remove(pos);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+pub(crate) fn apply_transfers_cleared(
+    transfers: &mut Vec<FileTransferProgressInfo>,
+    transfer_ids: &[u64],
+) -> bool {
+    let before = transfers.len();
+    transfers.retain(|t| !t.status.is_terminal() || !transfer_ids.contains(&t.transfer_id));
+    transfers.len() != before
+}
+
 #[cfg(test)]
 mod cursor_tests {
     use super::standard_cursor_to_gpui;
@@ -24044,5 +24136,115 @@ mod cursor_tests {
         assert_eq!(tracker.update(13, t0 + std::time::Duration::from_secs(2)), 3);
         assert_eq!(tracker.update(16, t0 + std::time::Duration::from_secs(4)), 6);
         assert_eq!(tracker.update(16, t0 + std::time::Duration::from_secs(6)), 0);
+    }
+
+    #[test]
+    fn transfer_progress_and_clear_helpers_preserve_batch_progress_and_active_rows() {
+        use versyxdesk_core::desktop::native_proto::FileTransferDirection;
+        use versyxdesk_core::types::{FileTransferProgressInfo, FileTransferState};
+
+        assert_eq!(
+            super::extract_remote_parent_dir(
+                r"C:\Users\Demo\Desktop\VersyxDesk Transfers\report.bin"
+            )
+            .as_deref(),
+            Some(r"C:\Users\Demo\Desktop\VersyxDesk Transfers")
+        );
+        assert_eq!(
+            super::extract_remote_parent_dir(r"C:\Users\Demo\Desktop/report.bin").as_deref(),
+            Some(r"C:\Users\Demo\Desktop")
+        );
+        assert_eq!(super::extract_remote_parent_dir("bare.bin"), None);
+        assert_eq!(super::extract_remote_parent_dir("\\root.bin"), None);
+
+        let mk = |id: u64, status: FileTransferState, batch: Option<&str>, done: u32| {
+            FileTransferProgressInfo {
+                transfer_id: id,
+                direction: FileTransferDirection::Upload,
+                filename: format!("f{id}.bin"),
+                bytes_transferred: 512,
+                total_bytes: 1024,
+                speed_bytes_per_sec: 0,
+                status,
+                local_path: None,
+                remote_path: Some(format!(
+                    r"C:\Users\Demo\Desktop\VersyxDesk Transfers\f{id}.bin"
+                )),
+                sha256: None,
+                error: None,
+                relative_path: None,
+                remote_dir: None,
+                batch_id: batch.map(str::to_string),
+                batch_label: batch.map(|_| "Docs".into()),
+                batch_files_done: done,
+                batch_files_total: if batch.is_some() { 3 } else { 0 },
+                resumed_from_bytes: 0,
+                can_resume: status == FileTransferState::Paused,
+                updated_at_ms: id as i64,
+            }
+        };
+
+        // Default-root transfer infers the transfers directory; custom `remote_dir` and nested
+        // `relative_path` transfers must NOT overwrite `remote_transfers_dir`.
+        let default_up = mk(50, FileTransferState::Completed, None, 0);
+        assert_eq!(
+            super::infer_default_remote_transfers_dir(&default_up).as_deref(),
+            Some(r"C:\Users\Demo\Desktop\VersyxDesk Transfers")
+        );
+        let mut custom_dir_up = default_up.clone();
+        custom_dir_up.remote_dir = Some(r"C:\Projects\App".into());
+        custom_dir_up.remote_path = Some(r"C:\Projects\App\f50.bin".into());
+        assert_eq!(super::infer_default_remote_transfers_dir(&custom_dir_up), None);
+
+        let mut nested_folder_up = default_up.clone();
+        nested_folder_up.relative_path = Some("Docs/sub/f50.bin".into());
+        nested_folder_up.remote_path =
+            Some(r"C:\Users\Demo\Desktop\VersyxDesk Transfers\Docs\sub\f50.bin".into());
+        assert_eq!(
+            super::infer_default_remote_transfers_dir(&nested_folder_up),
+            None
+        );
+
+        let mut list = Vec::new();
+        super::apply_transfer_progress_update(
+            &mut list,
+            mk(1, FileTransferState::InProgress, Some("b1"), 0),
+        );
+        super::apply_transfer_progress_update(
+            &mut list,
+            mk(2, FileTransferState::Completed, Some("b1"), 1),
+        );
+        super::apply_transfer_progress_update(
+            &mut list,
+            mk(3, FileTransferState::Paused, None, 0),
+        );
+        super::apply_transfer_progress_update(
+            &mut list,
+            mk(4, FileTransferState::Failed, None, 0),
+        );
+
+        // Active sibling #1 received propagated `batch_files_done == 1`.
+        assert_eq!(
+            list.iter().find(|t| t.transfer_id == 1).unwrap().batch_files_done,
+            1
+        );
+
+        // Clearing [1, 2, 3, 4] only removes terminal rows (2, 4) and preserves active/paused (1, 3).
+        assert!(super::apply_transfers_cleared(&mut list, &[1, 2, 3, 4]));
+        let mut remaining: Vec<u64> = list.iter().map(|t| t.transfer_id).collect();
+        remaining.sort_unstable();
+        assert_eq!(remaining, vec![1, 3]);
+        assert!(!super::apply_transfers_cleared(&mut list, &[1, 3]));
+
+        // Even after completed sibling #2 is cleared, a subsequent stale `done = 0` progress
+        // update on active sibling #1 keeps monotonic `batch_files_done == 1`.
+        super::apply_transfer_progress_update(
+            &mut list,
+            mk(1, FileTransferState::InProgress, Some("b1"), 0),
+        );
+        assert_eq!(
+            list.iter().find(|t| t.transfer_id == 1).unwrap().batch_files_done,
+            1
+        );
     }
 }

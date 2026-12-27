@@ -100,6 +100,19 @@ const MAX_LOCAL_WALK_DIRS: usize = 4_096;
 const MAX_RESUMABLE_TRANSFERS: usize = 64;
 const MAX_RDP_DRIVE_ACTIVITY: usize = 50;
 
+/// Brief confirmation window after which completed chunked uploads automatically clear
+/// from the session transfer list (completed downloads, cancelled, and failed transfers
+/// remain visible until manually dismissed).
+pub const COMPLETED_UPLOAD_AUTO_CLEAR_DELAY: Duration = Duration::from_secs(5);
+
+/// Outcome of attempting to dismiss a single tracked file transfer from a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DismissTransferResult {
+    Dismissed,
+    NotTerminal,
+    NotFound,
+}
+
 /// Aggregated result of a paginated recursive `WalkFolder` query (`0x3D` / `0x4B`).
 #[derive(Debug, Clone)]
 pub struct RemoteFolderWalkResult {
@@ -9250,7 +9263,7 @@ impl DesktopSession {
             if let ResumableTransferKind::Download { part_path, .. } = &spec.kind {
                 remove_part_file_async(part_path.clone());
             }
-            let updated_opt = {
+            let cancelled_label = {
                 let mut st = self.state.lock().unwrap();
                 st.transfers
                     .iter_mut()
@@ -9260,14 +9273,17 @@ impl DesktopSession {
                         t.can_resume = false;
                         t.error = Some("Cancelled by user.".into());
                         t.updated_at_ms = Utc::now().timestamp_millis();
-                        t.clone()
+                        let updated = t.clone();
+                        let label = updated.filename.clone();
+                        // Broadcast while holding `state` so terminal progress cannot be
+                        // reordered after a concurrent `FileTransfersCleared`.
+                        self.broadcast_event(SessionStreamEvent::FileTransferProgress {
+                            transfer: Box::new(updated),
+                        });
+                        label
                     })
             };
-            if let Some(updated) = updated_opt {
-                let label = updated.filename.clone();
-                self.broadcast_event(SessionStreamEvent::FileTransferProgress {
-                    transfer: Box::new(updated),
-                });
+            if let Some(label) = cancelled_label {
                 self.broadcast_event(SessionStreamEvent::AgentHud {
                     text: format!("Transfer cancelled: {label}"),
                     kind: "warning".into(),
@@ -9315,6 +9331,84 @@ impl DesktopSession {
             }
         }
         any
+    }
+
+    /// Dismisses a single terminal (`Completed`, `Cancelled`, or `Failed`) file transfer from
+    /// this session's tracked transfer list. Active and paused transfers are never removed.
+    pub fn dismiss_transfer(&self, transfer_id: u64) -> DismissTransferResult {
+        let mut st = self.state.lock().unwrap();
+        match st
+            .transfers
+            .iter()
+            .position(|t| t.transfer_id == transfer_id)
+        {
+            Some(idx) if st.transfers[idx].status.is_terminal() => {
+                st.transfers.remove(idx);
+                // Broadcast while holding `state` so `FileTransfersCleared` is strictly
+                // ordered after the terminal `FileTransferProgress` on `event_tx`.
+                self.broadcast_event(SessionStreamEvent::FileTransfersCleared {
+                    transfer_ids: vec![transfer_id],
+                });
+                DismissTransferResult::Dismissed
+            }
+            Some(_) => DismissTransferResult::NotTerminal,
+            None => DismissTransferResult::NotFound,
+        }
+    }
+
+    /// Removes all terminal (`Completed`, `Cancelled`, or `Failed`) file transfers from this
+    /// session's tracked transfer list while keeping active and paused transfers intact.
+    pub fn clear_finished_transfers(&self) -> usize {
+        let mut st = self.state.lock().unwrap();
+        let mut removed_ids = Vec::new();
+        st.transfers.retain(|t| {
+            if t.status.is_terminal() {
+                removed_ids.push(t.transfer_id);
+                false
+            } else {
+                true
+            }
+        });
+        let count = removed_ids.len();
+        if !removed_ids.is_empty() {
+            // Broadcast while holding `state` so `FileTransfersCleared` stays strictly ordered
+            // after every terminal `FileTransferProgress`.
+            self.broadcast_event(SessionStreamEvent::FileTransfersCleared {
+                transfer_ids: removed_ids,
+            });
+        }
+        count
+    }
+
+    /// Automatically dismisses a completed chunked upload after a brief confirmation window so
+    /// finished uploads do not stay stuck in the transfer list. Uses a weak session reference so
+    /// disposed sessions are never kept alive and manual dismissal beforehand is a clean no-op.
+    fn schedule_completed_upload_auto_clear(
+        self: &Arc<Self>,
+        transfer_id: u64,
+        delay: Duration,
+    ) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let Some(sess) = weak.upgrade() else {
+                return;
+            };
+            if sess.disposed.load(Ordering::Acquire) {
+                return;
+            }
+            let mut st = sess.state.lock().unwrap();
+            if let Some(idx) = st.transfers.iter().position(|t| {
+                t.transfer_id == transfer_id
+                    && t.direction == FileTransferDirection::Upload
+                    && t.status == FileTransferState::Completed
+            }) {
+                st.transfers.remove(idx);
+                sess.broadcast_event(SessionStreamEvent::FileTransfersCleared {
+                    transfer_ids: vec![transfer_id],
+                });
+            }
+        });
     }
 
     /// Subscribes to this session's dedicated low-latency ConPTY Remote Shell event stream
@@ -9712,17 +9806,33 @@ impl DesktopSession {
 
     fn upsert_transfer_progress_locked(
         st: &mut SessionMutableState,
-        info: FileTransferProgressInfo,
-    ) {
+        mut info: FileTransferProgressInfo,
+    ) -> FileTransferProgressInfo {
         const MAX_TRACKED_TRANSFERS: usize = 32;
+        if let Some(ref bid) = info.batch_id {
+            let max_done = st
+                .transfers
+                .iter()
+                .filter(|t| t.batch_id.as_deref() == Some(bid.as_str()))
+                .map(|t| t.batch_files_done)
+                .max()
+                .unwrap_or(0)
+                .max(info.batch_files_done);
+            info.batch_files_done = max_done;
+            for t in &mut st.transfers {
+                if t.batch_id.as_deref() == Some(bid.as_str()) && t.batch_files_done < max_done {
+                    t.batch_files_done = max_done;
+                }
+            }
+        }
         if let Some(existing) = st
             .transfers
             .iter_mut()
             .find(|t| t.transfer_id == info.transfer_id)
         {
-            *existing = info;
+            *existing = info.clone();
         } else {
-            st.transfers.insert(0, info);
+            st.transfers.insert(0, info.clone());
             while st.transfers.len() > MAX_TRACKED_TRANSFERS {
                 if let Some(pos) = st.transfers.iter().rposition(|t| t.status.is_terminal()) {
                     st.transfers.remove(pos);
@@ -9731,16 +9841,17 @@ impl DesktopSession {
                 }
             }
         }
+        info
     }
 
     fn upsert_transfer_progress(&self, info: FileTransferProgressInfo, broadcast: bool) {
-        {
-            let mut st = self.state.lock().unwrap();
-            Self::upsert_transfer_progress_locked(&mut st, info.clone());
-        }
+        let mut st = self.state.lock().unwrap();
+        let updated = Self::upsert_transfer_progress_locked(&mut st, info);
         if broadcast {
+            // Broadcast while holding `state` so a concurrent `dismiss_transfer` /
+            // `clear_finished_transfers` cannot emit `FileTransfersCleared` ahead of this update.
             self.broadcast_event(SessionStreamEvent::FileTransferProgress {
-                transfer: Box::new(info),
+                transfer: Box::new(updated),
             });
         }
     }
@@ -9799,9 +9910,8 @@ impl DesktopSession {
         if evicted_ids.is_empty() {
             return;
         }
-        let updated: Vec<FileTransferProgressInfo> = {
+        {
             let mut st = self.state.lock().unwrap();
-            let mut out = Vec::new();
             let now = Utc::now().timestamp_millis();
             for tid in evicted_ids {
                 if let Some(t) = st.transfers.iter_mut().find(|t| t.transfer_id == tid)
@@ -9811,15 +9921,11 @@ impl DesktopSession {
                     t.can_resume = false;
                     t.error = Some("Paused transfer evicted after queue limit.".into());
                     t.updated_at_ms = now;
-                    out.push(t.clone());
+                    self.broadcast_event(SessionStreamEvent::FileTransferProgress {
+                        transfer: Box::new(t.clone()),
+                    });
                 }
             }
-            out
-        };
-        for info in updated {
-            self.broadcast_event(SessionStreamEvent::FileTransferProgress {
-                transfer: Box::new(info),
-            });
         }
         self.transfer_slot_notify.notify_waiters();
     }
@@ -10275,6 +10381,15 @@ impl DesktopSession {
                 }
                 progress.updated_at_ms = Utc::now().timestamp_millis();
                 sess.upsert_transfer_progress(progress.clone(), true);
+                if status == FileTransferState::Completed
+                    && progress.direction == FileTransferDirection::Upload
+                    && !sess.disposed.load(Ordering::Acquire)
+                {
+                    sess.schedule_completed_upload_auto_clear(
+                        ui_transfer_id,
+                        COMPLETED_UPLOAD_AUTO_CLEAR_DELAY,
+                    );
+                }
                 if !quiet_hud
                     && let Some((text, kind)) = hud
                 {
@@ -10456,21 +10571,23 @@ impl DesktopSession {
                         progress.speed_bytes_per_sec = 0;
                         progress.error = Some(reason);
                         progress.updated_at_ms = Utc::now().timestamp_millis();
-                        let snap = progress.clone();
                         let mut st = sess.state.lock().unwrap();
-                        DesktopSession::upsert_transfer_progress_locked(&mut st, snap.clone());
-                        Some(snap)
+                        let snap = DesktopSession::upsert_transfer_progress_locked(
+                            &mut st,
+                            progress.clone(),
+                        );
+                        sess.broadcast_event(SessionStreamEvent::FileTransferProgress {
+                            transfer: Box::new(snap),
+                        });
+                        Some(())
                     } else {
                         None
                     }
                 };
-                let Some(snap) = paused_snapshot else {
+                if paused_snapshot.is_none() {
                     return false;
-                };
+                }
                 sess.transfer_slot_notify.notify_waiters();
-                sess.broadcast_event(SessionStreamEvent::FileTransferProgress {
-                    transfer: Box::new(snap),
-                });
                 if let Some(tx) = completion_tx.take() {
                     let _ = tx.send(TransferTaskOutcome::Paused);
                 }
@@ -11838,6 +11955,8 @@ impl DesktopSession {
                 }
                 progress.updated_at_ms = Utc::now().timestamp_millis();
                 sess.upsert_transfer_progress(progress.clone(), true);
+                // Completed downloads intentionally remain visible so operators can click
+                // `Open Folder` until manually dismissed or cleared.
                 if !quiet_hud
                     && let Some((text, kind)) = hud
                 {
@@ -11887,21 +12006,23 @@ impl DesktopSession {
                         progress.speed_bytes_per_sec = 0;
                         progress.error = Some(reason);
                         progress.updated_at_ms = Utc::now().timestamp_millis();
-                        let snap = progress.clone();
                         let mut st = sess.state.lock().unwrap();
-                        DesktopSession::upsert_transfer_progress_locked(&mut st, snap.clone());
-                        Some(snap)
+                        let snap = DesktopSession::upsert_transfer_progress_locked(
+                            &mut st,
+                            progress.clone(),
+                        );
+                        sess.broadcast_event(SessionStreamEvent::FileTransferProgress {
+                            transfer: Box::new(snap),
+                        });
+                        Some(())
                     } else {
                         None
                     }
                 };
-                let Some(snap) = paused_snapshot else {
+                if paused_snapshot.is_none() {
                     return false;
-                };
+                }
                 sess.transfer_slot_notify.notify_waiters();
-                sess.broadcast_event(SessionStreamEvent::FileTransferProgress {
-                    transfer: Box::new(snap),
-                });
                 if let Some(tx) = completion_tx.take() {
                     let _ = tx.send(TransferTaskOutcome::Paused);
                 }
@@ -12959,7 +13080,6 @@ impl DesktopSession {
             return;
         }
         let mut to_resume: Vec<(ResumableTransferSpec, u32)> = Vec::new();
-        let mut exhausted_updates: Vec<FileTransferProgressInfo> = Vec::new();
         {
             // Strict lock order: `resumable_transfers` -> `state`.
             let mut map = self.resumable_transfers.lock().unwrap();
@@ -12990,15 +13110,12 @@ impl DesktopSession {
                             "Auto-resume paused after {MAX_AUTO_RESUME_ATTEMPTS} attempts — click Resume to retry."
                         ));
                         t.updated_at_ms = now;
-                        exhausted_updates.push(t.clone());
+                        self.broadcast_event(SessionStreamEvent::FileTransferProgress {
+                            transfer: Box::new(t.clone()),
+                        });
                     }
                 }
             }
-        }
-        for updated in exhausted_updates {
-            self.broadcast_event(SessionStreamEvent::FileTransferProgress {
-                transfer: Box::new(updated),
-            });
         }
         if to_resume.is_empty() {
             return;
@@ -13048,31 +13165,27 @@ impl DesktopSession {
                                 );
                                 // Strict lock order: `resumable_transfers` -> `state` so a
                                 // concurrent `cancel_transfer` cannot be overwritten back to Paused.
-                                let updated_opt = {
+                                {
                                     let mut map = sess.resumable_transfers.lock().unwrap();
                                     if let Some(entry) = map.get_mut(&tid) {
                                         entry.paused = true;
                                         let mut st = sess.state.lock().unwrap();
-                                        st.transfers
+                                        if let Some(t) = st
+                                            .transfers
                                             .iter_mut()
                                             .find(|t| t.transfer_id == tid && !t.status.is_terminal())
-                                            .map(|t| {
-                                                t.status = FileTransferState::Paused;
-                                                t.can_resume = true;
-                                                t.error = Some(err.clone());
-                                                t.updated_at_ms = Utc::now().timestamp_millis();
-                                                t.clone()
-                                            })
-                                    } else {
-                                        None
+                                        {
+                                            t.status = FileTransferState::Paused;
+                                            t.can_resume = true;
+                                            t.error = Some(err.clone());
+                                            t.updated_at_ms = Utc::now().timestamp_millis();
+                                            sess.broadcast_event(
+                                                SessionStreamEvent::FileTransferProgress {
+                                                    transfer: Box::new(t.clone()),
+                                                },
+                                            );
+                                        }
                                     }
-                                };
-                                if let Some(updated) = updated_opt {
-                                    sess.broadcast_event(
-                                        SessionStreamEvent::FileTransferProgress {
-                                            transfer: Box::new(updated),
-                                        },
-                                    );
                                 }
                                 break;
                             }
@@ -15261,5 +15374,267 @@ mod tests {
         assert!(sess.rdp_drive_activity_revision() > rev_before_dispose);
         assert!(!sess.set_rdp_monitor_layout(RdpMonitorLayoutPreset::Dual1080p));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn make_test_transfer(
+        transfer_id: u64,
+        direction: FileTransferDirection,
+        status: FileTransferState,
+        batch_id: Option<&str>,
+        batch_files_done: u32,
+        batch_files_total: u32,
+    ) -> FileTransferProgressInfo {
+        FileTransferProgressInfo {
+            transfer_id,
+            direction,
+            filename: format!("file-{transfer_id}.bin"),
+            bytes_transferred: if status == FileTransferState::Completed {
+                1024
+            } else {
+                256
+            },
+            total_bytes: 1024,
+            speed_bytes_per_sec: 0,
+            status,
+            local_path: (direction == FileTransferDirection::Download)
+                .then(|| format!("C:\\Downloads\\VersyxDesk\\file-{transfer_id}.bin")),
+            remote_path: (direction == FileTransferDirection::Upload)
+                .then(|| format!("C:\\Users\\Demo\\Desktop\\VersyxDesk Transfers\\file-{transfer_id}.bin")),
+            sha256: None,
+            error: match status {
+                FileTransferState::Cancelled => Some("Cancelled by user.".into()),
+                FileTransferState::Failed => Some("Disk full".into()),
+                _ => None,
+            },
+            relative_path: None,
+            remote_dir: None,
+            batch_id: batch_id.map(str::to_string),
+            batch_label: batch_id.map(|_| "Project".to_string()),
+            batch_files_done,
+            batch_files_total,
+            resumed_from_bytes: 0,
+            can_resume: status == FileTransferState::Paused,
+            updated_at_ms: 1_700_000_000_000 + transfer_id as i64,
+        }
+    }
+
+    fn make_test_sandbox_session(id: &str) -> Arc<DesktopSession> {
+        let host: HostConfig = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": "Transfer Test Host",
+            "protocol": "sandbox",
+            "hostname": "127.0.0.1",
+            "port": 0,
+            "width": 640,
+            "height": 360,
+            "ignoreCert": false,
+            "enableAudio": false,
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z"
+        }))
+        .expect("valid Sandbox HostConfig");
+        DesktopSession::new(host, Some(640), Some(360))
+    }
+
+    #[tokio::test]
+    async fn dismiss_and_clear_finished_transfers_preserve_active_paused_and_batch_progress() {
+        let sess = make_test_sandbox_session("test-xfer-dismiss");
+        let mut rx = sess.subscribe_events();
+
+        // Seed all 6 states plus a 2-file folder batch where file 10 completed and file 11 is active.
+        sess.upsert_transfer_progress(
+            make_test_transfer(1, FileTransferDirection::Upload, FileTransferState::Pending, None, 0, 0),
+            false,
+        );
+        sess.upsert_transfer_progress(
+            make_test_transfer(2, FileTransferDirection::Download, FileTransferState::InProgress, None, 0, 0),
+            false,
+        );
+        sess.upsert_transfer_progress(
+            make_test_transfer(3, FileTransferDirection::Upload, FileTransferState::Paused, None, 0, 0),
+            false,
+        );
+        sess.upsert_transfer_progress(
+            make_test_transfer(4, FileTransferDirection::Upload, FileTransferState::Completed, None, 0, 0),
+            false,
+        );
+        sess.upsert_transfer_progress(
+            make_test_transfer(5, FileTransferDirection::Download, FileTransferState::Completed, None, 0, 0),
+            false,
+        );
+        sess.upsert_transfer_progress(
+            make_test_transfer(6, FileTransferDirection::Upload, FileTransferState::Cancelled, None, 0, 0),
+            false,
+        );
+        sess.upsert_transfer_progress(
+            make_test_transfer(7, FileTransferDirection::Download, FileTransferState::Failed, None, 0, 0),
+            false,
+        );
+        // Folder batch: active sibling starts at done=0, then sibling #10 completes with done=1.
+        sess.upsert_transfer_progress(
+            make_test_transfer(11, FileTransferDirection::Upload, FileTransferState::InProgress, Some("batch-a"), 0, 3),
+            false,
+        );
+        sess.upsert_transfer_progress(
+            make_test_transfer(10, FileTransferDirection::Upload, FileTransferState::Completed, Some("batch-a"), 1, 3),
+            false,
+        );
+
+        // Active / paused transfers MUST refuse dismissal.
+        for active_id in [1, 2, 3, 11] {
+            assert_eq!(
+                sess.dismiss_transfer(active_id),
+                DismissTransferResult::NotTerminal,
+                "active/paused transfer {active_id} must not be dismissible"
+            );
+        }
+        assert_eq!(sess.dismiss_transfer(9999), DismissTransferResult::NotFound);
+        assert!(rx.try_recv().is_err(), "rejected dismissals must not emit events");
+
+        // Individual dismissal removes a completed upload and broadcasts exact ID.
+        assert_eq!(sess.dismiss_transfer(10), DismissTransferResult::Dismissed);
+        match rx.try_recv().expect("expected FileTransfersCleared") {
+            SessionStreamEvent::FileTransfersCleared { transfer_ids } => {
+                assert_eq!(transfer_ids, vec![10]);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        // Remaining active sibling in batch-a keeps propagated monotonic `batch_files_done == 1`
+        // even if its in-flight upload task emits a subsequent progress update carrying stale `0`.
+        let sibling = sess
+            .list_transfers()
+            .into_iter()
+            .find(|t| t.transfer_id == 11)
+            .expect("active batch sibling remains");
+        assert_eq!(sibling.batch_files_done, 1);
+
+        sess.upsert_transfer_progress(
+            make_test_transfer(11, FileTransferDirection::Upload, FileTransferState::InProgress, Some("batch-a"), 0, 3),
+            true,
+        );
+        match rx.try_recv().expect("expected propagated FileTransferProgress") {
+            SessionStreamEvent::FileTransferProgress { transfer } => {
+                assert_eq!(transfer.transfer_id, 11);
+                assert_eq!(transfer.batch_files_done, 1);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let sibling_after = sess
+            .list_transfers()
+            .into_iter()
+            .find(|t| t.transfer_id == 11)
+            .expect("active batch sibling remains");
+        assert_eq!(sibling_after.batch_files_done, 1);
+
+        // Verify JSON wire schema for `FileTransfersCleared`.
+        let wire_json = serde_json::to_value(SessionStreamEvent::FileTransfersCleared {
+            transfer_ids: vec![1, 2],
+        })
+        .expect("serialize FileTransfersCleared");
+        assert_eq!(wire_json["type"], "file_transfers_cleared");
+        assert_eq!(wire_json["transferIds"], serde_json::json!([1, 2]));
+
+        // Individual dismissal works on Completed download, Cancelled, and Failed too.
+        assert_eq!(sess.dismiss_transfer(6), DismissTransferResult::Dismissed);
+        match rx.try_recv().expect("expected FileTransfersCleared") {
+            SessionStreamEvent::FileTransfersCleared { transfer_ids } => {
+                assert_eq!(transfer_ids, vec![6]);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Batch clear removes remaining terminal rows (4, 5, 7) and preserves active/paused (1, 2, 3, 11).
+        let cleared = sess.clear_finished_transfers();
+        assert_eq!(cleared, 3);
+        match rx.try_recv().expect("expected batch FileTransfersCleared") {
+            SessionStreamEvent::FileTransfersCleared { mut transfer_ids } => {
+                transfer_ids.sort_unstable();
+                assert_eq!(transfer_ids, vec![4, 5, 7]);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let remaining_ids: Vec<u64> = {
+            let mut ids: Vec<u64> = sess.list_transfers().into_iter().map(|t| t.transfer_id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(remaining_ids, vec![1, 2, 3, 11]);
+
+        // Clearing when nothing terminal remains returns 0 and emits no event.
+        assert_eq!(sess.clear_finished_transfers(), 0);
+        assert!(rx.try_recv().is_err());
+
+        sess.dispose();
+    }
+
+    #[tokio::test]
+    async fn completed_upload_auto_clears_only_completed_uploads_without_duplicate_events() {
+        let sess = make_test_sandbox_session("test-xfer-autoclear");
+        let mut rx = sess.subscribe_events();
+
+        sess.upsert_transfer_progress(
+            make_test_transfer(100, FileTransferDirection::Upload, FileTransferState::Completed, None, 0, 0),
+            false,
+        );
+        sess.upsert_transfer_progress(
+            make_test_transfer(101, FileTransferDirection::Upload, FileTransferState::Completed, None, 0, 0),
+            false,
+        );
+        sess.upsert_transfer_progress(
+            make_test_transfer(102, FileTransferDirection::Download, FileTransferState::Completed, None, 0, 0),
+            false,
+        );
+        sess.upsert_transfer_progress(
+            make_test_transfer(103, FileTransferDirection::Upload, FileTransferState::Failed, None, 0, 0),
+            false,
+        );
+        sess.upsert_transfer_progress(
+            make_test_transfer(104, FileTransferDirection::Upload, FileTransferState::Cancelled, None, 0, 0),
+            false,
+        );
+
+        let short_delay = Duration::from_millis(35);
+        sess.schedule_completed_upload_auto_clear(100, short_delay);
+        sess.schedule_completed_upload_auto_clear(101, short_delay);
+        // Even if invoked against non-upload-completed IDs, guard must never remove them.
+        sess.schedule_completed_upload_auto_clear(102, short_delay);
+        sess.schedule_completed_upload_auto_clear(103, short_delay);
+        sess.schedule_completed_upload_auto_clear(104, short_delay);
+
+        // Manually dismiss #101 before the timer fires — timer must become a no-op.
+        assert_eq!(sess.dismiss_transfer(101), DismissTransferResult::Dismissed);
+        match rx.try_recv().expect("manual dismiss event") {
+            SessionStreamEvent::FileTransfersCleared { transfer_ids } => {
+                assert_eq!(transfer_ids, vec![101]);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Wait for #100's auto-clear event.
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("auto-clear timed out")
+            .expect("broadcast recv");
+        match ev {
+            SessionStreamEvent::FileTransfersCleared { transfer_ids } => {
+                assert_eq!(transfer_ids, vec![100]);
+            }
+            other => panic!("unexpected auto-clear event: {other:?}"),
+        }
+
+        // Give any other timers a moment to finish and ensure no extra events or removals occur.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(rx.try_recv().is_err(), "no duplicate or non-upload auto-clear events");
+
+        let mut remaining: Vec<u64> = sess.list_transfers().into_iter().map(|t| t.transfer_id).collect();
+        remaining.sort_unstable();
+        assert_eq!(
+            remaining,
+            vec![102, 103, 104],
+            "completed download (102), failed (103), and cancelled (104) must remain until manually dismissed"
+        );
+
+        sess.dispose();
     }
 }

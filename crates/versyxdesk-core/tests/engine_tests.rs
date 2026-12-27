@@ -35983,3 +35983,437 @@ async fn agent_threads_rest_api_mcp_attribution_and_multiturn_context() {
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn native_v2_file_transfer_dismiss_clear_rest_and_csrf_guard_e2e() {
+    use reqwest::StatusCode;
+    use tokio::io::BufReader;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, FileTransferDirection, FileTransferEventPayload, FileTransferPhase,
+        IncrementalSha256, MAX_CHUNKED_FILE_BYTES, NATIVE_PROTOCOL_VERSION, NativeMessage,
+        ServerHelloPayload, build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+        load_or_generate_host_cert, read_native_message_or_eof, verify_client_auth_hmac,
+        write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::{SESSION_MANAGER, UploadPathOutcome};
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput};
+    use versyxdesk_core::types::{FileTransferState, HostProtocol, MonitorInfo};
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "vxd-m19-xfer-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cert_dir = tmp_root.join("host-cert");
+    let src_dir = tmp_root.join("local-src");
+    let pull_dir = tmp_root.join("local-pull");
+    std::fs::create_dir_all(&cert_dir).unwrap();
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&pull_dir).unwrap();
+
+    let (certs, key, _fp) = load_or_generate_host_cert(&cert_dir).unwrap();
+    let cert_sha = cert_sha256_bytes(&certs);
+    let tls_cfg = build_server_tls_config(certs, key).unwrap();
+    let acceptor = TlsAcceptor::from(tls_cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = "VXD-DEMO-M19D-CLER".to_string();
+
+    let src_payload = vec![0x5Au8; 64 * 1024];
+    let src_file = src_dir.join("report.bin");
+    std::fs::write(&src_file, &src_payload).unwrap();
+
+    let token_srv = token.clone();
+    let mock_host = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = acceptor.accept(tcp).await.unwrap();
+        let (rd, mut wr) = tokio::io::split(tls);
+        let mut rd = BufReader::new(rd);
+
+        let server_nonce = [0x42u8; 32];
+        write_native_message(
+            &mut wr,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce: server_nonce,
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let NativeMessage::ClientAuth(auth) =
+            read_native_message_or_eof(&mut rd).await.unwrap().unwrap()
+        else {
+            panic!("expected ClientAuth");
+        };
+        assert!(verify_client_auth_hmac(
+            &token_srv,
+            &cert_sha,
+            &server_nonce,
+            &auth.client_nonce,
+            &auth.hmac_sha256
+        ));
+        let server_hmac =
+            compute_server_auth_hmac(&token_srv, &cert_sha, &server_nonce, &auth.client_nonce);
+        write_native_message(
+            &mut wr,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "Authenticated".into(),
+                server_hmac,
+                host_name: "DEMO-M19-HOST".into(),
+                host_version: "0.1.34".into(),
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Display 1".into(),
+                    width: 640,
+                    height: 360,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                    hdr: false,
+                }],
+                active_monitor: 0,
+                width: 640,
+                height: 360,
+                file_transfer_v2_supported: true,
+                max_chunked_file_bytes: MAX_CHUNKED_FILE_BYTES,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut pending_hold_id: Option<u64> = None;
+        let mut upload_bytes: Vec<u8> = Vec::new();
+        while let Ok(Some(msg)) = read_native_message_or_eof(&mut rd).await {
+            match msg {
+                NativeMessage::Ping(seq) => {
+                    let _ = write_native_message(&mut wr, &NativeMessage::Pong(seq)).await;
+                }
+                NativeMessage::FileTransferBegin(begin) => {
+                    if begin.direction == FileTransferDirection::Upload {
+                        upload_bytes.clear();
+                        let _ = write_native_message(
+                            &mut wr,
+                            &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                transfer_id: begin.transfer_id,
+                                direction: FileTransferDirection::Upload,
+                                phase: FileTransferPhase::Accepted,
+                                filename: begin.filename,
+                                bytes_transferred: 0,
+                                total_bytes: begin.total_bytes,
+                                sha256: None,
+                                saved_path: None,
+                                error: None,
+                                resume_offset: None,
+                                resume_prefix_sha256: None,
+                            }),
+                        )
+                        .await;
+                    } else if begin.filename == "hold-active.bin" {
+                        // Accept pull and hold it in progress so REST DELETE returns 409 Conflict!
+                        pending_hold_id = Some(begin.transfer_id);
+                        let _ = write_native_message(
+                            &mut wr,
+                            &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                transfer_id: begin.transfer_id,
+                                direction: FileTransferDirection::Download,
+                                phase: FileTransferPhase::Accepted,
+                                filename: begin.filename,
+                                bytes_transferred: 0,
+                                total_bytes: 1024 * 1024,
+                                sha256: None,
+                                saved_path: None,
+                                error: None,
+                                resume_offset: None,
+                                resume_prefix_sha256: None,
+                            }),
+                        )
+                        .await;
+                    } else {
+                        // Reject unknown download cleanly so we get a Failed transfer entry.
+                        let _ = write_native_message(
+                            &mut wr,
+                            &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                transfer_id: begin.transfer_id,
+                                direction: FileTransferDirection::Download,
+                                phase: FileTransferPhase::Failed,
+                                filename: begin.filename,
+                                bytes_transferred: 0,
+                                total_bytes: 0,
+                                sha256: None,
+                                saved_path: None,
+                                error: Some("Missing file on remote PC.".into()),
+                                resume_offset: None,
+                                resume_prefix_sha256: None,
+                            }),
+                        )
+                        .await;
+                    }
+                }
+                NativeMessage::FileChunkUpload(ch) => {
+                    upload_bytes.extend_from_slice(&ch.data);
+                    if ch.eof {
+                        let mut h = IncrementalSha256::new();
+                        h.update(&upload_bytes);
+                        let sha = h.finalize_hex();
+                        let _ = write_native_message(
+                            &mut wr,
+                            &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                transfer_id: ch.transfer_id,
+                                direction: FileTransferDirection::Upload,
+                                phase: FileTransferPhase::Completed,
+                                filename: "report.bin".into(),
+                                bytes_transferred: upload_bytes.len() as u64,
+                                total_bytes: upload_bytes.len() as u64,
+                                sha256: Some(sha),
+                                saved_path: Some(
+                                    r"C:\Users\Demo\Desktop\VersyxDesk Transfers\report.bin".into(),
+                                ),
+                                error: None,
+                                resume_offset: None,
+                                resume_prefix_sha256: None,
+                            }),
+                        )
+                        .await;
+                    }
+                }
+                NativeMessage::FileTransferCancel(cancel)
+                    if pending_hold_id == Some(cancel.transfer_id) =>
+                {
+                    let _ = write_native_message(
+                        &mut wr,
+                        &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                            transfer_id: cancel.transfer_id,
+                            direction: FileTransferDirection::Download,
+                            phase: FileTransferPhase::Cancelled,
+                            filename: "hold-active.bin".into(),
+                            bytes_transferred: 0,
+                            total_bytes: 1024 * 1024,
+                            sha256: None,
+                            saved_path: None,
+                            error: Some("Cancelled by user.".into()),
+                            resume_offset: None,
+                            resume_prefix_sha256: None,
+                        }),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let host_cfg = CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: None,
+        name: "M19 Transfer Host".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "127.0.0.1".into(),
+        port: Some(port),
+        password: Some(token),
+        ignore_cert: Some(true),
+        width: Some(640),
+        height: Some(360),
+        enable_audio: Some(false),
+        ..Default::default()
+    });
+    let host_id = host_cfg.id.clone();
+
+    let sess = SESSION_MANAGER
+        .create_session(&host_id, Some(640), Some(360))
+        .unwrap();
+    let sid = sess.id.clone();
+
+    // Wait for Native v2 capability negotiation.
+    let mut ready = false;
+    for _ in 0..80 {
+        let info = sess.get_info();
+        if info.connected && info.file_transfer_v2_supported {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "mock native host did not connect");
+
+    // 1. Upload report.bin (Completes)
+    let UploadPathOutcome::Chunked(up_info) = sess.upload_file_from_path(src_file).await.unwrap()
+    else {
+        panic!("expected chunked upload");
+    };
+    let up_id = up_info.transfer_id;
+    let mut up_done = false;
+    for _ in 0..80 {
+        if sess
+            .list_transfers()
+            .iter()
+            .any(|t| t.transfer_id == up_id && t.status == FileTransferState::Completed)
+        {
+            up_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(up_done, "upload did not reach Completed");
+
+    // 2. Start a pull that immediately fails -> Failed entry
+    let fail_info = sess
+        .start_remote_file_pull("missing.bin", Some(pull_dir.clone()))
+        .await
+        .unwrap();
+    let fail_id = fail_info.transfer_id;
+    let mut fail_done = false;
+    for _ in 0..80 {
+        if sess
+            .list_transfers()
+            .iter()
+            .any(|t| t.transfer_id == fail_id && t.status == FileTransferState::Failed)
+        {
+            fail_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(fail_done, "missing.bin pull did not reach Failed");
+
+    // 3. Start a pull that stays InProgress so we can verify 409 Conflict on dismiss
+    let active_info = sess
+        .start_remote_file_pull("hold-active.bin", Some(pull_dir.clone()))
+        .await
+        .unwrap();
+    let active_id = active_info.transfer_id;
+
+    let app = build_router(None);
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let http_task = tokio::spawn(async move {
+        let _ = axum::serve(http_listener, app).await;
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{http_port}");
+
+    // Cross-origin DELETE is rejected by security_guard_middleware (403 Forbidden) on both routes.
+    let evil_del = client
+        .delete(format!("{base}/api/sessions/{sid}/transfers"))
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_del.status(), StatusCode::FORBIDDEN);
+    let evil_del_one = client
+        .delete(format!("{base}/api/sessions/{sid}/transfers/{fail_id}"))
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_del_one.status(), StatusCode::FORBIDDEN);
+
+    // Unknown session ID returns 404 Not Found on both DELETE routes.
+    let unknown_sess_clear = client
+        .delete(format!("{base}/api/sessions/does-not-exist/transfers"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_sess_clear.status(), StatusCode::NOT_FOUND);
+    let unknown_sess_one = client
+        .delete(format!("{base}/api/sessions/does-not-exist/transfers/{fail_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_sess_one.status(), StatusCode::NOT_FOUND);
+
+    // Dismissing an in-flight transfer returns 409 Conflict.
+    let conflict = client
+        .delete(format!("{base}/api/sessions/{sid}/transfers/{active_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+    // Dismissing an unknown transfer returns 404 Not Found.
+    let not_found = client
+        .delete(format!("{base}/api/sessions/{sid}/transfers/999999"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+    // Dismissing the Failed transfer individually succeeds (200 OK).
+    let ok_one = client
+        .delete(format!("{base}/api/sessions/{sid}/transfers/{fail_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_one.status(), StatusCode::OK);
+    let ok_one_json: serde_json::Value = ok_one.json().await.unwrap();
+    assert_eq!(ok_one_json["ok"], true);
+    assert_eq!(ok_one_json["transferId"], fail_id);
+    assert!(
+        !sess.list_transfers().iter().any(|t| t.transfer_id == fail_id),
+        "dismissed transfer must be removed"
+    );
+
+    // Clearing finished transfers clears the completed upload (still inside 5s window)
+    // and keeps the active pull intact.
+    let clear_resp = client
+        .delete(format!("{base}/api/sessions/{sid}/transfers"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_resp.status(), StatusCode::OK);
+    let clear_json: serde_json::Value = clear_resp.json().await.unwrap();
+    assert_eq!(clear_json["ok"], true);
+    assert_eq!(clear_json["cleared"], 1);
+
+    let after_clear = sess.list_transfers();
+    assert_eq!(after_clear.len(), 1);
+    assert_eq!(after_clear[0].transfer_id, active_id);
+
+    // Cancel active pull and clear again.
+    let _ = sess.cancel_transfer(active_id);
+    let mut cancelled_seen = false;
+    for _ in 0..80 {
+        if sess
+            .list_transfers()
+            .iter()
+            .any(|t| t.transfer_id == active_id && t.status == FileTransferState::Cancelled)
+        {
+            cancelled_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(cancelled_seen, "active pull did not transition to Cancelled");
+    let clear_cancelled = client
+        .delete(format!("{base}/api/sessions/{sid}/transfers"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_cancelled.status(), StatusCode::OK);
+    assert!(sess.list_transfers().is_empty());
+
+    // MCP tools remain strictly at 25 (zero exposure of transfer dismissal endpoints).
+    let mcp_resp = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_resp.status(), StatusCode::OK);
+    let mcp_json: serde_json::Value = mcp_resp.json().await.unwrap();
+    assert_eq!(mcp_json["result"]["tools"].as_array().unwrap().len(), 25);
+
+    http_task.abort();
+    SESSION_MANAGER.delete_session(&sid);
+    CONFIG_STORE.delete_host(&host_id);
+    mock_host.abort();
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}

@@ -16,8 +16,8 @@ use versyxdesk_core::desktop::watchers::{
     MAX_WATCHERS_PER_SESSION, WatcherToggleAction, playbook_eligible_for_watcher,
 };
 use versyxdesk_core::types::{
-    FileTransferState, HostProtocol, OcrMatchMode, PinchGestureMode, RegionWatcherStatus,
-    RegionWatcherTrigger, SessionInfo, SessionRecordingFormat,
+    FileTransferProgressInfo, FileTransferState, HostProtocol, OcrMatchMode, PinchGestureMode,
+    RegionWatcherStatus, RegionWatcherTrigger, SessionInfo, SessionRecordingFormat,
 };
 use versyxdesk_core::updater::SemVer;
 use gpui::{
@@ -268,6 +268,83 @@ fn format_transfer_speed(bps: u64) -> String {
         return String::new();
     }
     format!("{}/s", format_update_bytes(bps))
+}
+
+const MAX_VISIBLE_TRANSFER_CARDS: usize = 6;
+
+/// Summary of the Controls sidebar's tracked chunked file transfers, keeping active and paused
+/// rows prioritized ahead of terminal (`Completed`, `Cancelled`, `Failed`) rows.
+#[derive(Debug)]
+pub(crate) struct TransferCardsSummary<'a> {
+    pub active_count: usize,
+    pub paused_count: usize,
+    pub finished_count: usize,
+    pub visible: Vec<&'a FileTransferProgressInfo>,
+}
+
+impl<'a> TransferCardsSummary<'a> {
+    pub fn summary_label(&self) -> Option<String> {
+        if self.finished_count == 0 {
+            return None;
+        }
+        let finished_part = if self.finished_count == 1 {
+            "1 finished".to_string()
+        } else {
+            format!("{} finished", self.finished_count)
+        };
+        if self.active_count > 0 {
+            let in_flight = self.active_count + self.paused_count;
+            Some(format!("{in_flight} active · {finished_part}"))
+        } else if self.paused_count > 0 {
+            Some(format!("{} paused · {finished_part}", self.paused_count))
+        } else {
+            Some(finished_part)
+        }
+    }
+
+    pub fn clear_button_label(&self) -> &'static str {
+        if self.active_count + self.paused_count > 0 {
+            "Clear finished"
+        } else {
+            "Clear"
+        }
+    }
+}
+
+pub(crate) fn summarize_transfer_cards<'a>(
+    transfers: &'a [FileTransferProgressInfo],
+    max_visible: usize,
+) -> TransferCardsSummary<'a> {
+    let active_count = transfers.iter().filter(|t| t.status.is_active()).count();
+    let paused_count = transfers.iter().filter(|t| t.status.is_paused()).count();
+    let finished_count = transfers.iter().filter(|t| t.status.is_terminal()).count();
+    let visible = transfers
+        .iter()
+        .filter(|t| t.status.is_active() || t.status.is_paused())
+        .chain(
+            transfers
+                .iter()
+                .filter(|t| !t.status.is_active() && !t.status.is_paused()),
+        )
+        .take(max_visible)
+        .collect();
+    TransferCardsSummary {
+        active_count,
+        paused_count,
+        finished_count,
+        visible,
+    }
+}
+
+pub(crate) fn is_transfer_dismissible(status: FileTransferState) -> bool {
+    status.is_terminal()
+}
+
+pub(crate) fn transfer_open_local_path(t: &FileTransferProgressInfo) -> Option<String> {
+    (t.status == FileTransferState::Completed && t.direction == FileTransferDirection::Download)
+        .then(|| t.local_path.clone())
+        .flatten()
+        .filter(|p| !p.trim().is_empty())
 }
 
 fn host_install_mode_label(mode: Option<HostInstallMode>) -> Option<&'static str> {
@@ -843,22 +920,13 @@ pub fn render_controls_tab(
                         .or_else(|| {
                             wb.active_transfers
                                 .iter()
-                                .find_map(|t| t.remote_path.as_deref())
-                                .and_then(|rp| {
-                                    rp.rsplit_once('\\')
-                                        .or_else(|| rp.rsplit_once('/'))
-                                        .map(|(dir, _)| dir.to_string())
-                                })
+                                .find_map(crate::state::infer_default_remote_transfers_dir)
                         })
                         .or_else(|| {
                             wb.transferred_files
                                 .iter()
                                 .find_map(|f| f.remote_path.as_deref())
-                                .and_then(|rp| {
-                                    rp.rsplit_once('\\')
-                                        .or_else(|| rp.rsplit_once('/'))
-                                        .map(|(dir, _)| dir.to_string())
-                                })
+                                .and_then(crate::state::extract_remote_parent_dir)
                         });
                     let remote_dest_display = confirmed_remote_dir
                         .unwrap_or_else(|| "Desktop\\VersyxDesk Transfers".to_string());
@@ -1401,24 +1469,69 @@ pub fn render_controls_tab(
                                         ));
                                     }
 
-                                    let prioritized_transfers: Vec<_> = wb
-                                        .active_transfers
-                                        .iter()
-                                        .filter(|t| t.status.is_active() || t.status.is_paused())
-                                        .chain(
-                                            wb.active_transfers
-                                                .iter()
-                                                .filter(|t| {
-                                                    !t.status.is_active() && !t.status.is_paused()
-                                                }),
-                                        )
-                                        .take(6)
-                                        .collect();
+                                    let transfer_summary = summarize_transfer_cards(
+                                        &wb.active_transfers,
+                                        MAX_VISIBLE_TRANSFER_CARDS,
+                                    );
+                                    let transfer_summary_label = transfer_summary.summary_label();
+                                    let clear_label = transfer_summary.clear_button_label();
+                                    let prioritized_transfers = transfer_summary.visible;
                                     col.child(
                                         div()
                                             .flex()
                                             .flex_col()
                                             .gap(px(5.))
+                                            .when_some(transfer_summary_label, |list, summary_lbl| {
+                                                list.child(
+                                                    div()
+                                                        .w_full()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(6.))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .font_family(theme::MONO_FONT)
+                                                                .text_size(px(theme::TEXT_2XS))
+                                                                .text_color(theme::text_dim())
+                                                                .child(summary_lbl),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("ctrl-clear-finished-transfers")
+                                                                .flex_none()
+                                                                .whitespace_nowrap()
+                                                                .px(px(6.))
+                                                                .py(px(2.))
+                                                                .rounded(px(theme::RADIUS_SM))
+                                                                .text_size(px(theme::TEXT_2XS))
+                                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                                .text_color(theme::text_muted())
+                                                                .cursor_pointer()
+                                                                .hover(|s| {
+                                                                    s.bg(theme::bg_hover())
+                                                                        .text_color(theme::text_white())
+                                                                })
+                                                                .tooltip(|window, cx| {
+                                                                    Tooltip::new(
+                                                                        "Dismiss all completed, cancelled, and failed transfers",
+                                                                    )
+                                                                    .build(window, cx)
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.clear_finished_file_transfers(
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(clear_label),
+                                                        ),
+                                                )
+                                            })
                                             .children(active_batches.into_iter().enumerate().map(
                                                 |(bix, (bid, label, dir, done, total))| {
                                                     let dir_glyph =
@@ -1571,10 +1684,8 @@ pub fn render_controls_tab(
                                                         t.error.clone().unwrap_or_else(|| "Transfer failed".into())
                                                     }
                                                 };
-                                                let open_local = (t.status == FileTransferState::Completed
-                                                    && !is_upload)
-                                                    .then(|| t.local_path.clone())
-                                                    .flatten();
+                                                let open_local = transfer_open_local_path(t);
+                                                let can_dismiss = is_transfer_dismissible(t.status);
                                                 let bar_color = match t.status {
                                                     FileTransferState::Completed => theme::signal_live(),
                                                     FileTransferState::Paused => theme::amber_400(),
@@ -1694,6 +1805,8 @@ pub fn render_controls_tab(
                                                                         row.child(
                                                                             div()
                                                                                 .id(("xfer-open", tid as usize))
+                                                                                .flex_none()
+                                                                                .whitespace_nowrap()
                                                                                 .px(px(6.))
                                                                                 .py(px(2.))
                                                                                 .rounded_sm()
@@ -1711,6 +1824,30 @@ pub fn render_controls_tab(
                                                                                     );
                                                                                 }))
                                                                                 .child("Open Folder"),
+                                                                        )
+                                                                    })
+                                                                    .when(can_dismiss, |row| {
+                                                                        row.child(
+                                                                            div()
+                                                                                .id(("xfer-dismiss", tid as usize))
+                                                                                .p(px(3.))
+                                                                                .rounded_sm()
+                                                                                .cursor_pointer()
+                                                                                .hover(|s| s.bg(theme::bg_hover()))
+                                                                                .tooltip(|window, cx| {
+                                                                                    Tooltip::new(
+                                                                                        "Dismiss transfer",
+                                                                                    )
+                                                                                    .build(window, cx)
+                                                                                })
+                                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                    this.dismiss_file_transfer(tid, cx);
+                                                                                }))
+                                                                                .child(
+                                                                                    Icon::new(IconName::Close)
+                                                                                        .size(px(11.))
+                                                                                        .text_color(theme::text_muted()),
+                                                                                ),
                                                                         )
                                                                     }),
                                                             ),
@@ -8589,5 +8726,135 @@ mod tests {
         assert_eq!(format_rdp_drive_action_badge("local_copy"), "COPY");
         assert_eq!(format_rdp_drive_action_badge("delete"), "DEL");
         assert_eq!(format_rdp_drive_action_badge("unknown"), "IO");
+    }
+
+    #[test]
+    fn summarize_transfer_cards_prioritizes_active_and_exposes_clear_and_dismiss_controls() {
+        use super::{
+            FileTransferDirection, FileTransferProgressInfo, FileTransferState,
+            is_transfer_dismissible, summarize_transfer_cards, transfer_open_local_path,
+        };
+
+        let mk = |id: u64,
+                  dir: FileTransferDirection,
+                  status: FileTransferState,
+                  local: Option<&str>| FileTransferProgressInfo {
+            transfer_id: id,
+            direction: dir,
+            filename: format!("file-{id}.bin"),
+            bytes_transferred: 512,
+            total_bytes: 1024,
+            speed_bytes_per_sec: 0,
+            status,
+            local_path: local.map(str::to_string),
+            remote_path: None,
+            sha256: None,
+            error: None,
+            relative_path: None,
+            remote_dir: None,
+            batch_id: None,
+            batch_label: None,
+            batch_files_done: 0,
+            batch_files_total: 0,
+            resumed_from_bytes: 0,
+            can_resume: status == FileTransferState::Paused,
+            updated_at_ms: id as i64,
+        };
+
+        // Dismissibility rules: terminal states only; active/paused never dismissible.
+        assert!(!is_transfer_dismissible(FileTransferState::Pending));
+        assert!(!is_transfer_dismissible(FileTransferState::InProgress));
+        assert!(!is_transfer_dismissible(FileTransferState::Paused));
+        assert!(is_transfer_dismissible(FileTransferState::Completed));
+        assert!(is_transfer_dismissible(FileTransferState::Cancelled));
+        assert!(is_transfer_dismissible(FileTransferState::Failed));
+
+        // Open Folder appears ONLY on completed downloads with a non-empty local path.
+        let dl_done = mk(
+            1,
+            FileTransferDirection::Download,
+            FileTransferState::Completed,
+            Some(r"C:\Downloads\VersyxDesk\a.bin"),
+        );
+        let up_done = mk(
+            2,
+            FileTransferDirection::Upload,
+            FileTransferState::Completed,
+            Some(r"C:\Local\a.bin"),
+        );
+        let dl_failed = mk(
+            3,
+            FileTransferDirection::Download,
+            FileTransferState::Failed,
+            Some(r"C:\Downloads\VersyxDesk\a.bin"),
+        );
+        let dl_blank_path = mk(
+            4,
+            FileTransferDirection::Download,
+            FileTransferState::Completed,
+            Some("   "),
+        );
+        assert_eq!(
+            transfer_open_local_path(&dl_done).as_deref(),
+            Some(r"C:\Downloads\VersyxDesk\a.bin")
+        );
+        assert_eq!(transfer_open_local_path(&up_done), None);
+        assert_eq!(transfer_open_local_path(&dl_failed), None);
+        assert_eq!(transfer_open_local_path(&dl_blank_path), None);
+
+        // Active-only list hides the finished summary/clear row.
+        let active_only = vec![
+            mk(10, FileTransferDirection::Upload, FileTransferState::InProgress, None),
+            mk(11, FileTransferDirection::Download, FileTransferState::Paused, None),
+        ];
+        let s_active = summarize_transfer_cards(&active_only, 6);
+        assert_eq!(s_active.active_count, 1);
+        assert_eq!(s_active.paused_count, 1);
+        assert_eq!(s_active.finished_count, 0);
+        assert_eq!(s_active.summary_label(), None);
+
+        // Finished-only list shows singular/plural label and "Clear".
+        let one_done = vec![up_done.clone()];
+        let s_one = summarize_transfer_cards(&one_done, 6);
+        assert_eq!(s_one.summary_label().as_deref(), Some("1 finished"));
+        assert_eq!(s_one.clear_button_label(), "Clear");
+
+        let two_done = vec![up_done.clone(), dl_failed.clone()];
+        let s_two = summarize_transfer_cards(&two_done, 6);
+        assert_eq!(s_two.summary_label().as_deref(), Some("2 finished"));
+        assert_eq!(s_two.clear_button_label(), "Clear");
+
+        // Paused + finished distinguishes paused rows cleanly.
+        let paused_and_done = vec![
+            mk(15, FileTransferDirection::Download, FileTransferState::Paused, None),
+            up_done.clone(),
+            dl_failed,
+        ];
+        let s_paused = summarize_transfer_cards(&paused_and_done, 6);
+        assert_eq!(s_paused.summary_label().as_deref(), Some("1 paused · 2 finished"));
+        assert_eq!(s_paused.clear_button_label(), "Clear finished");
+
+        // Mixed list prioritizes active/paused ahead of terminal rows and uses "Clear finished".
+        let mixed = vec![
+            mk(20, FileTransferDirection::Upload, FileTransferState::Completed, None),
+            mk(21, FileTransferDirection::Upload, FileTransferState::Failed, None),
+            mk(22, FileTransferDirection::Download, FileTransferState::Cancelled, None),
+            mk(23, FileTransferDirection::Upload, FileTransferState::InProgress, None),
+            mk(24, FileTransferDirection::Download, FileTransferState::Paused, None),
+            dl_done,
+            mk(25, FileTransferDirection::Upload, FileTransferState::Completed, None),
+        ];
+        let s_mixed = summarize_transfer_cards(&mixed, 6);
+        assert_eq!(s_mixed.active_count, 1);
+        assert_eq!(s_mixed.paused_count, 1);
+        assert_eq!(s_mixed.finished_count, 5);
+        assert_eq!(
+            s_mixed.summary_label().as_deref(),
+            Some("2 active · 5 finished")
+        );
+        assert_eq!(s_mixed.clear_button_label(), "Clear finished");
+        assert_eq!(s_mixed.visible.len(), 6);
+        assert_eq!(s_mixed.visible[0].transfer_id, 23);
+        assert_eq!(s_mixed.visible[1].transfer_id, 24);
     }
 }

@@ -15,4 +15,7 @@
 ```powershell
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
+
+# Reclaim disk space when finished iterating (or `cargo clean` before fresh release builds)
+cargo clean --profile dev
 ```

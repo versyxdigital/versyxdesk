@@ -53,4 +53,4 @@ Standard public repository screenshot targets under `docs/assets/`:
 - `docs/assets/controls-guardrails.png`
 - `docs/assets/grid-color-picker.png`
 
-Clean up temporary screenshot data dirs and stop any test processes once finished.
+Clean up temporary screenshot data dirs, stop any test processes, and clear finished build artifacts (`cargo clean`, or `cargo clean --profile dev` / `cargo clean --release`) once finished to keep disk space clean.

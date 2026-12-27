@@ -100,6 +100,11 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 # Build optimized release binaries (target\release\versyxdesk*.exe)
 cargo build --locked --release --workspace
 
+# Reclaim disk space / ensure clean target before fresh builds
+cargo clean --profile dev   # Clear debug, clippy, and test artifacts (target\debug\)
+cargo clean --release       # Clear old release artifacts (target\release\)
+cargo clean                 # Wipe entire target\ before a fresh build
+
 # Run individual binaries in dev mode
 cargo run -p versyxdesk-core --bin versyxdesk-server
 cargo run -p versyxdesk-host --bin versyxdesk-host -- --bind 127.0.0.1 --port 14685
@@ -170,6 +175,14 @@ These invariants were established from real bugs discovered during live Windows 
     - Keep `restrict_path_to_owner(...)` on host and client data directories and use atomic temp-file + rename writes for configs.
     - Use RFC-5737 documentation IPs (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`) and placeholder tokens (`VXD-DEMO-...`) in tests, docs, and screenshots.
 
+### Build, Release & Disk Space Hygiene
+
+13. **Standing Rule — Disk space, debug/release cleanup & clean `target\` for fresh builds:**
+    - Always be mindful of local disk space: Rust/GPUI `target\` trees (`target\debug\`, `target\release\`, incremental caches, PDBs, and test binaries) grow quickly to tens of gigabytes.
+    - **Ensure `target\` is clean for fresh builds:** Run `cargo clean` before fresh release builds or clean verification passes so stale artifacts from previous versions or debug profiles never accumulate or linger across builds.
+    - **Clear up debug builds and old releases:** Once verification or dev iteration finishes, remove leftover debug builds (`cargo clean --profile dev`), prune superseded/old release artifacts and `target\release\` caches after binaries are copied/published, and remove temporary QA/screenshot directories (`$env:TEMP\versyxdesk-*`).
+    - Never leave accumulated `target\debug\` + `target\release\` trees or old release builds sitting on disk unnecessarily at the end of a task or release cycle.
+
 ---
 
 ## 4. Verification Checklist Before Opening or Merging a PR
@@ -182,4 +195,5 @@ These invariants were established from real bugs discovered during live Windows 
 - [ ] **Roadmap tracking (`docs/ROADMAP.md`):** When `docs/ROADMAP.md` is present, consult it when scoping feature work and update item status checkboxes (`[ ]` → `[~]` → `[x]` with the target/shipped version) as roadmap items are planned, implemented, or released.
 - [ ] **Branching & release flow:** Develop features/fixes on `develop`, bump `[workspace.package].version` in `Cargo.toml` when preparing a release, and merge `develop` → `main` via PR (triggers `.github/workflows/release.yml`). See `.agents/skills/release-versyxdesk/SKILL.md` for the full release runbook.
 - [ ] **Clean borderless screenshots:** When capturing GPUI documentation screenshots (`docs/assets/`), use client-area bounds (`GetClientRect` + `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`) or `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` — never raw `GetWindowRect`, which captures Windows 11's invisible `8px` L/R/B DWM shadow border as black padding. See `.agents/skills/capture-docs-screenshots/SKILL.md`.
+- [ ] **Disk space & clean `target\` hygiene:** Clear finished debug builds (`cargo clean --profile dev`), remove old/superseded release artifacts and temp QA dirs (`$env:TEMP\versyxdesk-*`), and ensure `target\` is clean (`cargo clean`) before fresh release builds (and cleaned up once release binaries are staged/published).
 - [ ] For **docs-only** commits merged directly to `main`, include `[skip ci]` in the merge/head commit message if you want to avoid triggering a release build in `.github/workflows/release.yml`.

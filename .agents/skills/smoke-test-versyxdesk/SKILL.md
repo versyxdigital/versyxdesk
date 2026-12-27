@@ -97,9 +97,12 @@ Check manually or via clean borderless screenshots (use the `capture-docs-screen
 
 ## 4. Clean Up
 
-Always stop test processes and remove temp data directories after verification:
+Always stop test processes, remove temp data directories, and clear debug build artifacts once verification is complete so disk space is not consumed by stale `target\debug\` builds:
 
 ```powershell
 if ($proc -and -not $proc.HasExited) { taskkill /PID $proc.Id /T /F | Out-Null }
 Remove-Item -Recurse -Force $tmpData -ErrorAction SilentlyContinue
+
+# Reclaim disk space when finished iterating
+cargo clean --profile dev
 ```

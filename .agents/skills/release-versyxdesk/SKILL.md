@@ -40,7 +40,10 @@ If UI, scaling, layout, or the Host Card changed, visually verify in an isolated
 
 ## 4. Build & Verify Release Executables
 
+Ensure `target\` is clean before building fresh release binaries (clears leftover debug builds, incremental caches, and old release artifacts):
+
 ```powershell
+cargo clean
 cargo build --locked --release --workspace
 ```
 
@@ -51,6 +54,8 @@ Verify all three binaries are freshly built and match `.github/workflows/release
 | `target\release\versyxdesk.exe` | `VersyxDesk.exe` |
 | `target\release\versyxdesk-host.exe` | `VersyxDesk-Host.exe` |
 | `target\release\versyxdesk-server.exe` | `VersyxDesk-Server.exe` |
+
+After the release binaries have been verified and staged/published, reclaim disk space by removing old/superseded local release builds and clearing `target\` (`cargo clean`, or `cargo clean --profile dev` / `cargo clean --release` as needed).
 
 ## 5. Draft the `develop` -> `main` PR Description
 

@@ -185,6 +185,7 @@ pub fn normalized_point_in_bounds(pos: Point<Pixels>, bounds: Bounds<Pixels>) ->
 /// Renders the floating Grid Overlay popover: On|Off segmented switch + Windows 11-style HSV/RGB colour picker.
 pub fn render_grid_popover(
     wb: &VersyxDeskWorkbench,
+    left_px: f32,
     _window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
@@ -212,15 +213,16 @@ pub fn render_grid_popover(
 
     div()
         .id("popover-grid")
+        .occlude()
         .absolute()
-        .top(px(6.))
-        .right(px(140.))
+        .top(px(4.))
+        .left(px(left_px))
         .w(px(420.))
         .max_w_full()
-        .rounded(px(theme::RADIUS_MD))
-        .bg(theme::bg_topbar())
+        .rounded(px(theme::RADIUS_LG))
+        .bg(theme::chrome_title_bg())
         .border_1()
-        .border_color(theme::border_hairline())
+        .border_color(theme::chrome_divider())
         .shadow_lg()
         .p(px(12.))
         .flex()
@@ -294,11 +296,7 @@ pub fn render_grid_popover(
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme::bg_hover()))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.grid_popover_open = false;
-                                    this.grid_mode_dropdown_open = false;
-                                    this.grid_dragging = GridColorDrag::None;
-                                    this.restore_viewport_focus_if_unblocked(window, cx);
-                                    cx.notify();
+                                    this.close_topbar_popovers_and_restore_focus(window, cx);
                                 }))
                                 .child(
                                     Icon::new(IconName::Close)

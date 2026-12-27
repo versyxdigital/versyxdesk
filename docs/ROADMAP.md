@@ -245,7 +245,15 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 18. Windows Installer, Code Signing & Distribution *(Backlog)*
+## 18. Two-Row Responsive Title Bar & Session Tabs Redesign *(In Progress on `develop`)*
+
+- `[~]` **v1.0 Two-Row 76 px Workbench Chrome, Measured Layout Resolver & Session Overflow**
+  - **Target crates:** `versyxdesk-app`, `versyxdesk-core`
+  - **Scope:** Redesigned the Windows desktop client chrome into a fixed `76 logical px` two-row layout (`36 px` Title Bar + `40 px` Session Row with tabs underneath and right-anchored panels) supporting logical widths down to `480 px` across `100%–200%` DPI scaling, powered by a modular `topbar/` subsystem (`layout.rs` DirectWrite text-measured solver with `12 px` hysteresis, smart prefix…suffix & duplicate host disambiguation, furthest/LRU tab overflow into a searchable `"N more ▾"` picker, `+` Connection Picker, right-click Tab Context Menu, active-work close confirmation with right→left→Home neighbor focus), unified `topbar/commands.rs` registry with `Ctrl+K` Command Palette parity, live Connection Diagnostics & Recording lifecycle controls, live input-lease `Take over · Esc` with priority local `Esc` preemption, per-session isolated view states, Windows High Contrast & keyboard chrome navigation (`F6`/`Tab`/`Arrows`/`Shift+F10`), and a compact non-hover Full-Screen control strip.
+
+---
+
+## 19. Windows Installer, Code Signing & Distribution *(Backlog)*
 
 - `[ ]` **Unified Windows Installer (`VersyxDesk-Setup.exe`) & OS Integration**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`, `.github/workflows/`

@@ -14095,8 +14095,30 @@ impl SessionManager {
             .cloned()
             .collect();
         let mut list: Vec<SessionInfo> = all.into_iter().map(|s| s.get_info()).collect();
-        list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        list.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
         list
+    }
+
+    /// Returns a map of `session_id -> ActiveInputLease` across all open sessions that currently
+    /// have an active cooperative input lease holder (for cross-session & Home takeover alerts).
+    pub fn list_coop_lease_holders(
+        &self,
+    ) -> std::collections::HashMap<String, crate::types::ActiveInputLease> {
+        let all: Vec<Arc<DesktopSession>> = self
+            .registry
+            .read()
+            .unwrap()
+            .sessions
+            .values()
+            .cloned()
+            .collect();
+        let mut holders = std::collections::HashMap::new();
+        for sess in all {
+            if let Some(active) = sess.coop().snapshot().active {
+                holders.insert(sess.id.clone(), active);
+            }
+        }
+        holders
     }
 
     pub fn list_pending_mcp_approvals(&self) -> Vec<crate::types::PendingApprovalItem> {

@@ -58,10 +58,9 @@ impl Render for VersyxDeskWorkbench {
             return vault_modal::render_vault_lock_screen(self, window, cx);
         }
 
-        // Compute session snapshot ONCE per render (avoids 5 redundant Mutex locks across TopBar + Viewport)
+        // Compute session snapshot ONCE per render (avoids redundant Mutex locks across Chrome + Viewport)
         let active_info = self.active_session.as_ref().map(|s| s.get_info());
-        let hide_topbar = window.is_fullscreen() && active_info.is_some();
-        let show_tabbar = !hide_topbar && !self.sessions.is_empty();
+        let hide_chrome = window.is_fullscreen() && active_info.is_some();
         let is_connecting = self
             .active_session
             .as_ref()
@@ -72,6 +71,14 @@ impl Render for VersyxDeskWorkbench {
             .as_ref()
             .and_then(|s| s.last_error());
 
+        // Resolve both chrome rows together against the immutable session snapshot (Spec v1.0 §10)
+        let chrome_layout = self.resolve_chrome_layout_for_frame(
+            active_info.as_ref(),
+            is_connecting,
+            window,
+        );
+        let client_w: f32 = window.viewport_size().width.into();
+
         let main_area = if let Some(ref info) = active_info {
             viewport::render_viewport(self, info, is_connecting, last_error, window, cx)
                 .into_any_element()
@@ -79,14 +86,20 @@ impl Render for VersyxDeskWorkbench {
             launcher::render_launcher(self, window, cx).into_any_element()
         };
 
-        let body = if self.show_sidebar {
+        // At narrow widths (< 680 px), render the sidebar as a right-anchored overlay drawer so
+        // h_resizable never crushes the remote desktop viewport to zero width.
+        let overlay_sidebar = self.show_sidebar && client_w < 680.0;
+        let body = if self.show_sidebar && !overlay_sidebar {
+            let max_sb = (client_w * 0.55).clamp(280.0, 600.0);
+            let min_sb = 260.0f32.min(max_sb);
+            let default_sb = 420.0f32.clamp(min_sb, max_sb);
             h_resizable("workbench-split")
                 .with_state(&self.sidebar_resizable)
                 .child(resizable_panel().child(main_area))
                 .child(
                     resizable_panel()
-                        .size(px(420.))
-                        .size_range(px(350.)..px(600.))
+                        .size(px(default_sb))
+                        .size_range(px(min_sb)..px(max_sb))
                         .child(sidebar::render_sidebar(self, active_info.as_ref(), window, cx)),
                 )
                 .into_any_element()
@@ -187,38 +200,83 @@ impl Render for VersyxDeskWorkbench {
                     this.finish_viewport_draw_drag(end, rw, rh, window, cx);
                 }),
             )
-            .when(!hide_topbar, |root| {
-                root.child(topbar::render_topbar(
-                    self,
-                    active_info.as_ref(),
-                    is_connecting,
-                    window,
-                    cx,
-                ))
-            })
-            .when(show_tabbar, |root| {
-                root.child(topbar::render_session_tabbar(
-                    self,
-                    active_info.as_ref(),
-                    window,
-                    cx,
-                ))
+            .when(!hide_chrome, |root| {
+                root.child(
+                    div()
+                        .id("versyx-chrome")
+                        .flex_none()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .track_focus(&self.chrome_focus)
+                        .child(topbar::render_titlebar(
+                            self,
+                            active_info.as_ref(),
+                            is_connecting,
+                            &chrome_layout.titlebar,
+                            window,
+                            cx,
+                        ))
+                        .child(topbar::render_session_row(
+                            self,
+                            active_info.as_ref(),
+                            &chrome_layout.session_row,
+                            window,
+                            cx,
+                        )),
+                )
             })
             // CRITICAL: `.flex().flex_col().overflow_hidden()` prevents Display::Block from
             // running PerformLayout on h_resizable with height=None during Taffy ComputeSize,
             // permanently fixing the FILL-mode sidebar vertical squish bug!
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
                     .w_full()
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .child(body),
+                    .child(body)
+                    .when(overlay_sidebar, |stage| {
+                        let sb_w = (client_w - 48.0).clamp(260.0, 380.0);
+                        stage.child(
+                            div()
+                                .id("narrow-sidebar-drawer")
+                                .occlude()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right_0()
+                                .w(px(sb_w))
+                                .border_l_1()
+                                .border_color(theme::chrome_divider())
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
+                                .child(sidebar::render_sidebar(
+                                    self,
+                                    active_info.as_ref(),
+                                    window,
+                                    cx,
+                                )),
+                        )
+                    }),
             )
             .when_some(
-                topbar::render_topbar_popovers(self, active_info.as_ref(), window, cx),
+                topbar::render_topbar_popovers(
+                    self,
+                    active_info.as_ref(),
+                    is_connecting,
+                    Some(&chrome_layout),
+                    window,
+                    cx,
+                ),
                 |root, pop| root.child(pop),
             )
             .when_some(host_modal::render_host_modal(self, window, cx), |root, modal| {
@@ -272,16 +330,14 @@ impl Render for VersyxDeskWorkbench {
                         theme::text_primary(),
                     ),
                 };
-                let toast_top = if hide_topbar {
+                let toast_top = if hide_chrome {
                     if self.is_fullscreen_pill_shown() {
                         50.
                     } else {
                         14.
                     }
-                } else if show_tabbar {
-                    topbar::TOPBAR_HEIGHT + topbar::TABBAR_HEIGHT + 10.
                 } else {
-                    topbar::TOPBAR_HEIGHT + 10.
+                    topbar::TOTAL_CHROME_HEIGHT + 10.
                 };
                 root.child(
                     div()
@@ -405,7 +461,7 @@ fn main() -> anyhow::Result<()> {
                         appears_transparent: true,
                         traffic_light_position: None,
                     }),
-                    window_min_size: Some(size(px(1080.), px(620.))),
+                    window_min_size: Some(size(px(480.), px(420.))),
                     ..Default::default()
                 },
                 move |window, cx| {

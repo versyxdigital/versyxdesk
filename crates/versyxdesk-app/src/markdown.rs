@@ -1,21 +1,24 @@
 use crate::state::VersyxDeskWorkbench;
 use crate::theme;
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, FontWeight, HighlightStyle, ImageSource,
-    InteractiveElement as _, IntoElement, MouseButton, Overflow, ParentElement as _, RenderOnce,
-    ScrollHandle, SharedUri, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Window,
-    div, prelude::FluentBuilder as _, px, rems, rgba,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Element, ElementId, FontWeight,
+    GlobalElementId, HighlightStyle, ImageSource, InspectorElementId, InteractiveElement as _,
+    IntoElement, LayoutId, MouseButton, Overflow, ParentElement as _, Pixels, RenderOnce,
+    ScrollHandle, SharedUri, StatefulInteractiveElement as _, Style, StyleRefinement, Styled as _,
+    Window, div, prelude::FluentBuilder as _, px, rems, rgba,
 };
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::text::{
     InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext,
-    MarkdownPlugin, SelectionFormat, TextView, TextViewStyle,
+    MarkdownPlugin, SelectionFormat, TableData, TextView, TextViewStyle,
 };
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{GlobalState, Icon, IconName};
 use markdown::mdast::Node;
+use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -383,10 +386,190 @@ impl RenderOnce for CodeBlockCopyActions {
     }
 }
 
+/// Minimum horizontal overflow (in logical pixels) before showing a table's horizontal
+/// scrollbar rail so sub-pixel rounding noise on fitting tables never flashes an empty bar.
+pub(crate) const TABLE_OVERFLOW_EPSILON_PX: f32 = 0.5;
+const TABLE_SCROLLBAR_RAIL_HEIGHT_PX: f32 = 12.0;
+
+pub(crate) fn table_has_horizontal_overflow(max_offset_x: f32) -> bool {
+    max_offset_x.is_finite() && max_offset_x > TABLE_OVERFLOW_EPSILON_PX
+}
+
+/// Renders a sleek, dark-themed, interactive horizontal scrollbar rail directly below an
+/// overflowing GFM Markdown table inside `TextView::table_actions`.
+///
+/// Couples directly to pinned `gpui-base =1.1.0`'s keyed table `ScrollHandle`
+/// (`("table-scroll", span.start)` at the same GPUI element-ID stack depth), keeping native
+/// `BlockNode::Table` cell-by-cell mouse text selection, GFM column alignment, and vertical
+/// parent scrolling intact while remaining completely collapsed (`0 px`) when tables fit.
+struct TableHorizontalScrollbar {
+    span_start: usize,
+    scroll_handle: ScrollHandle,
+    overflowing: Rc<Cell<bool>>,
+}
+
+impl Element for TableHorizontalScrollbar {
+    type RequestLayoutState = Option<AnyElement>;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        if !self.overflowing.get() {
+            return (window.request_layout(Style::default(), [], cx), None);
+        }
+
+        let mut rail = div()
+            .w_full()
+            .h(px(TABLE_SCROLLBAR_RAIL_HEIGHT_PX))
+            .relative()
+            .rounded(px(theme::RADIUS_SM))
+            .bg(rgba(0xffffff06))
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                GlobalState::suppress_text_selection(cx);
+            })
+            .child(
+                // Paint the 1 px hairline border as a non-shrinking overlay so the sibling
+                // `Scrollbar` keeps the exact `w_full()` viewport width of the table above it.
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(theme::RADIUS_SM))
+                    .border_1()
+                    .border_color(theme::border_hairline()),
+            )
+            .child(
+                Scrollbar::horizontal(&self.scroll_handle)
+                    .id(("md-table-xsb", self.span_start))
+                    .viewport_from_layout()
+                    .mode(ScrollbarMode::Always)
+                    .styles(|s| {
+                        s.track(|t| {
+                            t.width(px(TABLE_SCROLLBAR_RAIL_HEIGHT_PX))
+                                .bg(gpui::transparent_black())
+                        })
+                        .track_hover(|t| t.bg(rgba(0xffffff08).into()))
+                        .track_active(|t| t.bg(rgba(0xffffff0c).into()))
+                        .thumb(|t| {
+                            t.bg(rgba(0xffffff3a))
+                                .width(px(6.))
+                                .inset(px(3.))
+                                .radius(px(3.))
+                                .min_length(px(36.))
+                        })
+                        .thumb_hover(|t| {
+                            t.bg(rgba(0xffffff5c))
+                                .width(px(7.))
+                                .inset(px(2.5))
+                                .radius(px(3.5))
+                                .min_length(px(36.))
+                        })
+                        .thumb_active(|t| {
+                            t.bg(rgba(0xffffff7a))
+                                .width(px(7.))
+                                .inset(px(2.5))
+                                .radius(px(3.5))
+                                .min_length(px(36.))
+                        })
+                    }),
+            )
+            .into_any_element();
+
+        let layout_id = rail.request_layout(window, cx);
+        (layout_id, Some(rail))
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        if let Some(rail) = state.as_mut() {
+            rail.prepaint(window, cx);
+        }
+        // Sibling table viewport prepaints immediately before `table_actions` in the same frame,
+        // so `max_offset().x` already reflects the freshly measured table width. Because this
+        // rail sits vertically below the table without altering horizontal width, flipping
+        // `overflowing` converges cleanly without oscillation. Use `request_animation_frame()`
+        // rather than `window.refresh()` because `gpui`'s `Window::refresh()` is a no-op while
+        // `draw_phase != DrawPhase::None` during `prepaint`.
+        let now_overflowing =
+            table_has_horizontal_overflow(f32::from(self.scroll_handle.max_offset().x));
+        if self.overflowing.get() != now_overflowing {
+            self.overflowing.set(now_overflowing);
+            window.request_animation_frame();
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(rail) = state.as_mut() {
+            rail.paint(window, cx);
+        }
+    }
+}
+
+fn render_table_horizontal_scrollbar(
+    table: &TableData,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let Some(span) = table.span.as_ref() else {
+        return div().into_any_element();
+    };
+    let span_start = span.start;
+    // Matches `gpui_base::text::node::block_element_id("table-scroll", table.span, options.ix)`
+    // invoked earlier in the same `render_table` element-ID stack frame (pinned `gpui-base =1.1.0`).
+    let scroll_handle = window
+        .use_keyed_state(("table-scroll", span_start), cx, |_, _| {
+            ScrollHandle::default()
+        })
+        .read(cx)
+        .clone();
+    let overflowing = window
+        .use_keyed_state(("table-x-overflow", span_start), cx, |_, _| {
+            Rc::new(Cell::new(false))
+        })
+        .read(cx)
+        .clone();
+
+    TableHorizontalScrollbar {
+        span_start,
+        scroll_handle,
+        overflowing,
+    }
+    .into_any_element()
+}
+
 /// Renders rich, highlight-selectable GFM Markdown (with native Mermaid diagram blocks,
-/// wrapped code blocks with 1-click Copy, horizontally scrollable tables, neutralized untrusted
-/// images, and strict `http://`/`https://` link filtering) backed by `gpui-component`'s
-/// window-scoped `TextView` selection engine.
+/// wrapped code blocks with 1-click Copy, horizontally scrollable tables with an interactive
+/// scrollbar rail when overflowing, neutralized untrusted images, and strict `http://`/`https://`
+/// link filtering) backed by `gpui-component`'s window-scoped `TextView` selection engine.
 pub fn render_markdown(scope_id: usize, source: &str, variant: MarkdownVariant) -> AnyElement {
     let trimmed = source.trim();
     if trimmed.is_empty() {
@@ -421,6 +604,7 @@ pub fn render_markdown(scope_id: usize, source: &str, variant: MarkdownVariant) 
                 lang,
             }
         })
+        .table_actions(render_table_horizontal_scrollbar)
         .on_link_click(|url, evt, _window, cx| {
             if !should_open_markdown_link_click(evt) {
                 return;
@@ -654,6 +838,47 @@ mod tests {
         assert!(matches!(root.children[0], Node::Paragraph(_)));
         assert!(matches!(root.children[1], Node::List(_)));
         assert!(matches!(root.children[2], Node::Table(_)));
+    }
+
+    #[test]
+    fn table_horizontal_overflow_threshold_and_multi_table_spans_are_distinct() {
+        assert!(!table_has_horizontal_overflow(0.0));
+        assert!(!table_has_horizontal_overflow(-1.0));
+        assert!(!table_has_horizontal_overflow(TABLE_OVERFLOW_EPSILON_PX));
+        assert!(!table_has_horizontal_overflow(f32::NAN));
+        assert!(!table_has_horizontal_overflow(f32::INFINITY));
+        assert!(table_has_horizontal_overflow(TABLE_OVERFLOW_EPSILON_PX + 0.1));
+        assert!(table_has_horizontal_overflow(240.0));
+
+        // Multiple wide GFM tables in one response (including inside a blockquote) each carry
+        // distinct byte-offset spans so their keyed `ScrollHandle` and overflow rails stay isolated.
+        let md = concat!(
+            "| Host | Endpoint | Transport | Latency | Bitrate | Status |\n",
+            "|---|---|---|---:|---:|---|\n",
+            "| `BUILD-01` | `192.0.2.10:4685` | QUIC | 4 ms | 18.4 Mbps | Connected |\n\n",
+            "> | Step | Tool | Duration | Outcome | Notes |\n",
+            "> |---|---|---:|---|---|\n",
+            "> | 1 | `desktop_inspect_ui` | 38 ms | OK | Found 42 controls |\n",
+        );
+        let ast = markdown::to_mdast(md, &ParseOptions::gfm()).expect("parse gfm");
+        let Node::Root(root) = ast else {
+            panic!("expected root");
+        };
+        let mut table_spans: Vec<usize> = Vec::new();
+        fn collect_table_spans(node: &Node, out: &mut Vec<usize>) {
+            if let Node::Table(_) = node {
+                let pos = node.position().expect("table position span");
+                out.push(pos.start.offset);
+            }
+            if let Some(children) = node.children() {
+                for child in children {
+                    collect_table_spans(child, out);
+                }
+            }
+        }
+        collect_table_spans(&Node::Root(root), &mut table_spans);
+        assert_eq!(table_spans.len(), 2);
+        assert_ne!(table_spans[0], table_spans[1]);
     }
 
     #[test]

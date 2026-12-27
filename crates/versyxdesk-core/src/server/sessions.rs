@@ -3,8 +3,8 @@ use crate::desktop::dvr_export::{
 };
 use crate::desktop::native_proto::PowerActionKind;
 use crate::desktop::session_manager::{
-    SESSION_MANAGER, SessionRecordingError, SupportChatError, TriggerHostUpdateError,
-    TriggerPowerActionError,
+    DismissTransferResult, SESSION_MANAGER, SessionRecordingError, SupportChatError,
+    TriggerHostUpdateError, TriggerPowerActionError,
 };
 use crate::desktop::watchers::{
     CreateRegionWatcherInput, REGION_WATCHER_MANAGER, RegionWatcherError, WatcherToggleAction,
@@ -112,7 +112,14 @@ pub fn router() -> Router<()> {
             post(upload_file).layer(DefaultBodyLimit::max(36 * 1024 * 1024)),
         )
         .route("/api/sessions/{id}/files/{filename}", get(download_file))
-        .route("/api/sessions/{id}/transfers", get(list_transfers))
+        .route(
+            "/api/sessions/{id}/transfers",
+            get(list_transfers).delete(clear_finished_transfers),
+        )
+        .route(
+            "/api/sessions/{id}/transfers/{transfer_id}",
+            delete(dismiss_transfer),
+        )
         .route(
             "/api/sessions/{id}/transfers/{transfer_id}/cancel",
             post(cancel_transfer),
@@ -1262,6 +1269,42 @@ async fn cancel_transfer(Path((id, transfer_id)): Path<(String, u64)>) -> impl I
             Json(json!({ "error": format!("Active transfer not found: {transfer_id}") })),
         )
     }
+}
+
+async fn dismiss_transfer(Path((id, transfer_id)): Path<(String, u64)>) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    match sess.dismiss_transfer(transfer_id) {
+        DismissTransferResult::Dismissed => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "transferId": transfer_id })),
+        ),
+        DismissTransferResult::NotTerminal => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "Cannot dismiss an active or paused transfer; cancel it first."
+            })),
+        ),
+        DismissTransferResult::NotFound => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Transfer not found: {transfer_id}") })),
+        ),
+    }
+}
+
+async fn clear_finished_transfers(Path(id): Path<String>) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    let cleared = sess.clear_finished_transfers();
+    (StatusCode::OK, Json(json!({ "ok": true, "cleared": cleared })))
 }
 
 #[derive(Debug, Deserialize)]

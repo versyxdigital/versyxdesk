@@ -1528,6 +1528,8 @@ mod vault_gate_tests {
             "/api/sessions/sess-1/recording/start",
             "/api/sessions/sess-1/recording/stop",
             "/api/sessions/sess-1/chat",
+            "/api/sessions/sess-1/transfers",
+            "/api/sessions/sess-1/transfers/1",
             "/api/agent/run",
             "/api/agent/runs",
             "/api/agent/stop",

@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.34**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.35**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -253,18 +253,18 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 19. Agent Chat & File Transfer Bug Fixes *(Next Up)*
+## 19. Agent Chat & File Transfer Bug Fixes *(Shipped in v0.1.35)*
 
-- `[ ]` **Horizontal Scrollbar for Wide Markdown Tables in Agent Chat**
+- `[x]` **Horizontal Scrollbar for Wide Markdown Tables in Agent Chat** *(v0.1.35)*
   - **Target crates:** `versyxdesk-app`
   - **Scope:** Fix GFM Markdown tables in Agent Chat responses (and compact trace drawers) so tables wider than the sidebar render a visible, interactive horizontal scrollbar instead of silently clipping overflowing columns on the right, while preserving vertical scrolling, mouse text selection, and dark theme styling.
-- `[ ]` **Dismissible & Auto-Clearing Completed File Transfers**
+- `[x]` **Dismissible & Auto-Clearing Completed File Transfers** *(v0.1.35)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Allow completed, cancelled, and failed file transfer cards in the Controls sidebar (`File Transfer (Direct to PC)`) to be dismissed individually (and/or cleared together) and automatically clear completed uploads after a brief confirmation window so finished transfers do not remain stuck in the list until a new session begins, while keeping active/paused controls (`Cancel`, `Resume`) and completed download `Open Folder` access intact.
 
 ---
 
-## 20. Title Bar Help Guides Link *(Planned)*
+## 20. Title Bar Help Guides Link *(Next Up)*
 
 - `[ ]` **Online Help Guides Link in Title Bar Question-Circle (`?`) Menu**
   - **Target crates:** `versyxdesk-app`

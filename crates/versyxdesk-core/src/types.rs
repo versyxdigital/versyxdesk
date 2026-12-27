@@ -2776,6 +2776,8 @@ pub enum SessionStreamEvent {
     FileTransferProgress {
         transfer: Box<FileTransferProgressInfo>,
     },
+    #[serde(rename = "file_transfers_cleared", rename_all = "camelCase")]
+    FileTransfersCleared { transfer_ids: Vec<u64> },
     #[serde(rename = "display_mode_update")]
     DisplayModeUpdate {
         response: Box<DisplayModeResponsePayload>,

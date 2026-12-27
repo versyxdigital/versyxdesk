@@ -19,7 +19,9 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
 ├── CONTRIBUTING.md                    # Human + agent-assisted contributor guide
 ├── README.md                          # End-user overview & quick setup
 ├── .agents/
-│   └── skills/                        # Reusable skills (release, PR review, QA smoke, host debug, security, screenshots)
+│   ├── plugins/project-skills/        # Shared workflow skills plugin (Git submodule on dist)
+│   ├── project-skills/                # Repo-specific overlays (config, review, plan, release)
+│   └── skills/                        # Companion & standalone skills (QA smoke, host debug, security, screenshots)
 ├── .github/workflows/
 │   ├── ci.yml                         # PR checks: cargo clippy (-D warnings) + cargo test
 │   └── release.yml                    # Main push: release builds, SHA256SUMS, GitHub Release
@@ -85,7 +87,22 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
 
 ---
 
-## 2. Standard Commands (Run from Repo Root)
+## 2. Roadmap & Review Workflow
+
+This repository integrates [`project-skills`](.agents/plugins/project-skills) with repo-specific workflow overlays under `.agents/project-skills/`:
+
+- Track prioritized milestones in [docs/ROADMAP.md](docs/ROADMAP.md) using numbered `## <n>.` sections and `[ ]` / `[~]` / `[x]` checkboxes (scaffold or audit with `/init-roadmap`).
+- Plan and execute milestones with `/plan @docs/ROADMAP.md <n>` (phased plan with approval gate, per-phase read-only review/fix/re-review loops, and final verification).
+- Run standalone read-only reviews with `/review-changes` (automatically applies `.agents/project-skills/review.md` and triggers companion audit skills).
+- Polish or audit human-facing docs, `README.md`, and release notes with `/content-formatting`.
+- Draft release notes, version checklists, and `docs/ROADMAP.md` release updates with `/prepare-release` (automatically applies `.agents/project-skills/release.md`).
+- Audit or update per-workflow project overlays under `.agents/project-skills/` with `/configure-project-skills`.
+
+> **Submodule note:** Clone with `git clone --recurse-submodules https://github.com/versyxdigital/versyxdesk.git` (or run `git submodule update --init --recursive` on an existing clone) to populate `.agents/plugins/project-skills/`.
+
+---
+
+## 3. Standard Commands (Run from Repo Root)
 
 ```powershell
 # Typecheck entire workspace
@@ -125,7 +142,7 @@ For `versyxdesk-host`, always pass `--bind 127.0.0.1 --port <free-port> --data-d
 
 ---
 
-## 3. Critical Engineering Invariants (Do Not Break)
+## 4. Critical Engineering Invariants (Do Not Break)
 
 These invariants were established from real bugs discovered during live Windows testing. Breaking any of them causes subtle regressions.
 
@@ -185,7 +202,7 @@ These invariants were established from real bugs discovered during live Windows 
 
 ---
 
-## 4. Verification Checklist Before Opening or Merging a PR
+## 5. Verification Checklist Before Opening or Merging a PR
 
 - [ ] `cargo check --locked --workspace` passes cleanly.
 - [ ] `cargo test --locked --workspace` passes all unit and integration tests (add tests in `crates/versyxdesk-core/tests/engine_tests.rs` or unit modules for new behavior).
@@ -193,7 +210,7 @@ These invariants were established from real bugs discovered during live Windows 
 - [ ] If touching GPUI UI, scaling, keyboard focus, Markdown/Mermaid rendering, or host card: launch `versyxdesk` / `versyxdesk-host` in an isolated temp data dir and visually verify against the built-in Windows 11 Sandbox (check `Fit`/`Fill`/`1:1`, zero console/RefCell errors, and responsive layout).
 - [ ] If touching `mcp/mod.rs` or `server/`: verify `/api/health` and `POST /mcp` (`initialize`, `tools/list`, `tools/call`).
 - [ ] **Roadmap tracking (`docs/ROADMAP.md`):** When `docs/ROADMAP.md` is present, consult it when scoping feature work and update item status checkboxes (`[ ]` → `[~]` → `[x]` with the target/shipped version) as roadmap items are planned, implemented, or released.
-- [ ] **Branching & release flow:** Develop features/fixes on `develop`, bump `[workspace.package].version` in `Cargo.toml` when preparing a release, and merge `develop` → `main` via PR (triggers `.github/workflows/release.yml`). See `.agents/skills/release-versyxdesk/SKILL.md` for the full release runbook.
+- [ ] **Branching & release flow:** Develop features/fixes on `develop`, bump `[workspace.package].version` in `Cargo.toml` when preparing a release, and merge `develop` → `main` via PR (triggers `.github/workflows/release.yml`). Use `/prepare-release` with `.agents/project-skills/release.md` for the full release runbook.
 - [ ] **Clean borderless screenshots:** When capturing GPUI documentation screenshots (`docs/assets/`), use client-area bounds (`GetClientRect` + `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`) or `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` — never raw `GetWindowRect`, which captures Windows 11's invisible `8px` L/R/B DWM shadow border as black padding. See `.agents/skills/capture-docs-screenshots/SKILL.md`.
 - [ ] **Disk space & clean `target\` hygiene:** Clear finished debug builds (`cargo clean --profile dev`), remove old/superseded release artifacts and temp QA dirs (`$env:TEMP\versyxdesk-*`), and ensure `target\` is clean (`cargo clean`) before fresh release builds (and cleaned up once release binaries are staged/published).
 - [ ] For **docs-only** commits merged directly to `main`, include `[skip ci]` in the merge/head commit message if you want to avoid triggering a release build in `.github/workflows/release.yml`.

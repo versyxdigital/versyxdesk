@@ -57,6 +57,13 @@ cargo run -p versyxdesk-core --bin versyxdesk-server -- --host 127.0.0.1 --port 
 
 You can test almost every desktop, AI, DVR, file transfer, and MCP feature immediately with zero external hardware by clicking **Launch Sandbox** inside the app (or starting a session on `sandbox-win11` via REST/MCP).
 
+### Disk Space & Clean Builds
+
+Be mindful of disk space when developing and building VersyxDesk — Rust/GPUI `target\` directories can grow rapidly across debug, test, and release profiles:
+
+- **Ensure `target\` is clean for fresh builds:** Run `cargo clean` before cutting fresh release builds so stale incremental caches and older outputs do not linger.
+- **Clear up debug builds and old releases:** Run `cargo clean --profile dev` after finishing local check/test/debug loops, clean `target\release\` (`cargo clean --release` or `cargo clean`) once release binaries are packaged/published, and delete superseded local release artifacts and temporary `$env:TEMP\versyxdesk-*` directories.
+
 ---
 
 ## 3. Working with AI Coding Agents
@@ -76,6 +83,7 @@ This repository is structured for high-signal agentic development:
 - Read `AGENTS.md` before making changes, and treat every invariant in Section 3 as mandatory.
 - Keep diffs focused — do not reformat unrelated files or introduce unused dependencies.
 - Never commit `.versyxdesk/`, API keys, OAuth tokens, access tokens, private IPs, or personal hostnames. Use RFC-5737 IPs (`192.0.2.x`) and `VXD-DEMO-...` placeholders in tests and documentation.
+- Be mindful of disk space: clear finished debug builds (`cargo clean --profile dev`), old release artifacts, and temporary QA folders, and ensure `target\` is clean (`cargo clean`) before fresh builds.
 - Verify UI changes visually against the built-in Windows 11 Sandbox before opening a PR.
 
 ---

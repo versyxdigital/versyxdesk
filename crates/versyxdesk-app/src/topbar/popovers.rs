@@ -12,12 +12,12 @@
 use crate::assets::VersyxIcon;
 use crate::color_picker::{self, GridColorDrag};
 use crate::state::{
-    ActiveChromePopover, HelpDrawerTab, UpdateUiState, VaultModalTab, VersyxDeskWorkbench,
-    ViewportDrawTarget,
+    ActiveChromePopover, UpdateUiState, VersyxDeskWorkbench, ViewportDrawTarget,
 };
 use crate::theme::{self, ScaleMode, SidebarTab};
 use crate::topbar::commands::{
-    ChromeCommandId, CommandAvailability, CommandEvalContext, dispatch_command, evaluate_command,
+    ChromeCommandId, CommandAvailability, CommandEvalContext, HELP_GUIDES_DISPLAY_URL,
+    dispatch_command, evaluate_command,
 };
 use crate::topbar::layout::{
     OUTER_INSET, PaletteButtonStyle, PanelItemKind, ResolvedChromeLayout, TITLEBAR_HEIGHT,
@@ -43,15 +43,29 @@ use versyxdesk_core::types::{
     PinchGestureMode, RdpMonitorLayoutPreset, SessionInfo, VaultLockMode,
 };
 
-/// Returns the ordered list of selectable commands inside the currently open menu popover
-/// (used for `↑`/`↓` + `Enter` keyboard navigation in `state.rs`).
-pub fn active_popover_commands(
-    wb: &VersyxDeskWorkbench,
+/// Canonical Help menu command order shared between the Title Bar `?` popover,
+/// `< 900 px` `More (···)` overflow, and `↑`/`↓`/`Enter` keyboard navigation.
+pub const HELP_MENU_COMMANDS: [ChromeCommandId; 6] = [
+    ChromeCommandId::OpenHelpAbout,
+    ChromeCommandId::OpenHelpShortcuts,
+    ChromeCommandId::OpenHelpMcp,
+    ChromeCommandId::OpenHelpGuides,
+    ChromeCommandId::OpenSecurityVault,
+    ChromeCommandId::CheckUpdates,
+];
+
+fn help_guides_tooltip() -> String {
+    format!("Open online Help Guides ({HELP_GUIDES_DISPLAY_URL})")
+}
+
+/// Pure deterministic resolver for the ordered keyboard-selectable commands in a menu popover.
+pub(crate) fn compute_popover_commands(
+    pop: &ActiveChromePopover,
+    on_session: bool,
+    annotation_active: bool,
     layout: Option<&ResolvedChromeLayout>,
+    vault_lock_eligible: bool,
 ) -> Vec<ChromeCommandId> {
-    let Some(pop) = wb.active_chrome_popover.as_ref() else {
-        return Vec::new();
-    };
     match pop {
         ActiveChromePopover::ModeMenu => vec![
             ChromeCommandId::SetControlMode(ControlMode::Human),
@@ -67,7 +81,6 @@ pub fn active_popover_commands(
         ],
         ActiveChromePopover::MoreMenu => {
             let mut cmds = Vec::new();
-            let on_session = wb.active_session.is_some();
             if on_session {
                 cmds.extend([
                     ChromeCommandId::SavePng,
@@ -77,7 +90,7 @@ pub fn active_popover_commands(
                     ChromeCommandId::OpenZonesSettings,
                     ChromeCommandId::ToggleLaserAnnotation,
                 ]);
-                if wb.annotation_mode.is_some() {
+                if annotation_active {
                     cmds.push(ChromeCommandId::ClearAnnotations);
                 }
                 let mut audio_in_panels_overflow = false;
@@ -120,28 +133,34 @@ pub fn active_popover_commands(
                 cmds.push(ChromeCommandId::OpenCommandPalette);
             }
             if layout.is_some_and(|l| !l.titlebar.show_help_in_bar) {
-                cmds.extend([
-                    ChromeCommandId::OpenHelpAbout,
-                    ChromeCommandId::OpenHelpShortcuts,
-                    ChromeCommandId::OpenHelpMcp,
-                    ChromeCommandId::OpenSecurityVault,
-                    ChromeCommandId::CheckUpdates,
-                ]);
+                cmds.extend(HELP_MENU_COMMANDS);
             }
-            if wb.vault_status.mode != VaultLockMode::DpapiOnly && !wb.vault_status.locked {
+            if vault_lock_eligible {
                 cmds.push(ChromeCommandId::LockVaultNow);
             }
             cmds
         }
-        ActiveChromePopover::Help => vec![
-            ChromeCommandId::OpenHelpAbout,
-            ChromeCommandId::OpenHelpShortcuts,
-            ChromeCommandId::OpenHelpMcp,
-            ChromeCommandId::OpenSecurityVault,
-            ChromeCommandId::CheckUpdates,
-        ],
+        ActiveChromePopover::Help => HELP_MENU_COMMANDS.to_vec(),
         _ => Vec::new(),
     }
+}
+
+/// Returns the ordered list of selectable commands inside the currently open menu popover
+/// (used for `↑`/`↓` + `Enter` keyboard navigation in `state.rs`).
+pub fn active_popover_commands(
+    wb: &VersyxDeskWorkbench,
+    layout: Option<&ResolvedChromeLayout>,
+) -> Vec<ChromeCommandId> {
+    let Some(pop) = wb.active_chrome_popover.as_ref() else {
+        return Vec::new();
+    };
+    compute_popover_commands(
+        pop,
+        wb.active_session.is_some(),
+        wb.annotation_mode.is_some(),
+        layout,
+        wb.vault_status.mode != VaultLockMode::DpapiOnly && !wb.vault_status.locked,
+    )
 }
 
 /// Renders the active floating popover/menu above the remote desktop stage with an `.occlude()`
@@ -383,6 +402,8 @@ fn menu_command_row(
     icon: AnyElement,
     label: String,
     shortcut: Option<&'static str>,
+    trailing_icon: Option<IconName>,
+    tooltip: Option<String>,
     av: &CommandAvailability,
     selected: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
@@ -412,6 +433,9 @@ fn menu_command_row(
             el.cursor_pointer()
                 .hover(|s| s.bg(theme::chrome_hover_bg()))
                 .active(|s| s.bg(theme::chrome_pressed_bg()))
+        })
+        .when_some(tooltip, |el, tip| {
+            el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         })
         .on_click(on_click)
         .child(
@@ -491,6 +515,17 @@ fn menu_command_row(
                                     .text_size(px(10.5))
                                     .text_color(theme::chrome_text_secondary())
                                     .child(sc),
+                            )
+                        })
+                        .when_some(trailing_icon, |r, icon_name| {
+                            r.child(
+                                Icon::new(icon_name)
+                                    .size(px(12.))
+                                    .text_color(if !enabled {
+                                        theme::chrome_text_disabled()
+                                    } else {
+                                        theme::chrome_text_secondary()
+                                    }),
                             )
                         }),
                 ),
@@ -1059,6 +1094,8 @@ fn render_mode_menu_popover(
                 .into_any_element(),
                 lbl.to_string(),
                 None,
+                None,
+                None,
                 &av,
                 sel == ix,
                 cx.listener(move |this, _, window, cx| {
@@ -1136,6 +1173,8 @@ fn render_input_menu_popover(
                 icon,
                 label.to_string(),
                 sc,
+                None,
+                None,
                 &av,
                 sel == ix,
                 cx.listener(move |this, _, window, cx| {
@@ -1701,6 +1740,8 @@ fn render_scaling_display_popover(
                                             .into_any_element(),
                                         "Relative Mouse Lock (3D / CAD)".into(),
                                         None,
+                                        None,
+                                        None,
                                         &rel_av,
                                         false,
                                         cx.listener(move |this, _, window, cx| {
@@ -1879,11 +1920,18 @@ fn render_more_menu_popover(
         row_idx += 1;
         let av = evaluate_command(cmd, eval_ctx);
         let sid = active_sid.clone();
+        let (trailing_icon, tooltip) = if cmd == ChromeCommandId::OpenHelpGuides {
+            (Some(IconName::ExternalLink), Some(help_guides_tooltip()))
+        } else {
+            (None, None)
+        };
         menu_command_row(
             ("more-row", idx),
             icon,
             label,
             shortcut,
+            trailing_icon,
+            tooltip,
             &av,
             sel_idx == idx,
             cx.listener(move |this, _, window, cx| {
@@ -2207,52 +2255,54 @@ fn render_more_menu_popover(
             ));
         }
         if help_in_more {
-            content = content
-                .child(next_row(
-                    ChromeCommandId::OpenHelpAbout,
-                    Icon::new(IconName::Info)
-                        .size(px(14.))
-                        .text_color(theme::chrome_text_secondary())
-                        .into_any_element(),
-                    "About & Diagnostics".into(),
-                    None,
-                ))
-                .child(next_row(
-                    ChromeCommandId::OpenHelpShortcuts,
-                    Icon::new(VersyxIcon::Keyboard)
-                        .size(px(14.))
-                        .text_color(theme::chrome_text_secondary())
-                        .into_any_element(),
-                    "Keyboard Shortcuts".into(),
-                    None,
-                ))
-                .child(next_row(
-                    ChromeCommandId::OpenHelpMcp,
-                    Icon::new(IconName::SquareTerminal)
-                        .size(px(14.))
-                        .text_color(theme::chrome_text_secondary())
-                        .into_any_element(),
-                    "MCP Quick-Setup".into(),
-                    None,
-                ))
-                .child(next_row(
-                    ChromeCommandId::OpenSecurityVault,
-                    Icon::new(VersyxIcon::ShieldCheck)
-                        .size(px(14.))
-                        .text_color(theme::chrome_text_secondary())
-                        .into_any_element(),
-                    "Security Vault & Backup".into(),
-                    None,
-                ))
-                .child(next_row(
-                    ChromeCommandId::CheckUpdates,
-                    Icon::new(VersyxIcon::RefreshCw)
-                        .size(px(14.))
-                        .text_color(theme::chrome_text_secondary())
-                        .into_any_element(),
-                    "Check for updates".into(),
-                    None,
-                ));
+            for cmd in HELP_MENU_COMMANDS {
+                let (icon, label) = match cmd {
+                    ChromeCommandId::OpenHelpAbout => (
+                        Icon::new(IconName::Info)
+                            .size(px(14.))
+                            .text_color(theme::chrome_text_secondary())
+                            .into_any_element(),
+                        "About & Diagnostics",
+                    ),
+                    ChromeCommandId::OpenHelpShortcuts => (
+                        Icon::new(VersyxIcon::Keyboard)
+                            .size(px(14.))
+                            .text_color(theme::chrome_text_secondary())
+                            .into_any_element(),
+                        "Keyboard Shortcuts",
+                    ),
+                    ChromeCommandId::OpenHelpMcp => (
+                        Icon::new(IconName::SquareTerminal)
+                            .size(px(14.))
+                            .text_color(theme::chrome_text_secondary())
+                            .into_any_element(),
+                        "MCP Quick-Setup",
+                    ),
+                    ChromeCommandId::OpenHelpGuides => (
+                        Icon::new(VersyxIcon::BookOpen)
+                            .size(px(14.))
+                            .text_color(theme::chrome_text_secondary())
+                            .into_any_element(),
+                        "Help Guides",
+                    ),
+                    ChromeCommandId::OpenSecurityVault => (
+                        Icon::new(VersyxIcon::ShieldCheck)
+                            .size(px(14.))
+                            .text_color(theme::chrome_text_secondary())
+                            .into_any_element(),
+                        "Security Vault & Backup",
+                    ),
+                    ChromeCommandId::CheckUpdates => (
+                        Icon::new(VersyxIcon::RefreshCw)
+                            .size(px(14.))
+                            .text_color(theme::chrome_text_secondary())
+                            .into_any_element(),
+                        "Check for updates",
+                    ),
+                    _ => continue,
+                };
+                content = content.child(next_row(cmd, icon, label.into(), None));
+            }
         }
         if lock_eligible {
             content = content.child(next_row(
@@ -4029,6 +4079,8 @@ fn render_help_popover(
                     icon: AnyElement,
                     title: &'static str,
                     badge: Option<(&str, bool)>,
+                    trailing_icon: Option<IconName>,
+                    tooltip: Option<String>,
                     on_click: HelpRowClick| {
         div()
             .id(id)
@@ -4047,16 +4099,21 @@ fn render_help_popover(
             .gap(px(8.))
             .cursor_pointer()
             .hover(|s| s.bg(theme::chrome_hover_bg()))
+            .when_some(tooltip, |el, tip| {
+                el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
             .on_click(move |e, w, cx| on_click(e, w, cx))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .min_w_0()
                     .child(icon)
                     .child(
                         div()
+                            .min_w_0()
                             .truncate()
                             .text_size(px(12.))
                             .font_weight(gpui::FontWeight::MEDIUM)
@@ -4086,91 +4143,126 @@ fn render_help_popover(
                         .child(txt.to_string()),
                 )
             })
+            .when_some(trailing_icon, |r, icon_name| {
+                r.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .child(
+                            Icon::new(icon_name)
+                                .size(px(12.))
+                                .text_color(theme::chrome_text_secondary()),
+                        ),
+                )
+            })
     };
 
-    popover_shell("popover-help", left, pop_w)
+    let mut menu = popover_shell("popover-help", left, pop_w)
         .p(px(6.))
         .flex()
         .flex_col()
-        .gap(px(2.))
-        .child(help_row(
-            "help-about",
-            0,
-            Icon::new(IconName::Info)
+        .gap(px(2.));
+
+    for (idx, cmd) in HELP_MENU_COMMANDS.into_iter().enumerate() {
+        if cmd == ChromeCommandId::CheckUpdates {
+            menu = menu.child(div().w_full().h(px(1.)).my(px(4.)).bg(theme::chrome_divider()));
+        }
+        let (id, icon, title, badge, trailing_icon, tooltip) = match cmd {
+            ChromeCommandId::OpenHelpAbout => (
+                "help-about",
+                Icon::new(IconName::Info)
+                    .size(px(14.))
+                    .text_color(theme::chrome_text_secondary())
+                    .into_any_element(),
+                "About & Diagnostics",
+                None,
+                None,
+                None,
+            ),
+            ChromeCommandId::OpenHelpShortcuts => (
+                "help-shortcuts",
+                Icon::new(VersyxIcon::Keyboard)
+                    .size(px(14.))
+                    .text_color(theme::chrome_text_secondary())
+                    .into_any_element(),
+                "Keyboard Shortcuts",
+                None,
+                None,
+                None,
+            ),
+            ChromeCommandId::OpenHelpMcp => (
+                "help-mcp",
+                Icon::new(IconName::SquareTerminal)
+                    .size(px(14.))
+                    .text_color(theme::chrome_text_secondary())
+                    .into_any_element(),
+                "MCP Quick-Setup",
+                None,
+                None,
+                None,
+            ),
+            ChromeCommandId::OpenHelpGuides => (
+                "help-guides",
+                Icon::new(VersyxIcon::BookOpen)
+                    .size(px(14.))
+                    .text_color(theme::chrome_text_secondary())
+                    .into_any_element(),
+                "Help Guides",
+                None,
+                Some(IconName::ExternalLink),
+                Some(help_guides_tooltip()),
+            ),
+            ChromeCommandId::OpenSecurityVault => (
+                "help-vault",
+                Icon::new(VersyxIcon::ShieldCheck)
+                    .size(px(14.))
+                    .text_color(theme::chrome_text_secondary())
+                    .into_any_element(),
+                "Security Vault & Backup",
+                Some((vault_badge, false)),
+                None,
+                None,
+            ),
+            ChromeCommandId::CheckUpdates => (
+                "help-updates",
+                Icon::new(if update_live {
+                    VersyxIcon::Download
+                } else {
+                    VersyxIcon::RefreshCw
+                })
                 .size(px(14.))
-                .text_color(theme::chrome_text_secondary())
+                .text_color(if update_live {
+                    theme::chrome_status_positive()
+                } else {
+                    theme::chrome_text_secondary()
+                })
                 .into_any_element(),
-            "About & Diagnostics",
-            None,
-            Box::new(cx.listener(|this, _, window, cx| {
-                this.open_help_drawer(HelpDrawerTab::About, window, cx);
+                update_label,
+                update_badge.as_deref().map(|b| (b, update_live)),
+                None,
+                None,
+            ),
+            _ => continue,
+        };
+        menu = menu.child(help_row(
+            id,
+            idx,
+            icon,
+            title,
+            badge,
+            trailing_icon,
+            tooltip,
+            Box::new(cx.listener(move |this, _, window, cx| {
+                dispatch_command(this, cmd, None, window, cx);
             })),
-        ))
-        .child(help_row(
-            "help-shortcuts",
-            1,
-            Icon::new(VersyxIcon::Keyboard)
-                .size(px(14.))
-                .text_color(theme::chrome_text_secondary())
-                .into_any_element(),
-            "Keyboard Shortcuts",
-            None,
-            Box::new(cx.listener(|this, _, window, cx| {
-                this.open_help_drawer(HelpDrawerTab::Shortcuts, window, cx);
-            })),
-        ))
-        .child(help_row(
-            "help-mcp",
-            2,
-            Icon::new(IconName::SquareTerminal)
-                .size(px(14.))
-                .text_color(theme::chrome_text_secondary())
-                .into_any_element(),
-            "MCP Quick-Setup",
-            None,
-            Box::new(cx.listener(|this, _, window, cx| {
-                this.open_help_drawer(HelpDrawerTab::McpSetup, window, cx);
-            })),
-        ))
-        .child(help_row(
-            "help-vault",
-            3,
-            Icon::new(VersyxIcon::ShieldCheck)
-                .size(px(14.))
-                .text_color(theme::chrome_text_secondary())
-                .into_any_element(),
-            "Security Vault & Backup",
-            Some((vault_badge, false)),
-            Box::new(cx.listener(|this, _, window, cx| {
-                this.open_vault_modal(VaultModalTab::VaultLock, window, cx);
-            })),
-        ))
-        .child(div().w_full().h(px(1.)).my(px(4.)).bg(theme::chrome_divider()))
-        .child(help_row(
-            "help-updates",
-            4,
-            Icon::new(if update_live {
-                VersyxIcon::Download
-            } else {
-                VersyxIcon::RefreshCw
-            })
-            .size(px(14.))
-            .text_color(if update_live {
-                theme::chrome_status_positive()
-            } else {
-                theme::chrome_text_secondary()
-            })
-            .into_any_element(),
-            update_label,
-            update_badge.as_deref().map(|b| (b, update_live)),
-            Box::new(cx.listener(|this, _, window, cx| {
-                this.open_update_modal_from_menu(window, cx);
-            })),
-        ))
-        .child(div().w_full().h(px(1.)).my(px(4.)).bg(theme::chrome_divider()))
+        ));
+    }
+
+    menu.child(div().w_full().h(px(1.)).my(px(4.)).bg(theme::chrome_divider()))
         .child(help_row(
             "help-sandbox",
-            5,
+            HELP_MENU_COMMANDS.len(),
             Icon::new(if sandbox_enabled {
                 IconName::EyeOff
             } else {
@@ -4184,6 +4276,8 @@ fn render_help_popover(
             } else {
                 "Show Windows Sandbox"
             },
+            None,
+            None,
             None,
             Box::new(cx.listener(|this, _, window, cx| {
                 this.toggle_sandbox_visibility(window, cx);
@@ -4215,4 +4309,123 @@ fn render_help_popover(
 #[allow(dead_code)]
 fn _keep_outer_inset() -> f32 {
     OUTER_INSET
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topbar::layout::{
+        ChromeLayoutInput, ChromeLayoutResolver, DeterministicTextMeasurer, TabLayoutInput,
+        WINDOW_CAPTION_WIDTH,
+    };
+
+    fn resolve_layout_at(width: f32, on_session: bool) -> ResolvedChromeLayout {
+        let tabs = if on_session {
+            vec![TabLayoutInput {
+                session_id: "sess-1".into(),
+                host_id: "host-1".into(),
+                host_name: "LAB-PC".into(),
+                endpoint_hint: "192.0.2.10:4685".into(),
+                is_active: true,
+                last_focused_seq: 1,
+                has_recording: false,
+                has_agent_activity: false,
+                has_pending_approval: false,
+                unread_chat: 0,
+            }]
+        } else {
+            Vec::new()
+        };
+        let input = ChromeLayoutInput {
+            client_width: width,
+            caption_width: WINDOW_CAPTION_WIDTH,
+            on_session,
+            active_mode_label: "Human".into(),
+            active_mode_is_watch: false,
+            active_scale_label: "Fit".into(),
+            status_full_text: "QUIC 4 ms".into(),
+            status_compact_text: "4 ms".into(),
+            status_is_alert: false,
+            live_owner_label: None,
+            takeover_label: None,
+            has_recording_pill: false,
+            recording_full_text: "00:00:00".into(),
+            pending_approvals_count: 0,
+            curtain_active: false,
+            vault_lock_eligible: false,
+            home_background_alert: None,
+            chat_unread_count: 0,
+            shell_live_tabs: 0,
+            tabs,
+        };
+        let mut resolver = ChromeLayoutResolver::default();
+        let mut measurer = DeterministicTextMeasurer;
+        resolver.resolve(&input, &mut measurer)
+    }
+
+    #[test]
+    fn help_popover_commands_include_help_guides_at_expected_index() {
+        for on_session in [false, true] {
+            let cmds = compute_popover_commands(
+                &ActiveChromePopover::Help,
+                on_session,
+                false,
+                None,
+                false,
+            );
+            assert_eq!(cmds, HELP_MENU_COMMANDS);
+            assert_eq!(cmds[2], ChromeCommandId::OpenHelpMcp);
+            assert_eq!(cmds[3], ChromeCommandId::OpenHelpGuides);
+            assert_eq!(cmds[4], ChromeCommandId::OpenSecurityVault);
+            assert_eq!(cmds[5], ChromeCommandId::CheckUpdates);
+        }
+    }
+
+    #[test]
+    fn more_menu_overflows_help_guides_below_900px_and_omits_at_or_above_900px() {
+        for on_session in [false, true] {
+            for wide_w in [1280.0, 900.0] {
+                let layout = resolve_layout_at(wide_w, on_session);
+                assert!(
+                    layout.titlebar.show_help_in_bar,
+                    "expected Help icon visible in bar at {wide_w}px (on_session={on_session})"
+                );
+                let cmds = compute_popover_commands(
+                    &ActiveChromePopover::MoreMenu,
+                    on_session,
+                    false,
+                    Some(&layout),
+                    false,
+                );
+                assert!(
+                    !cmds.contains(&ChromeCommandId::OpenHelpGuides),
+                    "Help Guides should not duplicate into More menu at {wide_w}px"
+                );
+            }
+
+            for narrow_w in [899.0, 800.0, 640.0] {
+                let layout = resolve_layout_at(narrow_w, on_session);
+                assert!(
+                    !layout.titlebar.show_help_in_bar,
+                    "expected Help icon overflowed into More at {narrow_w}px (on_session={on_session})"
+                );
+                let cmds = compute_popover_commands(
+                    &ActiveChromePopover::MoreMenu,
+                    on_session,
+                    false,
+                    Some(&layout),
+                    false,
+                );
+                let pos = cmds
+                    .iter()
+                    .position(|c| *c == ChromeCommandId::OpenHelpAbout)
+                    .expect("overflowed Help block must appear in More menu below 900px");
+                assert_eq!(
+                    &cmds[pos..pos + HELP_MENU_COMMANDS.len()],
+                    &HELP_MENU_COMMANDS,
+                    "overflowed Help commands at {narrow_w}px must preserve exact Help menu order"
+                );
+            }
+        }
+    }
 }

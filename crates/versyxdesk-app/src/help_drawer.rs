@@ -1,6 +1,7 @@
 use crate::assets::VersyxIcon;
 use crate::state::{HelpDrawerTab, McpVerifyState, VersyxDeskWorkbench};
 use crate::theme;
+use crate::topbar::commands::HELP_GUIDES_URL;
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
@@ -8,6 +9,7 @@ use gpui::{
 };
 use gpui_component::checkbox::Checkbox;
 use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName};
 use versyxdesk_core::diagnostics::{
     DiagnosticsOptions, McpClientKind, build_diagnostics_bundle,
@@ -516,6 +518,12 @@ fn render_about_tab(
                         )
                         .child("Check for Updates…"),
                 )
+                .child(external_link_btn(
+                    "help-link-guides",
+                    "Help Guides",
+                    HELP_GUIDES_URL,
+                    cx,
+                ))
                 .child(external_link_btn("help-link-repo", "GitHub Repo", GITHUB_REPO_URL, cx))
                 .child(external_link_btn(
                     "help-link-releases",
@@ -559,14 +567,21 @@ fn external_link_btn(
                 .border_color(theme::border_strong())
                 .text_color(theme::text_white())
         })
-        .on_click(cx.listener(move |_, _, _, cx| {
-            cx.open_url(url);
+        .tooltip(move |window, cx| Tooltip::new(url).build(window, cx))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.open_system_url(url, cx);
         }))
         .child(label)
         .child(
-            Icon::new(IconName::ExternalLink)
-                .size(px(11.))
-                .text_color(theme::text_dim()),
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .child(
+                    Icon::new(IconName::ExternalLink)
+                        .size(px(11.))
+                        .text_color(theme::text_dim()),
+                ),
         )
 }
 
@@ -1295,4 +1310,25 @@ fn diag_stat_tile(label: &str, value: String) -> impl IntoElement {
                 .text_color(theme::text_primary())
                 .child(value),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_drawer_external_links_pass_url_sanitizer() {
+        for url in [
+            HELP_GUIDES_URL,
+            GITHUB_REPO_URL,
+            DEFAULT_RELEASES_PAGE_URL,
+            AGENT_API_DOCS_URL,
+        ] {
+            assert_eq!(
+                versyxdesk_core::updater::sanitize_external_url(url).as_deref(),
+                Some(url),
+                "Help Drawer external URL must pass sanitize_external_url: {url}"
+            );
+        }
+    }
 }

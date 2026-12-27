@@ -15,7 +15,8 @@ use crate::assets::VersyxIcon;
 use crate::state::{AnnotationToolMode, VaultModalTab, VersyxDeskWorkbench, format_host_port};
 use crate::theme::{self, ScaleMode, SidebarTab};
 use crate::topbar::commands::{
-    ChromeCommandId, CommandEvalContext, dispatch_command, evaluate_command,
+    ChromeCommandId, CommandEvalContext, HELP_GUIDES_DISPLAY_URL, dispatch_command,
+    evaluate_command,
 };
 use crate::{ViewportShiftTab, ViewportTab};
 use gpui::{
@@ -937,8 +938,25 @@ pub fn build_palette_items(
         reachability: None,
         action: PaletteAction::OpenHelpDocs,
     });
+    items.push(help_guides_palette_item());
 
     items
+}
+
+/// Builds the Command Palette entry for opening online VersyxDesk Help Guides via the
+/// shared topbar command registry (`ChromeCommandId::OpenHelpGuides`).
+pub fn help_guides_palette_item() -> PaletteItem {
+    PaletteItem {
+        id: "wb:help-guides".into(),
+        category: PaletteCategory::Workbench,
+        title: "Help Guides".into(),
+        subtitle: format!("Open online VersyxDesk guides at {HELP_GUIDES_DISPLAY_URL}"),
+        keywords: "help guides documentation docs manual online web browser".into(),
+        shortcut_hint: None,
+        badge_override: None,
+        reachability: None,
+        action: PaletteAction::ChromeCommand(ChromeCommandId::OpenHelpGuides),
+    }
 }
 
 /// Builds Milestone 15 session commands (ConPTY Remote Shell, Remote File Browser, Recursive
@@ -1168,6 +1186,7 @@ pub fn execute_palette_action(
                     | ChromeCommandId::ToggleRemoteShell
                     | ChromeCommandId::ToggleFileBrowser
                     | ChromeCommandId::ReconnectSession
+                    | ChromeCommandId::OpenHelpGuides
             ) {
                 deferred_restore_focus = false;
             }
@@ -1432,6 +1451,12 @@ pub fn render_command_palette(
                                                 |(ix, item)| {
                                                     let is_selected = ix == selected_idx;
                                                     let action = item.action.clone();
+                                                    let is_external = matches!(
+                                                        item.action,
+                                                        PaletteAction::ChromeCommand(
+                                                            ChromeCommandId::OpenHelpGuides
+                                                        )
+                                                    );
                                                     let badge_text = item
                                                         .badge_override
                                                         .clone()
@@ -1596,6 +1621,27 @@ pub fn render_command_palette(
                                                                             .size(px(6.))
                                                                             .rounded_full()
                                                                             .bg(col),
+                                                                    )
+                                                                })
+                                                                .when(is_external, |row| {
+                                                                    row.child(
+                                                                        div()
+                                                                            .flex_none()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .child(
+                                                                                Icon::new(
+                                                                                    IconName::ExternalLink,
+                                                                                )
+                                                                                .size(px(12.))
+                                                                                .text_color(
+                                                                                    if is_selected {
+                                                                                        theme::text_secondary()
+                                                                                    } else {
+                                                                                        theme::text_muted()
+                                                                                    },
+                                                                                ),
+                                                                            ),
                                                                     )
                                                                 })
                                                                 .child(
@@ -1818,5 +1864,56 @@ mod tests {
         // Disconnected or non-Native yields zero M15 commands
         info.connected = false;
         assert!(build_m15_session_palette_items(&info, false).is_empty());
+    }
+
+    #[test]
+    fn help_guides_palette_item_matches_registry_and_fuzzy_queries() {
+        let guides = help_guides_palette_item();
+        assert_eq!(guides.id, "wb:help-guides");
+        assert_eq!(guides.category, PaletteCategory::Workbench);
+        assert_eq!(guides.title, "Help Guides");
+        assert!(guides.subtitle.contains(HELP_GUIDES_DISPLAY_URL));
+        assert!(matches!(
+            guides.action,
+            PaletteAction::ChromeCommand(ChromeCommandId::OpenHelpGuides)
+        ));
+
+        let catalog = vec![
+            PaletteItem {
+                id: "wb:help".into(),
+                category: PaletteCategory::Workbench,
+                title: "Open Help & Keyboard Shortcuts".into(),
+                subtitle: "View docs, MCP setup snippets, and diagnostics bundle export".into(),
+                keywords: "help docs shortcuts diagnostics mcp".into(),
+                shortcut_hint: None,
+                badge_override: None,
+                reachability: None,
+                action: PaletteAction::OpenHelpDocs,
+            },
+            guides,
+            PaletteItem {
+                id: "wb:updates".into(),
+                category: PaletteCategory::Workbench,
+                title: "Check for VersyxDesk Updates".into(),
+                subtitle: "Query official GitHub Releases and verify SHA-256 checksums".into(),
+                keywords: "update upgrade version release".into(),
+                shortcut_hint: None,
+                badge_override: None,
+                reachability: None,
+                action: PaletteAction::CheckUpdates,
+            },
+        ];
+
+        for query in ["help guides", "guides", "versyx.digital", "online docs"] {
+            let hits = filter_palette_items(catalog.clone(), query);
+            assert!(
+                !hits.is_empty(),
+                "expected Help Guides match for query '{query}'"
+            );
+            assert_eq!(
+                hits[0].id, "wb:help-guides",
+                "expected Help Guides ranked first for query '{query}'"
+            );
+        }
     }
 }

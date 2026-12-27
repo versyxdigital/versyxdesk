@@ -10,6 +10,12 @@ use crate::theme::{ScaleMode, SidebarTab};
 use versyxdesk_core::desktop::native_proto::TokenRole;
 use versyxdesk_core::types::{ControlMode, HostProtocol, SessionInfo, VaultLockMode};
 
+/// Official online Help Guides URL opened from the Title Bar `?` menu, `< 900 px` More overflow,
+/// `Ctrl+K` Command Palette, and Help Drawer.
+pub const HELP_GUIDES_URL: &str = "https://versyx.digital/versyxdesk/#guides";
+/// Scheme-stripped display form of `HELP_GUIDES_URL` shared across tooltips and Command Palette copy.
+pub const HELP_GUIDES_DISPLAY_URL: &str = "versyx.digital/versyxdesk/#guides";
+
 /// Stable action identifiers shared across Title Bar, Session Row, Popovers, Focus Preservation,
 /// Command Palette, and future toolbar customisation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +59,7 @@ pub enum ChromeCommandId {
     OpenHelpAbout,
     OpenHelpShortcuts,
     OpenHelpMcp,
+    OpenHelpGuides,
     OpenSecurityVault,
     LockVaultNow,
     CheckUpdates,
@@ -577,6 +584,7 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
         | ChromeCommandId::OpenHelpAbout
         | ChromeCommandId::OpenHelpShortcuts
         | ChromeCommandId::OpenHelpMcp
+        | ChromeCommandId::OpenHelpGuides
         | ChromeCommandId::OpenSecurityVault
         | ChromeCommandId::CheckUpdates => CommandAvailability::enabled(false),
         ChromeCommandId::LockVaultNow => {
@@ -797,6 +805,13 @@ pub fn dispatch_command(
         ChromeCommandId::OpenHelpMcp => {
             wb.open_help_drawer(HelpDrawerTab::McpSetup, window, cx);
         }
+        ChromeCommandId::OpenHelpGuides => {
+            wb.disarm_keyboard_grab_and_release(cx);
+            wb.close_topbar_popovers();
+            wb.open_system_url(HELP_GUIDES_URL, cx);
+            wb.sync_keyboard_grab_arming(window);
+            cx.notify();
+        }
         ChromeCommandId::OpenSecurityVault => {
             wb.open_vault_modal(VaultModalTab::VaultLock, window, cx);
         }
@@ -1005,5 +1020,34 @@ mod tests {
         assert!(!evaluate_command(ChromeCommandId::ToggleRemoteShell, &ctx_home).visible);
         assert!(evaluate_command(ChromeCommandId::ToggleAgentSidebar, &ctx_home).enabled);
         assert!(evaluate_command(ChromeCommandId::ToggleFullscreen, &ctx_home).enabled);
+    }
+
+    #[test]
+    fn help_guides_command_is_always_available_and_url_passes_sanitizer() {
+        assert_eq!(
+            HELP_GUIDES_URL.strip_prefix("https://"),
+            Some(HELP_GUIDES_DISPLAY_URL)
+        );
+        assert_eq!(
+            versyxdesk_core::updater::sanitize_external_url(HELP_GUIDES_URL).as_deref(),
+            Some("https://versyx.digital/versyxdesk/#guides")
+        );
+
+        let ctx_home = eval_ctx(None);
+        let home_av = evaluate_command(ChromeCommandId::OpenHelpGuides, &ctx_home);
+        assert!(home_av.visible && home_av.enabled && !home_av.active);
+        assert!(home_av.disabled_reason.is_none());
+
+        let mut watch_offline = sample_session(HostProtocol::Native);
+        watch_offline.control_mode = ControlMode::Watch;
+        watch_offline.input_allowed = false;
+        watch_offline.connected = false;
+        let ctx_watch = eval_ctx(Some(&watch_offline));
+        let watch_av = evaluate_command(ChromeCommandId::OpenHelpGuides, &ctx_watch);
+        assert!(watch_av.visible && watch_av.enabled && watch_av.disabled_reason.is_none());
+
+        let rdp = sample_session(HostProtocol::Rdp);
+        let ctx_rdp = eval_ctx(Some(&rdp));
+        assert!(evaluate_command(ChromeCommandId::OpenHelpGuides, &ctx_rdp).enabled);
     }
 }

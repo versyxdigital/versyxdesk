@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.35**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.36**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -264,11 +264,11 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 20. Title Bar Help Guides Link *(Next Up)*
+## 20. Title Bar Help Guides Link *(Shipped in v0.1.36)*
 
-- `[ ]` **Online Help Guides Link in Title Bar Question-Circle (`?`) Menu**
+- `[x]` **Online Help Guides Link in Title Bar Question-Circle (`?`) Menu** *(v0.1.36)*
   - **Target crates:** `versyxdesk-app`
-  - **Scope:** Add a **Help Guides** item with a trailing external-link icon (`IconName::ExternalLink`) to the title bar Question-circle (`?`) Help dropdown — along with its `< 900 px` More-menu overflow, keyboard navigation, and `Ctrl+K` Command Palette registry parity — that opens `https://versyx.digital/versyxdesk/#guides` safely via `cx.open_url(...)`.
+  - **Scope:** Add a **Help Guides** item with a trailing external-link icon (`IconName::ExternalLink`) to the title bar Question-circle (`?`) Help dropdown — along with its `< 900 px` More-menu overflow, keyboard navigation, `Ctrl+K` Command Palette registry parity, and Help Drawer **About → Resources & Updates** link — that opens `https://versyx.digital/versyxdesk/#guides` safely via `cx.open_url(...)`.
 
 ---
 

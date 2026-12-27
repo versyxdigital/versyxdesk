@@ -25,8 +25,11 @@ cargo clippy --version
 ## 2. Building & Running Locally
 
 ```powershell
-git clone https://github.com/versyxdigital/versyxdesk.git
+git clone --recurse-submodules https://github.com/versyxdigital/versyxdesk.git
 cd versyxdesk
+
+# If you already cloned without --recurse-submodules, populate .agents/plugins/project-skills:
+git submodule update --init --recursive
 
 # Check compilation, strict lints, and tests
 cargo check --locked --workspace
@@ -70,8 +73,9 @@ Be mindful of disk space when developing and building VersyxDesk — Rust/GPUI `
 
 This repository is structured for high-signal agentic development:
 
-- **[AGENTS.md](AGENTS.md)** is the canonical engineering guide covering workspace layout, commands, and critical invariants (GPUI/Taffy layout rules, `RenderImage` VRAM lifecycle, `InputState` observer safety, Windows titlebar hit-testing, TLS 1.3 protocol security, and `CREATE_NO_WINDOW` hygiene).
+- **[AGENTS.md](AGENTS.md)** is the canonical engineering guide covering workspace layout, workflow commands, and critical invariants (GPUI/Taffy layout rules, `RenderImage` VRAM lifecycle, `InputState` observer safety, Windows titlebar hit-testing, TLS 1.3 protocol security, and `CREATE_NO_WINDOW` hygiene).
 - **[CLAUDE.md](CLAUDE.md)** automatically imports `@AGENTS.md` for Claude Code.
+- **Workflow skills & project overlays:** `.agents/plugins/project-skills/` (Git submodule) and `.agents/project-skills/` (`config.md`, `review.md`, `plan.md`, `release.md`) configure `/init-roadmap`, `/plan`, `/review-changes`, `/content-formatting`, `/prepare-release`, and `/configure-project-skills`, wired to the companion skills under `.agents/skills/`.
 - **Deep technical specs** live in `docs/`:
   - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Crate responsibilities, threading, storage, and testing
   - [docs/NATIVE-PROTOCOL.md](docs/NATIVE-PROTOCOL.md) — Versyx Native v2 wire format, TLS/HMAC auth, DXGI capture, and host agent
@@ -80,7 +84,7 @@ This repository is structured for high-signal agentic development:
 
 ### Expectations for Agent-Assisted PRs
 
-- Read `AGENTS.md` before making changes, and treat every invariant in Section 3 as mandatory.
+- Read `AGENTS.md` before making changes, and treat every invariant in Section 4 as mandatory.
 - Keep diffs focused — do not reformat unrelated files or introduce unused dependencies.
 - Never commit `.versyxdesk/`, API keys, OAuth tokens, access tokens, private IPs, or personal hostnames. Use RFC-5737 IPs (`192.0.2.x`) and `VXD-DEMO-...` placeholders in tests and documentation.
 - Be mindful of disk space: clear finished debug builds (`cargo clean --profile dev`), old release artifacts, and temporary QA folders, and ensure `target\` is clean (`cargo clean`) before fresh builds.

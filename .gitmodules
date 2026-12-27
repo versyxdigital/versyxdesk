@@ -1,0 +1,4 @@
+[submodule ".agents/plugins/project-skills"]
+	path = .agents/plugins/project-skills
+	url = https://github.com/sentrychris/project-skills.git
+	branch = dist

@@ -9,6 +9,7 @@
 - **Versyx Native v2 wire protocol & DXGI host:** [docs/NATIVE-PROTOCOL.md](docs/NATIVE-PROTOCOL.md)
 - **GPUI layout cookbook & Versyx monochrome theme:** [docs/UI-GUIDE.md](docs/UI-GUIDE.md)
 - **Contributor & CI/release workflow:** [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Archived accepted implementation plans:** [docs/history/plans/README.md](docs/history/plans/README.md) (standing rule: copy finalized plans here)
 
 ### Fast Verification Loop
 

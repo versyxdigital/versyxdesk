@@ -31,58 +31,41 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
 │   ├── NATIVE-PROTOCOL.md             # Versyx Native v2 TLS 1.3 + DXGI protocol & host agent
 │   ├── UI-GUIDE.md                    # Versyx monochrome design system & GPUI/Taffy cookbook
 │   ├── ROADMAP.md                     # Tracked feature & release roadmap (keep updated)
+│   ├── history/plans/                 # Archived finalized (accepted) implementation plans & README index
 │   └── assets/                        # Sanitized documentation screenshots & app logo
 └── crates/
-    ├── versyxdesk-core/               # Pure-Rust engine (zero GUI dependencies) + headless server
+    ├── versyxdesk-core/               # Pure-Rust engine (zero GUI deps) + headless server
     │   ├── src/
     │   │   ├── bin/versyxdesk-server.rs # Headless REST/WS/MCP binary
-    │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/DIB/DIBv5/SHA-256), coop (multi-agent FIFO lease,
-    │   │   │                          # freshness barrier & Shared Board), discovery (mDNS/Tailscale/URI),
-    │   │   │                          # hdr (scRGB FP16 / PQ10 ACES & Reinhard HDR→SDR),
-    │   │   │                          # native_proto, power (Wake-on-LAN MAC/Magic Packet), quic_transport (quinn/ring UDP + TLS 1.3),
-    │   │   │                          # rdp_drive (sandboxed RDPDR \\tsclient\VersyxDesk), reachability (bounded TCP liveness),
-    │   │   │                          # ssh_tunnel (russh/ring), terminal_emu (VT100/ANSI/UTF-8 ConPTY emulator),
-    │   │   │                          # ui_tree (UIA/redaction), ocr (WinRT Windows.Media.Ocr),
-    │   │   │                          # video_codec (Win MF H.264/HEVC + BT.709 NV12),
-    │   │   │                          # direct_native, direct_rdp (ironrdp + RDPSND/CLIPRDR/RDPDR/multi-monitor), direct_vnc, sandbox,
-    │   │   │                          # framebuffer, canvas, dvr_cache (two-tier 1920px cache),
-    │   │   │                          # dvr_export (WebP/GIF/MP4/Markdown), session_recorder (MP4/MKV muxer),
-    │   │   │                          # keysyms, protocol, visual_diff,
-    │   │   │                          # watchers (Region Watchers & linear-time OCR alerts), guardrails, session_manager
-    │   │   ├── agent/                 # runner, threads (per-host conversation threads, replies & branching), tools,
-    │   │   │                          # providers/{anthropic,openai_sub,gemini,openai_compat,ollama,harness}
+    │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/DIB/DIBv5/SHA-256), coop (FIFO lease,
+    │   │   │  # freshness barrier & Shared Board), discovery (mDNS/Tailscale/URI), hdr (scRGB FP16/PQ10 ACES & Reinhard),
+    │   │   │  # native_proto, power (WoL), quic_transport (quinn/ring UDP + TLS 1.3), rdp_drive (RDPDR \\tsclient\VersyxDesk),
+    │   │   │  # reachability, ssh_tunnel (russh/ring), terminal_emu (VT100/ANSI/UTF-8 ConPTY), ui_tree (UIA/redaction),
+    │   │   │  # ocr (WinRT), video_codec (Win MF H.264/HEVC + BT.709 NV12), direct_native, direct_rdp (ironrdp + RDPSND/CLIPRDR/RDPDR/multi-monitor),
+    │   │   │  # direct_vnc, sandbox, framebuffer, canvas, dvr_cache (two-tier 1920px), dvr_export (WebP/GIF/MP4/MD),
+    │   │   │  # session_recorder (MP4/MKV muxer), keysyms, protocol, visual_diff, watchers (Region Watchers/OCR), guardrails, session_manager
+    │   │   ├── agent/                 # runner, threads (per-host threads, replies & branching), tools, providers/{anthropic,openai_sub,gemini,openai_compat,ollama,harness}
     │   │   ├── diagnostics.rs         # Zero-secret Markdown diagnostics builder, MCP setup snippets, local probe
     │   │   ├── fleet.rs               # Multi-host Fleet Playbook dispatcher (Prompt & ActionSequence fan-out, human-only)
     │   │   ├── playbooks.rs           # Reusable Prompt & ActionSequence workflows (up to 24 steps), {{param}} interpolation, built-ins
     │   │   ├── recorder.rs            # Pure-Rust Record-to-Playbook workflow recorder, UIA snap & password masking compiler
     │   │   ├── mcp/                   # mod.rs (25 MCP tools, Prompts, Resources) + sse.rs (Streamable HTTP SSE registry)
     │   │   ├── server/                # Axum HTTP/WS/SSE router (/api/*, /api/threads/*, /api/backup/*, /api/vault/*, /mcp) + security_guard_middleware
-    │   │   ├── store/                 # config.rs (atomic JSON, masking, ACLs), vault.rs (DPAPI, Hello, Argon2id+XChaCha20),
-    │   │   │                          # backup.rs (.vxdbackup encrypted export/preview/import)
+    │   │   ├── store/                 # config.rs (atomic JSON, masking, ACLs), vault.rs (DPAPI, Hello, Argon2id+XChaCha20), backup.rs (.vxdbackup)
     │   │   ├── types.rs               # Shared domain types
     │   │   └── updater.rs             # GitHub Releases updater, SHA-256 verification, scriptless swap
     │   └── tests/engine_tests.rs      # Unit & integration test suite
     ├── versyxdesk-host/               # Zero-config Windows streaming agent (versyxdesk-host.exe)
-    │   └── src/                       # main, annotations (click-through layered laser/draw overlay), assets, audio (WASAPI loopback), audit (session audit ring),
-    │                                  # capture (DXGI+GDI zero-copy GPU video), curtain (WDA_EXCLUDEFROMCAPTURE + LL input filter),
-    │                                  # d3d11_video (IMFDXGIDeviceManager + ID3D11VideoProcessor BGRA→NV12),
-    │                                  # discovery (IOCP mDNS responder), display (dynamic mode/DPI + VDD detect),
-    │                                  # file_browser (opt-in Owner-only impersonated directory browser & WalkFolder),
-    │                                  # hdr_gpu (D3D11 vs_5_0/ps_5_0 HDR→SDR + DisplayConfig SDR white level),
-    │                                  # input (SendInput), shell (opt-in Owner-only ConPTY + Job Object remote shell),
-    │                                  # ui_automation (COM MTA IUIAutomation),
-    │                                  # video_encode (Win MF H.264/HW-HEVC zero-copy + multi-monitor + ABR),
-    │                                  # clipboard (text+PNG), telemetry (CPU/RAM), desktop_switch, service, ipc, tray, ui, update_ui
+    │   └── src/                       # main, annotations (layered laser/draw overlay), assets, audio (WASAPI loopback), audit (session audit ring),
+    │      # capture (DXGI+GDI zero-copy GPU video), curtain (WDA_EXCLUDEFROMCAPTURE + LL input filter), d3d11_video (IMFDXGIDeviceManager + BGRA→NV12),
+    │      # discovery (IOCP mDNS), display (mode/DPI + VDD detect), file_browser (opt-in Owner-only impersonated browser & WalkFolder),
+    │      # hdr_gpu (D3D11 HDR→SDR + SDR white level), input (SendInput), shell (opt-in Owner-only ConPTY + Job Object), ui_automation (COM MTA),
+    │      # video_encode (Win MF H.264/HW-HEVC zero-copy + multi-monitor + ABR), clipboard (text+PNG), telemetry (CPU/RAM), desktop_switch, service, ipc, tray, ui, update_ui
     └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
-        └── src/                       # main, assets, audio (cpal), clipboard (auto-sync watcher), command_palette (Ctrl+K),
-                                       # file_browser (opt-in Remote File Browser modal),
-                                       # keyboard_grab (WH_KEYBOARD_LL), relative_mouse (WM_INPUT + ClipCursor),
-                                       # pen_input (WM_POINTER PT_PEN Windows Ink), monitor_window (pop-out GPUI windows),
-                                       # notifications (Win32 STA Shell_NotifyIconW toasts),
-                                       # shell_drawer (focus-isolated ConPTY remote shell drawer),
-                                       # state, theme, topbar, viewport, launcher, host_modal, vault_modal,
-                                       # help_drawer, update_modal, color_picker, markdown, mermaid,
-                                       # sidebar/{agent/{mod,chat_view,activity_view,board_view,playbooks_view},dvr_tab,controls_tab,providers_tab}
+        └── src/                       # main, assets, audio (cpal), clipboard (auto-sync), command_palette (Ctrl+K), file_browser (opt-in Remote File Browser),
+           # keyboard_grab (WH_KEYBOARD_LL), relative_mouse (WM_INPUT + ClipCursor), pen_input (WM_POINTER PT_PEN), monitor_window (pop-out GPUI windows),
+           # notifications (Win32 STA toasts), shell_drawer (focus-isolated ConPTY drawer), state, theme, topbar, viewport, launcher, host_modal, vault_modal,
+           # help_drawer, update_modal, color_picker, markdown, mermaid, sidebar/{agent/{mod,chat_view,activity_view,board_view,playbooks_view},dvr_tab,controls_tab,providers_tab}
 ```
 
 ---
@@ -92,7 +75,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
 This repository integrates [`project-skills`](.agents/plugins/project-skills) with repo-specific workflow overlays under `.agents/project-skills/`:
 
 - Track prioritized milestones in [docs/ROADMAP.md](docs/ROADMAP.md) using numbered `## <n>.` sections and `[ ]` / `[~]` / `[x]` checkboxes (scaffold or audit with `/init-roadmap`).
-- Plan and execute milestones with `/plan @docs/ROADMAP.md <n>` (phased plan with approval gate, per-phase read-only review/fix/re-review loops, and final verification).
+- Plan and execute milestones with `/plan @docs/ROADMAP.md <n>` (phased plan with approval gate, per-phase read-only review/fix/re-review loops, and final verification). Always copy finalized (accepted) plans into [docs/history/plans/](docs/history/plans/README.md) (see §4 rule #14).
 - Run standalone read-only reviews with `/review-changes` (automatically applies `.agents/project-skills/review.md` and triggers companion audit skills).
 - Polish or audit human-facing docs, `README.md`, and release notes with `/content-formatting`.
 - Draft release notes, version checklists, and `docs/ROADMAP.md` release updates with `/prepare-release` (automatically applies `.agents/project-skills/release.md`).
@@ -192,13 +175,17 @@ These invariants were established from real bugs discovered during live Windows 
     - Keep `restrict_path_to_owner(...)` on host and client data directories and use atomic temp-file + rename writes for configs.
     - Use RFC-5737 documentation IPs (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`) and placeholder tokens (`VXD-DEMO-...`) in tests, docs, and screenshots.
 
-### Build, Release & Disk Space Hygiene
+### Build, Release, Plan History & Disk Space Hygiene
 
 13. **Standing Rule — Disk space, debug/release cleanup & clean `target\` for fresh builds:**
     - Always be mindful of local disk space: Rust/GPUI `target\` trees (`target\debug\`, `target\release\`, incremental caches, PDBs, and test binaries) grow quickly to tens of gigabytes.
     - **Ensure `target\` is clean for fresh builds:** Run `cargo clean` before fresh release builds or clean verification passes so stale artifacts from previous versions or debug profiles never accumulate or linger across builds.
     - **Clear up debug builds and old releases:** Once verification or dev iteration finishes, remove leftover debug builds (`cargo clean --profile dev`), prune superseded/old release artifacts and `target\release\` caches after binaries are copied/published, and remove temporary QA/screenshot directories (`$env:TEMP\versyxdesk-*`).
     - Never leave accumulated `target\debug\` + `target\release\` trees or old release builds sitting on disk unnecessarily at the end of a task or release cycle.
+14. **Standing Rule — Archive finalized (accepted) implementation plans in `docs/history/plans/`:**
+    - Whenever an implementation plan (roadmap milestone or standalone feature/fix) is finalized and accepted by the user, immediately copy it into `docs/history/plans/` before or alongside starting Phase 1 implementation (and update the archived file if the accepted plan is later amended).
+    - Name files `milestone-<NN>-<short-slug>.md` (two-digit zero-padded milestone number from `docs/ROADMAP.md`) or `feature-<short-slug>.md` for standalone plans, and list each new plan in [docs/history/plans/README.md](docs/history/plans/README.md).
+    - Sanitize archived plans before committing: convert any `file:///` or workspace-absolute paths to repo-relative links, and strip machine-local paths, private IPs, and secrets.
 
 ---
 
@@ -209,7 +196,7 @@ These invariants were established from real bugs discovered during live Windows 
 - [ ] `cargo clippy --locked --workspace --all-targets -- -D warnings` passes with **0 warnings**.
 - [ ] If touching GPUI UI, scaling, keyboard focus, Markdown/Mermaid rendering, or host card: launch `versyxdesk` / `versyxdesk-host` in an isolated temp data dir and visually verify against the built-in Windows 11 Sandbox (check `Fit`/`Fill`/`1:1`, zero console/RefCell errors, and responsive layout).
 - [ ] If touching `mcp/mod.rs` or `server/`: verify `/api/health` and `POST /mcp` (`initialize`, `tools/list`, `tools/call`).
-- [ ] **Roadmap tracking (`docs/ROADMAP.md`):** When `docs/ROADMAP.md` is present, consult it when scoping feature work and update item status checkboxes (`[ ]` → `[~]` → `[x]` with the target/shipped version) as roadmap items are planned, implemented, or released.
+- [ ] **Roadmap & plan archive:** Update `docs/ROADMAP.md` checkboxes (`[ ]` → `[~]` → `[x]` with target/shipped version), copy the finalized (accepted) plan to `docs/history/plans/` (sanitized, relative links), and update `docs/history/plans/README.md`.
 - [ ] **Branching & release flow:** Develop features/fixes on `develop`, bump `[workspace.package].version` in `Cargo.toml` when preparing a release, and merge `develop` → `main` via PR (triggers `.github/workflows/release.yml`). Use `/prepare-release` with `.agents/project-skills/release.md` for the full release runbook.
 - [ ] **Clean borderless screenshots:** When capturing GPUI documentation screenshots (`docs/assets/`), use client-area bounds (`GetClientRect` + `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`) or `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` — never raw `GetWindowRect`, which captures Windows 11's invisible `8px` L/R/B DWM shadow border as black padding. See `.agents/skills/capture-docs-screenshots/SKILL.md`.
 - [ ] **Disk space & clean `target\` hygiene:** Clear finished debug builds (`cargo clean --profile dev`), remove old/superseded release artifacts and temp QA dirs (`$env:TEMP\versyxdesk-*`), and ensure `target\` is clean (`cargo clean`) before fresh release builds (and cleaned up once release binaries are staged/published).

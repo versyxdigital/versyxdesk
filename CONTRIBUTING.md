@@ -81,10 +81,12 @@ This repository is structured for high-signal agentic development:
   - [docs/NATIVE-PROTOCOL.md](docs/NATIVE-PROTOCOL.md) — Versyx Native v2 wire format, TLS/HMAC auth, DXGI capture, and host agent
   - [docs/UI-GUIDE.md](docs/UI-GUIDE.md) — Versyx Digital monochrome design system and GPUI patterns
   - [docs/AGENT-API.md](docs/AGENT-API.md) — 16 MCP tools, REST endpoints, WebSockets, and AI provider integrations
+  - [docs/history/plans/README.md](docs/history/plans/README.md) — Archive of finalized (accepted) roadmap milestone and feature implementation plans
 
 ### Expectations for Agent-Assisted PRs
 
 - Read `AGENTS.md` before making changes, and treat every invariant in Section 4 as mandatory.
+- Copy finalized (accepted) implementation plans into `docs/history/plans/` (`milestone-<NN>-<short-slug>.md` or `feature-<short-slug>.md`), sanitized with repo-relative links, and update `docs/history/plans/README.md`.
 - Keep diffs focused — do not reformat unrelated files or introduce unused dependencies.
 - Never commit `.versyxdesk/`, API keys, OAuth tokens, access tokens, private IPs, or personal hostnames. Use RFC-5737 IPs (`192.0.2.x`) and `VXD-DEMO-...` placeholders in tests and documentation.
 - Be mindful of disk space: clear finished debug builds (`cargo clean --profile dev`), old release artifacts, and temporary QA folders, and ensure `target\` is clean (`cargo clean`) before fresh builds.

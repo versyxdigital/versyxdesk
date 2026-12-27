@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.33**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.34**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -245,9 +245,9 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 18. Two-Row Responsive Title Bar & Session Tabs Redesign *(In Progress on `develop`)*
+## 18. Two-Row Responsive Title Bar & Session Tabs Redesign *(Shipped in v0.1.34)*
 
-- `[~]` **v1.0 Two-Row 76 px Workbench Chrome, Measured Layout Resolver & Session Overflow**
+- `[x]` **v1.0 Two-Row 76 px Workbench Chrome, Measured Layout Resolver & Session Overflow** *(v0.1.34)*
   - **Target crates:** `versyxdesk-app`, `versyxdesk-core`
   - **Scope:** Redesigned the Windows desktop client chrome into a fixed `76 logical px` two-row layout (`36 px` Title Bar + `40 px` Session Row with tabs underneath and right-anchored panels) supporting logical widths down to `480 px` across `100%–200%` DPI scaling, powered by a modular `topbar/` subsystem (`layout.rs` DirectWrite text-measured solver with `12 px` hysteresis, smart prefix…suffix & duplicate host disambiguation, furthest/LRU tab overflow into a searchable `"N more ▾"` picker, `+` Connection Picker, right-click Tab Context Menu, active-work close confirmation with right→left→Home neighbor focus), unified `topbar/commands.rs` registry with `Ctrl+K` Command Palette parity, live Connection Diagnostics & Recording lifecycle controls, live input-lease `Take over · Esc` with priority local `Esc` preemption, per-session isolated view states, Windows High Contrast & keyboard chrome navigation (`F6`/`Tab`/`Arrows`/`Shift+F10`), and a compact non-hover Full-Screen control strip.
 
@@ -267,7 +267,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 19. Cross-Platform Reach *(Backlog)*
+## 20. Cross-Platform Reach *(Backlog)*
 
 - `[ ]` **macOS & Linux Desktop Client (`versyxdesk`)**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `.github/workflows/`

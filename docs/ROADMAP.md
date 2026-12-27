@@ -264,11 +264,11 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 20. Title Bar Help Guides Link *(Next Up)*
+## 20. Title Bar Help Guides Link *(In Progress)*
 
-- `[ ]` **Online Help Guides Link in Title Bar Question-Circle (`?`) Menu**
+- `[~]` **Online Help Guides Link in Title Bar Question-Circle (`?`) Menu**
   - **Target crates:** `versyxdesk-app`
-  - **Scope:** Add a **Help Guides** item with a trailing external-link icon (`IconName::ExternalLink`) to the title bar Question-circle (`?`) Help dropdown — along with its `< 900 px` More-menu overflow, keyboard navigation, and `Ctrl+K` Command Palette registry parity — that opens `https://versyx.digital/versyxdesk/#guides` safely via `cx.open_url(...)`.
+  - **Scope:** Add a **Help Guides** item with a trailing external-link icon (`IconName::ExternalLink`) to the title bar Question-circle (`?`) Help dropdown — along with its `< 900 px` More-menu overflow, keyboard navigation, `Ctrl+K` Command Palette registry parity, and Help Drawer **About → Resources & Updates** link — that opens `https://versyx.digital/versyxdesk/#guides` safely via `cx.open_url(...)`.
 
 ---
 

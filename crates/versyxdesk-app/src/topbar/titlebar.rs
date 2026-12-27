@@ -1318,7 +1318,7 @@ pub fn render_titlebar(
                             })
                             .active(|s| s.bg(theme::chrome_pressed_bg()))
                             .tooltip(|window, cx| {
-                                Tooltip::new("Help, Shortcuts, MCP Setup & Updates")
+                                Tooltip::new("Help Guides, Shortcuts, MCP Setup & Updates")
                                     .build(window, cx)
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {

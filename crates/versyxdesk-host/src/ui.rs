@@ -613,11 +613,17 @@ impl HostCardView {
             let ui_notify = shared.ui_notify.clone();
             let shared_ev = shared.clone();
             cx.spawn(async move |_, cx| {
+                // Run one initial sync AFTER `notified.as_mut().enable()` is armed so any startup
+                // state transition (e.g. async QUIC UDP listener binding before GPUI mounted this
+                // task) is never lost as a pre-subscription `notify_waiters()` wakeup.
+                let mut initial_sync = true;
                 loop {
                     let notified = ui_notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
-                    if !shared_ev.restart_exit_requested.load(Ordering::Acquire) {
+                    if initial_sync {
+                        initial_sync = false;
+                    } else if !shared_ev.restart_exit_requested.load(Ordering::Acquire) {
                         notified.await;
                     }
                     if weak_ev

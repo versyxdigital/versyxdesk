@@ -5351,20 +5351,35 @@ pub fn render_viewport(
                     ),
             )
         })
-        // ---------------- FULLSCREEN AUTO-HIDING TOP-CENTER FLOATING PILL ----------------
+        // ---------------- FULLSCREEN COMPACT & REVEALABLE CONTROL STRIP (Spec v1.0 §08 & AC 10) ----------------
         .when(window.is_fullscreen(), |stage| {
+            let fs_health = crate::topbar::evaluate_connection_health(
+                info,
+                is_connecting,
+                wb.active_session_quic_loss_delta(&info.id),
+            );
+            let fs_owner = crate::topbar::active_owner_label_for_session(wb, &info.id);
+            let fs_rec = info
+                .video_recording
+                .as_ref()
+                .filter(|r| r.recording)
+                .map(|r| crate::topbar::format_recording_hms(r.duration_ms));
+            let fs_sid_takeover = info.id.clone();
+            let fs_sid_takeover_compact = info.id.clone();
+            let fs_status_dot = if !info.connected {
+                theme::chrome_status_stop()
+            } else if fs_health.is_alert {
+                theme::chrome_status_warning()
+            } else {
+                theme::chrome_status_positive()
+            };
+
             if wb.is_fullscreen_pill_shown() {
                 let grab_on = wb.keyboard_grab_enabled;
                 let grab_armed = wb.is_keyboard_grab_armed(window);
                 let esc_badge = wb.keyboard_grab_escape_chord.short_badge();
                 let esc_full = wb.keyboard_grab_escape_chord.label();
-                let status_dot = if !info.connected {
-                    theme::rose_400()
-                } else if info.control_mode == ControlMode::Watch {
-                    theme::amber_400()
-                } else {
-                    theme::signal_live()
-                };
+                let status_dot = fs_status_dot;
                 let pinned = wb.fullscreen_pill_pinned;
                 let show_sidebar = wb.show_sidebar;
                 let scale_label = match wb.scale_mode {
@@ -5417,9 +5432,9 @@ pub fn render_viewport(
                                         .h(px(32.))
                                         .px(px(9.))
                                         .rounded(px(theme::RADIUS_MD))
-                                        .bg(rgba(0x0c0c0cf2))
+                                        .bg(rgba(0x0e0f10f2))
                                         .border_1()
-                                        .border_color(theme::border_strong())
+                                        .border_color(theme::chrome_divider())
                                         .shadow_lg()
                                         .occlude()
                                         .cursor_default()
@@ -5461,10 +5476,87 @@ pub fn render_viewport(
                                                 .max_w(px(150.))
                                                 .truncate()
                                                 .text_size(px(theme::TEXT_XS))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme::text_primary())
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme::chrome_text_primary())
                                                 .child(info.host_name.clone()),
                                         )
+                                        .when(fs_health.is_alert, |pill| {
+                                            pill.child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(px(6.))
+                                                    .py(px(1.5))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::chrome_status_warning_bg())
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme::chrome_status_warning())
+                                                    .child(fs_health.compact_label.clone()),
+                                            )
+                                        })
+                                        .when_some(fs_owner.clone(), |pill, owner| {
+                                            pill.child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(px(6.))
+                                                    .py(px(1.5))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::chrome_status_positive_bg())
+                                                    .text_size(px(11.))
+                                                    .text_color(theme::chrome_status_positive())
+                                                    .child(owner),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("fsp-takeover")
+                                                    .flex_none()
+                                                    .h(px(22.))
+                                                    .px(px(7.))
+                                                    .rounded(px(theme::RADIUS_SM))
+                                                    .bg(theme::chrome_status_stop_bg())
+                                                    .border_1()
+                                                    .border_color(theme::chrome_status_stop_border())
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .text_size(px(11.))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::chrome_status_stop())
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(rgba(0xff928a3c)))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.take_over_session(&fs_sid_takeover, cx);
+                                                    }))
+                                                    .child("Take over · Esc"),
+                                            )
+                                        })
+                                        .when_some(fs_rec.clone(), |pill, hms| {
+                                            pill.child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(px(6.))
+                                                    .py(px(1.5))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::chrome_status_stop_bg())
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        div()
+                                                            .size(px(6.))
+                                                            .rounded_full()
+                                                            .bg(theme::chrome_status_stop()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(theme::MONO_FONT)
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme::chrome_status_stop())
+                                                            .child(hms),
+                                                    ),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .flex_none()
@@ -5835,35 +5927,131 @@ pub fn render_viewport(
             } else if wb.is_relative_mouse_effectively_locked() {
                 stage
             } else {
-                // Non-occluding 6px x 360px top-center hover hotzone (leaves remote browser tabs
-                // completely unobstructed and clickable while revealing the floating pill on hover).
+                // Compact persistent top-center status strip visible WITHOUT hover (Spec v1.0 §08 & AC 10):
+                // keeps Host, Connection Warning, Agent Owner + Take over, Recording, and Exit (F11)
+                // always visible without pointer hover while hovering reveals the full expanded strip.
                 stage.child(
                     div()
                         .absolute()
-                        .top_0()
+                        .top(px(4.))
                         .left_0()
                         .right_0()
                         .flex()
                         .justify_center()
                         .child(
                             div()
-                                .id("vp-fullscreen-hotzone")
-                                .w(px(360.))
-                                .h(px(6.))
+                                .id("vp-fullscreen-compact-strip")
+                                .occlude()
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(theme::RADIUS_MD))
+                                .bg(rgba(0x0e0f10d9))
+                                .border_1()
+                                .border_color(theme::chrome_divider())
+                                .shadow_md()
                                 .flex()
                                 .items_center()
-                                .justify_center()
+                                .gap(px(6.))
                                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                     if *hovered {
                                         this.on_fullscreen_pill_hotzone_hover(cx);
                                     }
                                 }))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                                 .child(
                                     div()
-                                        .w(px(32.))
-                                        .h(px(2.))
+                                        .flex_none()
+                                        .size(px(6.))
                                         .rounded_full()
-                                        .bg(rgba(0xffffff38)),
+                                        .bg(fs_status_dot),
+                                )
+                                .child(
+                                    div()
+                                        .max_w(px(136.))
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::chrome_text_primary())
+                                        .child(info.host_name.clone()),
+                                )
+                                .when(fs_health.is_alert, |strip| {
+                                    strip.child(
+                                        div()
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(10.5))
+                                            .text_color(theme::chrome_status_warning())
+                                            .child(fs_health.compact_label.clone()),
+                                    )
+                                })
+                                .when_some(fs_owner, |strip, owner| {
+                                    strip
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(theme::chrome_status_positive())
+                                                .child(owner),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("fsp-compact-takeover")
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(theme::RADIUS_XS))
+                                                .bg(theme::chrome_status_stop_bg())
+                                                .text_size(px(10.5))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme::chrome_status_stop())
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.take_over_session(
+                                                        &fs_sid_takeover_compact,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("Take over · Esc"),
+                                        )
+                                })
+                                .when_some(fs_rec, |strip, hms| {
+                                    strip.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .size(px(5.5))
+                                                    .rounded_full()
+                                                    .bg(theme::chrome_status_stop()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme::chrome_status_stop())
+                                                    .child(hms),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("fsp-compact-exit")
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .text_size(px(10.5))
+                                        .text_color(theme::chrome_text_secondary())
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(theme::chrome_hover_bg())
+                                                .text_color(theme::chrome_text_primary())
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_fullscreen_mode(window, cx);
+                                        }))
+                                        .child("Exit (F11)"),
                                 ),
                         ),
                 )

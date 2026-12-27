@@ -29,6 +29,17 @@ const PENCIL_SVG: &[u8] = include_bytes!("../assets/icons/pencil.svg");
 const CLOCK_SVG: &[u8] = include_bytes!("../assets/icons/clock.svg");
 const TRASH_SVG: &[u8] = include_bytes!("../assets/icons/trash.svg");
 const ELLIPSIS_SVG: &[u8] = include_bytes!("../assets/icons/ellipsis.svg");
+const HOUSE_SVG: &[u8] = include_bytes!("../assets/icons/house.svg");
+const SIGNAL_SVG: &[u8] = include_bytes!("../assets/icons/signal.svg");
+const MONITOR_SVG: &[u8] = include_bytes!("../assets/icons/monitor.svg");
+const CAMERA_SVG: &[u8] = include_bytes!("../assets/icons/camera.svg");
+const VIDEO_SVG: &[u8] = include_bytes!("../assets/icons/video.svg");
+const CROSSHAIR_SVG: &[u8] = include_bytes!("../assets/icons/crosshair.svg");
+const LAYERS_SVG: &[u8] = include_bytes!("../assets/icons/layers.svg");
+const MAXIMIZE_2_SVG: &[u8] = include_bytes!("../assets/icons/maximize-2.svg");
+const MINIMIZE_2_SVG: &[u8] = include_bytes!("../assets/icons/minimize-2.svg");
+const WIFI_OFF_SVG: &[u8] = include_bytes!("../assets/icons/wifi-off.svg");
+const CIRCLE_STOP_SVG: &[u8] = include_bytes!("../assets/icons/circle-stop.svg");
 
 const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/circle-help.svg", CIRCLE_HELP_SVG),
@@ -58,6 +69,17 @@ const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/clock.svg", CLOCK_SVG),
     ("icons/trash.svg", TRASH_SVG),
     ("icons/ellipsis.svg", ELLIPSIS_SVG),
+    ("icons/house.svg", HOUSE_SVG),
+    ("icons/signal.svg", SIGNAL_SVG),
+    ("icons/monitor.svg", MONITOR_SVG),
+    ("icons/camera.svg", CAMERA_SVG),
+    ("icons/video.svg", VIDEO_SVG),
+    ("icons/crosshair.svg", CROSSHAIR_SVG),
+    ("icons/layers.svg", LAYERS_SVG),
+    ("icons/maximize-2.svg", MAXIMIZE_2_SVG),
+    ("icons/minimize-2.svg", MINIMIZE_2_SVG),
+    ("icons/wifi-off.svg", WIFI_OFF_SVG),
+    ("icons/circle-stop.svg", CIRCLE_STOP_SVG),
 ];
 
 /// Composite GPUI asset source serving VersyxDesk's bundled Lucide SVG icons
@@ -118,6 +140,17 @@ pub enum VersyxIcon {
     Clock,
     Trash,
     Ellipsis,
+    House,
+    Signal,
+    Monitor,
+    Camera,
+    Video,
+    Crosshair,
+    Layers,
+    Maximize2,
+    Minimize2,
+    WifiOff,
+    CircleStop,
 }
 
 impl IconNamed for VersyxIcon {
@@ -150,6 +183,17 @@ impl IconNamed for VersyxIcon {
             Self::Clock => "icons/clock.svg".into(),
             Self::Trash => "icons/trash.svg".into(),
             Self::Ellipsis => "icons/ellipsis.svg".into(),
+            Self::House => "icons/house.svg".into(),
+            Self::Signal => "icons/signal.svg".into(),
+            Self::Monitor => "icons/monitor.svg".into(),
+            Self::Camera => "icons/camera.svg".into(),
+            Self::Video => "icons/video.svg".into(),
+            Self::Crosshair => "icons/crosshair.svg".into(),
+            Self::Layers => "icons/layers.svg".into(),
+            Self::Maximize2 => "icons/maximize-2.svg".into(),
+            Self::Minimize2 => "icons/minimize-2.svg".into(),
+            Self::WifiOff => "icons/wifi-off.svg".into(),
+            Self::CircleStop => "icons/circle-stop.svg".into(),
         }
     }
 }
@@ -188,6 +232,17 @@ mod tests {
             (VersyxIcon::Clock, "icons/clock.svg"),
             (VersyxIcon::Trash, "icons/trash.svg"),
             (VersyxIcon::Ellipsis, "icons/ellipsis.svg"),
+            (VersyxIcon::House, "icons/house.svg"),
+            (VersyxIcon::Signal, "icons/signal.svg"),
+            (VersyxIcon::Monitor, "icons/monitor.svg"),
+            (VersyxIcon::Camera, "icons/camera.svg"),
+            (VersyxIcon::Video, "icons/video.svg"),
+            (VersyxIcon::Crosshair, "icons/crosshair.svg"),
+            (VersyxIcon::Layers, "icons/layers.svg"),
+            (VersyxIcon::Maximize2, "icons/maximize-2.svg"),
+            (VersyxIcon::Minimize2, "icons/minimize-2.svg"),
+            (VersyxIcon::WifiOff, "icons/wifi-off.svg"),
+            (VersyxIcon::CircleStop, "icons/circle-stop.svg"),
         ];
 
         for (icon, expected_path) in icons {

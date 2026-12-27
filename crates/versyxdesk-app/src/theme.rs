@@ -153,8 +153,284 @@ pub fn bg_modal() -> Hsla {
 }
 
 pub const RADIUS_XS: f32 = 3.0; // Micro badges, inline tags, swatches
-pub const RADIUS_SM: f32 = 4.0; // Buttons, toolbar actions, selected switches, inputs, menu rows
-pub const RADIUS_MD: f32 = 6.0; // Cards, popovers, panels, dialogs
+pub const RADIUS_SM: f32 = 4.0; // Buttons, toolbar actions, tabs, selected switches, inputs, menu rows
+pub const RADIUS_MD: f32 = 6.0; // Cards, segmented groups, panels, dialogs
+pub const RADIUS_LG: f32 = 8.0; // Floating popover menus (v1.0 chrome spec)
+
+// ==================== v1.0 Title Bar & Session Row Chrome Tokens ====================
+// Design Specification v1.0 §09:
+// Title #0E0F10 · Row #151617 · Selection #353739 · Divider #303234
+// Text #F3F4F5 · Secondary #A5A9B0 · Positive #72E2AC · Warning #FFD28B · Stop #FF928A
+// Automatically adapts to Windows High Contrast system colors when enabled.
+
+#[derive(Debug, Clone, Copy)]
+struct AccessibilityVisualState {
+    high_contrast: bool,
+    reduced_motion: bool,
+    sys_window: Hsla,
+    sys_window_text: Hsla,
+    sys_highlight: Hsla,
+    sys_highlight_text: Hsla,
+    sys_gray_text: Hsla,
+    sys_btn_face: Hsla,
+}
+
+static A11Y_VISUAL_STATE: std::sync::RwLock<Option<AccessibilityVisualState>> =
+    std::sync::RwLock::new(None);
+
+#[cfg(windows)]
+fn colorref_to_hsla(colorref: u32) -> Hsla {
+    let r = (colorref & 0xff) as u8;
+    let g = ((colorref >> 8) & 0xff) as u8;
+    let b = ((colorref >> 16) & 0xff) as u8;
+    let packed = ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xff;
+    rgba(packed).into()
+}
+
+#[cfg(windows)]
+fn query_windows_accessibility_visual_state() -> AccessibilityVisualState {
+    use windows::Win32::Graphics::Gdi::{
+        COLOR_BTNFACE, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
+        COLOR_WINDOWTEXT, GetSysColor,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        SystemParametersInfoW,
+    };
+
+    #[repr(C)]
+    struct HighContrastW {
+        cb_size: u32,
+        dw_flags: u32,
+        lpsz_default_scheme: *mut u16,
+    }
+    const HCF_HIGHCONTRASTON: u32 = 0x0000_0001;
+
+    let mut hc = HighContrastW {
+        cb_size: std::mem::size_of::<HighContrastW>() as u32,
+        dw_flags: 0,
+        lpsz_default_scheme: std::ptr::null_mut(),
+    };
+    let high_contrast = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cb_size,
+            Some(&mut hc as *mut HighContrastW as *mut std::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+            && (hc.dw_flags & HCF_HIGHCONTRASTON) != 0
+    };
+
+    let mut anim_enabled: i32 = 1;
+    let reduced_motion = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut anim_enabled as *mut i32 as *mut std::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+            && anim_enabled == 0
+    };
+
+    let sys_window = colorref_to_hsla(unsafe { GetSysColor(COLOR_WINDOW) });
+    let sys_window_text = colorref_to_hsla(unsafe { GetSysColor(COLOR_WINDOWTEXT) });
+    let sys_highlight = colorref_to_hsla(unsafe { GetSysColor(COLOR_HIGHLIGHT) });
+    let sys_highlight_text = colorref_to_hsla(unsafe { GetSysColor(COLOR_HIGHLIGHTTEXT) });
+    let sys_gray_text = colorref_to_hsla(unsafe { GetSysColor(COLOR_GRAYTEXT) });
+    let sys_btn_face = colorref_to_hsla(unsafe { GetSysColor(COLOR_BTNFACE) });
+
+    AccessibilityVisualState {
+        high_contrast,
+        reduced_motion,
+        sys_window,
+        sys_window_text,
+        sys_highlight,
+        sys_highlight_text,
+        sys_gray_text,
+        sys_btn_face,
+    }
+}
+
+#[cfg(not(windows))]
+fn query_windows_accessibility_visual_state() -> AccessibilityVisualState {
+    AccessibilityVisualState {
+        high_contrast: false,
+        reduced_motion: false,
+        sys_window: rgba(0x0e0f10ff).into(),
+        sys_window_text: rgba(0xf3f4f5ff).into(),
+        sys_highlight: rgba(0x353739ff).into(),
+        sys_highlight_text: rgba(0xf3f4f5ff).into(),
+        sys_gray_text: rgba(0xa5a9b0ff).into(),
+        sys_btn_face: rgba(0x151617ff).into(),
+    }
+}
+
+/// Refreshes cached Windows High Contrast & Reduced Motion flags (call on startup & window activation).
+pub fn refresh_system_accessibility_visuals() {
+    let next = query_windows_accessibility_visual_state();
+    if let Ok(mut guard) = A11Y_VISUAL_STATE.write() {
+        *guard = Some(next);
+    }
+}
+
+fn a11y_state() -> Option<AccessibilityVisualState> {
+    if let Ok(guard) = A11Y_VISUAL_STATE.read()
+        && let Some(st) = *guard
+    {
+        return Some(st);
+    }
+    let next = query_windows_accessibility_visual_state();
+    if let Ok(mut guard) = A11Y_VISUAL_STATE.write() {
+        *guard = Some(next);
+    }
+    Some(next)
+}
+
+pub fn is_high_contrast_enabled() -> bool {
+    a11y_state().is_some_and(|s| s.high_contrast)
+}
+
+#[allow(dead_code)]
+pub fn is_reduced_motion_enabled() -> bool {
+    a11y_state().is_some_and(|s| s.reduced_motion)
+}
+
+pub fn chrome_title_bg() -> Hsla {
+    if let Some(s) = a11y_state()
+        && s.high_contrast
+    {
+        return s.sys_window;
+    }
+    rgba(0x0e0f10ff).into()
+}
+
+pub fn chrome_row_bg() -> Hsla {
+    if let Some(s) = a11y_state()
+        && s.high_contrast
+    {
+        return s.sys_btn_face;
+    }
+    rgba(0x151617ff).into()
+}
+
+pub fn chrome_selection_bg() -> Hsla {
+    if let Some(s) = a11y_state()
+        && s.high_contrast
+    {
+        return s.sys_highlight;
+    }
+    rgba(0x353739ff).into()
+}
+
+pub fn chrome_hover_bg() -> Hsla {
+    if let Some(s) = a11y_state()
+        && s.high_contrast
+    {
+        return s.sys_highlight;
+    }
+    rgba(0xffffff12).into()
+}
+
+pub fn chrome_pressed_bg() -> Hsla {
+    if let Some(s) = a11y_state()
+        && s.high_contrast
+    {
+        return s.sys_highlight;
+    }
+    rgba(0x08090aff).into()
+}
+
+pub fn chrome_divider() -> Hsla {
+    if let Some(s) = a11y_state()
+        && s.high_contrast
+    {
+        return s.sys_window_text;
+    }
+    rgba(0x303234ff).into()
+}
+
+pub fn chrome_text_primary() -> Hsla {
+    if let Some(s) = a11y_state()
+        && s.high_contrast
+    {
+        return s.sys_window_text;
+    }
+    rgba(0xf3f4f5ff).into()
+}
+
+pub fn chrome_text_selected() -> Hsla {
+    if let Some(s) = a11y_state()
+        && s.high_contrast
+    {
+        return s.sys_highlight_text;
+    }
+    rgba(0xf3f4f5ff).into()
+}
+
+pub fn chrome_text_secondary() -> Hsla {
+    if let Some(s) = a11y_state()
+        && s.high_contrast
+    {
+        return s.sys_window_text;
+    }
+    rgba(0xa5a9b0ff).into()
+}
+
+pub fn chrome_text_disabled() -> Hsla {
+    if let Some(s) = a11y_state()
+        && s.high_contrast
+    {
+        return s.sys_gray_text;
+    }
+    rgba(0x6d7178ff).into()
+}
+
+pub fn chrome_status_positive() -> Hsla {
+    rgba(0x72e2acff).into()
+}
+
+pub fn chrome_status_positive_bg() -> Hsla {
+    rgba(0x72e2ac1f).into()
+}
+
+pub fn chrome_status_positive_border() -> Hsla {
+    rgba(0x72e2ac55).into()
+}
+
+pub fn chrome_status_warning() -> Hsla {
+    rgba(0xffd28bff).into()
+}
+
+pub fn chrome_status_warning_bg() -> Hsla {
+    rgba(0xffd28b22).into()
+}
+
+pub fn chrome_status_warning_border() -> Hsla {
+    rgba(0xffd28b60).into()
+}
+
+pub fn chrome_status_stop() -> Hsla {
+    rgba(0xff928aff).into()
+}
+
+pub fn chrome_status_stop_bg() -> Hsla {
+    rgba(0xff928a24).into()
+}
+
+pub fn chrome_status_stop_border() -> Hsla {
+    rgba(0xff928a66).into()
+}
+
+pub fn chrome_focus_ring() -> Hsla {
+    if let Some(s) = a11y_state()
+        && s.high_contrast
+    {
+        return s.sys_highlight;
+    }
+    rgba(0xf3f4f5d9).into()
+}
 
 pub fn bg_white_03() -> Hsla {
     rgba(0xffffff09).into()
@@ -255,10 +531,6 @@ pub fn amber_300() -> Hsla {
 }
 pub fn amber_200() -> Hsla {
     rgba(0xfde68aff).into()
-}
-/// Refined muted warm amber foreground for borderless special actions (e.g., CAD).
-pub fn amber_fg_muted() -> Hsla {
-    rgba(0xd9a85cff).into()
 }
 pub fn amber_hover_bg() -> Hsla {
     rgba(0xd9a85c1a).into()

@@ -14,6 +14,9 @@
 use crate::assets::VersyxIcon;
 use crate::state::{AnnotationToolMode, VaultModalTab, VersyxDeskWorkbench, format_host_port};
 use crate::theme::{self, ScaleMode, SidebarTab};
+use crate::topbar::commands::{
+    ChromeCommandId, CommandEvalContext, dispatch_command, evaluate_command,
+};
 use crate::{ViewportShiftTab, ViewportTab};
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
@@ -80,8 +83,8 @@ pub enum PaletteAction {
     ToggleFullscreen,
     ToggleAudioMute,
     RequestKeyframe,
-    MatchViewportResolution,
-    ReconnectSession,
+    ChromeCommand(ChromeCommandId),
+    DisconnectActiveSession,
     SendKeyDeckChord { keys: Vec<String> },
     TriggerPlaybook(Box<Playbook>),
     OpenAddHost,
@@ -268,11 +271,108 @@ pub fn build_palette_items(
         });
     }
 
-    // 2. Live Session Controls (only when attached)
+    // 2. Live Session Controls (only when attached — evaluated via shared topbar::commands registry
+    //    so toolbar buttons, overflow menus, and Command Palette always agree on availability!)
     if let Some(info) = active_info {
         let is_native = info.protocol == HostProtocol::Native;
-        let can_record = info.connected && is_native && info.video_codec_supported;
-        if can_record {
+        let eval_ctx = CommandEvalContext::from_workbench(wb, Some(info), wb.is_fullscreen);
+
+        if evaluate_command(ChromeCommandId::TakeOverSession, &eval_ctx).enabled {
+            items.push(PaletteItem {
+                id: "ctrl:takeover".into(),
+                category: PaletteCategory::Control,
+                title: format!("Take Over Control on {}", info.host_name),
+                subtitle: "Stop active AI agents and immediately reclaim remote input".into(),
+                keywords: "take over stop agent emergency reclaim input esc".into(),
+                shortcut_hint: Some("Esc".into()),
+                badge_override: Some("STOP".into()),
+                reachability: None,
+                action: PaletteAction::ChromeCommand(ChromeCommandId::TakeOverSession),
+            });
+        }
+
+        for (cmd, id, title, sub, kw, sc) in [
+            (
+                ChromeCommandId::SendWin,
+                "ctrl:input-win",
+                "Send Windows Key",
+                "Open Start menu on the selected remote host",
+                "input win start key hotkey",
+                Some("Win"),
+            ),
+            (
+                ChromeCommandId::SendRun,
+                "ctrl:input-run",
+                "Send Run Dialog (Win + R)",
+                "Open Windows Run dialog on the selected remote host",
+                "input run win+r dialog hotkey",
+                Some("Win+R"),
+            ),
+            (
+                ChromeCommandId::SendCad,
+                "ctrl:input-cad",
+                "Send Ctrl + Alt + Del",
+                "Send Secure Attention Sequence (Direct RDP)",
+                "input cad ctrl alt del security screen",
+                Some("CAD"),
+            ),
+            (
+                ChromeCommandId::OpenClipboard,
+                "ctrl:input-clipboard",
+                "Open Clipboard Sync",
+                "Inspect, push, or pull remote text & PNG clipboard",
+                "clipboard copy paste sync image",
+                None,
+            ),
+            (
+                ChromeCommandId::SavePng,
+                "ctrl:capture-png",
+                "Save PNG Snapshot",
+                "Save a lossless PNG screenshot of the remote desktop",
+                "capture png screenshot snapshot save image",
+                None,
+            ),
+            (
+                ChromeCommandId::OpenZonesSettings,
+                "ctrl:overlays-zones",
+                "Regions & Protected Zones",
+                "Toggle overlays or draw Saved Regions / No-Click Zones",
+                "overlays zones regions protected no-click draw",
+                None,
+            ),
+            (
+                ChromeCommandId::ToggleSideBySide,
+                "ctrl:side-by-side",
+                "Toggle Side-by-Side Multi-Monitor View",
+                "View multiple remote monitors simultaneously in one stage",
+                "monitors multi display side by side",
+                None,
+            ),
+            (
+                ChromeCommandId::OpenAudioOptions,
+                "ctrl:audio-options",
+                "Open Remote Audio Volume & Options",
+                "Adjust remote audio volume slider, mute, and presets",
+                "audio volume slider options sound speaker",
+                None,
+            ),
+        ] {
+            if evaluate_command(cmd, &eval_ctx).enabled {
+                items.push(PaletteItem {
+                    id: id.into(),
+                    category: PaletteCategory::Control,
+                    title: title.into(),
+                    subtitle: sub.into(),
+                    keywords: kw.into(),
+                    shortcut_hint: sc.map(str::to_string),
+                    badge_override: None,
+                    reachability: None,
+                    action: PaletteAction::ChromeCommand(cmd),
+                });
+            }
+        }
+
+        if evaluate_command(ChromeCommandId::ToggleVideoRecording, &eval_ctx).enabled {
             let recording = info.video_recording.as_ref().is_some_and(|r| r.recording);
             items.push(PaletteItem {
                 id: "ctrl:record-video".into(),
@@ -459,6 +559,25 @@ pub fn build_palette_items(
             reachability: None,
             action: PaletteAction::CycleScaleMode,
         });
+        for (cmd, id, title, kw) in [
+            (ChromeCommandId::SetScaleFit, "ctrl:scale-fit", "Scale: Fit to Window", "scale fit"),
+            (ChromeCommandId::SetScaleFill, "ctrl:scale-fill", "Scale: Fill Window", "scale fill"),
+            (ChromeCommandId::SetScaleNative, "ctrl:scale-1to1", "Scale: 1:1 Native Pixels", "scale 1:1 native"),
+        ] {
+            if !evaluate_command(cmd, &eval_ctx).active {
+                items.push(PaletteItem {
+                    id: id.into(),
+                    category: PaletteCategory::Control,
+                    title: title.into(),
+                    subtitle: "Switch remote viewport scaling mode".into(),
+                    keywords: kw.into(),
+                    shortcut_hint: None,
+                    badge_override: None,
+                    reachability: None,
+                    action: PaletteAction::ChromeCommand(cmd),
+                });
+            }
+        }
 
         for (mode, label, desc) in [
             (ControlMode::Human, "Control Mode: Human", "Full human input, AI paused"),
@@ -535,7 +654,7 @@ pub fn build_palette_items(
                 reachability: None,
                 action: PaletteAction::RequestKeyframe,
             });
-            if info.display_resize_supported && info.display_resize_allowed {
+            if evaluate_command(ChromeCommandId::MatchViewportResolution, &eval_ctx).enabled {
                 items.push(PaletteItem {
                     id: "ctrl:match-res".into(),
                     category: PaletteCategory::Control,
@@ -545,21 +664,34 @@ pub fn build_palette_items(
                     shortcut_hint: None,
                     badge_override: None,
                     reachability: None,
-                    action: PaletteAction::MatchViewportResolution,
+                    action: PaletteAction::ChromeCommand(ChromeCommandId::MatchViewportResolution),
                 });
             }
         }
 
+        if evaluate_command(ChromeCommandId::ReconnectSession, &eval_ctx).enabled {
+            items.push(PaletteItem {
+                id: "ctrl:reconnect".into(),
+                category: PaletteCategory::Control,
+                title: format!("Reconnect {}", info.host_name),
+                subtitle: "Tear down and re-establish transport connection".into(),
+                keywords: "reconnect restart connection refresh".into(),
+                shortcut_hint: None,
+                badge_override: None,
+                reachability: None,
+                action: PaletteAction::ChromeCommand(ChromeCommandId::ReconnectSession),
+            });
+        }
         items.push(PaletteItem {
-            id: "ctrl:reconnect".into(),
-            category: PaletteCategory::Control,
-            title: format!("Reconnect {}", info.host_name),
-            subtitle: "Tear down and re-establish transport connection".into(),
-            keywords: "reconnect restart connection refresh".into(),
+            id: "ctrl:disconnect".into(),
+            category: PaletteCategory::Session,
+            title: format!("Disconnect {}", info.host_name),
+            subtitle: "Close this session tab (prompts if active work is running)".into(),
+            keywords: "disconnect close end session tab".into(),
             shortcut_hint: None,
             badge_override: None,
             reachability: None,
-            action: PaletteAction::ReconnectSession,
+            action: PaletteAction::DisconnectActiveSession,
         });
     }
 
@@ -952,7 +1084,8 @@ pub fn execute_palette_action(
             }
         }
         PaletteAction::ClearAnnotations => {
-            wb.clear_annotations(cx);
+            let sid = wb.active_session_id.clone();
+            dispatch_command(wb, ChromeCommandId::ClearAnnotations, sid.as_deref(), window, cx);
         }
         PaletteAction::ToggleSupportChat => {
             wb.toggle_support_chat(window, cx);
@@ -1022,12 +1155,28 @@ pub fn execute_palette_action(
                 wb.show_toast("Requested fresh video keyframe", "info", cx);
             }
         }
-        PaletteAction::MatchViewportResolution => {
-            wb.match_viewport_display_resolution(window, cx);
+        PaletteAction::ChromeCommand(cmd) => {
+            let sid = wb.active_session_id.clone();
+            dispatch_command(wb, cmd, sid.as_deref(), window, cx);
+            if matches!(
+                cmd,
+                ChromeCommandId::OpenClipboard
+                    | ChromeCommandId::OpenGridSettings
+                    | ChromeCommandId::OpenZonesSettings
+                    | ChromeCommandId::OpenAudioOptions
+                    | ChromeCommandId::ToggleSupportChat
+                    | ChromeCommandId::ToggleRemoteShell
+                    | ChromeCommandId::ToggleFileBrowser
+                    | ChromeCommandId::ReconnectSession
+            ) {
+                deferred_restore_focus = false;
+            }
         }
-        PaletteAction::ReconnectSession => {
-            wb.reconnect_active_session(window, cx);
-            deferred_restore_focus = false;
+        PaletteAction::DisconnectActiveSession => {
+            if let Some(sid) = wb.active_session_id.clone() {
+                wb.request_close_session_tab(&sid, None, window, cx);
+                deferred_restore_focus = false;
+            }
         }
         PaletteAction::SendKeyDeckChord { keys } => {
             wb.send_human_hotkey_strings(&keys, cx);

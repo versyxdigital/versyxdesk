@@ -98,7 +98,7 @@ use versyxdesk_core::store::vault::{
     check_windows_hello_availability, validate_new_passphrase, verify_windows_hello,
 };
 use versyxdesk_core::types::{
-    ActionSequenceStepInput, ActionSource, AgentRunState, AgentRunStatus, AgentWindowTarget,
+    ActionSequenceStepInput, ActionSource, ActiveInputLease, AgentRunState, AgentRunStatus, AgentWindowTarget,
     AutonomyMode, ControlMode, ConversationThread, CoopBoardKind, DesktopAction, DvrExportFormat,
     DvrExportOptions,
     FileTransferProgressInfo, FileTransferState, FleetDispatchRun, FleetDispatchStatus,
@@ -1686,6 +1686,108 @@ pub fn compute_viewport_pen_exclusion_rects(
     [top_hud, bottom_hud, chat_drawer, annot_toolbar, shell_drawer]
 }
 
+/// Per-session isolated UI view preferences restored whenever switching tabs (Spec v1.0 §10 & AC 05).
+#[derive(Debug, Clone)]
+pub struct SessionViewState {
+    pub scale_mode: ScaleMode,
+    pub show_grid: bool,
+    pub show_overlays: bool,
+    pub support_chat_open: bool,
+    pub shell_drawer_open: bool,
+    pub last_focused_seq: u64,
+}
+
+/// Active floating popover / menu anchored beneath the Title Bar or Session Row.
+/// Replacing scattered booleans guarantees mutually exclusive menus and clean dismissal on host switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveChromePopover {
+    ConnectionDiagnostics,
+    ModeMenu,
+    InputMenu,
+    ScalingMenu,
+    MoreMenu,
+    RecordingControls,
+    SessionOverflowPicker,
+    NewSessionPicker,
+    TabContextMenu { session_id: String },
+    TabCloseConfirm { session_id: String },
+    Clipboard,
+    Grid,
+    Zones,
+    Audio,
+    Help,
+}
+
+/// Stable keyboard focus target across both chrome rows (preserved by ID across layout resizes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChromeFocusTarget {
+    Brand,
+    ConnectionStatus,
+    Mode(ControlMode),
+    ModeDropdown,
+    TakeOver,
+    Recording,
+    Input,
+    Scaling,
+    More,
+    CommandPalette,
+    Help,
+    HomeTab,
+    SessionTab(String),
+    OverflowPicker,
+    NewSession,
+    Panel(crate::topbar::PanelItemKind),
+}
+
+/// Human takeover acknowledgment lifecycle per session (Spec v1.0 §06).
+#[derive(Debug, Clone)]
+pub enum TakeoverUiState {
+    Pending { started_at: Instant },
+    Failed { message: String },
+}
+
+/// Video recording transitional/error UI states distinct from active recording timer (Spec v1.0 §07).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordingUiPhase {
+    Starting,
+    Finishing,
+    Failed { host_name: String, reason: String },
+}
+
+/// Rolling 5-second QUIC packet-loss tracker per session for transport degradation checks.
+#[derive(Debug, Clone)]
+pub struct QuicLossTracker {
+    pub window_started: Instant,
+    pub baseline_lost: u64,
+    pub recent_delta: u64,
+}
+
+impl QuicLossTracker {
+    pub fn update(&mut self, cumulative_lost: u64, now: Instant) -> u64 {
+        if now.duration_since(self.window_started) >= Duration::from_secs(5) {
+            self.window_started = now;
+            self.baseline_lost = cumulative_lost;
+            self.recent_delta = 0;
+        } else {
+            self.recent_delta = cumulative_lost.saturating_sub(self.baseline_lost);
+        }
+        self.recent_delta
+    }
+}
+
+/// Computes the next session tab to activate after closing `closing_sid`:
+/// right neighbor first, then left neighbor, then `None` (Home) per Spec v1.0 §05.
+pub fn pick_next_tab_after_close(session_ids: &[String], closing_sid: &str) -> Option<String> {
+    let idx = session_ids.iter().position(|id| id == closing_sid)?;
+    if idx + 1 < session_ids.len() {
+        Some(session_ids[idx + 1].clone())
+    } else if idx > 0 {
+        Some(session_ids[idx - 1].clone())
+    } else {
+        None
+    }
+}
+
 pub struct VersyxDeskWorkbench {
     pub tokio_rt: Arc<tokio::runtime::Runtime>,
     pub server_bind_host: String,
@@ -1822,9 +1924,7 @@ pub struct VersyxDeskWorkbench {
     // View controls
     pub scale_mode: ScaleMode,
     pub show_grid: bool,
-    pub grid_popover_open: bool,
     pub show_overlays: bool,
-    pub zones_popover_open: bool,
     pub hovered_overlay: Option<OverlayHighlightTarget>,
     pub viewport_draw: Option<ViewportDrawState>,
     pub draw_name_input: Entity<InputState>,
@@ -1847,12 +1947,26 @@ pub struct VersyxDeskWorkbench {
     pub sidebar_tab: SidebarTab,
     pub providers_subtab: ProvidersSubTab,
     pub sidebar_resizable: Entity<ResizableState>,
-    pub clipboard_popover_open: bool,
-    pub telemetry_popover_open: bool,
-    pub display_popover_open: bool,
-    pub host_switcher_open: bool,
-    pub help_popover_open: bool,
-    pub audio_popover_open: bool,
+
+    // v1.0 Title Bar & Session Row chrome state, popovers, focus & per-session isolation
+    pub active_chrome_popover: Option<ActiveChromePopover>,
+    pub popover_anchor_x: Option<f32>,
+    pub popover_selected_idx: usize,
+    pub popover_opener_focus: Option<ChromeFocusTarget>,
+    pub chrome_focus: FocusHandle,
+    pub chrome_focus_target: Option<ChromeFocusTarget>,
+    pub chrome_layout_resolver: crate::topbar::ChromeLayoutResolver,
+    pub chrome_measure_cache: crate::topbar::ChromeMeasureCache,
+    pub last_chrome_layout: Option<crate::topbar::ResolvedChromeLayout>,
+    pub session_picker_input: Entity<InputState>,
+    pub new_session_picker_input: Entity<InputState>,
+    pub pressed_tab_id: Option<String>,
+    pub session_view_states: HashMap<String, SessionViewState>,
+    session_focus_seq_counter: u64,
+    pub taking_over_sessions: HashMap<String, TakeoverUiState>,
+    pub recording_ui_phase: HashMap<String, RecordingUiPhase>,
+    quic_loss_trackers: HashMap<String, QuicLossTracker>,
+    last_synced_window_title: String,
 
     // Mission Control Scale (instant search, tag filtering/grouping, optional reachability probes)
     pub mc_search_input: Entity<InputState>,
@@ -2077,6 +2191,7 @@ pub struct VersyxDeskWorkbench {
     // Multi-agent collaboration & Shared Coordination Board UI state
     pub selected_agent_run_id: Option<String>,
     pub session_coop_snapshot: Option<SessionCoopSnapshot>,
+    pub all_session_leases: HashMap<String, ActiveInputLease>,
     pub session_windows_cache: Vec<RemoteWindowInfo>,
     pub session_windows_loading: bool,
     pub session_windows_fetched: bool,
@@ -2638,6 +2753,12 @@ impl VersyxDeskWorkbench {
         let mc_search_input = single_input("Search targets or tags…", "", false, window, cx);
         let command_palette_input =
             single_input("Jump to session, target, playbook, or action…", "", false, window, cx);
+        let session_picker_input =
+            single_input("Filter open sessions…", "", false, window, cx);
+        let new_session_picker_input =
+            single_input("Search saved PCs or tags…", "", false, window, cx);
+        let chrome_focus = cx.focus_handle();
+        crate::theme::refresh_system_accessibility_visuals();
         let initial_escape_chord = cfg.ui.keyboard_grab_escape_chord;
         let initial_auto_grab = cfg.ui.auto_grab_in_fullscreen;
         let initial_pill_pinned = cfg.ui.fullscreen_pill_pinned;
@@ -2815,9 +2936,7 @@ impl VersyxDeskWorkbench {
             tick_counter: 0,
             scale_mode: ScaleMode::Fit,
             show_grid: false,
-            grid_popover_open: false,
             show_overlays: initial_show_overlays,
-            zones_popover_open: false,
             hovered_overlay: None,
             viewport_draw: None,
             draw_name_input,
@@ -2840,12 +2959,24 @@ impl VersyxDeskWorkbench {
             sidebar_tab: SidebarTab::Agent,
             providers_subtab: initial_subtab,
             sidebar_resizable,
-            clipboard_popover_open: false,
-            telemetry_popover_open: false,
-            display_popover_open: false,
-            host_switcher_open: false,
-            help_popover_open: false,
-            audio_popover_open: false,
+            active_chrome_popover: None,
+            popover_anchor_x: None,
+            popover_selected_idx: 0,
+            popover_opener_focus: None,
+            chrome_focus,
+            chrome_focus_target: None,
+            chrome_layout_resolver: crate::topbar::ChromeLayoutResolver::new(),
+            chrome_measure_cache: crate::topbar::ChromeMeasureCache::new(),
+            last_chrome_layout: None,
+            session_picker_input,
+            new_session_picker_input,
+            pressed_tab_id: None,
+            session_view_states: HashMap::new(),
+            session_focus_seq_counter: 0,
+            taking_over_sessions: HashMap::new(),
+            recording_ui_phase: HashMap::new(),
+            quic_loss_trackers: HashMap::new(),
+            last_synced_window_title: "VersyxDesk — Versyx Digital".to_string(),
             mc_search_input,
             mc_selected_tag: None,
             mc_group_by_tag: initial_mc_group_by_tag,
@@ -3027,6 +3158,7 @@ impl VersyxDeskWorkbench {
             pending_clear_file_browser_inputs: false,
             selected_agent_run_id: None,
             session_coop_snapshot: None,
+            all_session_leases: HashMap::new(),
             session_windows_cache: Vec::new(),
             session_windows_loading: false,
             session_windows_fetched: false,
@@ -3213,6 +3345,8 @@ impl VersyxDeskWorkbench {
                 this.commit_audio_volume_drag(cx);
                 this.abort_active_draw_drag(cx);
             } else {
+                // Refresh High Contrast / Reduced Motion flags on activation.
+                crate::theme::refresh_system_accessibility_visuals();
                 // Re-sync local CapsLock state without synthesizing a phantom remote CAPS_LOCK tap,
                 // and reset hook state ONLY if focus previously left VersyxDesk (preserving held
                 // `LWin` across same-app main <-> pop-out transitions).
@@ -3300,6 +3434,136 @@ impl VersyxDeskWorkbench {
             if key.eq_ignore_ascii_case("escape")
                 && let Ok(handled) =
                     wb_weak_keys.update(cx, |this, cx| this.handle_global_escape(window, cx))
+                && handled
+            {
+                cx.stop_propagation();
+            } else if wb_weak_keys
+                .update(cx, |this, _| {
+                    matches!(
+                        this.active_chrome_popover,
+                        Some(
+                            ActiveChromePopover::ModeMenu
+                                | ActiveChromePopover::InputMenu
+                                | ActiveChromePopover::MoreMenu
+                                | ActiveChromePopover::Help
+                        )
+                    )
+                })
+                .unwrap_or(false)
+                && !evt.keystroke.modifiers.control
+                && !evt.keystroke.modifiers.alt
+                && !evt.keystroke.modifiers.platform
+                && (key.eq_ignore_ascii_case("up")
+                    || key.eq_ignore_ascii_case("arrowup")
+                    || key.eq_ignore_ascii_case("down")
+                    || key.eq_ignore_ascii_case("arrowdown")
+                    || key.eq_ignore_ascii_case("enter")
+                    || key.eq_ignore_ascii_case("return")
+                    || key.eq_ignore_ascii_case("space"))
+            {
+                let is_up =
+                    key.eq_ignore_ascii_case("up") || key.eq_ignore_ascii_case("arrowup");
+                let is_down =
+                    key.eq_ignore_ascii_case("down") || key.eq_ignore_ascii_case("arrowdown");
+                let _ = wb_weak_keys.update(cx, |this, cx| {
+                    if is_up {
+                        this.move_popover_selection(-1, cx);
+                    } else if is_down {
+                        this.move_popover_selection(1, cx);
+                    } else {
+                        this.activate_selected_popover_item(window, cx);
+                        this.suppress_enter_keyup();
+                    }
+                });
+                cx.stop_propagation();
+            } else if wb_weak_keys
+                .update(cx, |this, _| {
+                    this.chrome_focus.is_focused(window) && !this.has_blocking_modal_or_popover()
+                })
+                .unwrap_or(false)
+                && !evt.keystroke.modifiers.control
+                && !evt.keystroke.modifiers.alt
+                && !evt.keystroke.modifiers.platform
+                && (key.eq_ignore_ascii_case("tab")
+                    || key.eq_ignore_ascii_case("left")
+                    || key.eq_ignore_ascii_case("arrowleft")
+                    || key.eq_ignore_ascii_case("right")
+                    || key.eq_ignore_ascii_case("arrowright")
+                    || key.eq_ignore_ascii_case("enter")
+                    || key.eq_ignore_ascii_case("return")
+                    || key.eq_ignore_ascii_case("space")
+                    || key.eq_ignore_ascii_case("contextmenu")
+                    || key.eq_ignore_ascii_case("menu")
+                    || (key.eq_ignore_ascii_case("f10") && evt.keystroke.modifiers.shift))
+            {
+                let _ = wb_weak_keys.update(cx, |this, cx| {
+                    if key.eq_ignore_ascii_case("tab") {
+                        this.move_chrome_focus_group(evt.keystroke.modifiers.shift, window, cx);
+                    } else if key.eq_ignore_ascii_case("left")
+                        || key.eq_ignore_ascii_case("arrowleft")
+                    {
+                        this.move_chrome_focus_within_group(-1, window, cx);
+                    } else if key.eq_ignore_ascii_case("right")
+                        || key.eq_ignore_ascii_case("arrowright")
+                    {
+                        this.move_chrome_focus_within_group(1, window, cx);
+                    } else if key.eq_ignore_ascii_case("contextmenu")
+                        || key.eq_ignore_ascii_case("menu")
+                        || (key.eq_ignore_ascii_case("f10") && evt.keystroke.modifiers.shift)
+                    {
+                        let _ = this.open_context_menu_for_focused_tab(window, cx);
+                    } else {
+                        this.activate_focused_chrome_target(window, cx);
+                        this.suppress_enter_keyup();
+                    }
+                });
+                cx.stop_propagation();
+            } else if wb_weak_keys
+                .update(cx, |this, _| {
+                    matches!(
+                        this.active_chrome_popover,
+                        Some(
+                            ActiveChromePopover::SessionOverflowPicker
+                                | ActiveChromePopover::NewSessionPicker
+                        )
+                    )
+                })
+                .unwrap_or(false)
+                && !evt.keystroke.modifiers.control
+                && !evt.keystroke.modifiers.alt
+                && !evt.keystroke.modifiers.platform
+                && (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
+            {
+                let _ = wb_weak_keys.update(cx, |this, cx| {
+                    this.activate_first_picker_match(window, cx);
+                    this.suppress_enter_keyup();
+                });
+                cx.stop_propagation();
+            } else if key.eq_ignore_ascii_case("f6")
+                && !evt.keystroke.modifiers.control
+                && !evt.keystroke.modifiers.alt
+                && !evt.keystroke.modifiers.platform
+                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
+                    if this.has_blocking_modal_or_popover() || this.is_keyboard_grab_armed(window)
+                    {
+                        return false;
+                    }
+                    if this.chrome_focus.is_focused(window) {
+                        this.chrome_focus_target = None;
+                        this.restore_viewport_focus_if_unblocked(window, cx);
+                    } else {
+                        let initial = this
+                            .active_session_id
+                            .clone()
+                            .map(ChromeFocusTarget::SessionTab)
+                            .unwrap_or(ChromeFocusTarget::HomeTab);
+                        this.chrome_focus_target = Some(this.resolve_visible_focus_target(initial));
+                        window.focus(&this.chrome_focus, cx);
+                    }
+                    this.suppressed_keyups.insert("f6".to_string());
+                    cx.notify();
+                    true
+                })
                 && handled
             {
                 cx.stop_propagation();
@@ -3446,12 +3710,13 @@ impl VersyxDeskWorkbench {
                 && !evt.keystroke.modifiers.alt
                 && !evt.keystroke.modifiers.platform
                 && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
-                    if this.has_blocking_modal_or_popover()
+                    if this.has_blocking_modal()
                         || this.is_keyboard_grab_armed(window)
                         || this.sessions.len() < 2
                     {
                         return false;
                     }
+                    this.close_topbar_popovers();
                     this.cycle_session_tab(evt.keystroke.modifiers.shift, window, cx);
                     // Insert AFTER `cycle_session_tab` -> `attach_session` clears `suppressed_keyups`
                     // so releasing Tab ~50 ms later never leaks an orphan key-UP to the new session!
@@ -3469,7 +3734,7 @@ impl VersyxDeskWorkbench {
                 && !evt.keystroke.modifiers.shift
                 && !evt.keystroke.modifiers.platform
                 && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
-                    if this.has_blocking_modal_or_popover()
+                    if this.has_blocking_modal()
                         || this.is_keyboard_grab_armed(window)
                         || this.sessions.len() < 2
                     {
@@ -3482,6 +3747,7 @@ impl VersyxDeskWorkbench {
                     if this.active_session_id.as_deref() == Some(target_sid.as_str()) {
                         return false;
                     }
+                    this.close_topbar_popovers();
                     if let Some(sess) = SESSION_MANAGER.get_session(&target_sid) {
                         this.attach_session(sess, window, cx);
                     }
@@ -5114,6 +5380,15 @@ impl VersyxDeskWorkbench {
         self.sync_pen_input_targets(window);
         self.sync_shell_drawer_resize(window, cx);
         self.sync_chat_scroll_state();
+        // Keep the Windows native title / taskbar / Alt+Tab label synced with the active host's full name.
+        let desired_title = match self.active_session.as_ref() {
+            Some(s) => format!("{} — VersyxDesk", s.host.name),
+            None => "VersyxDesk — Versyx Digital".to_string(),
+        };
+        if desired_title != self.last_synced_window_title {
+            self.last_synced_window_title = desired_title.clone();
+            window.set_window_title(&desired_title);
+        }
         if window.is_fullscreen() != self.is_fullscreen {
             let weak = cx.entity().downgrade();
             window.defer(cx, move |window, cx| {
@@ -5446,7 +5721,7 @@ impl VersyxDeskWorkbench {
     pub fn toggle_side_by_side_monitors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.side_by_side_monitors.is_empty() {
             self.exit_side_by_side_monitors(window, cx);
-            self.display_popover_open = false;
+            self.close_topbar_popovers();
             self.restore_viewport_focus_if_unblocked(window, cx);
             self.show_toast("Switched back to Single Monitor view", "info", cx);
             cx.notify();
@@ -5486,7 +5761,7 @@ impl VersyxDeskWorkbench {
         crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
         self.sync_secondary_frame_watchers(sess.clone(), window, cx);
         self.sync_multi_monitor_subscriptions_for_session(&sess);
-        self.display_popover_open = false;
+        self.close_topbar_popovers();
         self.restore_viewport_focus_if_unblocked(window, cx);
         self.show_toast(format!("Side-by-Side view ({count} displays)"), "info", cx);
         cx.notify();
@@ -5522,7 +5797,7 @@ impl VersyxDeskWorkbench {
         if let Some(sess) = self.active_session.clone() {
             sess.select_monitor(monitor_index);
             self.sync_multi_monitor_subscriptions_for_session(&sess);
-            self.display_popover_open = false;
+            self.close_topbar_popovers();
             self.restore_viewport_focus_if_unblocked(window, cx);
             self.refresh_all_snapshots(cx);
         }
@@ -5554,7 +5829,7 @@ impl VersyxDeskWorkbench {
             let handle = existing.window;
             let ok = cx.update_window(handle, |_, win, _| win.activate_window()).is_ok();
             if ok {
-                self.display_popover_open = false;
+                self.close_topbar_popovers();
                 cx.notify();
                 return;
             }
@@ -5705,7 +5980,7 @@ impl VersyxDeskWorkbench {
                                     },
                                 );
                                 this.sync_multi_monitor_subscriptions_for_session(&sess);
-                                this.display_popover_open = false;
+                                this.close_topbar_popovers();
                                 this.restore_viewport_focus_if_unblocked(window, cx);
                                 this.show_toast(format!("Popped out {mon_label}"), "info", cx);
                                 cx.notify();
@@ -6313,6 +6588,19 @@ impl VersyxDeskWorkbench {
                     && !rec.recording
                 {
                     if let Some(ref err) = rec.last_error {
+                        let host_n = self
+                            .sessions
+                            .iter()
+                            .find(|s| &s.id == sid)
+                            .map(|s| s.host_name.clone())
+                            .unwrap_or_else(|| "host".into());
+                        self.recording_ui_phase.insert(
+                            sid.clone(),
+                            RecordingUiPhase::Failed {
+                                host_name: host_n,
+                                reason: err.clone(),
+                            },
+                        );
                         self.hud_toast = Some(HudToast {
                             text: format!("Recording error: {err}"),
                             kind: "error".into(),
@@ -6328,8 +6616,30 @@ impl VersyxDeskWorkbench {
                         recording_stop_toasted_this_tick = true;
                     }
                 }
-                // Close any pop-out windows & prune ephemeral chat/shell/file-browser state for sessions ended externally
+                // Close any pop-out windows & prune ephemeral chat/shell/file-browser/view state for sessions ended externally
                 let live_sids: HashSet<&str> = self.sessions.iter().map(|s| s.id.as_str()).collect();
+                self.session_view_states
+                    .retain(|sid, _| live_sids.contains(sid.as_str()));
+                self.taking_over_sessions
+                    .retain(|sid, _| live_sids.contains(sid.as_str()));
+                self.recording_ui_phase
+                    .retain(|sid, _| live_sids.contains(sid.as_str()));
+                self.quic_loss_trackers
+                    .retain(|sid, _| live_sids.contains(sid.as_str()));
+                let now_loss = Instant::now();
+                for s_info in &self.sessions {
+                    if let Some(lost) = s_info.telemetry.and_then(|t| t.quic_lost_packets) {
+                        let entry = self
+                            .quic_loss_trackers
+                            .entry(s_info.id.clone())
+                            .or_insert_with(|| QuicLossTracker {
+                                window_started: now_loss,
+                                baseline_lost: lost,
+                                recent_delta: 0,
+                            });
+                        entry.update(lost, now_loss);
+                    }
+                }
                 self.support_chat_messages
                     .retain(|sid, _| live_sids.contains(sid.as_str()));
                 self.support_chat_unread
@@ -6876,6 +7186,14 @@ impl VersyxDeskWorkbench {
                             && !self.recording_busy.contains(sid)
                         {
                             if let Some(ref err) = status.last_error {
+                                let host_n = existing.host_name.clone();
+                                self.recording_ui_phase.insert(
+                                    sid.clone(),
+                                    RecordingUiPhase::Failed {
+                                        host_name: host_n,
+                                        reason: err.clone(),
+                                    },
+                                );
                                 self.hud_toast = Some(HudToast {
                                     text: format!("Recording error: {err}"),
                                     kind: "error".into(),
@@ -7197,6 +7515,19 @@ impl VersyxDeskWorkbench {
             {
                 self.refresh_session_windows_async(cx);
             }
+        }
+        if !self.sessions.is_empty() {
+            let next_leases = SESSION_MANAGER.list_coop_lease_holders();
+            if next_leases != self.all_session_leases {
+                self.all_session_leases = next_leases;
+                changed = true;
+            }
+        } else if !self.all_session_leases.is_empty() {
+            self.all_session_leases.clear();
+            changed = true;
+        }
+        if self.reconcile_takeover_states() {
+            changed = true;
         }
         if (need_mcp_refresh || need_run_refresh) && self.refresh_active_host_cache() {
             changed = true;
@@ -7848,6 +8179,8 @@ impl VersyxDeskWorkbench {
     pub fn refresh_all_snapshots(&mut self, cx: &mut Context<Self>) {
         self.hosts = CONFIG_STORE.list_public_hosts();
         self.sessions = SESSION_MANAGER.list_sessions();
+        self.all_session_leases = SESSION_MANAGER.list_coop_lease_holders();
+        let _ = self.reconcile_takeover_states();
         self.sanitized_config = CONFIG_STORE.get_sanitized_config();
         self.prune_mission_control_state();
         self.agent_ui_automation = self.sanitized_config.agent.ui_automation_for_agent;
@@ -7967,11 +8300,12 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Detach audio from any previously active session so background PCs stay completely silent.
+        // Save outgoing session's isolated view state (scale, grid, overlays, panels) before switching (Spec §10 & AC 05).
         let prev_session = self.active_session.clone();
         if let Some(prev) = prev_session.as_ref()
             && prev.id != sess.id
         {
+            self.save_session_view_state(&prev.id);
             prev.detach_audio_sink();
         }
         let had_sbs = !self.side_by_side_monitors.is_empty();
@@ -8012,6 +8346,21 @@ impl VersyxDeskWorkbench {
         self.viewport_draw = None;
         self.hovered_overlay = None;
         self.exit_annotation_mode_silent(cx);
+        let restored_view = self.session_view_states.get(&sess.id).cloned();
+        if let Some(ref rv) = restored_view {
+            self.scale_mode = rv.scale_mode;
+            self.show_grid = rv.show_grid;
+            self.show_overlays = rv.show_overlays;
+            self.support_chat_open = rv.support_chat_open;
+            self.shell_drawer_open = rv.shell_drawer_open;
+        } else {
+            self.scale_mode = ScaleMode::Fit;
+            self.show_grid = false;
+            self.show_overlays = self.sanitized_config.ui.show_overlays;
+            self.support_chat_open = false;
+            self.shell_drawer_open = false;
+        }
+        self.touch_session_focus_seq(&sess.id);
         let initial_chat_supported = sess.get_info().support_chat_supported;
         if !initial_chat_supported {
             self.support_chat_open = false;
@@ -8491,6 +8840,7 @@ impl VersyxDeskWorkbench {
     pub fn detach_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prev_session = self.active_session.clone();
         if let Some(prev) = prev_session.as_ref() {
+            self.save_session_view_state(&prev.id);
             prev.detach_audio_sink();
         }
         let had_sbs = !self.side_by_side_monitors.is_empty();
@@ -8610,6 +8960,10 @@ impl VersyxDeskWorkbench {
         self.pending_remote_updates.remove(session_id);
         self.dismissed_remote_update_status.remove(session_id);
         self.recording_busy.remove(session_id);
+        self.recording_ui_phase.remove(session_id);
+        self.taking_over_sessions.remove(session_id);
+        self.session_view_states.remove(session_id);
+        self.quic_loss_trackers.remove(session_id);
         self.power_actions_in_flight.remove(session_id);
         self.display_mode_in_flight.remove(session_id);
         self.session_curtain_lock_prefs.remove(session_id);
@@ -8661,6 +9015,18 @@ impl VersyxDeskWorkbench {
             .is_some_and(|rec| rec.session_id == session_id && rec.mode == RecorderUiMode::Recording)
         {
             self.stop_playbook_recording_for_review(window, cx);
+        }
+        if matches!(
+            self.active_chrome_popover,
+            Some(
+                ActiveChromePopover::TabContextMenu {
+                    session_id: ref sid
+                } | ActiveChromePopover::TabCloseConfirm {
+                    session_id: ref sid
+                }
+            ) if sid == session_id
+        ) {
+            self.close_topbar_popovers();
         }
         SESSION_MANAGER.delete_session(session_id);
         if is_active {
@@ -8724,14 +9090,7 @@ impl VersyxDeskWorkbench {
             return;
         }
         let was_focused = self.viewport_focus.is_focused(window);
-        let had_popover = self.clipboard_popover_open
-            || self.telemetry_popover_open
-            || self.display_popover_open
-            || self.host_switcher_open
-            || self.grid_popover_open
-            || self.zones_popover_open
-            || self.audio_popover_open
-            || self.help_popover_open;
+        let had_popover = self.active_chrome_popover.is_some();
         if !was_focused {
             window.focus(&self.viewport_focus, cx);
         }
@@ -9142,6 +9501,8 @@ impl VersyxDeskWorkbench {
 
         if is_rec {
             self.recording_busy.insert(target_sid.clone());
+            self.recording_ui_phase
+                .insert(target_sid.clone(), RecordingUiPhase::Finishing);
             cx.notify();
             cx.spawn(async move |_, cx| {
                 let res = rt
@@ -9154,6 +9515,13 @@ impl VersyxDeskWorkbench {
                     });
                 let _ = weak.update(cx, |this, cx| {
                     this.recording_busy.remove(&target_sid);
+                    this.recording_ui_phase.remove(&target_sid);
+                    let host_name = this
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == target_sid)
+                        .map(|s| s.host_name.clone())
+                        .unwrap_or_else(|| "host".into());
                     match res {
                         Ok(status) => {
                             let latest = SESSION_MANAGER
@@ -9172,6 +9540,13 @@ impl VersyxDeskWorkbench {
                                     .unwrap_or(path.as_str());
                                 this.show_toast(format!("Saved recording: {fname}"), "success", cx);
                             } else if let Some(ref err) = status.last_error {
+                                this.recording_ui_phase.insert(
+                                    target_sid.clone(),
+                                    RecordingUiPhase::Failed {
+                                        host_name,
+                                        reason: err.clone(),
+                                    },
+                                );
                                 this.show_toast(format!("Recording error: {err}"), "error", cx);
                             } else if let Some(ref note) = status.notice {
                                 this.show_toast(note.clone(), "info", cx);
@@ -9180,7 +9555,15 @@ impl VersyxDeskWorkbench {
                             }
                         }
                         Err(err) => {
-                            this.show_toast(err.to_string(), "error", cx);
+                            let msg = err.to_string();
+                            this.recording_ui_phase.insert(
+                                target_sid.clone(),
+                                RecordingUiPhase::Failed {
+                                    host_name,
+                                    reason: msg.clone(),
+                                },
+                            );
+                            this.show_toast(msg, "error", cx);
                         }
                     }
                     cx.notify();
@@ -9217,7 +9600,10 @@ impl VersyxDeskWorkbench {
             include_audio: self.recording_include_audio,
         };
         let fmt_lbl = opts.format.label();
+        let host_name = info.host_name.clone();
         self.recording_busy.insert(target_sid.clone());
+        self.recording_ui_phase
+            .insert(target_sid.clone(), RecordingUiPhase::Starting);
         cx.notify();
         cx.spawn(async move |_, cx| {
             let res = rt
@@ -9230,14 +9616,12 @@ impl VersyxDeskWorkbench {
                 });
             let _ = weak.update(cx, |this, cx| {
                 this.recording_busy.remove(&target_sid);
+                this.recording_ui_phase.remove(&target_sid);
                 match res {
                     Ok(status) => {
                         if let Some(cfg) = this.session_video_configs.get_mut(&target_sid)
                             && cfg.mode == versyxdesk_core::types::VideoCodecMode::Tiles
                         {
-                            // Keep UI Video Stream mode aligned after `start_video_recording`
-                            // switched the host from `Tiles` -> `Auto` so subsequent bitrate or
-                            // polish tweaks never accidentally bounce back to `Tiles`.
                             cfg.mode = versyxdesk_core::types::VideoCodecMode::Auto;
                         }
                         let latest = SESSION_MANAGER
@@ -9256,7 +9640,15 @@ impl VersyxDeskWorkbench {
                         );
                     }
                     Err(err) => {
-                        this.show_toast(err.to_string(), "error", cx);
+                        let msg = err.to_string();
+                        this.recording_ui_phase.insert(
+                            target_sid.clone(),
+                            RecordingUiPhase::Failed {
+                                host_name,
+                                reason: msg.clone(),
+                            },
+                        );
+                        this.show_toast(msg, "error", cx);
                     }
                 }
                 cx.notify();
@@ -9676,8 +10068,8 @@ impl VersyxDeskWorkbench {
         }
     }
 
-    /// True when a modal dialog or TopBar popover is open (excluding interactive Draw Mode).
-    pub fn has_blocking_modal_or_popover(&self) -> bool {
+    /// True when a full modal dialog or overlay (excluding lightweight chrome popovers) is open.
+    pub fn has_blocking_modal(&self) -> bool {
         self.command_palette_open
             || self.file_browser_open
             || self.host_modal_open
@@ -9686,15 +10078,13 @@ impl VersyxDeskWorkbench {
             || self.vault_modal_open
             || self.vault_status.locked
             || self.dvr_zoom_open
-            || self.host_switcher_open
-            || self.clipboard_popover_open
-            || self.telemetry_popover_open
-            || self.display_popover_open
-            || self.grid_popover_open
+    }
+
+    /// True when a modal dialog or TopBar/Session-Row popover is open (excluding interactive Draw Mode).
+    pub fn has_blocking_modal_or_popover(&self) -> bool {
+        self.has_blocking_modal()
+            || self.active_chrome_popover.is_some()
             || self.grid_mode_dropdown_open
-            || self.zones_popover_open
-            || self.audio_popover_open
-            || self.help_popover_open
     }
 
     // ==================== Mission Control Scale & Global Command Palette ====================
@@ -9934,17 +10324,44 @@ impl VersyxDeskWorkbench {
 
     /// Global Escape handler invoked from window-level keystroke interception so Escape works
     /// consistently even when focus is inside a sidebar input or modal text field.
+    ///
+    /// Priority (Spec v1.0 §§06 & 08):
+    /// 1. Protect active self-update installation from cancellation.
+    /// 2. Active-run / active-lease human takeover on the selected session ALWAYS takes priority
+    ///    over menus, popovers, and remote forwarding.
+    /// 3. When idle, close the topmost local surface (modal / popover / drawer / selection) first.
     pub fn handle_global_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.dismiss_active_overlay(window, cx) {
-            self.suppressed_keyups.insert("escape".to_string());
-            return true;
-        }
         if self.update_modal_open && matches!(self.update_state, UpdateUiState::Installing { .. }) {
             self.suppressed_keyups.insert("escape".to_string());
             return true;
         }
-        // Dismiss open Agent sidebar popovers, inline thread rename, or reply chip BEFORE
-        // triggering emergency agent stop so `Esc` in a popover never kills a live agent run.
+        // Priority 1: Active agent run or live agent input lease on the active session.
+        if let Some(sid) = self.active_session_id.clone() {
+            let live_count = self
+                .active_runs
+                .iter()
+                .filter(|r| r.session_id == sid && r.status.is_live())
+                .count();
+            let has_lease = self.all_session_leases.contains_key(&sid);
+            if live_count > 0 || has_lease {
+                self.take_over_session(&sid, cx);
+                self.suppressed_keyups.insert("escape".to_string());
+                return true;
+            }
+        }
+        if self.dismiss_active_overlay(window, cx) {
+            self.suppressed_keyups.insert("escape".to_string());
+            return true;
+        }
+        // If keyboard focus is on the two-row chrome, Escape returns focus to the desktop viewport.
+        if self.chrome_focus.is_focused(window) {
+            self.chrome_focus_target = None;
+            self.restore_viewport_focus_if_unblocked(window, cx);
+            self.suppressed_keyups.insert("escape".to_string());
+            cx.notify();
+            return true;
+        }
+        // Dismiss open Agent sidebar popovers, inline thread rename, or reply chip when idle.
         if self.show_sidebar
             && self.sidebar_tab == SidebarTab::Agent
             && !self.viewport_focus.is_focused(window)
@@ -9973,28 +10390,6 @@ impl VersyxDeskWorkbench {
             if self.reply_target.take().is_some() {
                 self.suppressed_keyups.insert("escape".to_string());
                 cx.notify();
-                return true;
-            }
-        }
-        if let Some(sid) = self.active_session_id.clone() {
-            let live_count = self
-                .active_runs
-                .iter()
-                .filter(|r| r.session_id == sid && r.status.is_live())
-                .count();
-            if live_count > 0 {
-                AGENT_RUNNER.stop_run_for_session(&sid);
-                self.suppressed_keyups.insert("escape".to_string());
-                self.show_toast(
-                    if live_count > 1 {
-                        format!("Stopped {live_count} agents — human takeover")
-                    } else {
-                        "Agent stopped — human takeover".to_string()
-                    },
-                    "warning",
-                    cx,
-                );
-                self.refresh_all_snapshots(cx);
                 return true;
             }
         }
@@ -10173,17 +10568,9 @@ impl VersyxDeskWorkbench {
         } else if self.grid_mode_dropdown_open {
             self.grid_mode_dropdown_open = false;
             dismissed = true;
-        } else if self.clipboard_popover_open
-            || self.telemetry_popover_open
-            || self.display_popover_open
-            || self.host_switcher_open
-            || self.grid_popover_open
-            || self.zones_popover_open
-            || self.audio_popover_open
-            || self.help_popover_open
-        {
-            self.close_topbar_popovers();
-            dismissed = true;
+        } else if self.active_chrome_popover.is_some() {
+            self.close_topbar_popovers_and_restore_focus(window, cx);
+            return true;
         } else if self.viewport_draw.is_some() {
             self.viewport_draw = None;
             dismissed = true;
@@ -10203,14 +10590,11 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn close_topbar_popovers(&mut self) {
-        self.host_switcher_open = false;
-        self.clipboard_popover_open = false;
-        self.telemetry_popover_open = false;
-        self.display_popover_open = false;
-        self.grid_popover_open = false;
+        self.active_chrome_popover = None;
+        self.popover_anchor_x = None;
+        self.popover_selected_idx = 0;
         self.grid_mode_dropdown_open = false;
         self.grid_dragging = GridColorDrag::None;
-        self.zones_popover_open = false;
         if self.audio_volume_dragging {
             self.audio_volume_dragging = false;
             if self.sanitized_config.ui.audio_volume_percent != self.audio_volume_percent {
@@ -10219,8 +10603,744 @@ impl VersyxDeskWorkbench {
             }
             self.pause_audio_stream_if_zero_volume();
         }
-        self.audio_popover_open = false;
-        self.help_popover_open = false;
+    }
+
+    /// Closes the active chrome popover and restores keyboard focus either to its opener control
+    /// (or overflow replacement `More` if resized while open) or back to the desktop viewport.
+    pub fn close_topbar_popovers_and_restore_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opener = self.popover_opener_focus.take();
+        self.close_topbar_popovers();
+        if let Some(target) = opener {
+            let resolved_target = self.resolve_visible_focus_target(target);
+            self.chrome_focus_target = Some(resolved_target);
+            window.focus(&self.chrome_focus, cx);
+        } else {
+            self.restore_viewport_focus_if_unblocked(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn open_chrome_popover(
+        &mut self,
+        pop: ActiveChromePopover,
+        anchor_x: Option<f32>,
+        opener: Option<ChromeFocusTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_topbar_popovers();
+        self.release_held_modifiers(cx);
+        self.popover_anchor_x = anchor_x;
+        self.popover_opener_focus = opener;
+        self.popover_selected_idx = 0;
+        match &pop {
+            ActiveChromePopover::ScalingMenu => {
+                if let Some(ref s) = self.active_session {
+                    let (w, h) = s.dimensions();
+                    self.resize_w_input
+                        .update(cx, |st, cx| st.set_value(w.to_string(), window, cx));
+                    self.resize_h_input
+                        .update(cx, |st, cx| st.set_value(h.to_string(), window, cx));
+                }
+            }
+            ActiveChromePopover::SessionOverflowPicker => {
+                self.session_picker_input.update(cx, |inp, cx| {
+                    inp.set_value("", window, cx);
+                    inp.focus(window, cx);
+                });
+            }
+            ActiveChromePopover::NewSessionPicker => {
+                self.new_session_picker_input.update(cx, |inp, cx| {
+                    inp.set_value("", window, cx);
+                    inp.focus(window, cx);
+                });
+            }
+            _ => {}
+        }
+        self.active_chrome_popover = Some(pop);
+        self.sync_keyboard_grab_arming(window);
+        cx.notify();
+    }
+
+    pub fn toggle_chrome_popover(
+        &mut self,
+        pop: ActiveChromePopover,
+        anchor_x: Option<f32>,
+        opener: Option<ChromeFocusTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_chrome_popover.as_ref() == Some(&pop) {
+            self.close_topbar_popovers_and_restore_focus(window, cx);
+        } else {
+            self.open_chrome_popover(pop, anchor_x, opener, window, cx);
+        }
+    }
+
+    pub fn resolve_chrome_layout_for_frame(
+        &mut self,
+        active_info: Option<&SessionInfo>,
+        is_connecting: bool,
+        window: &Window,
+    ) -> crate::topbar::ResolvedChromeLayout {
+        let client_w: f32 = window.viewport_size().width.into();
+        let input = crate::topbar::build_chrome_layout_input(
+            self,
+            active_info,
+            is_connecting,
+            client_w,
+            window.is_fullscreen(),
+        );
+        let mut measurer =
+            crate::topbar::WindowTextMeasurer::new(window, &mut self.chrome_measure_cache);
+        let resolved = self.chrome_layout_resolver.resolve(&input, &mut measurer);
+        self.last_chrome_layout = Some(resolved.clone());
+        resolved
+    }
+
+    fn save_session_view_state(&mut self, session_id: &str) {
+        let seq = self
+            .session_view_states
+            .get(session_id)
+            .map(|v| v.last_focused_seq)
+            .unwrap_or(self.session_focus_seq_counter);
+        self.session_view_states.insert(
+            session_id.to_string(),
+            SessionViewState {
+                scale_mode: self.scale_mode,
+                show_grid: self.show_grid,
+                show_overlays: self.show_overlays,
+                support_chat_open: self.support_chat_open,
+                shell_drawer_open: self.shell_drawer_open,
+                last_focused_seq: seq,
+            },
+        );
+    }
+
+    fn touch_session_focus_seq(&mut self, session_id: &str) {
+        self.session_focus_seq_counter = self.session_focus_seq_counter.saturating_add(1);
+        let seq = self.session_focus_seq_counter;
+        let entry = self
+            .session_view_states
+            .entry(session_id.to_string())
+            .or_insert_with(|| SessionViewState {
+                scale_mode: self.scale_mode,
+                show_grid: self.show_grid,
+                show_overlays: self.show_overlays,
+                support_chat_open: self.support_chat_open,
+                shell_drawer_open: self.shell_drawer_open,
+                last_focused_seq: seq,
+            });
+        entry.last_focused_seq = seq;
+    }
+
+    pub fn active_session_quic_loss_delta(&self, session_id: &str) -> u64 {
+        self.quic_loss_trackers
+            .get(session_id)
+            .map(|t| t.recent_delta)
+            .unwrap_or(0)
+    }
+
+    /// Initiates a human takeover on `session_id`: stops all live agent runs on that session and
+    /// immediately preempts any active cooperative input lease, keeping a visible Pending state
+    /// until the runtime confirms input is free (Spec v1.0 §06).
+    pub fn take_over_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.taking_over_sessions.insert(
+            session_id.to_string(),
+            TakeoverUiState::Pending {
+                started_at: Instant::now(),
+            },
+        );
+        let stopped = AGENT_RUNNER.stop_run_for_session(session_id);
+        if let Some(sess) = SESSION_MANAGER.get_session(session_id) {
+            sess.coop().record_human_input();
+        }
+        let msg = if stopped.len() > 1 {
+            format!("Stopping {} agents — returning control", stopped.len())
+        } else {
+            "Stopping agent — returning control".to_string()
+        };
+        self.show_toast(msg, "warning", cx);
+        self.refresh_all_snapshots(cx);
+    }
+
+    fn reconcile_takeover_states(&mut self) -> bool {
+        if self.taking_over_sessions.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let now = Instant::now();
+        let sids: Vec<String> = self.taking_over_sessions.keys().cloned().collect();
+        for sid in sids {
+            let still_live = self
+                .active_runs
+                .iter()
+                .any(|r| r.session_id == sid && r.status.is_live())
+                || self.all_session_leases.contains_key(&sid);
+            if !still_live {
+                self.taking_over_sessions.remove(&sid);
+                changed = true;
+            } else if let Some(TakeoverUiState::Pending { started_at }) =
+                self.taking_over_sessions.get(&sid)
+                && now.duration_since(*started_at) >= Duration::from_millis(2500)
+            {
+                self.taking_over_sessions.insert(
+                    sid,
+                    TakeoverUiState::Failed {
+                        message: "Agent did not release input yet — click Retry".into(),
+                    },
+                );
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn dismiss_recording_error(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if matches!(
+            self.recording_ui_phase.get(session_id),
+            Some(RecordingUiPhase::Failed { .. })
+        ) {
+            self.recording_ui_phase.remove(session_id);
+            cx.notify();
+        }
+    }
+
+    /// Returns a brief description if `session_id` has active work that warrants close confirmation.
+    pub fn session_has_active_work(&self, session_id: &str) -> Option<&'static str> {
+        if self.sessions.iter().any(|s| {
+            s.id == session_id && s.video_recording.as_ref().is_some_and(|r| r.recording)
+        }) {
+            return Some("an active video recording");
+        }
+        if self
+            .active_runs
+            .iter()
+            .any(|r| r.session_id == session_id && r.status.is_live())
+            || self.all_session_leases.contains_key(session_id)
+        {
+            return Some("an active AI agent run");
+        }
+        if self.playbook_recording.as_ref().is_some_and(|r| {
+            r.session_id == session_id && r.mode == RecorderUiMode::Recording
+        }) {
+            return Some("an active workflow recording");
+        }
+        if self
+            .remote_shells
+            .get(session_id)
+            .is_some_and(|st| st.live_tab_count() > 0)
+        {
+            return Some("an active Remote Shell session");
+        }
+        None
+    }
+
+    /// Requests closing a single session tab: prompts inline confirmation if the session has
+    /// active work, otherwise closes immediately with right -> left -> Home neighbor selection.
+    pub fn request_close_session_tab(
+        &mut self,
+        session_id: &str,
+        anchor_x: Option<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_has_active_work(session_id).is_some() {
+            self.open_chrome_popover(
+                ActiveChromePopover::TabCloseConfirm {
+                    session_id: session_id.to_string(),
+                },
+                anchor_x,
+                None,
+                window,
+                cx,
+            );
+        } else {
+            self.confirm_close_session_tab(session_id, window, cx);
+        }
+    }
+
+    /// Closes `session_id` cleanly; if it was the selected tab, activates the right neighbor,
+    /// then the left neighbor, then Home (Spec v1.0 §05). Closing a background tab preserves focus.
+    pub fn confirm_close_session_tab(
+        &mut self,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_active = self.active_session_id.as_deref() == Some(session_id);
+        let ordered_ids: Vec<String> = self.sessions.iter().map(|s| s.id.clone()).collect();
+        let next_sid = if was_active {
+            pick_next_tab_after_close(&ordered_ids, session_id)
+        } else {
+            None
+        };
+        self.end_session(session_id, window, cx);
+        if let Some(target_sid) = next_sid
+            && let Some(sess) = SESSION_MANAGER.get_session(&target_sid)
+        {
+            self.attach_session(sess, window, cx);
+        }
+    }
+
+    /// Always spawns a fresh independent session tab for `host_id` (used by the `+` New Session
+    /// connection picker so existing sessions are reused only when the user explicitly clicks Switch).
+    pub fn launch_new_session_for_host(
+        &mut self,
+        host_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _tokio_guard = self.tokio_rt.enter();
+        match SESSION_MANAGER.create_session(host_id, None, None) {
+            Ok(sess) => self.attach_session(sess, window, cx),
+            Err(e) => self.show_toast(e, "warning", cx),
+        }
+    }
+
+    fn resolve_visible_focus_target(&self, target: ChromeFocusTarget) -> ChromeFocusTarget {
+        let Some(ref layout) = self.last_chrome_layout else {
+            return target;
+        };
+        match target {
+            ChromeFocusTarget::Help if !layout.titlebar.show_help_in_bar => ChromeFocusTarget::More,
+            ChromeFocusTarget::CommandPalette
+                if layout.titlebar.palette_style == crate::topbar::layout::PaletteButtonStyle::InMore =>
+            {
+                ChromeFocusTarget::More
+            }
+            ChromeFocusTarget::Input if !layout.titlebar.show_input_in_bar => {
+                ChromeFocusTarget::More
+            }
+            ChromeFocusTarget::Scaling if !layout.titlebar.show_scale_in_bar => {
+                ChromeFocusTarget::More
+            }
+            ChromeFocusTarget::Mode(_) if layout.titlebar.mode_as_dropdown => {
+                ChromeFocusTarget::ModeDropdown
+            }
+            ChromeFocusTarget::ModeDropdown if !layout.titlebar.mode_as_dropdown => {
+                let mode = self
+                    .active_session
+                    .as_ref()
+                    .map(|s| s.get_info().control_mode)
+                    .unwrap_or(ControlMode::Human);
+                ChromeFocusTarget::Mode(mode)
+            }
+            ChromeFocusTarget::Panel(p) if !layout.session_row.visible_panels.contains(&p) => {
+                ChromeFocusTarget::More
+            }
+            ChromeFocusTarget::SessionTab(ref sid)
+                if !layout
+                    .session_row
+                    .visible_tabs
+                    .iter()
+                    .any(|t| t.session_id == *sid) =>
+            {
+                if !layout.session_row.hidden_session_ids.is_empty() {
+                    ChromeFocusTarget::OverflowPicker
+                } else {
+                    ChromeFocusTarget::HomeTab
+                }
+            }
+            other => other,
+        }
+    }
+
+    pub fn move_chrome_focus_group(
+        &mut self,
+        reverse: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref layout) = self.last_chrome_layout else {
+            return;
+        };
+        let on_session = self.active_session.is_some();
+        let mut stops: Vec<ChromeFocusTarget> = vec![ChromeFocusTarget::Brand];
+        if on_session {
+            stops.push(ChromeFocusTarget::ConnectionStatus);
+            if layout.titlebar.mode_as_dropdown {
+                stops.push(ChromeFocusTarget::ModeDropdown);
+            } else {
+                let mode = self
+                    .active_session
+                    .as_ref()
+                    .map(|s| s.get_info().control_mode)
+                    .unwrap_or(ControlMode::Human);
+                stops.push(ChromeFocusTarget::Mode(mode));
+            }
+            if layout.titlebar.takeover_style != crate::topbar::TakeoverDisplayStyle::Hidden {
+                stops.push(ChromeFocusTarget::TakeOver);
+            }
+            if layout.titlebar.recording_style != crate::topbar::RecordingDisplayStyle::Hidden {
+                stops.push(ChromeFocusTarget::Recording);
+            }
+            if layout.titlebar.show_input_in_bar {
+                stops.push(ChromeFocusTarget::Input);
+            }
+            if layout.titlebar.show_scale_in_bar {
+                stops.push(ChromeFocusTarget::Scaling);
+            }
+            stops.push(ChromeFocusTarget::More);
+        } else if !layout.titlebar.show_help_in_bar
+            || layout.titlebar.palette_style == crate::topbar::layout::PaletteButtonStyle::InMore
+        {
+            stops.push(ChromeFocusTarget::More);
+        }
+        if layout.titlebar.palette_style != crate::topbar::layout::PaletteButtonStyle::InMore {
+            stops.push(ChromeFocusTarget::CommandPalette);
+        }
+        if layout.titlebar.show_help_in_bar {
+            stops.push(ChromeFocusTarget::Help);
+        }
+        stops.push(ChromeFocusTarget::HomeTab);
+        if let Some(first_tab) = layout.session_row.visible_tabs.first() {
+            stops.push(ChromeFocusTarget::SessionTab(first_tab.session_id.clone()));
+        }
+        if !layout.session_row.hidden_session_ids.is_empty() {
+            stops.push(ChromeFocusTarget::OverflowPicker);
+        }
+        stops.push(ChromeFocusTarget::NewSession);
+        for &p in &layout.session_row.visible_panels {
+            stops.push(ChromeFocusTarget::Panel(p));
+        }
+        if stops.is_empty() {
+            return;
+        }
+        let cur_idx = self
+            .chrome_focus_target
+            .as_ref()
+            .and_then(|cur| stops.iter().position(|s| s == cur));
+        let next_idx = match cur_idx {
+            Some(i) if reverse => (i + stops.len() - 1) % stops.len(),
+            Some(i) => (i + 1) % stops.len(),
+            None if reverse => stops.len() - 1,
+            None => 0,
+        };
+        self.chrome_focus_target = Some(stops[next_idx].clone());
+        cx.notify();
+    }
+
+    pub fn move_chrome_focus_within_group(
+        &mut self,
+        delta: isize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref cur) = self.chrome_focus_target else {
+            return;
+        };
+        match cur {
+            ChromeFocusTarget::Mode(mode) => {
+                let modes = [
+                    ControlMode::Human,
+                    ControlMode::Copilot,
+                    ControlMode::Autonomous,
+                    ControlMode::Watch,
+                ];
+                if let Some(pos) = modes.iter().position(|m| m == mode) {
+                    let next = (pos as isize + delta).rem_euclid(modes.len() as isize) as usize;
+                    self.chrome_focus_target = Some(ChromeFocusTarget::Mode(modes[next]));
+                    cx.notify();
+                }
+            }
+            ChromeFocusTarget::HomeTab
+            | ChromeFocusTarget::SessionTab(_)
+            | ChromeFocusTarget::OverflowPicker
+            | ChromeFocusTarget::NewSession => {
+                let Some(ref layout) = self.last_chrome_layout else {
+                    return;
+                };
+                let mut tab_items = vec![ChromeFocusTarget::HomeTab];
+                for t in &layout.session_row.visible_tabs {
+                    tab_items.push(ChromeFocusTarget::SessionTab(t.session_id.clone()));
+                }
+                if !layout.session_row.hidden_session_ids.is_empty() {
+                    tab_items.push(ChromeFocusTarget::OverflowPicker);
+                }
+                tab_items.push(ChromeFocusTarget::NewSession);
+                if let Some(pos) = tab_items.iter().position(|item| item == cur) {
+                    let next =
+                        (pos as isize + delta).rem_euclid(tab_items.len() as isize) as usize;
+                    self.chrome_focus_target = Some(tab_items[next].clone());
+                    cx.notify();
+                }
+            }
+            ChromeFocusTarget::Panel(p) => {
+                let Some(ref layout) = self.last_chrome_layout else {
+                    return;
+                };
+                let panels = &layout.session_row.visible_panels;
+                if let Some(pos) = panels.iter().position(|item| item == p) {
+                    let next = (pos as isize + delta).rem_euclid(panels.len() as isize) as usize;
+                    self.chrome_focus_target = Some(ChromeFocusTarget::Panel(panels[next]));
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn activate_focused_chrome_target(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.chrome_focus_target.clone() else {
+            return;
+        };
+        let active_sid = self.active_session_id.clone();
+        match target {
+            ChromeFocusTarget::Brand | ChromeFocusTarget::HomeTab => {
+                if self.active_session.is_some() {
+                    self.detach_session(window, cx);
+                }
+            }
+            ChromeFocusTarget::ConnectionStatus => {
+                self.toggle_chrome_popover(
+                    ActiveChromePopover::ConnectionDiagnostics,
+                    Some(44.0),
+                    Some(ChromeFocusTarget::ConnectionStatus),
+                    window,
+                    cx,
+                );
+            }
+            ChromeFocusTarget::Mode(mode) => {
+                crate::topbar::commands::dispatch_command(
+                    self,
+                    crate::topbar::commands::ChromeCommandId::SetControlMode(mode),
+                    active_sid.as_deref(),
+                    window,
+                    cx,
+                );
+            }
+            ChromeFocusTarget::ModeDropdown => {
+                self.toggle_chrome_popover(
+                    ActiveChromePopover::ModeMenu,
+                    Some(220.0),
+                    Some(ChromeFocusTarget::ModeDropdown),
+                    window,
+                    cx,
+                );
+            }
+            ChromeFocusTarget::TakeOver => {
+                if let Some(sid) = active_sid {
+                    self.take_over_session(&sid, cx);
+                }
+            }
+            ChromeFocusTarget::Recording => {
+                self.toggle_chrome_popover(
+                    ActiveChromePopover::RecordingControls,
+                    Some(420.0),
+                    Some(ChromeFocusTarget::Recording),
+                    window,
+                    cx,
+                );
+            }
+            ChromeFocusTarget::Input => {
+                self.toggle_chrome_popover(
+                    ActiveChromePopover::InputMenu,
+                    None,
+                    Some(ChromeFocusTarget::Input),
+                    window,
+                    cx,
+                );
+            }
+            ChromeFocusTarget::Scaling => {
+                self.toggle_chrome_popover(
+                    ActiveChromePopover::ScalingMenu,
+                    None,
+                    Some(ChromeFocusTarget::Scaling),
+                    window,
+                    cx,
+                );
+            }
+            ChromeFocusTarget::More => {
+                self.toggle_chrome_popover(
+                    ActiveChromePopover::MoreMenu,
+                    None,
+                    Some(ChromeFocusTarget::More),
+                    window,
+                    cx,
+                );
+            }
+            ChromeFocusTarget::CommandPalette => {
+                self.toggle_command_palette(window, cx);
+            }
+            ChromeFocusTarget::Help => {
+                self.toggle_chrome_popover(
+                    ActiveChromePopover::Help,
+                    None,
+                    Some(ChromeFocusTarget::Help),
+                    window,
+                    cx,
+                );
+            }
+            ChromeFocusTarget::SessionTab(sid) => {
+                self.close_topbar_popovers();
+                if self.active_session_id.as_deref() != Some(sid.as_str())
+                    && let Some(s) = SESSION_MANAGER.get_session(&sid)
+                {
+                    self.attach_session(s, window, cx);
+                }
+            }
+            ChromeFocusTarget::OverflowPicker => {
+                self.toggle_chrome_popover(
+                    ActiveChromePopover::SessionOverflowPicker,
+                    Some(180.0),
+                    Some(ChromeFocusTarget::OverflowPicker),
+                    window,
+                    cx,
+                );
+            }
+            ChromeFocusTarget::NewSession => {
+                self.toggle_chrome_popover(
+                    ActiveChromePopover::NewSessionPicker,
+                    Some(220.0),
+                    Some(ChromeFocusTarget::NewSession),
+                    window,
+                    cx,
+                );
+            }
+            ChromeFocusTarget::Panel(panel) => {
+                let cmd = match panel {
+                    crate::topbar::PanelItemKind::Audio => {
+                        crate::topbar::commands::ChromeCommandId::ToggleAudioMute
+                    }
+                    crate::topbar::PanelItemKind::Chat => {
+                        crate::topbar::commands::ChromeCommandId::ToggleSupportChat
+                    }
+                    crate::topbar::PanelItemKind::Shell => {
+                        crate::topbar::commands::ChromeCommandId::ToggleRemoteShell
+                    }
+                    crate::topbar::PanelItemKind::Files => {
+                        crate::topbar::commands::ChromeCommandId::ToggleFileBrowser
+                    }
+                    crate::topbar::PanelItemKind::Agent => {
+                        crate::topbar::commands::ChromeCommandId::ToggleAgentSidebar
+                    }
+                    crate::topbar::PanelItemKind::Fullscreen => {
+                        crate::topbar::commands::ChromeCommandId::ToggleFullscreen
+                    }
+                };
+                crate::topbar::commands::dispatch_command(
+                    self,
+                    cmd,
+                    active_sid.as_deref(),
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    pub fn open_context_menu_for_focused_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(ChromeFocusTarget::SessionTab(sid)) = self.chrome_focus_target.clone() {
+            self.open_chrome_popover(
+                ActiveChromePopover::TabContextMenu {
+                    session_id: sid.clone(),
+                },
+                Some(120.0),
+                Some(ChromeFocusTarget::SessionTab(sid)),
+                window,
+                cx,
+            );
+            return true;
+        }
+        false
+    }
+
+    pub fn move_popover_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let cmds = crate::topbar::popovers::active_popover_commands(
+            self,
+            self.last_chrome_layout.as_ref(),
+        );
+        if cmds.is_empty() {
+            return;
+        }
+        let len = cmds.len() as isize;
+        let next = (self.popover_selected_idx as isize + delta).rem_euclid(len) as usize;
+        self.popover_selected_idx = next;
+        cx.notify();
+    }
+
+    pub fn activate_selected_popover_item(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let cmds = crate::topbar::popovers::active_popover_commands(
+            self,
+            self.last_chrome_layout.as_ref(),
+        );
+        let Some(&cmd) = cmds.get(self.popover_selected_idx) else {
+            return false;
+        };
+        let sid = self.active_session_id.clone();
+        crate::topbar::commands::dispatch_command(self, cmd, sid.as_deref(), window, cx);
+        true
+    }
+
+    /// Invokes the first matching item when pressing Enter inside the searchable Session Overflow
+    /// Picker or New Session Connection Picker.
+    pub fn activate_first_picker_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_chrome_popover.as_ref() {
+            Some(ActiveChromePopover::SessionOverflowPicker) => {
+                let query = self
+                    .session_picker_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_lowercase();
+                let target_sid = self
+                    .sessions
+                    .iter()
+                    .find(|s| {
+                        query.is_empty()
+                            || s.host_name.to_lowercase().contains(&query)
+                            || s.id.to_lowercase().contains(&query)
+                    })
+                    .map(|s| s.id.clone());
+                if let Some(sid) = target_sid {
+                    self.close_topbar_popovers();
+                    if let Some(s) = SESSION_MANAGER.get_session(&sid) {
+                        self.attach_session(s, window, cx);
+                    }
+                }
+            }
+            Some(ActiveChromePopover::NewSessionPicker) => {
+                let query = self
+                    .new_session_picker_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_lowercase();
+                let show_sandbox = self.is_sandbox_enabled();
+                let target_hid = self
+                    .hosts
+                    .iter()
+                    .find(|h| {
+                        (h.protocol != HostProtocol::Sandbox || show_sandbox)
+                            && (query.is_empty()
+                                || h.name.to_lowercase().contains(&query)
+                                || h.hostname.to_lowercase().contains(&query))
+                    })
+                    .map(|h| h.id.clone());
+                if let Some(hid) = target_hid {
+                    self.close_topbar_popovers();
+                    self.launch_new_session_for_host(&hid, window, cx);
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn is_sandbox_enabled(&self) -> bool {
@@ -10761,7 +11881,7 @@ impl VersyxDeskWorkbench {
         if sess.set_rdp_monitor_layout(preset) {
             self.rdp_monitor_layout_by_session
                 .insert(sess.id.clone(), preset);
-            self.display_popover_open = false;
+            self.close_topbar_popovers();
             self.restore_viewport_focus_if_unblocked(window, cx);
             let label = match preset {
                 RdpMonitorLayoutPreset::Single => "Single",
@@ -16323,7 +17443,7 @@ impl VersyxDeskWorkbench {
                 return;
             }
             s.set_clipboard(&text);
-            self.clipboard_popover_open = false;
+            self.close_topbar_popovers();
             self.restore_viewport_focus_if_unblocked(window, cx);
             self.show_toast("Clipboard pushed to remote machine", "info", cx);
         }
@@ -22903,5 +24023,26 @@ mod cursor_tests {
         assert!(!is_scroll_near_bottom(-400.0, 500.0, 48.0));
         assert!(!is_scroll_near_bottom(0.0, 500.0, 48.0));
         assert!(is_scroll_near_bottom(f32::NAN, 500.0, 48.0));
+
+        // Tab close next-selection policy (Spec v1.0 §05: right neighbor -> left neighbor -> Home)
+        let ids = vec!["s1".to_string(), "s2".to_string(), "s3".to_string()];
+        assert_eq!(super::pick_next_tab_after_close(&ids, "s1").as_deref(), Some("s2"));
+        assert_eq!(super::pick_next_tab_after_close(&ids, "s2").as_deref(), Some("s3"));
+        assert_eq!(super::pick_next_tab_after_close(&ids, "s3").as_deref(), Some("s2"));
+        assert_eq!(
+            super::pick_next_tab_after_close(&["only".to_string()], "only"),
+            None
+        );
+
+        // Rolling QUIC packet-loss delta tracker
+        let t0 = std::time::Instant::now();
+        let mut tracker = super::QuicLossTracker {
+            window_started: t0,
+            baseline_lost: 10,
+            recent_delta: 0,
+        };
+        assert_eq!(tracker.update(13, t0 + std::time::Duration::from_secs(2)), 3);
+        assert_eq!(tracker.update(16, t0 + std::time::Duration::from_secs(4)), 6);
+        assert_eq!(tracker.update(16, t0 + std::time::Duration::from_secs(6)), 0);
     }
 }

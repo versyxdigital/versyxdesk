@@ -37,7 +37,7 @@ Whenever an implementation plan is finalized and accepted by the user:
 | **16** | `v0.1.29` | [milestone-16-quic-transport-direct-rdp-parity.md](milestone-16-quic-transport-direct-rdp-parity.md) — Low-Latency QUIC Transport & Direct RDP Parity |
 | **17** | `v0.1.31` | [milestone-17-conversational-agent-threads-workbench.md](milestone-17-conversational-agent-threads-workbench.md) — Conversational Agent Threads & 4-View Agent Workbench |
 | **18** | `v0.1.34` | [milestone-18-title-bar-session-tabs-redesign.md](milestone-18-title-bar-session-tabs-redesign.md) — Two-Row Responsive Title Bar & Session Tabs Redesign |
-| **19** | *In Progress* | [milestone-19-agent-chat-and-file-transfer-fixes.md](milestone-19-agent-chat-and-file-transfer-fixes.md) — Agent Chat & File Transfer Bug Fixes |
+| **19** | `v0.1.35` | [milestone-19-agent-chat-and-file-transfer-fixes.md](milestone-19-agent-chat-and-file-transfer-fixes.md) — Agent Chat & File Transfer Bug Fixes |
 
 ---
 

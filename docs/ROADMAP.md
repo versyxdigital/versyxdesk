@@ -253,7 +253,26 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 19. Windows Installer, Code Signing & Distribution *(Backlog)*
+## 19. Agent Chat & File Transfer Bug Fixes *(Next Up)*
+
+- `[ ]` **Horizontal Scrollbar for Wide Markdown Tables in Agent Chat**
+  - **Target crates:** `versyxdesk-app`
+  - **Scope:** Fix GFM Markdown tables in Agent Chat responses (and compact trace drawers) so tables wider than the sidebar render a visible, interactive horizontal scrollbar instead of silently clipping overflowing columns on the right, while preserving vertical scrolling, mouse text selection, and dark theme styling.
+- `[ ]` **Dismissible & Auto-Clearing Completed File Transfers**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Allow completed, cancelled, and failed file transfer cards in the Controls sidebar (`File Transfer (Direct to PC)`) to be dismissed individually (and/or cleared together) and automatically clear completed uploads after a brief confirmation window so finished transfers do not remain stuck in the list until a new session begins, while keeping active/paused controls (`Cancel`, `Resume`) and completed download `Open Folder` access intact.
+
+---
+
+## 20. Title Bar Help Guides Link *(Planned)*
+
+- `[ ]` **Online Help Guides Link in Title Bar Question-Circle (`?`) Menu**
+  - **Target crates:** `versyxdesk-app`
+  - **Scope:** Add a **Help Guides** item with a trailing external-link icon (`IconName::ExternalLink`) to the title bar Question-circle (`?`) Help dropdown — along with its `< 900 px` More-menu overflow, keyboard navigation, and `Ctrl+K` Command Palette registry parity — that opens `https://versyx.digital/versyxdesk/#guides` safely via `cx.open_url(...)`.
+
+---
+
+## 21. Windows Installer, Code Signing & Distribution *(Backlog)*
 
 - `[ ]` **Unified Windows Installer (`VersyxDesk-Setup.exe`) & OS Integration**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`, `.github/workflows/`
@@ -267,7 +286,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 20. Cross-Platform Reach *(Backlog)*
+## 22. Cross-Platform Reach *(Backlog)*
 
 - `[ ]` **macOS & Linux Desktop Client (`versyxdesk`)**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `.github/workflows/`

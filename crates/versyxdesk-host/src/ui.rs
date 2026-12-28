@@ -11,11 +11,12 @@ use crate::update_ui::{
 };
 use crate::{HostLaunchContext, MAX_SCOPED_TOKENS, SharedHostState};
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Corners, Entity,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    PathBuilder, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, canvas,
-    div, fill, point, prelude::FluentBuilder as _, px, rgba, size,
+    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Corners, Entity, Font,
+    FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, PathBuilder, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions, Window,
+    WindowBounds, WindowControlArea, WindowOptions, canvas, div, fill, point,
+    prelude::FluentBuilder as _, px, rgba, size,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement as _;
@@ -28,6 +29,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use versyxdesk_core::desktop::native_proto::{SupportChatSender, TokenPermissions, TokenRole};
+use versyxdesk_core::i18n::{
+    self, LanguagePreference, Locale, MsgKey, ResolvedLanguage, format_language_picker_label,
+    format_system_default_label,
+};
 use versyxdesk_core::types::ActiveTransportKind;
 use versyxdesk_core::updater::{
     self, DEFAULT_RELEASES_PAGE_URL, DownloadProgress, DownloadStage, InstallEligibility, SemVer,
@@ -36,6 +41,62 @@ use versyxdesk_core::updater::{
 
 pub(crate) const UI_FONT: &str = "Geist";
 pub(crate) const MONO_FONT: &str = "Geist Mono";
+
+fn font_fallbacks_for_locale(locale: Locale) -> FontFallbacks {
+    let families: Vec<String> = locale
+        .directwrite_fallback_families()
+        .iter()
+        .map(|&family| family.to_string())
+        .collect();
+    FontFallbacks::from_fonts(families)
+}
+
+fn ui_font_for_locale(locale: Locale) -> Font {
+    Font {
+        family: UI_FONT.into(),
+        features: FontFeatures::default(),
+        fallbacks: Some(font_fallbacks_for_locale(locale)),
+        weight: FontWeight::default(),
+        style: FontStyle::Normal,
+    }
+}
+
+fn sync_gpui_locale(resolved: ResolvedLanguage) {
+    gpui_component::set_locale(resolved.locale.gpui_component_tag());
+}
+
+fn host_language_options(allow_preview: bool, allow_pseudo: bool) -> Vec<LanguagePreference> {
+    let locales = Locale::selectable_locales(allow_preview);
+    let mut options = Vec::with_capacity(1 + locales.len() + usize::from(allow_pseudo));
+    options.push(LanguagePreference::System);
+    for loc in locales {
+        options.push(LanguagePreference::Locale(loc));
+    }
+    if allow_pseudo {
+        options.push(LanguagePreference::Pseudo);
+    }
+    options
+}
+
+fn host_language_display_label(
+    pref: LanguagePreference,
+    os_locale: Locale,
+    active: ResolvedLanguage,
+) -> String {
+    match pref {
+        LanguagePreference::System => format_system_default_label(os_locale, active),
+        LanguagePreference::Locale(loc) => format_language_picker_label(loc, active.locale),
+        LanguagePreference::Pseudo => i18n::t(active, MsgKey::LangPickerPseudoLabel).into_owned(),
+    }
+}
+
+fn host_language_badge(resolved: ResolvedLanguage) -> &'static str {
+    if resolved.pseudo {
+        "QA"
+    } else {
+        resolved.locale.bcp47()
+    }
+}
 
 pub(crate) const CARD_WIDTH: f32 = 408.0;
 pub(crate) const CARD_HEIGHT: f32 = 712.0;
@@ -565,6 +626,10 @@ pub(crate) struct HostCardView {
     copied_scoped_token: Option<(String, Instant)>,
     open_menu: Option<FooterMenu>,
     vdd_guide_expanded: bool,
+    os_detected_locale: Locale,
+    resolved_language: ResolvedLanguage,
+    language_dropdown_open: bool,
+    language_saving: bool,
     copied: Option<(CopiedField, Instant)>,
     toast: Option<ToastMsg>,
 }
@@ -585,6 +650,11 @@ impl HostCardView {
         cx: &mut Context<Self>,
     ) -> Self {
         let is_remote = backend.is_remote();
+        let os_detected_locale = i18n::detect_system_locale();
+        let resolved_language =
+            i18n::resolve_runtime_language(initial_snapshot.language, os_detected_locale);
+        sync_gpui_locale(resolved_language);
+        tray.set_language(resolved_language);
         let service_state = if is_remote {
             ServiceState::Running
         } else {
@@ -783,6 +853,10 @@ impl HostCardView {
             copied_scoped_token: None,
             open_menu: None,
             vdd_guide_expanded: false,
+            os_detected_locale,
+            resolved_language,
+            language_dropdown_open: false,
+            language_saving: false,
             copied: None,
             toast: if is_post_update {
                 Some(ToastMsg {
@@ -959,7 +1033,7 @@ impl HostCardView {
             self.clear_audit_armed_until = None;
             self.clear_log_armed_until = None;
             self.revoke_armed = None;
-            self.open_menu = None;
+            self.dismiss_footer_menu();
             if tab == HostCardTab::Chat {
                 if self.snapshot.support_chat_unread > 0 {
                     self.mark_support_chat_read(cx);
@@ -1379,7 +1453,7 @@ impl HostCardView {
     }
 
     fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
-        self.open_menu = None;
+        self.dismiss_footer_menu();
         self.hidden_in_tray.store(true, Ordering::SeqCst);
         let h = self.hwnd.load(Ordering::Acquire);
         tray::hide_window_async(h);
@@ -1387,7 +1461,7 @@ impl HostCardView {
     }
 
     fn on_restored_from_tray(&mut self, cx: &mut Context<Self>) {
-        self.open_menu = None;
+        self.dismiss_footer_menu();
         self.hidden_in_tray.store(false, Ordering::SeqCst);
         if self.active_tab == HostCardTab::Chat && self.snapshot.support_chat_unread > 0 {
             self.mark_support_chat_read(cx);
@@ -1400,7 +1474,16 @@ impl HostCardView {
         cx.notify();
     }
 
+    fn dismiss_footer_menu(&mut self) -> bool {
+        let was_open = self.open_menu.take().is_some();
+        self.vdd_guide_expanded = false;
+        self.language_dropdown_open = false;
+        was_open
+    }
+
     fn toggle_footer_menu(&mut self, menu: FooterMenu, cx: &mut Context<Self>) {
+        self.vdd_guide_expanded = false;
+        self.language_dropdown_open = false;
         self.open_menu = if self.open_menu == Some(menu) {
             None
         } else {
@@ -1410,8 +1493,7 @@ impl HostCardView {
     }
 
     fn close_footer_menu(&mut self, cx: &mut Context<Self>) {
-        if self.open_menu.take().is_some() {
-            self.vdd_guide_expanded = false;
+        if self.dismiss_footer_menu() {
             cx.notify();
         }
     }
@@ -1424,8 +1506,7 @@ impl HostCardView {
             }
             return true;
         }
-        if self.open_menu.take().is_some() {
-            self.vdd_guide_expanded = false;
+        if self.dismiss_footer_menu() {
             cx.notify();
             return true;
         }
@@ -1496,6 +1577,19 @@ impl HostCardView {
         self.tray.update_status(&tip, has_clients);
     }
 
+    fn sync_language_from_snapshot(&mut self, cx: &mut Context<Self>) -> bool {
+        let next = i18n::resolve_runtime_language(self.snapshot.language, self.os_detected_locale);
+        if next != self.resolved_language {
+            self.resolved_language = next;
+            sync_gpui_locale(next);
+            self.tray.set_language(next);
+            cx.refresh_windows();
+            true
+        } else {
+            false
+        }
+    }
+
     fn apply_snapshot(&mut self, snapshot: HostSnapshot, cx: &mut Context<Self>) {
         let has_new_knock = snapshot
             .pending_knocks
@@ -1527,6 +1621,7 @@ impl HostCardView {
             && snapshot.support_chat_unread > 0;
         self.snapshot = snapshot;
         self.snapshot_at = Instant::now();
+        let lang_changed = self.sync_language_from_snapshot(cx);
         if chat_grew {
             self.chat_scroll.set_offset(point(px(0.), px(-1_000_000.)));
         }
@@ -1575,7 +1670,7 @@ impl HostCardView {
                 self.last_knock_attention_at = Some(now);
                 self.active_tab = HostCardTab::Overview;
                 if self.hidden_in_tray.load(Ordering::Relaxed) {
-                    self.open_menu = None;
+                    self.dismiss_footer_menu();
                 }
                 self.hidden_in_tray.store(false, Ordering::SeqCst);
                 let hwnd = self.hwnd.load(Ordering::Acquire);
@@ -1588,7 +1683,7 @@ impl HostCardView {
                     .detach();
             }
             cx.notify();
-        } else if (!unchanged || cleared_update_banner)
+        } else if (!unchanged || cleared_update_banner || lang_changed)
             && !self.hidden_in_tray.load(Ordering::Relaxed)
         {
             cx.notify();
@@ -1661,16 +1756,16 @@ impl HostCardView {
                     }
                 }
                 Ok(IpcResponse::Error { message }) => {
-                    this.open_menu = None;
+                    this.dismiss_footer_menu();
                     this.show_toast(message, true, cx);
                 }
                 Ok(IpcResponse::Log { .. } | IpcResponse::PairingLink { .. }) => {
-                    this.open_menu = None;
+                    this.dismiss_footer_menu();
                     this.show_toast("Unexpected service response", true, cx);
                 }
                 Err(err) => {
                     this.backend = HostBackend::RemoteIpc { unreachable: true };
-                    this.open_menu = None;
+                    this.dismiss_footer_menu();
                     this.show_toast(err, true, cx);
                 }
             });
@@ -1894,7 +1989,7 @@ impl HostCardView {
                             if let Err(err) = res {
                                 tracing::warn!("Failed persisting allowRemoteUpdate={next}: {err}");
                                 let _ = weak.update(cx, |this, cx| {
-                                    this.open_menu = None;
+                                    this.dismiss_footer_menu();
                                     this.show_toast(format!("Failed saving setting: {err}"), true, cx);
                                 });
                             }
@@ -1914,7 +2009,7 @@ impl HostCardView {
                             if let Err(err) = res {
                                 tracing::warn!("Failed persisting allowDiscovery={next}: {err}");
                                 let _ = weak.update(cx, |this, cx| {
-                                    this.open_menu = None;
+                                    this.dismiss_footer_menu();
                                     this.show_toast(format!("Failed saving setting: {err}"), true, cx);
                                 });
                             }
@@ -1934,7 +2029,7 @@ impl HostCardView {
                             if let Err(err) = res {
                                 tracing::warn!("Failed persisting allowPowerActions={next}: {err}");
                                 let _ = weak.update(cx, |this, cx| {
-                                    this.open_menu = None;
+                                    this.dismiss_footer_menu();
                                     this.show_toast(format!("Failed saving setting: {err}"), true, cx);
                                 });
                             }
@@ -1955,7 +2050,7 @@ impl HostCardView {
                             if let Err(err) = res {
                                 tracing::warn!("Failed persisting allowDisplayResize={next}: {err}");
                                 let _ = weak.update(cx, |this, cx| {
-                                    this.open_menu = None;
+                                    this.dismiss_footer_menu();
                                     this.show_toast(format!("Failed saving setting: {err}"), true, cx);
                                 });
                             }
@@ -1979,7 +2074,7 @@ impl HostCardView {
                                     tracing::warn!(
                                         "Failed persisting allowPrivacyCurtain={next}: {err}"
                                     );
-                                    this.open_menu = None;
+                                    this.dismiss_footer_menu();
                                     this.show_toast(
                                         format!("Failed saving setting: {err}"),
                                         true,
@@ -2006,7 +2101,7 @@ impl HostCardView {
                                     "Failed persisting requireApprovalToConnect={next}: {err}"
                                 );
                                 let _ = weak.update(cx, |this, cx| {
-                                    this.open_menu = None;
+                                    this.dismiss_footer_menu();
                                     this.show_toast(format!("Failed saving setting: {err}"), true, cx);
                                 });
                             }
@@ -2043,7 +2138,7 @@ impl HostCardView {
                                     tracing::warn!(
                                         "Failed persisting allowRemoteShell={next}: {err}"
                                     );
-                                    this.open_menu = None;
+                                    this.dismiss_footer_menu();
                                     this.show_toast(
                                         format!("Failed saving setting: {err}"),
                                         true,
@@ -2071,7 +2166,7 @@ impl HostCardView {
                                     tracing::warn!(
                                         "Failed persisting allowFileBrowser={next}: {err}"
                                     );
-                                    this.open_menu = None;
+                                    this.dismiss_footer_menu();
                                     this.show_toast(
                                         format!("Failed saving setting: {err}"),
                                         true,
@@ -2096,7 +2191,7 @@ impl HostCardView {
                                 this.sync_local_state(cx);
                                 if let Err(err) = res {
                                     tracing::warn!("Failed persisting allowQuic={next}: {err}");
-                                    this.open_menu = None;
+                                    this.dismiss_footer_menu();
                                     this.show_toast(
                                         format!("Failed saving setting: {err}"),
                                         true,
@@ -2114,7 +2209,7 @@ impl HostCardView {
             }
             HostBackend::RemoteIpc { .. } => {
                 if kind == PermissionKind::Audio && self.service_lacks_audio_ipc() {
-                    self.open_menu = None;
+                    self.dismiss_footer_menu();
                     self.show_toast(
                         "Update the SYSTEM service to toggle System audio",
                         true,
@@ -2123,7 +2218,7 @@ impl HostCardView {
                     return;
                 }
                 if kind == PermissionKind::UiAutomation && self.service_lacks_ui_automation_ipc() {
-                    self.open_menu = None;
+                    self.dismiss_footer_menu();
                     self.show_toast(
                         "Update the SYSTEM service to toggle UI inspection",
                         true,
@@ -2134,7 +2229,7 @@ impl HostCardView {
                 if matches!(kind, PermissionKind::RemoteUpdate | PermissionKind::Discovery)
                     && self.service_lacks_m4_ipc()
                 {
-                    self.open_menu = None;
+                    self.dismiss_footer_menu();
                     self.show_toast(
                         "Update the SYSTEM service to change this setting",
                         true,
@@ -2143,7 +2238,7 @@ impl HostCardView {
                     return;
                 }
                 if kind == PermissionKind::PowerActions && self.service_lacks_m8_power_ipc() {
-                    self.open_menu = None;
+                    self.dismiss_footer_menu();
                     self.show_toast(
                         "Update the SYSTEM service to toggle Remote power actions",
                         true,
@@ -2158,7 +2253,7 @@ impl HostCardView {
                         | PermissionKind::RequireApproval
                 ) && self.service_lacks_m9_ipc()
                 {
-                    self.open_menu = None;
+                    self.dismiss_footer_menu();
                     self.show_toast(
                         "Update the SYSTEM service to change this setting",
                         true,
@@ -2169,7 +2264,7 @@ impl HostCardView {
                 if kind == PermissionKind::AttendedSupport
                     && self.service_lacks_attended_support_ipc()
                 {
-                    self.open_menu = None;
+                    self.dismiss_footer_menu();
                     self.show_toast(
                         "Update the SYSTEM service to toggle Attended Support",
                         true,
@@ -2180,7 +2275,7 @@ impl HostCardView {
                 if matches!(kind, PermissionKind::RemoteShell | PermissionKind::FileBrowser)
                     && self.service_lacks_m15_ipc()
                 {
-                    self.open_menu = None;
+                    self.dismiss_footer_menu();
                     self.show_toast(
                         "Update the SYSTEM service to change this setting",
                         true,
@@ -2189,7 +2284,7 @@ impl HostCardView {
                     return;
                 }
                 if kind == PermissionKind::Quic && self.service_lacks_m16_ipc() {
-                    self.open_menu = None;
+                    self.dismiss_footer_menu();
                     self.show_toast(
                         "Update the SYSTEM service to change this setting",
                         true,
@@ -2203,6 +2298,144 @@ impl HostCardView {
                     false,
                     cx,
                 );
+            }
+        }
+    }
+
+    fn set_language_action(&mut self, pref: LanguagePreference, cx: &mut Context<Self>) {
+        if self.language_saving {
+            return;
+        }
+        let allow_pseudo = i18n::is_pseudo_locale_allowed();
+        if let Err(err) = pref.validate_for_write(allow_pseudo) {
+            self.dismiss_footer_menu();
+            let msg = i18n::t_fmt(
+                self.resolved_language,
+                MsgKey::LangPickerToastSaveFailed,
+                &[("error", err)],
+            );
+            self.show_toast(msg, true, cx);
+            return;
+        }
+        match &self.backend {
+            HostBackend::Local(shared) => {
+                self.language_saving = true;
+                self.language_dropdown_open = false;
+                cx.notify();
+                let shared_bg = shared.clone();
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { shared_bg.set_language(pref) })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        this.language_saving = false;
+                        this.dismiss_footer_menu();
+                        match res {
+                            Ok(_saved) => {
+                                this.sync_local_state(cx);
+                                let saved_pref = this
+                                    .snapshot
+                                    .language
+                                    .normalize_for_runtime(i18n::is_pseudo_locale_allowed());
+                                let label = host_language_display_label(
+                                    saved_pref,
+                                    this.os_detected_locale,
+                                    this.resolved_language,
+                                );
+                                let msg = i18n::t_fmt(
+                                    this.resolved_language,
+                                    MsgKey::LangPickerToastUpdated,
+                                    &[("language", label.as_str())],
+                                );
+                                this.show_toast(msg, false, cx);
+                            }
+                            Err(err) => {
+                                let msg = i18n::t_fmt(
+                                    this.resolved_language,
+                                    MsgKey::LangPickerToastSaveFailed,
+                                    &[("error", err.as_str())],
+                                );
+                                this.show_toast(msg, true, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            HostBackend::RemoteIpc { .. } => {
+                if self.service_lacks_m21_ipc() {
+                    self.dismiss_footer_menu();
+                    let hint = i18n::t(
+                        self.resolved_language,
+                        MsgKey::LangPickerHostServiceUpgradeHint,
+                    )
+                    .into_owned();
+                    self.show_toast(hint, true, cx);
+                    cx.notify();
+                    return;
+                }
+                self.language_saving = true;
+                self.language_dropdown_open = false;
+                cx.notify();
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            ipc::send_ipc_request(&IpcRequest::SetLanguage { language: pref })
+                        })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        this.language_saving = false;
+                        this.dismiss_footer_menu();
+                        match res {
+                            Ok(IpcResponse::State { snapshot: snap, .. }) => {
+                                this.apply_snapshot(*snap, cx);
+                                let saved_pref = this
+                                    .snapshot
+                                    .language
+                                    .normalize_for_runtime(i18n::is_pseudo_locale_allowed());
+                                let label = host_language_display_label(
+                                    saved_pref,
+                                    this.os_detected_locale,
+                                    this.resolved_language,
+                                );
+                                let msg = i18n::t_fmt(
+                                    this.resolved_language,
+                                    MsgKey::LangPickerToastUpdated,
+                                    &[("language", label.as_str())],
+                                );
+                                this.show_toast(msg, false, cx);
+                            }
+                            Ok(IpcResponse::Error { message: err }) => {
+                                let msg = i18n::t_fmt(
+                                    this.resolved_language,
+                                    MsgKey::LangPickerToastSaveFailed,
+                                    &[("error", err.as_str())],
+                                );
+                                this.show_toast(msg, true, cx);
+                            }
+                            Ok(_) => {
+                                this.refresh_remote_now(cx);
+                            }
+                            Err(err) => {
+                                this.backend = HostBackend::RemoteIpc { unreachable: true };
+                                this.update_tray_tooltip();
+                                let msg = i18n::t_fmt(
+                                    this.resolved_language,
+                                    MsgKey::LangPickerToastSaveFailed,
+                                    &[("error", err.as_str())],
+                                );
+                                this.show_toast(msg, true, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
         }
     }
@@ -3226,6 +3459,15 @@ impl HostCardView {
         )
     }
 
+    pub(crate) fn service_lacks_m21_ipc(&self) -> bool {
+        update_ui::service_lacks_m21_ipc(
+            self.backend.is_remote(),
+            !self.backend.is_unreachable(),
+            &self.snapshot.host_version,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
     pub(crate) fn effective_version(&self) -> String {
         update_ui::effective_current_version(
             self.backend.is_remote(),
@@ -3317,7 +3559,7 @@ impl HostCardView {
     }
 
     pub(crate) fn open_update_overlay(&mut self, cx: &mut Context<Self>) {
-        self.open_menu = None;
+        self.dismiss_footer_menu();
         self.update_overlay_open = true;
         self.refresh_install_eligibility_async(cx);
 
@@ -4276,7 +4518,7 @@ impl Render for HostCardView {
             .flex()
             .flex_col()
             .bg(bg_app())
-            .font_family(UI_FONT)
+            .font(ui_font_for_locale(self.resolved_language.locale))
             .text_color(text_primary())
             // ==================== 1. CUSTOM DARK NATIVE TITLEBAR ====================
             .child(
@@ -7865,9 +8107,36 @@ impl HostCardView {
         let m4_ipc_unsupported = self.service_lacks_m4_ipc();
         let m8_power_ipc_unsupported = self.service_lacks_m8_power_ipc();
         let m9_ipc_unsupported = self.service_lacks_m9_ipc();
+        let m21_ipc_unsupported = self.service_lacks_m21_ipc();
         let host_policy_disabled = unreachable || m4_ipc_unsupported;
         let power_policy_disabled = unreachable || m8_power_ipc_unsupported;
         let m9_policy_disabled = unreachable || m9_ipc_unsupported;
+        let lang_policy_disabled = unreachable || m21_ipc_unsupported || self.language_saving;
+        let resolved_lang = self.resolved_language;
+        let allow_preview = i18n::is_dev_locale_preview_enabled();
+        let allow_pseudo = i18n::is_pseudo_locale_allowed();
+        let active_lang_pref = self.snapshot.language.normalize_for_runtime(allow_pseudo);
+        let lang_dropdown_open = self.language_dropdown_open && !lang_policy_disabled;
+        let lang_options = host_language_options(allow_preview, allow_pseudo);
+        let lang_current_label =
+            host_language_display_label(active_lang_pref, self.os_detected_locale, resolved_lang);
+        let subtitle_font_locale = if m21_ipc_unsupported {
+            resolved_lang.locale
+        } else {
+            match active_lang_pref {
+                LanguagePreference::Locale(loc) => loc,
+                _ => resolved_lang.locale,
+            }
+        };
+        let lang_title = i18n::t(resolved_lang, MsgKey::LangPickerMenuRow).into_owned();
+        let lang_live_hint = i18n::t(resolved_lang, MsgKey::LangPickerLiveReloadHint).into_owned();
+        let lang_preview_hint = if allow_preview {
+            Some(i18n::t(resolved_lang, MsgKey::LangPickerPreviewHint).into_owned())
+        } else {
+            None
+        };
+        let lang_upgrade_hint =
+            i18n::t(resolved_lang, MsgKey::LangPickerHostServiceUpgradeHint).into_owned();
         let headless_info = self.snapshot.headless_display.as_ref();
         let vdd_badge: (&str, Hsla, Hsla) = if m9_ipc_unsupported || unreachable {
             ("—", bg_field(), text_dim())
@@ -7939,6 +8208,288 @@ impl HostCardView {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
+            // Row 0: Display Language picker trigger + inline expandable dropdown
+            .child(
+                div()
+                    .id("settings-display-language")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .bg(if lang_dropdown_open {
+                        bg_selected()
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .when(!unreachable && !self.language_saving, |row| {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(bg_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.service_lacks_m21_ipc() {
+                                    this.dismiss_footer_menu();
+                                    let hint = i18n::t(
+                                        this.resolved_language,
+                                        MsgKey::LangPickerHostServiceUpgradeHint,
+                                    )
+                                    .into_owned();
+                                    this.show_toast(hint, true, cx);
+                                    return;
+                                }
+                                this.language_dropdown_open = !this.language_dropdown_open;
+                                cx.notify();
+                            }))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
+                                Icon::new(IconName::Globe)
+                                    .size(px(13.))
+                                    .text_color(if lang_policy_disabled {
+                                        text_dim()
+                                    } else {
+                                        text_secondary()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if lang_policy_disabled {
+                                                text_dim()
+                                            } else {
+                                                text_primary()
+                                            })
+                                            .child(lang_title),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .font(ui_font_for_locale(subtitle_font_locale))
+                                            .text_size(px(10.5))
+                                            .text_color(if m21_ipc_unsupported {
+                                                amber_text()
+                                            } else {
+                                                text_dim()
+                                            })
+                                            .child(if m21_ipc_unsupported {
+                                                lang_upgrade_hint
+                                            } else {
+                                                lang_current_label
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.5))
+                                    .rounded(px(RADIUS_XS))
+                                    .bg(if resolved_lang.pseudo {
+                                        amber_bg()
+                                    } else {
+                                        bg_field()
+                                    })
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(9.5))
+                                    .text_color(if resolved_lang.pseudo {
+                                        amber_text()
+                                    } else {
+                                        text_secondary()
+                                    })
+                                    .child(host_language_badge(resolved_lang)),
+                            )
+                            .child(
+                                Icon::new(if lang_dropdown_open {
+                                    IconName::ChevronUp
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .size(px(12.))
+                                .text_color(text_dim()),
+                            ),
+                    ),
+            )
+            .when(lang_dropdown_open, |col| {
+                let mut rows: Vec<AnyElement> = Vec::with_capacity(lang_options.len() + 2);
+                for (ix, opt) in lang_options.into_iter().enumerate() {
+                    if ix == 1 || matches!(opt, LanguagePreference::Pseudo) {
+                        rows.push(
+                            div()
+                                .w_full()
+                                .h(px(1.))
+                                .my(px(2.))
+                                .bg(border_subtle())
+                                .into_any_element(),
+                        );
+                    }
+                    let is_active = opt == active_lang_pref;
+                    let is_pseudo = matches!(opt, LanguagePreference::Pseudo);
+                    let (label, row_font_locale, code_badge) = match opt {
+                        LanguagePreference::System => (
+                            format_system_default_label(self.os_detected_locale, resolved_lang),
+                            resolved_lang.locale,
+                            None,
+                        ),
+                        LanguagePreference::Locale(loc) => (
+                            format_language_picker_label(loc, resolved_lang.locale),
+                            loc,
+                            Some(loc.bcp47().to_string()),
+                        ),
+                        LanguagePreference::Pseudo => (
+                            i18n::t(resolved_lang, MsgKey::LangPickerPseudoLabel).into_owned(),
+                            resolved_lang.locale,
+                            Some(i18n::t(resolved_lang, MsgKey::LangPickerPseudoBadge).into_owned()),
+                        ),
+                    };
+                    rows.push(
+                        div()
+                            .id(SharedString::from(format!("host-lang-opt-{}", opt.as_tag())))
+                            .w_full()
+                            .px(px(7.))
+                            .py(px(5.))
+                            .rounded(px(RADIUS_XS))
+                            .bg(if is_active {
+                                bg_selected()
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(bg_hover()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_language_action(opt, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font(ui_font_for_locale(row_font_locale))
+                                    .text_size(px(11.5))
+                                    .font_weight(if is_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_active {
+                                        text_white()
+                                    } else {
+                                        text_primary()
+                                    })
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .when_some(code_badge, |trail, code| {
+                                        trail.child(
+                                            div()
+                                                .px(px(4.))
+                                                .py(px(1.))
+                                                .rounded(px(RADIUS_XS))
+                                                .bg(if is_pseudo {
+                                                    amber_bg()
+                                                } else {
+                                                    bg_card()
+                                                })
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(9.))
+                                                .text_color(if is_pseudo {
+                                                    amber_text()
+                                                } else {
+                                                    text_dim()
+                                                })
+                                                .child(code),
+                                        )
+                                    })
+                                    .when(is_active, |trail| {
+                                        trail.child(
+                                            Icon::new(IconName::Check)
+                                                .size(px(11.))
+                                                .text_color(live_text()),
+                                        )
+                                    }),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                col.child(
+                    div()
+                        .mx(px(4.))
+                        .mb(px(4.))
+                        .p(px(4.))
+                        .rounded(px(RADIUS_SM))
+                        .bg(bg_field())
+                        .border_1()
+                        .border_color(border_subtle())
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .children(rows)
+                        .child(
+                            div()
+                                .w_full()
+                                .mt(px(2.))
+                                .pt(px(4.))
+                                .px(px(4.))
+                                .border_t_1()
+                                .border_color(border_subtle())
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(px(10.))
+                                        .text_color(text_dim())
+                                        .child(lang_live_hint),
+                                )
+                                .when_some(lang_preview_hint, |f, hint| {
+                                    f.child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(9.5))
+                                            .text_color(amber_text())
+                                            .child(hint),
+                                    )
+                                }),
+                        ),
+                )
+            })
+            .child(div().w_full().h(px(1.)).my(px(2.)).bg(border_subtle()))
             // Row 1: Auto-check updates toggle
             .child(
                 div()
@@ -9988,6 +10539,11 @@ fn run_host_gui_inner(
         .with_assets(HostAssets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
+            let startup_os_locale = i18n::detect_system_locale();
+            let startup_resolved =
+                i18n::resolve_runtime_language(initial.language, startup_os_locale);
+            sync_gpui_locale(startup_resolved);
+            tray_handle.set_language(startup_resolved);
             register_versyx_fonts(cx);
 
             let bounds = Bounds::centered(None, size(px(CARD_WIDTH), px(CARD_HEIGHT)), cx);
@@ -10402,5 +10958,37 @@ mod tests {
         assert_eq!(transport_pill_label(ActiveTransportKind::Quic), "QUIC");
         assert_eq!(transport_pill_label(ActiveTransportKind::Tcp), "TCP");
         assert_eq!(transport_pill_label(ActiveTransportKind::SshTcp), "SSH");
+    }
+
+    #[test]
+    fn host_language_picker_helpers_enforce_gates_and_format_labels() {
+        use super::{
+            LanguagePreference, Locale, ResolvedLanguage, host_language_badge,
+            host_language_display_label, host_language_options,
+        };
+        let prod = host_language_options(false, false);
+        assert_eq!(
+            prod,
+            vec![
+                LanguagePreference::System,
+                LanguagePreference::Locale(Locale::En),
+            ]
+        );
+        let preview = host_language_options(true, true);
+        assert_eq!(preview.len(), 1 + Locale::ALL.len() + 1);
+        assert_eq!(preview[0], LanguagePreference::System);
+        assert_eq!(*preview.last().unwrap(), LanguagePreference::Pseudo);
+
+        let en = ResolvedLanguage::ENGLISH;
+        assert_eq!(
+            host_language_display_label(LanguagePreference::Locale(Locale::De), Locale::En, en),
+            "Deutsch (German)"
+        );
+        assert_eq!(
+            host_language_display_label(LanguagePreference::System, Locale::Ja, en),
+            "System Default (Japanese)"
+        );
+        assert_eq!(host_language_badge(en), "en");
+        assert_eq!(host_language_badge(ResolvedLanguage::pseudo()), "QA");
     }
 }

@@ -189,6 +189,8 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | Method | Path | Description |
 | :--- | :--- | :--- |
 | `GET` | `/api/health` | Engine health, version, active session count, vault lock status (`vaultLocked`), concurrent active agent run summaries (`activeAgentRuns`), pending approval count (`pendingApprovals`), and primary active agent run summary (remains reachable while vault is locked; discloses zero secrets/hosts) |
+| `GET` | `/api/config` | Sanitized client configuration snapshot (UI preferences including `ui.language`, masked provider state, global Key Deck, update prefs; omits saved hosts and raw secrets; Vault-gated `423 Locked`, human-only, excluded from MCP) |
+| `PUT` | `/api/config/ui` | Update client UI preferences such as `{ "language": "system" \| "en" \| ... }` (strict BCP-47 validation, `16 KiB` body cap, `security_guard_middleware` + `423 Locked` Vault gate, human-only, strictly **excluded from MCP**; live-reloads open GUI workbench windows) |
 | `GET` | `/api/vault/status` | Sanitized `VaultPublicStatus` (lock mode, DPAPI availability, auto-lock timeout, unseal warnings; zero key material; `423 Locked` when locked) |
 | `POST` | `/api/backup/export` | Export a passphrase-encrypted `.vxdbackup` JSON archive (`Argon2id` + `XChaCha20-Poly1305` with strict AAD header binding; human-only, excluded from MCP) |
 | `POST` | `/api/backup/preview` | Dry-run decrypt and inspect a `.vxdbackup` archive (counts, overlapping host IDs, host names) without mutating `ConfigStore` (24 MiB HTTP cap / 16 MiB archive cap; human-only, excluded from MCP) |

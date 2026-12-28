@@ -46,6 +46,7 @@ use versyxdesk_core::desktop::native_proto::{
     PinchWheelAccumulator, PrecisionScrollAccumulator,
 };
 use versyxdesk_core::desktop::session_manager::DesktopSession;
+use versyxdesk_core::i18n::ResolvedLanguage;
 use versyxdesk_core::types::{
     ControlMode, HostProtocol, KeyboardGrabEscapeChord, PinchGestureMode, SessionInfo,
 };
@@ -106,6 +107,7 @@ pub struct MonitorWindowView {
     keyboard_grab_auto_engaged: bool,
     escape_chord: KeyboardGrabEscapeChord,
     auto_grab_in_fullscreen: bool,
+    resolved_language: ResolvedLanguage,
 
     pressed_mouse_mask: u8,
     held_modifier_syms: HashSet<u32>,
@@ -143,6 +145,7 @@ impl MonitorWindowView {
         escape_chord: KeyboardGrabEscapeChord,
         auto_grab_in_fullscreen: bool,
         pinch_gesture_mode: PinchGestureMode,
+        resolved_language: ResolvedLanguage,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -253,6 +256,7 @@ impl MonitorWindowView {
             keyboard_grab_auto_engaged: false,
             escape_chord,
             auto_grab_in_fullscreen,
+            resolved_language,
             pressed_mouse_mask: 0,
             held_modifier_syms: HashSet::new(),
             pressed_keys: HashMap::new(),
@@ -625,12 +629,14 @@ impl MonitorWindowView {
         escape_chord: KeyboardGrabEscapeChord,
         auto_grab_in_fullscreen: bool,
         pinch_gesture_mode: PinchGestureMode,
+        resolved_language: ResolvedLanguage,
         cx: &mut Context<Self>,
     ) {
         self.remote_cursor_sync = remote_cursor_sync;
         self.escape_chord = escape_chord;
         self.auto_grab_in_fullscreen = auto_grab_in_fullscreen;
         self.pinch_gesture_mode = pinch_gesture_mode;
+        self.resolved_language = resolved_language;
         if !remote_cursor_sync {
             self.remote_cursor_style = CursorStyle::Arrow;
             self.remote_cursor_has_custom_image = false;
@@ -2028,7 +2034,7 @@ impl Render for MonitorWindowView {
             .flex()
             .flex_col()
             .bg(theme::bg_app())
-            .font_family(theme::UI_FONT)
+            .font(theme::ui_font_for_locale(self.resolved_language.locale))
             .text_color(theme::text_primary())
             // Windowed compact integrated title bar (hidden in Fullscreen!)
             .when(!is_fs, |root| {

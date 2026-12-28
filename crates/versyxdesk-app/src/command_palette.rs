@@ -30,6 +30,10 @@ use gpui_component::{Icon, IconName};
 use versyxdesk_core::desktop::keysyms::format_key_deck_combo;
 use versyxdesk_core::desktop::native_proto::{RemoteShellKind, TokenRole};
 use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
+use versyxdesk_core::i18n::{
+    self, LanguagePreference, Locale, MsgKey, ResolvedLanguage, english_name,
+    format_language_picker_label, localized_name, native_name,
+};
 use versyxdesk_core::types::{
     ControlMode, HostProtocol, HostReachabilityState, Playbook, SessionInfo,
 };
@@ -94,6 +98,7 @@ pub enum PaletteAction {
     SelectSidebarTab(SidebarTab),
     RefreshReachability,
     OpenVaultModal,
+    SetLanguagePreference(LanguagePreference),
     CheckUpdates,
     OpenHelpDocs,
 }
@@ -939,6 +944,128 @@ pub fn build_palette_items(
         action: PaletteAction::OpenHelpDocs,
     });
     items.push(help_guides_palette_item());
+    items.extend(build_language_palette_items(
+        wb.language_pref,
+        wb.os_detected_locale,
+        wb.resolved_language,
+        i18n::is_dev_locale_preview_enabled(),
+        i18n::is_pseudo_locale_allowed(),
+    ));
+
+    items
+}
+
+/// Builds `Ctrl+K` Command Palette items for opening the Language Picker dropdown and switching
+/// directly to `System Default`, any selectable locale, or dev/QA Pseudo-Locale.
+pub fn build_language_palette_items(
+    current_pref: LanguagePreference,
+    os_locale: Locale,
+    resolved: ResolvedLanguage,
+    allow_preview: bool,
+    allow_pseudo: bool,
+) -> Vec<PaletteItem> {
+    let mut items = Vec::new();
+    let current_label =
+        crate::language_picker::preference_display_label(current_pref, os_locale, resolved);
+
+    items.push(PaletteItem {
+        id: "wb:language".into(),
+        category: PaletteCategory::Workbench,
+        title: i18n::t(resolved, MsgKey::LangPaletteOpenTitle).into_owned(),
+        subtitle: i18n::t_fmt(
+            resolved,
+            MsgKey::LangPaletteOpenSubtitle,
+            &[("current", current_label.as_str())],
+        ),
+        keywords: "language locale display translate i18n picker switch".into(),
+        shortcut_hint: None,
+        badge_override: Some(
+            crate::language_picker::language_badge_code(resolved).to_ascii_uppercase(),
+        ),
+        reachability: None,
+        action: PaletteAction::ChromeCommand(ChromeCommandId::OpenLanguagePicker),
+    });
+
+    let os_name = localized_name(os_locale, resolved.locale);
+    items.push(PaletteItem {
+        id: "wb:language:system".into(),
+        category: PaletteCategory::Workbench,
+        title: i18n::t(resolved, MsgKey::LangPaletteSystemTitle).into_owned(),
+        subtitle: i18n::t_fmt(
+            resolved,
+            MsgKey::LangPaletteSystemSubtitle,
+            &[("language", os_name)],
+        ),
+        keywords: format!(
+            "language locale system default os windows auto {} {}",
+            os_locale.bcp47(),
+            english_name(os_locale)
+        ),
+        shortcut_hint: None,
+        badge_override: if current_pref == LanguagePreference::System {
+            Some("ACTIVE".into())
+        } else {
+            Some("SYSTEM".into())
+        },
+        reachability: None,
+        action: PaletteAction::SetLanguagePreference(LanguagePreference::System),
+    });
+
+    let switch_sub = i18n::t(resolved, MsgKey::LangPaletteSwitchSubtitle).into_owned();
+    for loc in Locale::selectable_locales(allow_preview) {
+        let label = format_language_picker_label(loc, resolved.locale);
+        let title = i18n::t_fmt(
+            resolved,
+            MsgKey::LangPaletteSwitchTitle,
+            &[("label", label.as_str())],
+        );
+        let is_active = current_pref == LanguagePreference::Locale(loc);
+        items.push(PaletteItem {
+            id: format!("wb:language:{}", loc.bcp47()),
+            category: PaletteCategory::Workbench,
+            title,
+            subtitle: switch_sub.clone(),
+            keywords: format!(
+                "language locale {} {} {} {}",
+                loc.bcp47(),
+                native_name(loc),
+                english_name(loc),
+                localized_name(loc, resolved.locale),
+            ),
+            shortcut_hint: None,
+            badge_override: Some(if is_active {
+                "ACTIVE".into()
+            } else {
+                loc.bcp47().to_ascii_uppercase()
+            }),
+            reachability: None,
+            action: PaletteAction::SetLanguagePreference(LanguagePreference::Locale(loc)),
+        });
+    }
+
+    if allow_pseudo {
+        let pseudo_label = i18n::t(resolved, MsgKey::LangPickerPseudoLabel).into_owned();
+        let is_active = current_pref == LanguagePreference::Pseudo;
+        items.push(PaletteItem {
+            id: "wb:language:qps-ploc".into(),
+            category: PaletteCategory::Workbench,
+            title: i18n::t_fmt(
+                resolved,
+                MsgKey::LangPaletteSwitchTitle,
+                &[("label", pseudo_label.as_str())],
+            ),
+            subtitle: switch_sub,
+            keywords: "language locale pseudo qps-ploc qa expansion 35 stress test".into(),
+            shortcut_hint: None,
+            badge_override: Some(if is_active {
+                "ACTIVE".into()
+            } else {
+                "QA".into()
+            }),
+            reachability: None,
+            action: PaletteAction::SetLanguagePreference(LanguagePreference::Pseudo),
+        });
+    }
 
     items
 }
@@ -1187,6 +1314,7 @@ pub fn execute_palette_action(
                     | ChromeCommandId::ToggleFileBrowser
                     | ChromeCommandId::ReconnectSession
                     | ChromeCommandId::OpenHelpGuides
+                    | ChromeCommandId::OpenLanguagePicker
             ) {
                 deferred_restore_focus = false;
             }
@@ -1232,6 +1360,10 @@ pub fn execute_palette_action(
         }
         PaletteAction::OpenVaultModal => {
             wb.open_vault_modal(VaultModalTab::VaultLock, window, cx);
+            deferred_restore_focus = false;
+        }
+        PaletteAction::SetLanguagePreference(pref) => {
+            wb.set_language_preference(pref, window, cx);
             deferred_restore_focus = false;
         }
         PaletteAction::CheckUpdates => {
@@ -1546,10 +1678,26 @@ pub fn render_command_palette(
                                                                         .flex()
                                                                         .flex_col()
                                                                         .gap(px(1.))
-                                                                        .child(
+                                                                        .child({
+                                                                            let title_locale = match item.action {
+                                                                                PaletteAction::SetLanguagePreference(
+                                                                                    LanguagePreference::Locale(loc),
+                                                                                ) => Some(loc),
+                                                                                _ => None,
+                                                                            };
                                                                             div()
                                                                                 .w_full()
                                                                                 .truncate()
+                                                                                .when_some(
+                                                                                    title_locale,
+                                                                                    |el, loc| {
+                                                                                        el.font(
+                                                                                            theme::ui_font_for_locale(
+                                                                                                loc,
+                                                                                            ),
+                                                                                        )
+                                                                                    },
+                                                                                )
                                                                                 .text_size(px(
                                                                                     theme::TEXT_SM,
                                                                                 ))
@@ -1567,8 +1715,8 @@ pub fn render_command_palette(
                                                                                         theme::text_primary()
                                                                                     },
                                                                                 )
-                                                                                .child(item.title),
-                                                                        )
+                                                                                .child(item.title)
+                                                                        })
                                                                         .child(
                                                                             div()
                                                                                 .w_full()
@@ -1915,5 +2063,49 @@ mod tests {
                 "expected Help Guides ranked first for query '{query}'"
             );
         }
+    }
+
+    #[test]
+    fn language_palette_items_respect_gates_and_match_native_localized_and_bcp47_queries() {
+        // Production gating: only picker opener + System Default + English.
+        let prod = build_language_palette_items(
+            LanguagePreference::System,
+            Locale::En,
+            ResolvedLanguage::ENGLISH,
+            false,
+            false,
+        );
+        let prod_ids: Vec<&str> = prod.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(prod_ids, vec!["wb:language", "wb:language:system", "wb:language:en"]);
+
+        // Dev preview + pseudo-locale exposes all 12 scripts plus qps-ploc.
+        let dev = build_language_palette_items(
+            LanguagePreference::Locale(Locale::En),
+            Locale::De,
+            ResolvedLanguage::ENGLISH,
+            true,
+            true,
+        );
+        assert_eq!(dev.len(), 2 + Locale::ALL.len() + 1);
+        assert!(dev.iter().any(|i| i.id == "wb:language:qps-ploc"));
+
+        // Verify fuzzy lookup matches native endonyms, English exonyms, and BCP-47 tags.
+        let de_hit = filter_palette_items(dev.clone(), "deutsch");
+        assert_eq!(de_hit.first().map(|i| i.id.as_str()), Some("wb:language:de"));
+
+        let ja_hit = filter_palette_items(dev.clone(), "日本語");
+        assert_eq!(ja_hit.first().map(|i| i.id.as_str()), Some("wb:language:ja"));
+
+        let zh_hit = filter_palette_items(dev.clone(), "zh-cn");
+        assert_eq!(zh_hit.first().map(|i| i.id.as_str()), Some("wb:language:zh-CN"));
+
+        let ko_hit = filter_palette_items(dev.clone(), "korean");
+        assert_eq!(ko_hit.first().map(|i| i.id.as_str()), Some("wb:language:ko"));
+
+        let pseudo_hit = filter_palette_items(dev, "qps-ploc");
+        assert_eq!(
+            pseudo_hit.first().map(|i| i.id.as_str()),
+            Some("wb:language:qps-ploc")
+        );
     }
 }

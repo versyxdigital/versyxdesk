@@ -1726,6 +1726,7 @@ pub enum ActiveChromePopover {
     Zones,
     Audio,
     Help,
+    LanguagePicker,
 }
 
 /// Stable keyboard focus target across both chrome rows (preserved by ID across layout resizes).
@@ -1961,13 +1962,19 @@ pub struct VersyxDeskWorkbench {
     // v1.0 Title Bar & Session Row chrome state, popovers, focus & per-session isolation
     pub active_chrome_popover: Option<ActiveChromePopover>,
     pub popover_anchor_x: Option<f32>,
+    pub popover_anchor_y: Option<f32>,
     pub popover_selected_idx: usize,
     pub popover_opener_focus: Option<ChromeFocusTarget>,
+    pub language_picker_scroll: ScrollHandle,
+    pub mc_language_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub chrome_focus: FocusHandle,
     pub chrome_focus_target: Option<ChromeFocusTarget>,
     pub chrome_layout_resolver: crate::topbar::ChromeLayoutResolver,
     pub chrome_measure_cache: crate::topbar::ChromeMeasureCache,
     pub last_chrome_layout: Option<crate::topbar::ResolvedChromeLayout>,
+    pub language_pref: versyxdesk_core::i18n::LanguagePreference,
+    pub os_detected_locale: versyxdesk_core::i18n::Locale,
+    pub resolved_language: versyxdesk_core::i18n::ResolvedLanguage,
     pub session_picker_input: Entity<InputState>,
     pub new_session_picker_input: Entity<InputState>,
     pub pressed_tab_id: Option<String>,
@@ -2777,6 +2784,16 @@ impl VersyxDeskWorkbench {
         let initial_pill_pinned = cfg.ui.fullscreen_pill_pinned;
         let initial_rel_mouse_sens = cfg.ui.relative_mouse_sensitivity_pct;
         let initial_pinch_mode = cfg.ui.pinch_gesture_mode;
+        let os_detected_locale = versyxdesk_core::i18n::detect_system_locale();
+        let initial_language_pref = cfg
+            .ui
+            .language
+            .normalize_for_runtime(versyxdesk_core::i18n::is_pseudo_locale_allowed());
+        let initial_resolved_language = versyxdesk_core::i18n::resolve_runtime_language(
+            initial_language_pref,
+            os_detected_locale,
+        );
+        crate::theme::sync_gpui_locale(initial_resolved_language);
         let (remote_cursor_sync_tx, _) = tokio::sync::watch::channel(initial_remote_cursor_sync);
         let clipboard_watcher = ClientClipboardWatcher::new(initial_clipboard_auto_sync);
         let window_hwnd = extract_win32_hwnd(window);
@@ -2974,13 +2991,19 @@ impl VersyxDeskWorkbench {
             sidebar_resizable,
             active_chrome_popover: None,
             popover_anchor_x: None,
+            popover_anchor_y: None,
             popover_selected_idx: 0,
             popover_opener_focus: None,
+            language_picker_scroll: ScrollHandle::new(),
+            mc_language_trigger_bounds: Rc::new(Cell::new(None)),
             chrome_focus,
             chrome_focus_target: None,
             chrome_layout_resolver: crate::topbar::ChromeLayoutResolver::new(),
             chrome_measure_cache: crate::topbar::ChromeMeasureCache::new(),
             last_chrome_layout: None,
+            language_pref: initial_language_pref,
+            os_detected_locale,
+            resolved_language: initial_resolved_language,
             session_picker_input,
             new_session_picker_input,
             pressed_tab_id: None,
@@ -3462,6 +3485,7 @@ impl VersyxDeskWorkbench {
                                 | ActiveChromePopover::InputMenu
                                 | ActiveChromePopover::MoreMenu
                                 | ActiveChromePopover::Help
+                                | ActiveChromePopover::LanguagePicker
                         )
                     )
                 })
@@ -5496,6 +5520,7 @@ impl VersyxDeskWorkbench {
         let chord = self.keyboard_grab_escape_chord;
         let auto_grab = self.auto_grab_in_fullscreen;
         let pinch_mode = self.pinch_gesture_mode;
+        let resolved_language = self.resolved_language;
         let views: Vec<Entity<MonitorWindowView>> = self
             .open_monitor_windows
             .values()
@@ -5503,9 +5528,87 @@ impl VersyxDeskWorkbench {
             .collect();
         for view in views {
             view.update(cx, |mv, cx| {
-                mv.sync_preferences(cursor_sync, chord, auto_grab, pinch_mode, cx);
+                mv.sync_preferences(
+                    cursor_sync,
+                    chord,
+                    auto_grab,
+                    pinch_mode,
+                    resolved_language,
+                    cx,
+                );
             });
         }
+    }
+
+    /// Recomputes live display-language runtime state across main window, `gpui-component`,
+    /// `topbar/layout.rs` text-measurement & hysteresis caches, and open pop-out windows without
+    /// requiring a `&mut Window` (safe to call from background `poll_tick` config-revision sync).
+    fn apply_language_state_inner(
+        &mut self,
+        pref: versyxdesk_core::i18n::LanguagePreference,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = pref.normalize_for_runtime(versyxdesk_core::i18n::is_pseudo_locale_allowed());
+        let resolved =
+            versyxdesk_core::i18n::resolve_runtime_language(normalized, self.os_detected_locale);
+        self.language_pref = normalized;
+        self.resolved_language = resolved;
+        crate::theme::sync_gpui_locale(resolved);
+        self.chrome_measure_cache.invalidate();
+        self.chrome_layout_resolver.invalidate();
+        self.sync_popout_preferences(cx);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    /// Recomputes live display-language runtime state (DirectWrite font fallbacks,
+    /// `gpui-component` locale, `topbar/layout.rs` text-measurement & hysteresis caches, and
+    /// open pop-out monitor windows) without persisting to disk.
+    pub fn apply_language_state(
+        &mut self,
+        pref: versyxdesk_core::i18n::LanguagePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_language_state_inner(pref, cx);
+        window.refresh();
+    }
+
+    /// Persists a user-selected display language to `config.json` and hot-reloads the client UI,
+    /// `gpui-component` built-in widgets, and open pop-out windows immediately without restart.
+    pub fn set_language_preference(
+        &mut self,
+        pref: versyxdesk_core::i18n::LanguagePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let allow_pseudo = versyxdesk_core::i18n::is_pseudo_locale_allowed();
+        if let Err(err) = pref.validate_for_write(allow_pseudo) {
+            let msg = versyxdesk_core::i18n::t_fmt(
+                self.resolved_language,
+                versyxdesk_core::i18n::MsgKey::LangPickerToastSaveFailed,
+                &[("error", err)],
+            );
+            self.show_toast(msg, "warning", cx);
+            return;
+        }
+        self.sanitized_config.ui = CONFIG_STORE.set_language(pref);
+        let saved_pref = self.sanitized_config.ui.language;
+        self.close_topbar_popovers();
+        self.apply_language_state(saved_pref, window, cx);
+        let label = crate::language_picker::preference_display_label(
+            saved_pref,
+            self.os_detected_locale,
+            self.resolved_language,
+        );
+        let toast = versyxdesk_core::i18n::t_fmt(
+            self.resolved_language,
+            versyxdesk_core::i18n::MsgKey::LangPickerToastUpdated,
+            &[("language", label.as_str())],
+        );
+        self.show_toast(toast, "success", cx);
+        self.restore_viewport_focus_if_unblocked(window, cx);
+        self.sync_keyboard_grab_arming(window);
     }
 
     fn set_keyboard_grab_inner(
@@ -5922,6 +6025,7 @@ impl VersyxDeskWorkbench {
         let remote_cursor_sync = self.remote_cursor_sync;
         let escape_chord = self.keyboard_grab_escape_chord;
         let auto_grab = self.auto_grab_in_fullscreen;
+        let resolved_language = self.resolved_language;
         let sess_for_win = sess.clone();
         let title_for_win = title.clone();
 
@@ -5962,6 +6066,7 @@ impl VersyxDeskWorkbench {
                         escape_chord,
                         auto_grab,
                         pinch_mode,
+                        resolved_language,
                         win,
                         cx,
                     )
@@ -6763,6 +6868,14 @@ impl VersyxDeskWorkbench {
                         .clamp(1, MAX_AGENTS_PER_SESSION_HARD_CAP);
                     self.sanitized_config.agent.max_agents_per_session = store_max_agents;
                     self.sanitized_config.key_deck = CONFIG_STORE.get_global_key_deck();
+                    let store_ui = CONFIG_STORE.get_ui_preferences();
+                    self.sanitized_config.ui = store_ui.clone();
+                    let store_lang = store_ui
+                        .language
+                        .normalize_for_runtime(versyxdesk_core::i18n::is_pseudo_locale_allowed());
+                    if store_lang != self.language_pref {
+                        self.apply_language_state_inner(store_lang, cx);
+                    }
                     self.hosts = CONFIG_STORE.list_public_hosts();
                     self.prune_mission_control_state();
                     if self.key_deck_scope == KeyDeckScope::ThisHost
@@ -10595,6 +10708,8 @@ impl VersyxDeskWorkbench {
     pub fn close_topbar_popovers(&mut self) {
         self.active_chrome_popover = None;
         self.popover_anchor_x = None;
+        self.popover_anchor_y = None;
+        self.popover_opener_focus = None;
         self.popover_selected_idx = 0;
         self.grid_mode_dropdown_open = false;
         self.grid_dragging = GridColorDrag::None;
@@ -10662,6 +10777,23 @@ impl VersyxDeskWorkbench {
                     inp.focus(window, cx);
                 });
             }
+            ActiveChromePopover::LanguagePicker => {
+                let allow_pseudo = versyxdesk_core::i18n::is_pseudo_locale_allowed();
+                let options = crate::language_picker::language_picker_options(
+                    versyxdesk_core::i18n::is_dev_locale_preview_enabled(),
+                    allow_pseudo,
+                );
+                self.popover_selected_idx = options
+                    .iter()
+                    .position(|&opt| opt == self.language_pref)
+                    .unwrap_or(0);
+                crate::language_picker::scroll_language_picker_into_view(
+                    &self.language_picker_scroll,
+                    self.popover_selected_idx,
+                    options.len(),
+                    allow_pseudo,
+                );
+            }
             _ => {}
         }
         self.active_chrome_popover = Some(pop);
@@ -10677,10 +10809,24 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.toggle_chrome_popover_anchored(pop, anchor_x, None, opener, window, cx);
+    }
+
+    pub fn toggle_chrome_popover_anchored(
+        &mut self,
+        pop: ActiveChromePopover,
+        anchor_x: Option<f32>,
+        anchor_y: Option<f32>,
+        opener: Option<ChromeFocusTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.active_chrome_popover.as_ref() == Some(&pop) {
             self.close_topbar_popovers_and_restore_focus(window, cx);
         } else {
             self.open_chrome_popover(pop, anchor_x, opener, window, cx);
+            self.popover_anchor_y = anchor_y;
+            cx.notify();
         }
     }
 
@@ -10698,8 +10844,11 @@ impl VersyxDeskWorkbench {
             client_w,
             window.is_fullscreen(),
         );
-        let mut measurer =
-            crate::topbar::WindowTextMeasurer::new(window, &mut self.chrome_measure_cache);
+        let mut measurer = crate::topbar::WindowTextMeasurer::new(
+            window,
+            &mut self.chrome_measure_cache,
+            self.resolved_language.locale,
+        );
         let resolved = self.chrome_layout_resolver.resolve(&input, &mut measurer);
         self.last_chrome_layout = Some(resolved.clone());
         resolved
@@ -11262,6 +11411,30 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn move_popover_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if matches!(
+            self.active_chrome_popover,
+            Some(ActiveChromePopover::LanguagePicker)
+        ) {
+            let allow_pseudo = versyxdesk_core::i18n::is_pseudo_locale_allowed();
+            let options = crate::language_picker::language_picker_options(
+                versyxdesk_core::i18n::is_dev_locale_preview_enabled(),
+                allow_pseudo,
+            );
+            if options.is_empty() {
+                return;
+            }
+            let len = options.len() as isize;
+            let next = (self.popover_selected_idx as isize + delta).rem_euclid(len) as usize;
+            self.popover_selected_idx = next;
+            crate::language_picker::scroll_language_picker_into_view(
+                &self.language_picker_scroll,
+                next,
+                options.len(),
+                allow_pseudo,
+            );
+            cx.notify();
+            return;
+        }
         let cmds = crate::topbar::popovers::active_popover_commands(
             self,
             self.last_chrome_layout.as_ref(),
@@ -11280,6 +11453,20 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if matches!(
+            self.active_chrome_popover,
+            Some(ActiveChromePopover::LanguagePicker)
+        ) {
+            let options = crate::language_picker::language_picker_options(
+                versyxdesk_core::i18n::is_dev_locale_preview_enabled(),
+                versyxdesk_core::i18n::is_pseudo_locale_allowed(),
+            );
+            let Some(&pref) = options.get(self.popover_selected_idx) else {
+                return false;
+            };
+            self.set_language_preference(pref, window, cx);
+            return true;
+        }
         let cmds = crate::topbar::popovers::active_popover_commands(
             self,
             self.last_chrome_layout.as_ref(),
@@ -22440,6 +22627,8 @@ impl VersyxDeskWorkbench {
         self.hosts = CONFIG_STORE.list_public_hosts();
         self.sync_provider_inputs_from_config(window, cx);
         self.playbooks = CONFIG_STORE.list_playbooks(None);
+        let unlocked_ui = CONFIG_STORE.get_ui_preferences();
+        self.apply_language_state(unlocked_ui.language, window, cx);
         self.refresh_all_snapshots(cx);
         if self.probe_host_reachability && self.active_session.is_none() {
             self.refresh_host_reachability_async(false, cx);
@@ -22952,6 +23141,7 @@ impl VersyxDeskWorkbench {
                                 this.audio_player
                                     .set_volume_percent(ui_prefs.audio_volume_percent);
                                 this.audio_player.set_muted(ui_prefs.audio_muted);
+                                this.apply_language_state(ui_prefs.language, window, cx);
                             }
                             this.refresh_all_snapshots(cx);
                             if !this.probe_host_reachability {

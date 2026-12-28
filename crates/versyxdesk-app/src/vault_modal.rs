@@ -55,7 +55,7 @@ pub fn render_vault_lock_screen(
         .flex()
         .flex_col()
         .bg(theme::bg_app())
-        .font_family(theme::UI_FONT)
+        .font(theme::ui_font_for_locale(wb.resolved_language.locale))
         .text_color(theme::text_primary())
         // Minimal locked titlebar with OS drag & Min/Max/Close caption controls
         .child(

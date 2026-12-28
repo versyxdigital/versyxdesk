@@ -1,0 +1,56 @@
+{
+  "lang.picker.title": "Display Language",
+  "lang.picker.trigger": "Language",
+  "lang.picker.trigger_tooltip": "Change display language",
+  "lang.picker.menu_row": "Language",
+  "lang.picker.system_default": "System Default ({language})",
+  "lang.picker.pseudo_label": "Pseudo-Locale (+35% QA)",
+  "lang.picker.pseudo_badge": "QA",
+  "lang.picker.live_reload_hint": "Applies immediately · No restart required",
+  "lang.picker.preview_hint": "Preview mode: all 12 scripts enabled",
+  "lang.picker.host_service_upgrade_hint": "Update Host SYSTEM service to v0.1.38+ to save language",
+  "lang.picker.toast_updated": "Display language set to {language}",
+  "lang.picker.toast_save_failed": "Failed saving language preference: {error}",
+  "lang.palette.open_title": "Change Display Language",
+  "lang.palette.open_subtitle": "Switch VersyxDesk display language ({current})",
+  "lang.palette.switch_title": "Language: {label}",
+  "lang.palette.switch_subtitle": "Switch display language immediately without restart",
+  "lang.palette.system_title": "Language: System Default",
+  "lang.palette.system_subtitle": "Follow Windows display language ({language})",
+  "lang.unit.second": {
+    "one": "{count} second",
+    "few": "{count} seconds",
+    "many": "{count} seconds",
+    "other": "{count} seconds"
+  },
+  "lang.unit.minute": {
+    "one": "{count} minute",
+    "few": "{count} minutes",
+    "many": "{count} minutes",
+    "other": "{count} minutes"
+  },
+  "lang.unit.hour": {
+    "one": "{count} hour",
+    "few": "{count} hours",
+    "many": "{count} hours",
+    "other": "{count} hours"
+  },
+  "lang.unit.session": {
+    "one": "{count} session",
+    "few": "{count} sessions",
+    "many": "{count} sessions",
+    "other": "{count} sessions"
+  },
+  "lang.unit.file": {
+    "one": "{count} file",
+    "few": "{count} files",
+    "many": "{count} files",
+    "other": "{count} files"
+  },
+  "lang.unit.host": {
+    "one": "{count} host",
+    "few": "{count} hosts",
+    "many": "{count} hosts",
+    "other": "{count} hosts"
+  }
+}

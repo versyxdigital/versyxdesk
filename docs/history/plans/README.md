@@ -39,6 +39,7 @@ Whenever an implementation plan is finalized and accepted by the user:
 | **18** | `v0.1.34` | [milestone-18-title-bar-session-tabs-redesign.md](milestone-18-title-bar-session-tabs-redesign.md) — Two-Row Responsive Title Bar & Session Tabs Redesign |
 | **19** | `v0.1.35` | [milestone-19-agent-chat-and-file-transfer-fixes.md](milestone-19-agent-chat-and-file-transfer-fixes.md) — Agent Chat & File Transfer Bug Fixes |
 | **20** | `v0.1.36` | [milestone-20-titlebar-help-guides-link.md](milestone-20-titlebar-help-guides-link.md) — Title Bar Help Guides Link |
+| **21** | `develop` | [milestone-21-localization-foundation-and-language-picker.md](milestone-21-localization-foundation-and-language-picker.md) — Localization Foundation, Language Picker & Multi-Script Typography |
 
 ---
 

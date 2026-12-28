@@ -293,16 +293,31 @@ pub fn render_launcher(
                                 .flex_col()
                                 .gap(px(28.))
                                 // ---------------- 1. HERO HEADER ----------------
-                                .child(
+                                .child({
+                                    let lang_trigger_label =
+                                        crate::language_picker::language_trigger_label(
+                                            wb.resolved_language,
+                                        );
+                                    let lang_tooltip = versyxdesk_core::i18n::t(
+                                        wb.resolved_language,
+                                        versyxdesk_core::i18n::MsgKey::LangPickerTriggerTooltip,
+                                    )
+                                    .into_owned();
+                                    let lang_open = matches!(
+                                        wb.active_chrome_popover,
+                                        Some(crate::state::ActiveChromePopover::LanguagePicker)
+                                    );
+                                    let lang_trigger_bounds = wb.mc_language_trigger_bounds.clone();
                                     div()
                                         .flex()
+                                        .flex_wrap()
                                         .items_end()
                                         .justify_between()
                                         .gap_4()
                                         .child(
                                             div()
                                                 .flex_1()
-                                                .min_w_0()
+                                                .min_w(px(280.))
                                                 .flex()
                                                 .flex_col()
                                                 .gap(px(8.))
@@ -325,10 +340,108 @@ pub fn render_launcher(
                                         )
                                         .child(
                                             div()
-                                                .flex_none()
+                                                .min_w_0()
+                                                .max_w_full()
                                                 .flex()
+                                                .flex_wrap()
                                                 .items_center()
                                                 .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .id("mc-language-picker-cta")
+                                                        .relative()
+                                                        .flex_none()
+                                                        .h(px(32.))
+                                                        .max_w(px(164.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .px(px(10.))
+                                                        .rounded(px(theme::RADIUS_SM))
+                                                        .bg(if lang_open {
+                                                            theme::bg_selected()
+                                                        } else {
+                                                            theme::bg_card()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if lang_open {
+                                                            theme::border_strong()
+                                                        } else {
+                                                            theme::border_hairline()
+                                                        })
+                                                        .font(theme::ui_font_for_locale(
+                                                            wb.resolved_language.locale,
+                                                        ))
+                                                        .text_size(px(theme::TEXT_XS))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(if lang_open {
+                                                            theme::text_white()
+                                                        } else {
+                                                            theme::text_secondary()
+                                                        })
+                                                        .cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(theme::bg_pill_hover())
+                                                                .border_color(theme::border_strong())
+                                                                .text_color(theme::text_white())
+                                                        })
+                                                        .tooltip(move |window, cx| {
+                                                            Tooltip::new(lang_tooltip.clone())
+                                                                .build(window, cx)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            |this, evt: &gpui::ClickEvent, window, cx| {
+                                                                let (anchor_x, anchor_y) = if let Some(b) =
+                                                                    this.mc_language_trigger_bounds.get()
+                                                                {
+                                                                    let right: f32 =
+                                                                        (b.origin.x + b.size.width).into();
+                                                                    let bottom: f32 =
+                                                                        (b.origin.y + b.size.height).into();
+                                                                    (right, bottom + 4.0)
+                                                                } else {
+                                                                    let x: f32 = evt.position().x.into();
+                                                                    let y: f32 = evt.position().y.into();
+                                                                    (x + 120.0, y + 18.0)
+                                                                };
+                                                                this.toggle_chrome_popover_anchored(
+                                                                    crate::state::ActiveChromePopover::LanguagePicker,
+                                                                    Some(anchor_x),
+                                                                    Some(anchor_y),
+                                                                    None,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            Icon::new(IconName::Globe)
+                                                                .size(px(12.5))
+                                                                .text_color(theme::text_muted()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .child(lang_trigger_label),
+                                                        )
+                                                        .child(
+                                                            Icon::new(IconName::ChevronDown)
+                                                                .size(px(11.))
+                                                                .text_color(theme::text_dim()),
+                                                        )
+                                                        .child(
+                                                            canvas(
+                                                                |bounds, _, _| bounds,
+                                                                move |bounds, _, _, _| {
+                                                                    lang_trigger_bounds
+                                                                        .set(Some(bounds));
+                                                                },
+                                                            )
+                                                            .absolute()
+                                                            .inset_0(),
+                                                        ),
+                                                )
                                                 .child(
                                                     div()
                                                         .id("mc-command-palette-cta")
@@ -455,8 +568,8 @@ pub fn render_launcher(
                                                         )
                                                         .child("Add Windows PC"),
                                                 ),
-                                        ),
-                                )
+                                        )
+                                })
                                 // Optional cross-account DPAPI unseal warning banner
                                 .when(!wb.vault_status.unseal_warnings.is_empty(), |col| {
                                     let count = wb.vault_status.unseal_warnings.len();

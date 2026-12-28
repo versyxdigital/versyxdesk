@@ -315,7 +315,11 @@ fn build_backup_payload(cfg: AppConfig, options: &BackupExportOptions) -> Backup
         providers,
         playbooks,
         agent_defaults: options.include_preferences.then_some(cfg.agent),
-        ui: options.include_preferences.then_some(cfg.ui),
+        ui: options.include_preferences.then(|| {
+            let mut ui = cfg.ui;
+            ui.language = ui.language.sanitized_for_portable_storage();
+            ui
+        }),
         updates: options.include_preferences.then_some(cfg.updates),
         key_deck: if options.include_preferences {
             cfg.key_deck.map(sanitize_loaded_key_deck)
@@ -658,6 +662,9 @@ pub fn decrypt_and_preview_envelope(
     }
     if let Some(kd) = payload.key_deck.take() {
         payload.key_deck = Some(sanitize_loaded_key_deck(kd));
+    }
+    if let Some(ref mut ui) = payload.ui {
+        ui.language = ui.language.sanitized_for_portable_storage();
     }
     payload.playbooks = sanitize_playbooks_for_backup(payload.playbooks);
 

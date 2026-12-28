@@ -92,7 +92,9 @@ pub fn render_titlebar(
         )
     );
     let rec_open = matches!(pop, Some(ActiveChromePopover::RecordingControls));
-    let help_open = matches!(pop, Some(ActiveChromePopover::Help));
+    let help_open = matches!(pop, Some(ActiveChromePopover::Help))
+        || (matches!(pop, Some(ActiveChromePopover::LanguagePicker))
+            && wb.popover_opener_focus == Some(ChromeFocusTarget::Help));
 
     let client_w: f32 = window.viewport_size().width.into();
     let caption_w = if is_fullscreen {
@@ -260,6 +262,7 @@ pub fn render_titlebar(
                             .flex_none()
                             .h(px(CTRL_HEIGHT))
                             .min_w(px(CTRL_MIN_WIDTH))
+                            .when(!layout.show_status_transport, |el| el.max_w(px(100.)))
                             .px(px(8.))
                             .rounded(px(theme::RADIUS_SM))
                             .bg(bg_rest)
@@ -272,6 +275,7 @@ pub fn render_titlebar(
                             .flex()
                             .items_center()
                             .gap(px(6.))
+                            .overflow_hidden()
                             .cursor_pointer()
                             .hover(|s| {
                                 if conn_open {
@@ -293,9 +297,11 @@ pub fn render_titlebar(
                                     cx,
                                 );
                             }))
-                            .child(icon_el)
+                            .child(div().flex_none().flex().items_center().child(icon_el))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(11.5))
                                     .font_weight(gpui::FontWeight::MEDIUM)
@@ -307,9 +313,15 @@ pub fn render_titlebar(
                                     .child(label),
                             )
                             .child(
-                                Icon::new(IconName::ChevronDown)
-                                    .size(px(11.))
-                                    .text_color(theme::chrome_text_secondary()),
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .size(px(11.))
+                                            .text_color(theme::chrome_text_secondary()),
+                                    ),
                             ),
                     )
                 })
@@ -446,6 +458,7 @@ pub fn render_titlebar(
                             .id("tb-mode-dropdown")
                             .flex_none()
                             .h(px(CTRL_HEIGHT))
+                            .max_w(px(124.))
                             .px(px(10.))
                             .rounded(px(theme::RADIUS_SM))
                             .bg(bg_col)
@@ -458,6 +471,7 @@ pub fn render_titlebar(
                             .flex()
                             .items_center()
                             .gap(px(6.))
+                            .overflow_hidden()
                             .cursor_pointer()
                             .hover(|s| {
                                 if mode_open {
@@ -485,22 +499,36 @@ pub fn render_titlebar(
                             }))
                             .when(current_mode == ControlMode::Watch, |btn| {
                                 btn.child(
-                                    Icon::new(IconName::Eye)
-                                        .size(px(14.))
-                                        .text_color(fg_col),
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(IconName::Eye)
+                                                .size(px(14.))
+                                                .text_color(fg_col),
+                                        ),
                                 )
                             })
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(12.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(fg_col)
                                     .child(control_mode_label(current_mode)),
                             )
                             .child(
-                                Icon::new(IconName::ChevronDown)
-                                    .size(px(11.))
-                                    .text_color(theme::chrome_text_secondary()),
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .size(px(11.))
+                                            .text_color(theme::chrome_text_secondary()),
+                                    ),
                             )
                             .into_any_element()
                     } else {

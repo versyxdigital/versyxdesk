@@ -45,12 +45,13 @@ use versyxdesk_core::types::{
 
 /// Canonical Help menu command order shared between the Title Bar `?` popover,
 /// `< 900 px` `More (···)` overflow, and `↑`/`↓`/`Enter` keyboard navigation.
-pub const HELP_MENU_COMMANDS: [ChromeCommandId; 6] = [
+pub const HELP_MENU_COMMANDS: [ChromeCommandId; 7] = [
     ChromeCommandId::OpenHelpAbout,
     ChromeCommandId::OpenHelpShortcuts,
     ChromeCommandId::OpenHelpMcp,
     ChromeCommandId::OpenHelpGuides,
     ChromeCommandId::OpenSecurityVault,
+    ChromeCommandId::OpenLanguagePicker,
     ChromeCommandId::CheckUpdates,
 ];
 
@@ -298,6 +299,25 @@ pub fn render_topbar_popovers(
             render_audio_popover(wb, active_info, default_anchor_x, client_w, cx)
         }
         ActiveChromePopover::Help => render_help_popover(wb, default_anchor_x, client_w, cx),
+        ActiveChromePopover::LanguagePicker => {
+            let (top_offset, lang_max_h) = if let Some(anchor_y) = wb.popover_anchor_y {
+                let desired_top = (anchor_y - top_bar_origin).max(4.0);
+                let max_top = (client_h - top_bar_origin - 216.0).max(4.0);
+                let clamped_top = desired_top.min(max_top);
+                let avail_h = (client_h - top_bar_origin - clamped_top - 12.0).max(160.0);
+                (clamped_top, avail_h)
+            } else {
+                (4.0, max_pop_h)
+            };
+            crate::language_picker::render_language_picker_popover(
+                wb,
+                default_anchor_x,
+                top_offset,
+                client_w,
+                lang_max_h,
+                cx,
+            )
+        }
     };
 
     // Full-window click-away backdrop starting directly below the active chrome row.
@@ -2262,46 +2282,60 @@ fn render_more_menu_popover(
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary())
                             .into_any_element(),
-                        "About & Diagnostics",
+                        "About & Diagnostics".to_string(),
                     ),
                     ChromeCommandId::OpenHelpShortcuts => (
                         Icon::new(VersyxIcon::Keyboard)
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary())
                             .into_any_element(),
-                        "Keyboard Shortcuts",
+                        "Keyboard Shortcuts".to_string(),
                     ),
                     ChromeCommandId::OpenHelpMcp => (
                         Icon::new(IconName::SquareTerminal)
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary())
                             .into_any_element(),
-                        "MCP Quick-Setup",
+                        "MCP Quick-Setup".to_string(),
                     ),
                     ChromeCommandId::OpenHelpGuides => (
                         Icon::new(VersyxIcon::BookOpen)
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary())
                             .into_any_element(),
-                        "Help Guides",
+                        "Help Guides".to_string(),
                     ),
                     ChromeCommandId::OpenSecurityVault => (
                         Icon::new(VersyxIcon::ShieldCheck)
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary())
                             .into_any_element(),
-                        "Security Vault & Backup",
+                        "Security Vault & Backup".to_string(),
+                    ),
+                    ChromeCommandId::OpenLanguagePicker => (
+                        Icon::new(IconName::Globe)
+                            .size(px(14.))
+                            .text_color(theme::chrome_text_secondary())
+                            .into_any_element(),
+                        format!(
+                            "{} ({})",
+                            versyxdesk_core::i18n::t(
+                                wb.resolved_language,
+                                versyxdesk_core::i18n::MsgKey::LangPickerMenuRow,
+                            ),
+                            crate::language_picker::language_badge_code(wb.resolved_language),
+                        ),
                     ),
                     ChromeCommandId::CheckUpdates => (
                         Icon::new(VersyxIcon::RefreshCw)
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary())
                             .into_any_element(),
-                        "Check for updates",
+                        "Check for updates".to_string(),
                     ),
                     _ => continue,
                 };
-                content = content.child(next_row(cmd, icon, label.into(), None));
+                content = content.child(next_row(cmd, icon, label, None));
             }
         }
         if lock_eligible {
@@ -4073,12 +4107,19 @@ fn render_help_popover(
     };
     let sandbox_enabled = wb.is_sandbox_enabled();
 
+    #[derive(Clone, Copy)]
+    enum HelpBadgeTone {
+        Neutral,
+        Positive,
+        Warning,
+    }
+
     type HelpRowClick = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>;
     let help_row = |id: &'static str,
                     idx: usize,
                     icon: AnyElement,
-                    title: &'static str,
-                    badge: Option<(&str, bool)>,
+                    title: String,
+                    badge: Option<(&str, HelpBadgeTone)>,
                     trailing_icon: Option<IconName>,
                     tooltip: Option<String>,
                     on_click: HelpRowClick| {
@@ -4121,25 +4162,28 @@ fn render_help_popover(
                             .child(title),
                     ),
             )
-            .when_some(badge, |r, (txt, live)| {
+            .when_some(badge, |r, (txt, tone)| {
+                let (bg, fg) = match tone {
+                    HelpBadgeTone::Positive => (
+                        theme::chrome_status_positive_bg(),
+                        theme::chrome_status_positive(),
+                    ),
+                    HelpBadgeTone::Warning => (
+                        theme::chrome_status_warning_bg(),
+                        theme::chrome_status_warning(),
+                    ),
+                    HelpBadgeTone::Neutral => (theme::bg_pill(), theme::chrome_text_secondary()),
+                };
                 r.child(
                     div()
                         .flex_none()
                         .px(px(5.))
                         .py(px(1.))
                         .rounded(px(theme::RADIUS_XS))
-                        .bg(if live {
-                            theme::chrome_status_positive_bg()
-                        } else {
-                            theme::bg_pill()
-                        })
+                        .bg(bg)
                         .font_family(theme::MONO_FONT)
                         .text_size(px(10.))
-                        .text_color(if live {
-                            theme::chrome_status_positive()
-                        } else {
-                            theme::chrome_text_secondary()
-                        })
+                        .text_color(fg)
                         .child(txt.to_string()),
                 )
             })
@@ -4175,7 +4219,7 @@ fn render_help_popover(
                     .size(px(14.))
                     .text_color(theme::chrome_text_secondary())
                     .into_any_element(),
-                "About & Diagnostics",
+                "About & Diagnostics".to_string(),
                 None,
                 None,
                 None,
@@ -4186,7 +4230,7 @@ fn render_help_popover(
                     .size(px(14.))
                     .text_color(theme::chrome_text_secondary())
                     .into_any_element(),
-                "Keyboard Shortcuts",
+                "Keyboard Shortcuts".to_string(),
                 None,
                 None,
                 None,
@@ -4197,7 +4241,7 @@ fn render_help_popover(
                     .size(px(14.))
                     .text_color(theme::chrome_text_secondary())
                     .into_any_element(),
-                "MCP Quick-Setup",
+                "MCP Quick-Setup".to_string(),
                 None,
                 None,
                 None,
@@ -4208,7 +4252,7 @@ fn render_help_popover(
                     .size(px(14.))
                     .text_color(theme::chrome_text_secondary())
                     .into_any_element(),
-                "Help Guides",
+                "Help Guides".to_string(),
                 None,
                 Some(IconName::ExternalLink),
                 Some(help_guides_tooltip()),
@@ -4219,10 +4263,38 @@ fn render_help_popover(
                     .size(px(14.))
                     .text_color(theme::chrome_text_secondary())
                     .into_any_element(),
-                "Security Vault & Backup",
-                Some((vault_badge, false)),
+                "Security Vault & Backup".to_string(),
+                Some((vault_badge, HelpBadgeTone::Neutral)),
                 None,
                 None,
+            ),
+            ChromeCommandId::OpenLanguagePicker => (
+                "help-language",
+                Icon::new(IconName::Globe)
+                    .size(px(14.))
+                    .text_color(theme::chrome_text_secondary())
+                    .into_any_element(),
+                versyxdesk_core::i18n::t(
+                    wb.resolved_language,
+                    versyxdesk_core::i18n::MsgKey::LangPickerMenuRow,
+                )
+                .into_owned(),
+                Some((
+                    crate::language_picker::language_badge_code(wb.resolved_language),
+                    if wb.resolved_language.pseudo {
+                        HelpBadgeTone::Warning
+                    } else {
+                        HelpBadgeTone::Neutral
+                    },
+                )),
+                Some(IconName::ChevronRight),
+                Some(
+                    versyxdesk_core::i18n::t(
+                        wb.resolved_language,
+                        versyxdesk_core::i18n::MsgKey::LangPickerTriggerTooltip,
+                    )
+                    .into_owned(),
+                ),
             ),
             ChromeCommandId::CheckUpdates => (
                 "help-updates",
@@ -4238,8 +4310,17 @@ fn render_help_popover(
                     theme::chrome_text_secondary()
                 })
                 .into_any_element(),
-                update_label,
-                update_badge.as_deref().map(|b| (b, update_live)),
+                update_label.to_string(),
+                update_badge.as_deref().map(|b| {
+                    (
+                        b,
+                        if update_live {
+                            HelpBadgeTone::Positive
+                        } else {
+                            HelpBadgeTone::Neutral
+                        },
+                    )
+                }),
                 None,
                 None,
             ),
@@ -4272,9 +4353,9 @@ fn render_help_popover(
             .text_color(theme::chrome_text_secondary())
             .into_any_element(),
             if sandbox_enabled {
-                "Hide Windows Sandbox"
+                "Hide Windows Sandbox".to_string()
             } else {
-                "Show Windows Sandbox"
+                "Show Windows Sandbox".to_string()
             },
             None,
             None,
@@ -4377,7 +4458,8 @@ mod tests {
             assert_eq!(cmds[2], ChromeCommandId::OpenHelpMcp);
             assert_eq!(cmds[3], ChromeCommandId::OpenHelpGuides);
             assert_eq!(cmds[4], ChromeCommandId::OpenSecurityVault);
-            assert_eq!(cmds[5], ChromeCommandId::CheckUpdates);
+            assert_eq!(cmds[5], ChromeCommandId::OpenLanguagePicker);
+            assert_eq!(cmds[6], ChromeCommandId::CheckUpdates);
         }
     }
 

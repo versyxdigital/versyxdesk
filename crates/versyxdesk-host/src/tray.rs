@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
+use versyxdesk_core::i18n::ResolvedLanguage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
@@ -25,6 +26,28 @@ pub(crate) fn format_update_menu_label(available_version: Option<&str>) -> Strin
     }
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn format_update_menu_label_for_lang(
+    language: ResolvedLanguage,
+    available_version: Option<&str>,
+) -> String {
+    let base = format_update_menu_label(available_version);
+    if language.pseudo {
+        versyxdesk_core::i18n::pseudo_localize(&base)
+    } else {
+        base
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn format_tray_tooltip_for_lang(language: ResolvedLanguage, tooltip: &str) -> String {
+    if language.pseudo {
+        versyxdesk_core::i18n::pseudo_localize(tooltip)
+    } else {
+        tooltip.to_string()
+    }
+}
+
 #[derive(Clone)]
 pub struct TrayHandle {
     #[cfg(target_os = "windows")]
@@ -41,9 +64,24 @@ pub struct TrayHandle {
 struct TraySharedState {
     tooltip: String,
     available_update_version: Option<String>,
+    language: ResolvedLanguage,
     tx: mpsc::UnboundedSender<TrayAction>,
     main_hwnd: Arc<AtomicIsize>,
     taskbar_created_msg: u32,
+}
+
+#[cfg(target_os = "windows")]
+fn update_tray_language_state(
+    state: &Mutex<TraySharedState>,
+    language: ResolvedLanguage,
+) -> bool {
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.language != language {
+        st.language = language;
+        true
+    } else {
+        false
+    }
 }
 
 impl TrayHandle {
@@ -61,6 +99,7 @@ impl TrayHandle {
             let state = Arc::new(Mutex::new(TraySharedState {
                 tooltip: initial_tip,
                 available_update_version: None,
+                language: ResolvedLanguage::ENGLISH,
                 tx,
                 main_hwnd,
                 taskbar_created_msg: 0,
@@ -100,6 +139,24 @@ impl TrayHandle {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = enabled;
+        }
+    }
+
+    /// Updates the tray's active display language and posts `WM_TRAY_UPDATE` only when the
+    /// resolved language actually changes (preserving 0.0% idle CPU and zero GPUI re-entrancy).
+    pub fn set_language(&self, language: ResolvedLanguage) {
+        #[cfg(target_os = "windows")]
+        {
+            if update_tray_language_state(&self.state, language) {
+                let raw = self.hwnd.load(Ordering::Acquire);
+                if raw != 0 {
+                    win_tray::post_update(raw);
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = language;
         }
     }
 
@@ -508,7 +565,10 @@ pub fn attach_parent_console() {
 
 #[cfg(target_os = "windows")]
 mod win_tray {
-    use super::{TrayAction, TraySharedState, format_update_menu_label};
+    use super::{
+        TrayAction, TraySharedState, format_tray_tooltip_for_lang,
+        format_update_menu_label_for_lang,
+    };
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -575,10 +635,17 @@ mod win_tray {
         }
     }
 
-    fn write_tip_utf16(dst: &mut [u16; 128], text: &str) {
+    pub(super) fn write_tip_utf16(dst: &mut [u16; 128], text: &str) {
         dst.fill(0);
-        for (slot, unit) in dst.iter_mut().take(127).zip(text.encode_utf16()) {
-            *slot = unit;
+        let mut idx = 0usize;
+        let mut buf = [0u16; 2];
+        for ch in text.chars() {
+            let units = ch.encode_utf16(&mut buf);
+            if idx + units.len() > 127 {
+                break;
+            }
+            dst[idx..idx + units.len()].copy_from_slice(units);
+            idx += units.len();
         }
     }
 
@@ -597,11 +664,17 @@ mod win_tray {
     }
 
     unsafe fn add_or_update_icon(hwnd: HWND, ctx: &TrayContext, add: bool) {
-        let tip = ctx
+        let (raw_tip, lang) = ctx
             .state
             .lock()
-            .map(|s| s.tooltip.clone())
-            .unwrap_or_else(|_| "VersyxDesk Host".to_string());
+            .map(|s| (s.tooltip.clone(), s.language))
+            .unwrap_or_else(|_| {
+                (
+                    "VersyxDesk Host".to_string(),
+                    versyxdesk_core::i18n::ResolvedLanguage::ENGLISH,
+                )
+            });
+        let tip = format_tray_tooltip_for_lang(lang, &raw_tip);
         let nid = unsafe { make_nid(hwnd, ctx.icon, &tip) };
         let msg = if add { NIM_ADD } else { NIM_MODIFY };
         unsafe {
@@ -643,15 +716,17 @@ mod win_tray {
             return;
         };
         let is_connected = ctx.connected.load(Ordering::Relaxed);
-        let update_label = ctx
+        let (update_label, lang) = ctx
             .state
             .lock()
             .ok()
-            .and_then(|s| s.available_update_version.clone());
-        let update_label_w: Vec<u16> = format_update_menu_label(update_label.as_deref())
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+            .map(|s| (s.available_update_version.clone(), s.language))
+            .unwrap_or((None, versyxdesk_core::i18n::ResolvedLanguage::ENGLISH));
+        let update_label_w: Vec<u16> =
+            format_update_menu_label_for_lang(lang, update_label.as_deref())
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
         unsafe {
             let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("Open VersyxDesk Host"));
             let _ = SetMenuDefaultItem(menu, MENU_SHOW as u32, 0);
@@ -892,10 +967,16 @@ mod win_tray {
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::{
-        explorer_select_raw_arg, format_update_menu_label, has_registered_file_association,
-        normalize_shell_path, resolve_system_binary,
+        TraySharedState, explorer_select_raw_arg, format_tray_tooltip_for_lang,
+        format_update_menu_label, format_update_menu_label_for_lang,
+        has_registered_file_association, normalize_shell_path, resolve_system_binary,
+        update_tray_language_state, win_tray::write_tip_utf16,
     };
     use std::path::Path;
+    use std::sync::atomic::AtomicIsize;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
+    use versyxdesk_core::i18n::{Locale, ResolvedLanguage};
 
     #[test]
     fn registered_association_check_distinguishes_known_and_unknown_extensions() {
@@ -1034,5 +1115,62 @@ mod tests {
             format_update_menu_label(Some("v0.2.0")),
             "Update Available (v0.2.0)…"
         );
+        let pseudo_lbl = format_update_menu_label_for_lang(ResolvedLanguage::pseudo(), None);
+        assert!(pseudo_lbl.starts_with('[') && pseudo_lbl.ends_with(']'));
+        assert_eq!(
+            format_update_menu_label_for_lang(ResolvedLanguage::new(Locale::De), Some("0.1.38")),
+            "Update Available (v0.1.38)…"
+        );
+        assert_eq!(
+            format_tray_tooltip_for_lang(ResolvedLanguage::ENGLISH, "VersyxDesk Host · Ready"),
+            "VersyxDesk Host · Ready"
+        );
+        let pseudo_tip =
+            format_tray_tooltip_for_lang(ResolvedLanguage::pseudo(), "VersyxDesk Host · Ready");
+        assert!(pseudo_tip.starts_with('[') && pseudo_tip.ends_with(']'));
+    }
+
+    #[test]
+    fn write_tip_utf16_handles_multiscript_and_surrogate_pair_boundary() {
+        let mut dst = [0u16; 128];
+        let multi = "VersyxDesk Host · Deutsch · 日本語 · 简体中文 · 한국어 · Українська";
+        write_tip_utf16(&mut dst, multi);
+        assert_eq!(dst[127], 0);
+        let nul = dst.iter().position(|&c| c == 0).unwrap();
+        assert_eq!(String::from_utf16(&dst[..nul]).unwrap(), multi);
+
+        // Place a 2-unit UTF-16 surrogate pair (`🚀`, U+1F680) right at unit 126 so naive truncation
+        // would leave an unpaired high surrogate at index 126.
+        let boundary = format!("{}🚀", "A".repeat(126));
+        write_tip_utf16(&mut dst, &boundary);
+        assert_eq!(dst[126], 0, "surrogate pair must not be split across index 126/127");
+        assert_eq!(dst[127], 0);
+        let nul_b = dst.iter().position(|&c| c == 0).unwrap();
+        assert_eq!(String::from_utf16(&dst[..nul_b]).unwrap(), "A".repeat(126));
+    }
+
+    #[test]
+    fn tray_language_state_updates_only_on_actual_change() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let state = Mutex::new(TraySharedState {
+            tooltip: "VersyxDesk Host".into(),
+            available_update_version: None,
+            language: ResolvedLanguage::ENGLISH,
+            tx,
+            main_hwnd: Arc::new(AtomicIsize::new(0)),
+            taskbar_created_msg: 0,
+        });
+
+        assert!(!update_tray_language_state(&state, ResolvedLanguage::ENGLISH));
+        assert!(update_tray_language_state(
+            &state,
+            ResolvedLanguage::new(Locale::Ja)
+        ));
+        assert!(!update_tray_language_state(
+            &state,
+            ResolvedLanguage::new(Locale::Ja)
+        ));
+        assert!(update_tray_language_state(&state, ResolvedLanguage::pseudo()));
+        assert_eq!(state.lock().unwrap().language, ResolvedLanguage::pseudo());
     }
 }

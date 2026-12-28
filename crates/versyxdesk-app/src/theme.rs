@@ -1,10 +1,12 @@
 use versyxdesk_core::desktop::keysyms::resolve_keysym;
+use versyxdesk_core::i18n::{Locale, ResolvedLanguage};
 use versyxdesk_core::types::RgbaFrame;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{
-    App, Bounds, Corners, Entity, Focusable as _, Hsla, InteractiveElement as _, IntoElement,
-    Keystroke, MouseButton, ParentElement as _, PathBuilder, RenderImage, Styled as _, Window,
-    canvas, div, fill, point, px, rgba, size,
+    App, Bounds, Corners, Entity, Focusable as _, Font, FontFallbacks, FontFeatures, FontStyle,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, Keystroke, MouseButton,
+    ParentElement as _, PathBuilder, RenderImage, Styled as _, Window, canvas, div, fill, point,
+    px, rgba, size,
 };
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::{Theme, ThemeMode};
@@ -15,6 +17,39 @@ use std::sync::Arc;
 
 pub const UI_FONT: &str = "Geist";
 pub const MONO_FONT: &str = "Geist Mono";
+
+/// Builds DirectWrite `FontFallbacks` ordered for `locale` behind bundled `Geist` / `Geist Mono`.
+///
+/// Bundled `Geist` natively covers Western Latin diacritics, Polish, Russian Cyrillic, and
+/// Ukrainian Cyrillic; ordering `Yu Gothic UI` (ja), `Microsoft YaHei UI` (zh-CN), or
+/// `Malgun Gothic` (ko) first prevents Han-unification drift when shaping CJK glyphs.
+pub fn font_fallbacks_for_locale(locale: Locale) -> FontFallbacks {
+    let families: Vec<String> = locale
+        .directwrite_fallback_families()
+        .iter()
+        .map(|&family| family.to_string())
+        .collect();
+    FontFallbacks::from_fonts(families)
+}
+
+/// Returns the root UI `Font` combining bundled `Geist` with locale-ordered DirectWrite fallbacks.
+///
+/// Applying `.font(theme::ui_font_for_locale(locale))` on root views ensures `font_fallbacks`
+/// inherits down the entire GPUI element tree (including `.font_family(theme::MONO_FONT)` spans).
+pub fn ui_font_for_locale(locale: Locale) -> Font {
+    Font {
+        family: UI_FONT.into(),
+        features: FontFeatures::default(),
+        fallbacks: Some(font_fallbacks_for_locale(locale)),
+        weight: FontWeight::default(),
+        style: FontStyle::Normal,
+    }
+}
+
+/// Synchronizes `gpui-component`'s built-in widget translations with VersyxDesk's active locale.
+pub fn sync_gpui_locale(resolved: ResolvedLanguage) {
+    gpui_component::set_locale(resolved.locale.gpui_component_tag());
+}
 
 /// Disciplined VersyxDesk typography scale (crisp & consistent across 1080p, 2K 1440p, and 4K).
 pub const TEXT_2XS: f32 = 11.0; // Micro uppercase mono badges (DIRECT, VISION, MCP, LIVE)

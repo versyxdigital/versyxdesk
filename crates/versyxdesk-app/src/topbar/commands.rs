@@ -61,6 +61,7 @@ pub enum ChromeCommandId {
     OpenHelpMcp,
     OpenHelpGuides,
     OpenSecurityVault,
+    OpenLanguagePicker,
     LockVaultNow,
     CheckUpdates,
 }
@@ -586,6 +587,7 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
         | ChromeCommandId::OpenHelpMcp
         | ChromeCommandId::OpenHelpGuides
         | ChromeCommandId::OpenSecurityVault
+        | ChromeCommandId::OpenLanguagePicker
         | ChromeCommandId::CheckUpdates => CommandAvailability::enabled(false),
         ChromeCommandId::LockVaultNow => {
             if ctx.vault_lock_mode == VaultLockMode::DpapiOnly || ctx.vault_locked {
@@ -814,6 +816,20 @@ pub fn dispatch_command(
         }
         ChromeCommandId::OpenSecurityVault => {
             wb.open_vault_modal(VaultModalTab::VaultLock, window, cx);
+        }
+        ChromeCommandId::OpenLanguagePicker => {
+            let (anchor_x, opener) = if wb.active_chrome_popover.is_some() {
+                (wb.popover_anchor_x, wb.popover_opener_focus.clone())
+            } else {
+                (None, None)
+            };
+            wb.open_chrome_popover(
+                crate::state::ActiveChromePopover::LanguagePicker,
+                anchor_x,
+                opener,
+                window,
+                cx,
+            );
         }
         ChromeCommandId::LockVaultNow => {
             wb.lock_vault_now(window, cx);
@@ -1049,5 +1065,24 @@ mod tests {
         let rdp = sample_session(HostProtocol::Rdp);
         let ctx_rdp = eval_ctx(Some(&rdp));
         assert!(evaluate_command(ChromeCommandId::OpenHelpGuides, &ctx_rdp).enabled);
+    }
+
+    #[test]
+    fn language_picker_command_is_always_available_on_home_and_sessions() {
+        let ctx_home = eval_ctx(None);
+        let home_av = evaluate_command(ChromeCommandId::OpenLanguagePicker, &ctx_home);
+        assert!(home_av.visible && home_av.enabled && home_av.disabled_reason.is_none());
+
+        let mut watch_offline = sample_session(HostProtocol::Native);
+        watch_offline.control_mode = ControlMode::Watch;
+        watch_offline.input_allowed = false;
+        watch_offline.connected = false;
+        let ctx_watch = eval_ctx(Some(&watch_offline));
+        let watch_av = evaluate_command(ChromeCommandId::OpenLanguagePicker, &ctx_watch);
+        assert!(watch_av.visible && watch_av.enabled && watch_av.disabled_reason.is_none());
+
+        let rdp = sample_session(HostProtocol::Rdp);
+        let ctx_rdp = eval_ctx(Some(&rdp));
+        assert!(evaluate_command(ChromeCommandId::OpenLanguagePicker, &ctx_rdp).enabled);
     }
 }

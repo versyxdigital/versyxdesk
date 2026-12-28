@@ -29,6 +29,13 @@ VersyxDesk follows Versyx Digital's monochrome dark desktop aesthetic (**"Light 
 Fonts are embedded at compile time (`crates/versyxdesk-app/assets/fonts/`) and registered via `theme.rs`:
 
 - `UI_FONT = "Geist"`, `MONO_FONT = "Geist Mono"`
+- **Multi-script DirectWrite `FontFallbacks` (`theme::ui_font_for_locale`):**
+  - Bundled `Geist` and `Geist Mono` cover Western Latin diacritics (`fr`, `it`, `de`, `es`, `pt-BR`), Polish (`ąćęłńóśźż`), and Russian/Ukrainian Cyrillic (`ёЁ`, `іїєґІЇЄҐ`).
+  - Root views (`main.rs`, `vault_modal.rs`, `monitor_window.rs`, and `versyxdesk-host/src/ui.rs`) apply `.font(ui_font_for_locale(locale))` so DirectWrite fallbacks inherit through child `.font_family(MONO_FONT)` spans without Han-unification drift (`Ja` → `Yu Gothic UI`/`Meiryo`, `ZhCn` → `Microsoft YaHei UI`, `Ko` → `Malgun Gothic`).
+  - Individual Language Picker and Command Palette locale rows also apply `.font(ui_font_for_locale(row_locale))` so Japanese, Simplified Chinese, and Korean names shape with accurate regional fonts even when English is active.
+- **Locale-keyed chrome measurement & `gpui-component` sync:**
+  - `ChromeMeasureCache` (`topbar/layout.rs`) keys cached DirectWrite advance widths by `(scale_key, locale)` and attaches `font_fallbacks_for_locale(locale)` to each `TextRun`.
+  - Live language switches invalidate both `ChromeMeasureCache` and `ChromeLayoutResolver` hysteresis alongside `gpui_component::set_locale(locale.gpui_component_tag())`.
 - Disciplined size scale across 1080p, 1440p (2K), and 4K:
   - `TEXT_2XS = 11.0` — Micro uppercase mono badges (`DIRECT`, `VISION`, `MCP`, `LIVE`)
   - `TEXT_XS = 12.0` — Captions, mono metadata, eyebrows, toolbar controls, timestamps

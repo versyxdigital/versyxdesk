@@ -768,6 +768,110 @@ pub fn render_playbook_as_mcp_prompt(
     }
 }
 
+/// Localized UI display metadata for a Playbook without mutating persisted IDs, prompts,
+/// parameter variable names, or user-authored custom Playbooks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalizedPlaybookParamDisplay {
+    pub label: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalizedPlaybookDisplay {
+    pub name: String,
+    pub description: Option<String>,
+    pub params: Vec<LocalizedPlaybookParamDisplay>,
+}
+
+/// Returns localized display strings (`name`, `description`, and parameter labels/descriptions)
+/// for built-in starter playbooks while preserving user-authored playbooks verbatim and never
+/// mutating persisted `builtin-*` IDs, parameter names, default values, or execution prompts.
+pub fn localize_builtin_playbook_display(
+    playbook: &Playbook,
+    lang: crate::i18n::ResolvedLanguage,
+) -> LocalizedPlaybookDisplay {
+    use crate::i18n::{self, MsgKey};
+
+    if !playbook.builtin {
+        return LocalizedPlaybookDisplay {
+            name: playbook.name.clone(),
+            description: playbook.description.clone(),
+            params: playbook
+                .params
+                .iter()
+                .map(|p| LocalizedPlaybookParamDisplay {
+                    label: p.label.clone(),
+                    description: p.description.clone(),
+                })
+                .collect(),
+        };
+    }
+
+    let (name_key, desc_key) = match playbook.id.as_str() {
+        "builtin-notepad-note" => (
+            Some(MsgKey::CorePlaybookNotepadName),
+            Some(MsgKey::CorePlaybookNotepadDesc),
+        ),
+        "builtin-sysinfo-powershell" => (
+            Some(MsgKey::CorePlaybookSysinfoName),
+            Some(MsgKey::CorePlaybookSysinfoDesc),
+        ),
+        "builtin-launch-app" => (
+            Some(MsgKey::CorePlaybookLaunchAppName),
+            Some(MsgKey::CorePlaybookLaunchAppDesc),
+        ),
+        "builtin-inspect-desktop" => (
+            Some(MsgKey::CorePlaybookInspectName),
+            Some(MsgKey::CorePlaybookInspectDesc),
+        ),
+        "builtin-open-run-dialog" => (
+            Some(MsgKey::CorePlaybookRunDialogName),
+            Some(MsgKey::CorePlaybookRunDialogDesc),
+        ),
+        _ => (None, None),
+    };
+
+    let params = playbook
+        .params
+        .iter()
+        .map(|p| {
+            let (lbl_key, pdesc_key) = match (playbook.id.as_str(), p.name.as_str()) {
+                ("builtin-notepad-note", "note_text") => (
+                    Some(MsgKey::CorePlaybookNotepadParamLabel),
+                    Some(MsgKey::CorePlaybookNotepadParamDesc),
+                ),
+                ("builtin-launch-app", "app_name") => (
+                    Some(MsgKey::CorePlaybookLaunchAppParamLabel),
+                    Some(MsgKey::CorePlaybookLaunchAppParamDesc),
+                ),
+                ("builtin-open-run-dialog", "command") => (
+                    Some(MsgKey::CorePlaybookRunDialogParamLabel),
+                    Some(MsgKey::CorePlaybookRunDialogParamDesc),
+                ),
+                _ => (None, None),
+            };
+            LocalizedPlaybookParamDisplay {
+                label: lbl_key
+                    .map(|k| i18n::t(lang, k).into_owned())
+                    .or_else(|| p.label.clone()),
+                description: pdesc_key
+                    .map(|k| i18n::t(lang, k).into_owned())
+                    .or_else(|| p.description.clone()),
+            }
+        })
+        .collect();
+
+    LocalizedPlaybookDisplay {
+        name: name_key
+            .map(|k| i18n::t(lang, k).into_owned())
+            .unwrap_or_else(|| playbook.name.clone()),
+        description: desc_key
+            .map(|k| i18n::t(lang, k).into_owned())
+            .or_else(|| playbook.description.clone()),
+        params,
+    }
+}
+
 /// Built-in starter playbooks merged dynamically alongside user playbooks (read-only).
 pub fn builtin_playbooks() -> Vec<Playbook> {
     let mut win_r_args = HashMap::new();
@@ -1317,5 +1421,44 @@ mod tests {
         assert!(mcp_text.contains("Batch 1/3"));
         assert!(mcp_text.contains("Batch 2/3"));
         assert!(mcp_text.contains("Batch 3/3"));
+    }
+
+    #[test]
+    fn localize_builtin_playbook_display_preserves_ids_prompts_and_user_playbooks() {
+        let builtins = builtin_playbooks();
+        assert_eq!(builtins.len(), 5);
+
+        for pb in &builtins {
+            let en = localize_builtin_playbook_display(pb, crate::i18n::ResolvedLanguage::ENGLISH);
+            assert_eq!(en.name, pb.name);
+            assert_eq!(en.description, pb.description);
+            assert_eq!(en.params.len(), pb.params.len());
+            for (loc_p, orig_p) in en.params.iter().zip(pb.params.iter()) {
+                assert_eq!(loc_p.label, orig_p.label);
+                assert_eq!(loc_p.description, orig_p.description);
+            }
+
+            let pseudo =
+                localize_builtin_playbook_display(pb, crate::i18n::ResolvedLanguage::pseudo());
+            assert_ne!(pseudo.name, pb.name, "built-in {} name must localize", pb.id);
+            assert!(
+                pseudo.description.as_deref() != pb.description.as_deref(),
+                "built-in {} description must localize",
+                pb.id
+            );
+            // Persisted ID and prompt/param names remain immutable.
+            assert!(pb.id.starts_with("builtin-"));
+        }
+
+        // User-authored custom playbooks must never be altered or pseudo-localized.
+        let mut custom = builtins[0].clone();
+        custom.id = "pb-user-1".into();
+        custom.name = "My Custom Flow".into();
+        custom.description = Some("Keep verbatim".into());
+        custom.builtin = false;
+        let custom_pseudo =
+            localize_builtin_playbook_display(&custom, crate::i18n::ResolvedLanguage::pseudo());
+        assert_eq!(custom_pseudo.name, "My Custom Flow");
+        assert_eq!(custom_pseudo.description.as_deref(), Some("Keep verbatim"));
     }
 }

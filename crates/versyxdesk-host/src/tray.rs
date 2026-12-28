@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
+use versyxdesk_core::i18n::{self, MsgKey, ResolvedLanguage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
@@ -15,13 +16,98 @@ pub enum TrayAction {
     Quit,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrayMenuLabels {
+    pub open: String,
+    pub copy_pairing: String,
+    pub copy_addr: String,
+    pub copy_token: String,
+    pub open_transfers: String,
+    pub updates: String,
+    pub disconnect: String,
+    pub quit: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrayTooltipKind<'a> {
+    Status(&'a str),
+    PendingKnocks(usize),
+    ConnectedSingle { client_name: &'a str, ip: &'a str },
+    ConnectedMany(usize),
+    ReadySystem(&'a str),
+    Ready(&'a str),
+}
+
+pub(crate) fn format_tray_tooltip(
+    language: ResolvedLanguage,
+    kind: TrayTooltipKind<'_>,
+) -> String {
+    match kind {
+        TrayTooltipKind::Status(status) => {
+            i18n::t_fmt(language, MsgKey::HostTrayTipStatus, &[("status", status)])
+        }
+        TrayTooltipKind::PendingKnocks(count) => {
+            i18n::t_plural(language, MsgKey::HostTrayTipKnocks, count as u64, &[])
+        }
+        TrayTooltipKind::ConnectedSingle { client_name, ip } => i18n::t_fmt(
+            language,
+            MsgKey::HostTrayTipConnectedOne,
+            &[("client", client_name), ("ip", ip)],
+        ),
+        TrayTooltipKind::ConnectedMany(count) => {
+            i18n::t_plural(language, MsgKey::HostTrayTipConnectedMany, count as u64, &[])
+        }
+        TrayTooltipKind::ReadySystem(address) => i18n::t_fmt(
+            language,
+            MsgKey::HostTrayTipReadySystem,
+            &[("address", address)],
+        ),
+        TrayTooltipKind::Ready(address) => {
+            i18n::t_fmt(language, MsgKey::HostTrayTipReady, &[("address", address)])
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn format_update_menu_label(available_version: Option<&str>) -> String {
+    format_update_menu_label_for_lang(ResolvedLanguage::ENGLISH, available_version)
+}
+
+pub(crate) fn format_update_menu_label_for_lang(
+    language: ResolvedLanguage,
+    available_version: Option<&str>,
+) -> String {
     match available_version
         .map(|v| v.trim().trim_start_matches(['v', 'V']))
         .filter(|v| !v.is_empty())
     {
-        Some(ver) => format!("Update Available (v{ver})…"),
-        None => "Check for Updates…".to_string(),
+        Some(ver) => i18n::t_fmt(language, MsgKey::HostTrayUpdateAvailable, &[("version", ver)]),
+        None => i18n::t(language, MsgKey::HostTrayCheckUpdates).into_owned(),
+    }
+}
+
+pub(crate) fn build_tray_menu_labels(
+    language: ResolvedLanguage,
+    available_version: Option<&str>,
+    service_mode: bool,
+) -> TrayMenuLabels {
+    TrayMenuLabels {
+        open: i18n::t(language, MsgKey::HostTrayOpen).into_owned(),
+        copy_pairing: i18n::t(language, MsgKey::HostTrayCopyPairing).into_owned(),
+        copy_addr: i18n::t(language, MsgKey::HostTrayCopyAddr).into_owned(),
+        copy_token: i18n::t(language, MsgKey::HostTrayCopyToken).into_owned(),
+        open_transfers: i18n::t(language, MsgKey::HostTrayOpenTransfers).into_owned(),
+        updates: format_update_menu_label_for_lang(language, available_version),
+        disconnect: i18n::t(language, MsgKey::HostTrayDisconnect).into_owned(),
+        quit: i18n::t(
+            language,
+            if service_mode {
+                MsgKey::HostTrayCloseCardServiceOn
+            } else {
+                MsgKey::HostTrayQuit
+            },
+        )
+        .into_owned(),
     }
 }
 
@@ -41,9 +127,24 @@ pub struct TrayHandle {
 struct TraySharedState {
     tooltip: String,
     available_update_version: Option<String>,
+    language: ResolvedLanguage,
     tx: mpsc::UnboundedSender<TrayAction>,
     main_hwnd: Arc<AtomicIsize>,
     taskbar_created_msg: u32,
+}
+
+#[cfg(target_os = "windows")]
+fn update_tray_language_state(
+    state: &Mutex<TraySharedState>,
+    language: ResolvedLanguage,
+) -> bool {
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.language != language {
+        st.language = language;
+        true
+    } else {
+        false
+    }
 }
 
 impl TrayHandle {
@@ -52,6 +153,7 @@ impl TrayHandle {
         main_hwnd: Arc<AtomicIsize>,
         initial_tip: String,
         is_service_mode: bool,
+        initial_language: ResolvedLanguage,
     ) -> Self {
         #[cfg(target_os = "windows")]
         {
@@ -61,6 +163,7 @@ impl TrayHandle {
             let state = Arc::new(Mutex::new(TraySharedState {
                 tooltip: initial_tip,
                 available_update_version: None,
+                language: initial_language,
                 tx,
                 main_hwnd,
                 taskbar_created_msg: 0,
@@ -87,7 +190,7 @@ impl TrayHandle {
 
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (tx, main_hwnd, initial_tip, is_service_mode);
+            let _ = (tx, main_hwnd, initial_tip, is_service_mode, initial_language);
             Self {}
         }
     }
@@ -100,6 +203,24 @@ impl TrayHandle {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = enabled;
+        }
+    }
+
+    /// Updates the tray's active display language and posts `WM_TRAY_UPDATE` only when the
+    /// resolved language actually changes (preserving 0.0% idle CPU and zero GPUI re-entrancy).
+    pub fn set_language(&self, language: ResolvedLanguage) {
+        #[cfg(target_os = "windows")]
+        {
+            if update_tray_language_state(&self.state, language) {
+                let raw = self.hwnd.load(Ordering::Acquire);
+                if raw != 0 {
+                    win_tray::post_update(raw);
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = language;
         }
     }
 
@@ -373,8 +494,9 @@ fn resolve_system_binary(rel_parts: &[&str], fallback: &str) -> PathBuf {
     PathBuf::from(fallback)
 }
 
-/// Opens a directory in Windows Explorer (blocking helper — call from a background executor).
-pub fn open_directory_sync(path: &Path) -> Result<(), String> {
+/// Opens a directory in Windows Explorer with localized error messages.
+/// Call from a background executor, never on GPUI's UI thread.
+pub fn open_directory_sync_localized(path: &Path, lang: ResolvedLanguage) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -390,11 +512,14 @@ pub fn open_directory_sync(path: &Path) -> Result<(), String> {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("Could not open folder: {e}"))
+            .map_err(|e| {
+                let err_s = e.to_string();
+                i18n::t_fmt(lang, MsgKey::HostTrayErrOpenFolder, &[("error", &err_s)])
+            })
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = path;
+        let _ = (path, lang);
         Ok(())
     }
 }
@@ -459,8 +584,9 @@ fn explorer_select_raw_arg(path: &Path) -> String {
 
 /// Opens a text/log file using the user's configured handler (default verb via STA
 /// `ShellExecuteExW`), falling back to `notepad.exe` if `.log` is unassociated and finally to
-/// `explorer.exe /select,"<path>"`. Call from a background executor, never on GPUI's UI thread.
-pub fn open_log_file_sync(path: &Path) -> Result<(), String> {
+/// `explorer.exe /select,"<path>"`, with localized error messages. Call from a background
+/// executor, never on GPUI's UI thread.
+pub fn open_log_file_sync_localized(path: &Path, lang: ResolvedLanguage) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -487,11 +613,14 @@ pub fn open_log_file_sync(path: &Path) -> Result<(), String> {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("Could not open log file: {e}"))
+            .map_err(|e| {
+                let err_s = e.to_string();
+                i18n::t_fmt(lang, MsgKey::HostTrayErrOpenLog, &[("error", &err_s)])
+            })
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = path;
+        let _ = (path, lang);
         Ok(())
     }
 }
@@ -508,7 +637,7 @@ pub fn attach_parent_console() {
 
 #[cfg(target_os = "windows")]
 mod win_tray {
-    use super::{TrayAction, TraySharedState, format_update_menu_label};
+    use super::{TrayAction, TraySharedState, build_tray_menu_labels};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -575,10 +704,17 @@ mod win_tray {
         }
     }
 
-    fn write_tip_utf16(dst: &mut [u16; 128], text: &str) {
+    pub(super) fn write_tip_utf16(dst: &mut [u16; 128], text: &str) {
         dst.fill(0);
-        for (slot, unit) in dst.iter_mut().take(127).zip(text.encode_utf16()) {
-            *slot = unit;
+        let mut idx = 0usize;
+        let mut buf = [0u16; 2];
+        for ch in text.chars() {
+            let units = ch.encode_utf16(&mut buf);
+            if idx + units.len() > 127 {
+                break;
+            }
+            dst[idx..idx + units.len()].copy_from_slice(units);
+            idx += units.len();
         }
     }
 
@@ -638,38 +774,54 @@ mod win_tray {
         }
     }
 
+    fn to_wide_nul(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
     unsafe fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
             return;
         };
         let is_connected = ctx.connected.load(Ordering::Relaxed);
-        let update_label = ctx
+        let is_service = ctx.service_mode.load(Ordering::Relaxed);
+        let (update_ver, lang) = ctx
             .state
             .lock()
             .ok()
-            .and_then(|s| s.available_update_version.clone());
-        let update_label_w: Vec<u16> = format_update_menu_label(update_label.as_deref())
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+            .map(|s| (s.available_update_version.clone(), s.language))
+            .unwrap_or((None, versyxdesk_core::i18n::ResolvedLanguage::ENGLISH));
+        let labels = build_tray_menu_labels(lang, update_ver.as_deref(), is_service);
+        let open_w = to_wide_nul(&labels.open);
+        let copy_pairing_w = to_wide_nul(&labels.copy_pairing);
+        let copy_addr_w = to_wide_nul(&labels.copy_addr);
+        let copy_token_w = to_wide_nul(&labels.copy_token);
+        let open_transfers_w = to_wide_nul(&labels.open_transfers);
+        let updates_w = to_wide_nul(&labels.updates);
+        let disconnect_w = to_wide_nul(&labels.disconnect);
+        let quit_w = to_wide_nul(&labels.quit);
         unsafe {
-            let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("Open VersyxDesk Host"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, PCWSTR(open_w.as_ptr()));
             let _ = SetMenuDefaultItem(menu, MENU_SHOW as u32, 0);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, MENU_COPY_PAIRING_LINK, w!("Copy Pairing Link"));
-            let _ = AppendMenuW(menu, MF_STRING, MENU_COPY_ADDR, w!("Copy Host Address"));
-            let _ = AppendMenuW(menu, MF_STRING, MENU_COPY_TOKEN, w!("Copy Access Token"));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                MENU_COPY_PAIRING_LINK,
+                PCWSTR(copy_pairing_w.as_ptr()),
+            );
+            let _ = AppendMenuW(menu, MF_STRING, MENU_COPY_ADDR, PCWSTR(copy_addr_w.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_COPY_TOKEN, PCWSTR(copy_token_w.as_ptr()));
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
                 MENU_OPEN_TRANSFERS,
-                w!("Open Transfers Folder"),
+                PCWSTR(open_transfers_w.as_ptr()),
             );
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
                 MENU_CHECK_UPDATES,
-                PCWSTR(update_label_w.as_ptr()),
+                PCWSTR(updates_w.as_ptr()),
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let disc_flags = if is_connected {
@@ -681,14 +833,9 @@ mod win_tray {
                 menu,
                 disc_flags,
                 MENU_DISCONNECT,
-                w!("Disconnect Client(s)"),
+                PCWSTR(disconnect_w.as_ptr()),
             );
-            let quit_label = if ctx.service_mode.load(Ordering::Relaxed) {
-                w!("Close Host Card (Service Stays On)")
-            } else {
-                w!("Quit VersyxDesk Host")
-            };
-            let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, quit_label);
+            let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, PCWSTR(quit_w.as_ptr()));
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -892,10 +1039,16 @@ mod win_tray {
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::{
-        explorer_select_raw_arg, format_update_menu_label, has_registered_file_association,
-        normalize_shell_path, resolve_system_binary,
+        TraySharedState, TrayTooltipKind, build_tray_menu_labels, explorer_select_raw_arg,
+        format_tray_tooltip, format_update_menu_label, format_update_menu_label_for_lang,
+        has_registered_file_association, normalize_shell_path, resolve_system_binary,
+        update_tray_language_state, win_tray::write_tip_utf16,
     };
     use std::path::Path;
+    use std::sync::atomic::AtomicIsize;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
+    use versyxdesk_core::i18n::{Locale, ResolvedLanguage};
 
     #[test]
     fn registered_association_check_distinguishes_known_and_unknown_extensions() {
@@ -1034,5 +1187,247 @@ mod tests {
             format_update_menu_label(Some("v0.2.0")),
             "Update Available (v0.2.0)…"
         );
+        let pseudo_lbl = format_update_menu_label_for_lang(ResolvedLanguage::pseudo(), None);
+        assert!(pseudo_lbl.starts_with('[') && pseudo_lbl.ends_with(']'));
+        assert_eq!(
+            format_update_menu_label_for_lang(ResolvedLanguage::new(Locale::De), Some("0.1.38")),
+            "Update verfügbar (v0.1.38)…"
+        );
+        assert_eq!(
+            format_update_menu_label_for_lang(ResolvedLanguage::new(Locale::Ja), Some("0.1.38")),
+            "アップデート利用可能（v0.1.38）…"
+        );
+        assert_eq!(
+            format_update_menu_label_for_lang(ResolvedLanguage::new(Locale::ZhCn), Some("0.1.38")),
+            "有可用更新（v0.1.38）…"
+        );
+        assert_eq!(
+            format_update_menu_label_for_lang(ResolvedLanguage::new(Locale::Ko), Some("0.1.38")),
+            "업데이트 사용 가능 (v0.1.38)…"
+        );
+        for (loc, expected_substr) in [
+            (Locale::Ja, "待機中"),
+            (Locale::ZhCn, "就绪"),
+            (Locale::Ko, "준비됨"),
+        ] {
+            let tip = format_tray_tooltip(
+                ResolvedLanguage::new(loc),
+                TrayTooltipKind::Ready("192.0.2.10:4685"),
+            );
+            assert!(
+                tip.contains("192.0.2.10:4685") && tip.contains(expected_substr),
+                "unexpected {loc:?} tray tooltip: {tip:?}"
+            );
+        }
+        assert_eq!(
+            format_tray_tooltip(
+                ResolvedLanguage::ENGLISH,
+                TrayTooltipKind::Ready("192.0.2.10:4685")
+            ),
+            "VersyxDesk Host · Ready (192.0.2.10:4685)"
+        );
+        assert_eq!(
+            format_tray_tooltip(
+                ResolvedLanguage::ENGLISH,
+                TrayTooltipKind::ReadySystem("192.0.2.10:4685")
+            ),
+            "VersyxDesk Host (SYSTEM) · Ready (192.0.2.10:4685)"
+        );
+        assert_eq!(
+            format_tray_tooltip(ResolvedLanguage::ENGLISH, TrayTooltipKind::PendingKnocks(1)),
+            "VersyxDesk Host · 1 incoming connection request awaiting approval"
+        );
+        assert_eq!(
+            format_tray_tooltip(ResolvedLanguage::ENGLISH, TrayTooltipKind::PendingKnocks(3)),
+            "VersyxDesk Host · 3 incoming connection requests awaiting approval"
+        );
+        assert_eq!(
+            format_tray_tooltip(ResolvedLanguage::ENGLISH, TrayTooltipKind::ConnectedMany(2)),
+            "VersyxDesk Host · 2 clients connected"
+        );
+        let pseudo_tip = format_tray_tooltip(
+            ResolvedLanguage::pseudo(),
+            TrayTooltipKind::Ready("192.0.2.10:4685"),
+        );
+        assert!(pseudo_tip.starts_with('[') && pseudo_tip.ends_with(']'));
+        assert!(pseudo_tip.contains("192.0.2.10:4685"));
+
+        let en_menu = build_tray_menu_labels(ResolvedLanguage::ENGLISH, Some("0.2.0"), false);
+        assert_eq!(en_menu.open, "Open VersyxDesk Host");
+        assert_eq!(en_menu.quit, "Quit VersyxDesk Host");
+        assert_eq!(en_menu.updates, "Update Available (v0.2.0)…");
+
+        let svc_menu = build_tray_menu_labels(ResolvedLanguage::ENGLISH, None, true);
+        assert_eq!(svc_menu.quit, "Close Host Card (Service Stays On)");
+        assert_eq!(svc_menu.updates, "Check for Updates…");
+
+        let ps_menu = build_tray_menu_labels(ResolvedLanguage::pseudo(), Some("0.2.0"), true);
+        for item in [
+            &ps_menu.open,
+            &ps_menu.copy_pairing,
+            &ps_menu.copy_addr,
+            &ps_menu.copy_token,
+            &ps_menu.open_transfers,
+            &ps_menu.updates,
+            &ps_menu.disconnect,
+            &ps_menu.quit,
+        ] {
+            assert!(
+                item.starts_with('[') && item.ends_with(']') && !item.contains('{'),
+                "bad pseudo tray label: {item}"
+            );
+        }
+        assert!(ps_menu.updates.contains("0.2.0"));
+    }
+
+    #[test]
+    fn write_tip_utf16_handles_multiscript_and_surrogate_pair_boundary() {
+        let mut dst = [0u16; 128];
+        let multi = "VersyxDesk Host · Deutsch · 日本語 · 简体中文 · 한국어 · Українська";
+        write_tip_utf16(&mut dst, multi);
+        assert_eq!(dst[127], 0);
+        let nul = dst.iter().position(|&c| c == 0).unwrap();
+        assert_eq!(String::from_utf16(&dst[..nul]).unwrap(), multi);
+
+        // Place a 2-unit UTF-16 surrogate pair (`🚀`, U+1F680) right at unit 126 so naive truncation
+        // would leave an unpaired high surrogate at index 126.
+        let boundary = format!("{}🚀", "A".repeat(126));
+        write_tip_utf16(&mut dst, &boundary);
+        assert_eq!(dst[126], 0, "surrogate pair must not be split across index 126/127");
+        assert_eq!(dst[127], 0);
+        let nul_b = dst.iter().position(|&c| c == 0).unwrap();
+        assert_eq!(String::from_utf16(&dst[..nul_b]).unwrap(), "A".repeat(126));
+    }
+
+    #[test]
+    fn tray_language_state_updates_only_on_actual_change() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let state = Mutex::new(TraySharedState {
+            tooltip: "VersyxDesk Host".into(),
+            available_update_version: None,
+            language: ResolvedLanguage::ENGLISH,
+            tx,
+            main_hwnd: Arc::new(AtomicIsize::new(0)),
+            taskbar_created_msg: 0,
+        });
+
+        assert!(!update_tray_language_state(&state, ResolvedLanguage::ENGLISH));
+        assert!(update_tray_language_state(
+            &state,
+            ResolvedLanguage::new(Locale::Ja)
+        ));
+        assert!(!update_tray_language_state(
+            &state,
+            ResolvedLanguage::new(Locale::Ja)
+        ));
+        assert!(update_tray_language_state(&state, ResolvedLanguage::pseudo()));
+        assert_eq!(state.lock().unwrap().language, ResolvedLanguage::pseudo());
+    }
+
+    #[test]
+    fn tray_labels_and_tooltips_encode_cleanly_across_all_8_european_locales() {
+        for loc in [
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::It,
+            Locale::PtBr,
+            Locale::Pl,
+            Locale::Ru,
+            Locale::Uk,
+        ] {
+            let lang = ResolvedLanguage::new(loc);
+            for service_mode in [false, true] {
+                let menu = build_tray_menu_labels(lang, Some("0.2.0"), service_mode);
+                for item in [
+                    &menu.open,
+                    &menu.copy_pairing,
+                    &menu.copy_addr,
+                    &menu.copy_token,
+                    &menu.open_transfers,
+                    &menu.updates,
+                    &menu.disconnect,
+                    &menu.quit,
+                ] {
+                    assert!(!item.trim().is_empty(), "{loc:?} empty tray menu item");
+                    assert!(!item.contains('{'), "{loc:?} placeholder leak: {item}");
+                }
+                assert!(menu.updates.contains("0.2.0"));
+            }
+
+            for kind in [
+                TrayTooltipKind::Ready("192.0.2.10:4685"),
+                TrayTooltipKind::ReadySystem("192.0.2.10:4685"),
+                TrayTooltipKind::ConnectedSingle {
+                    client_name: "DESKTOP-01",
+                    ip: "192.0.2.20",
+                },
+                TrayTooltipKind::PendingKnocks(1),
+                TrayTooltipKind::PendingKnocks(3),
+                TrayTooltipKind::PendingKnocks(5),
+                TrayTooltipKind::ConnectedMany(2),
+                TrayTooltipKind::ConnectedMany(5),
+            ] {
+                let tip = format_tray_tooltip(lang, kind);
+                assert!(!tip.contains('{'), "{loc:?} tooltip placeholder leak: {tip}");
+                let mut dst = [0xFFFFu16; 128];
+                write_tip_utf16(&mut dst, &tip);
+                assert_eq!(dst[127], 0);
+                let nul = dst.iter().position(|&c| c == 0).unwrap();
+                assert_eq!(
+                    String::from_utf16(&dst[..nul]).unwrap(),
+                    tip,
+                    "{loc:?} tooltip unexpectedly truncated past 127 UTF-16 units: {tip}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tray_labels_and_tooltips_encode_cleanly_across_all_3_cjk_locales() {
+        for loc in [Locale::Ja, Locale::ZhCn, Locale::Ko] {
+            let lang = ResolvedLanguage::new(loc);
+            for service_mode in [false, true] {
+                let menu = build_tray_menu_labels(lang, Some("0.2.0"), service_mode);
+                for item in [
+                    &menu.open,
+                    &menu.copy_pairing,
+                    &menu.copy_addr,
+                    &menu.copy_token,
+                    &menu.open_transfers,
+                    &menu.updates,
+                    &menu.disconnect,
+                    &menu.quit,
+                ] {
+                    assert!(!item.trim().is_empty(), "{loc:?} empty tray menu item");
+                    assert!(!item.contains('{'), "{loc:?} placeholder leak: {item}");
+                }
+                assert!(menu.updates.contains("0.2.0"));
+            }
+
+            for kind in [
+                TrayTooltipKind::Ready("192.0.2.10:4685"),
+                TrayTooltipKind::ReadySystem("192.0.2.10:4685"),
+                TrayTooltipKind::ConnectedSingle {
+                    client_name: "DESKTOP-01",
+                    ip: "192.0.2.20",
+                },
+                TrayTooltipKind::PendingKnocks(1),
+                TrayTooltipKind::PendingKnocks(3),
+                TrayTooltipKind::ConnectedMany(2),
+            ] {
+                let tip = format_tray_tooltip(lang, kind);
+                assert!(!tip.contains('{'), "{loc:?} tooltip placeholder leak: {tip}");
+                let mut dst = [0xFFFFu16; 128];
+                write_tip_utf16(&mut dst, &tip);
+                assert_eq!(dst[127], 0);
+                let nul = dst.iter().position(|&c| c == 0).unwrap();
+                assert_eq!(
+                    String::from_utf16(&dst[..nul]).unwrap(),
+                    tip,
+                    "{loc:?} tooltip unexpectedly truncated past 127 UTF-16 units: {tip}"
+                );
+            }
+        }
     }
 }

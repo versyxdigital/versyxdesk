@@ -7,7 +7,9 @@
 
 use crate::state::{AnnotationToolMode, HelpDrawerTab, VaultModalTab, VersyxDeskWorkbench};
 use crate::theme::{ScaleMode, SidebarTab};
+use std::borrow::Cow;
 use versyxdesk_core::desktop::native_proto::TokenRole;
+use versyxdesk_core::i18n::{self, MsgKey, ResolvedLanguage};
 use versyxdesk_core::types::{ControlMode, HostProtocol, SessionInfo, VaultLockMode};
 
 /// Official online Help Guides URL opened from the Title Bar `?` menu, `< 900 px` More overflow,
@@ -61,8 +63,15 @@ pub enum ChromeCommandId {
     OpenHelpMcp,
     OpenHelpGuides,
     OpenSecurityVault,
+    OpenLanguagePicker,
     LockVaultNow,
     CheckUpdates,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandBadgeTone {
+    Positive,
+    Stop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +86,8 @@ pub struct CommandAvailability {
     pub disabled_reason: Option<String>,
     /// Optional concise status/count badge (e.g. "REC", "3", "On").
     pub badge: Option<String>,
+    /// Visual tone for `badge` (locale-independent so localized badges keep proper semantics).
+    pub badge_tone: CommandBadgeTone,
 }
 
 impl CommandAvailability {
@@ -87,6 +98,7 @@ impl CommandAvailability {
             active,
             disabled_reason: None,
             badge: None,
+            badge_tone: CommandBadgeTone::Positive,
         }
     }
 
@@ -97,6 +109,7 @@ impl CommandAvailability {
             active: false,
             disabled_reason: Some(reason.into()),
             badge: None,
+            badge_tone: CommandBadgeTone::Positive,
         }
     }
 
@@ -107,6 +120,7 @@ impl CommandAvailability {
             active: false,
             disabled_reason: None,
             badge: None,
+            badge_tone: CommandBadgeTone::Positive,
         }
     }
 
@@ -114,10 +128,17 @@ impl CommandAvailability {
         self.badge = Some(badge.into());
         self
     }
+
+    fn with_stop_badge(mut self, badge: impl Into<String>) -> Self {
+        self.badge = Some(badge.into());
+        self.badge_tone = CommandBadgeTone::Stop;
+        self
+    }
 }
 
 /// Immutable context snapshot needed to evaluate every chrome command's availability cleanly.
 pub struct CommandEvalContext<'a> {
+    pub lang: ResolvedLanguage,
     pub active_info: Option<&'a SessionInfo>,
     pub scale_mode: ScaleMode,
     pub show_grid: bool,
@@ -164,6 +185,7 @@ impl<'a> CommandEvalContext<'a> {
         let side_by_side_active = active_info.is_some_and(|i| wb.is_side_by_side_active(i));
 
         Self {
+            lang: wb.resolved_language,
             active_info,
             scale_mode: wb.scale_mode,
             show_grid: wb.show_grid,
@@ -188,30 +210,31 @@ impl<'a> CommandEvalContext<'a> {
     }
 }
 
-fn check_human_input_gate(info: &SessionInfo) -> Result<(), &'static str> {
+fn check_human_input_gate(info: &SessionInfo, lang: ResolvedLanguage) -> Result<(), String> {
     if !info.connected {
-        return Err("Session is disconnected or reconnecting");
+        return Err(i18n::t(lang, MsgKey::ChromeCmdReasonDisconnected).into_owned());
     }
     if !info.input_allowed {
-        return Err("View-only access token: remote input is disabled");
+        return Err(i18n::t(lang, MsgKey::ChromeCmdReasonViewOnlyInput).into_owned());
     }
     if info.control_mode == ControlMode::Watch {
-        return Err("View-only (Watch mode): switch to Human or Co-Pilot to send input");
+        return Err(i18n::t(lang, MsgKey::ChromeCmdReasonWatchMode).into_owned());
     }
     if info.control_mode == ControlMode::Autonomous {
-        return Err("Autonomous mode active: take over or switch to Human/Co-Pilot");
+        return Err(i18n::t(lang, MsgKey::ChromeCmdReasonAutonomousMode).into_owned());
     }
     Ok(())
 }
 
 /// Pure deterministic command availability evaluation (shared by toolbar, menus, and Command Palette).
 pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> CommandAvailability {
+    let lang = ctx.lang;
     match cmd {
         ChromeCommandId::SendWin | ChromeCommandId::SendRun => {
             let Some(info) = ctx.active_info else {
                 return CommandAvailability::hidden();
             };
-            match check_human_input_gate(info) {
+            match check_human_input_gate(info, lang) {
                 Ok(()) => CommandAvailability::enabled(false),
                 Err(reason) => CommandAvailability::disabled(reason),
             }
@@ -220,13 +243,11 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
             let Some(info) = ctx.active_info else {
                 return CommandAvailability::hidden();
             };
-            if let Err(reason) = check_human_input_gate(info) {
+            if let Err(reason) = check_human_input_gate(info, lang) {
                 return CommandAvailability::disabled(reason);
             }
             if info.protocol == HostProtocol::Native {
-                return CommandAvailability::disabled(
-                    "Ctrl + Alt + Del requires Direct RDP (Versyx Native runs in user mode)",
-                );
+                return CommandAvailability::disabled(i18n::t(lang, MsgKey::ChromeCmdReasonCadRdpOnly));
             }
             CommandAvailability::enabled(false)
         }
@@ -235,10 +256,16 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
                 return CommandAvailability::hidden();
             };
             if !info.connected {
-                return CommandAvailability::disabled("Session is disconnected or reconnecting");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonDisconnected,
+                ));
             }
             if !info.clipboard_allowed {
-                return CommandAvailability::disabled("Clipboard sync is disabled by host access token");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonClipboardDisabled,
+                ));
             }
             CommandAvailability::enabled(false)
         }
@@ -265,16 +292,23 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
                 return CommandAvailability::hidden();
             };
             if !info.connected {
-                return CommandAvailability::disabled("Session is disconnected or reconnecting");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonDisconnected,
+                ));
             }
             if info.protocol == HostProtocol::Native {
                 if !info.display_resize_supported {
-                    return CommandAvailability::disabled("Requires VersyxDesk-Host v0.1.17+");
+                    return CommandAvailability::disabled(i18n::t(
+                        lang,
+                        MsgKey::ChromeCmdReasonHostV017,
+                    ));
                 }
                 if !info.display_resize_allowed {
-                    return CommandAvailability::disabled(
-                        "Dynamic display resize is disabled on the remote host",
-                    );
+                    return CommandAvailability::disabled(i18n::t(
+                        lang,
+                        MsgKey::ChromeCmdReasonDisplayResizeDisabled,
+                    ));
                 }
             }
             CommandAvailability::enabled(false)
@@ -284,22 +318,31 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
                 return CommandAvailability::hidden();
             };
             if info.protocol != HostProtocol::Native {
-                return CommandAvailability::disabled("Relative Mouse Lock requires Versyx Native");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonRelMouseNativeOnly,
+                ));
             }
             if !info.connected {
-                return CommandAvailability::disabled("Session is disconnected or reconnecting");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonDisconnected,
+                ));
             }
             if !info.relative_mouse_supported {
-                return CommandAvailability::disabled("Requires VersyxDesk-Host v0.1.26+");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonHostV026,
+                ));
             }
             if !ctx.relative_mouse_locked
-                && let Err(reason) = check_human_input_gate(info)
+                && let Err(reason) = check_human_input_gate(info, lang)
             {
                 return CommandAvailability::disabled(reason);
             }
             let mut av = CommandAvailability::enabled(ctx.relative_mouse_locked);
             if ctx.relative_mouse_locked {
-                av = av.with_badge("Locked");
+                av = av.with_badge(i18n::t(lang, MsgKey::CommonLocked));
             }
             av
         }
@@ -308,10 +351,16 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
                 return CommandAvailability::hidden();
             };
             if !info.connected {
-                return CommandAvailability::disabled("Session is disconnected or reconnecting");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonDisconnected,
+                ));
             }
             if !info.multi_monitor_supported || info.remote_monitors.len() < 2 {
-                return CommandAvailability::disabled("Requires 2 or more remote monitors");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonMultiMonitorMin,
+                ));
             }
             CommandAvailability::enabled(ctx.side_by_side_active)
         }
@@ -320,7 +369,10 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
                 return CommandAvailability::hidden();
             };
             if !info.connected && info.protocol != HostProtocol::Sandbox {
-                return CommandAvailability::disabled("Wait for session connection to capture PNG");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonWaitConnectionPng,
+                ));
             }
             CommandAvailability::enabled(false)
         }
@@ -329,13 +381,13 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
                 return CommandAvailability::hidden();
             };
             if !ctx.keyboard_grab_enabled
-                && let Err(reason) = check_human_input_gate(info)
+                && let Err(reason) = check_human_input_gate(info, lang)
             {
                 return CommandAvailability::disabled(reason);
             }
             let mut av = CommandAvailability::enabled(ctx.keyboard_grab_enabled);
             if ctx.keyboard_grab_enabled {
-                av = av.with_badge("On");
+                av = av.with_badge(i18n::t(lang, MsgKey::CommonOn));
             }
             av
         }
@@ -345,25 +397,36 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
             };
             let is_rec = info.video_recording.as_ref().is_some_and(|r| r.recording);
             if ctx.recording_busy {
-                return CommandAvailability::disabled(if is_rec {
-                    "Finishing recording…"
-                } else {
-                    "Starting recording…"
-                });
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    if is_rec {
+                        MsgKey::ChromeCmdReasonRecFinishing
+                    } else {
+                        MsgKey::ChromeCmdReasonRecStarting
+                    },
+                ));
             }
             if is_rec {
-                return CommandAvailability::enabled(true).with_badge("REC");
+                return CommandAvailability::enabled(true)
+                    .with_stop_badge(i18n::t(lang, MsgKey::ChromeRecShort));
             }
             if info.protocol != HostProtocol::Native {
-                return CommandAvailability::disabled(
-                    "Session video recording requires Versyx Native (use DVR Export for RDP/VNC/Sandbox)",
-                );
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonRecNativeOnly,
+                ));
             }
             if !info.connected {
-                return CommandAvailability::disabled("Session is disconnected or reconnecting");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonDisconnected,
+                ));
             }
             if !info.video_codec_supported {
-                return CommandAvailability::disabled("Requires VersyxDesk-Host v0.1.17+");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonHostV017,
+                ));
             }
             CommandAvailability::enabled(false)
         }
@@ -373,7 +436,7 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
             }
             let mut av = CommandAvailability::enabled(ctx.show_grid);
             if ctx.show_grid {
-                av = av.with_badge("On");
+                av = av.with_badge(i18n::t(lang, MsgKey::CommonOn));
             }
             av
         }
@@ -383,7 +446,7 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
             }
             let mut av = CommandAvailability::enabled(ctx.show_overlays);
             if ctx.show_overlays {
-                av = av.with_badge("On");
+                av = av.with_badge(i18n::t(lang, MsgKey::CommonOn));
             }
             av
         }
@@ -392,22 +455,32 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
                 return CommandAvailability::hidden();
             };
             if info.protocol != HostProtocol::Native {
-                return CommandAvailability::disabled("On-screen Laser requires Versyx Native");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonLaserNativeOnly,
+                ));
             }
             if !info.connected {
-                return CommandAvailability::disabled("Session is disconnected or reconnecting");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonDisconnected,
+                ));
             }
             if !info.annotations_supported {
-                return CommandAvailability::disabled("Requires VersyxDesk-Host v0.1.27+");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonHostV027,
+                ));
             }
             if !info.annotations_allowed && !ctx.annotation_active {
-                return CommandAvailability::disabled(
-                    "On-screen annotations are disabled on the remote host",
-                );
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonAnnotationsDisabled,
+                ));
             }
             let mut av = CommandAvailability::enabled(ctx.annotation_active);
             if ctx.annotation_active {
-                av = av.with_badge("On");
+                av = av.with_badge(i18n::t(lang, MsgKey::CommonOn));
             }
             av
         }
@@ -420,7 +493,10 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
                 || !info.annotations_supported
                 || !info.annotations_allowed
             {
-                return CommandAvailability::disabled("On-screen annotations unavailable");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonAnnotationsUnavailable,
+                ));
             }
             CommandAvailability::enabled(false)
         }
@@ -429,26 +505,36 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
                 return CommandAvailability::hidden();
             };
             if !matches!(info.protocol, HostProtocol::Native | HostProtocol::Rdp) {
-                return CommandAvailability::disabled(
-                    "Remote system audio is supported on Versyx Native and Direct RDP",
-                );
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonAudioNativeRdp,
+                ));
             }
             if !info.connected {
-                return CommandAvailability::disabled("Session is disconnected or reconnecting");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonDisconnected,
+                ));
             }
             if !info.audio_supported {
-                return CommandAvailability::disabled(if info.protocol == HostProtocol::Rdp {
-                    "Remote RDP server did not enable audio redirection"
-                } else {
-                    "Requires VersyxDesk-Host v0.1.7+"
-                });
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    if info.protocol == HostProtocol::Rdp {
+                        MsgKey::ChromeCmdReasonAudioRdpNoRedir
+                    } else {
+                        MsgKey::ChromeCmdReasonHostV007
+                    },
+                ));
             }
             if !info.audio_allowed {
-                return CommandAvailability::disabled(if info.protocol == HostProtocol::Rdp {
-                    "Enable Audio in Edit Host and reconnect"
-                } else {
-                    "System audio is disabled in the remote Host Card"
-                });
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    if info.protocol == HostProtocol::Rdp {
+                        MsgKey::ChromeCmdReasonAudioRdpEnable
+                    } else {
+                        MsgKey::ChromeCmdReasonAudioHostDisabled
+                    },
+                ));
             }
             CommandAvailability::enabled(!ctx.audio_muted && info.audio_active)
         }
@@ -457,16 +543,28 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
                 return CommandAvailability::hidden();
             };
             if info.protocol != HostProtocol::Native {
-                return CommandAvailability::disabled("Host Support Chat requires Versyx Native");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonChatNativeOnly,
+                ));
             }
             if !info.connected {
-                return CommandAvailability::disabled("Session is disconnected or reconnecting");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonDisconnected,
+                ));
             }
             if !info.support_chat_supported {
-                return CommandAvailability::disabled("Requires VersyxDesk-Host v0.1.27+");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonHostV027,
+                ));
             }
             if !info.support_chat_allowed && !ctx.support_chat_open {
-                return CommandAvailability::disabled("Support Chat is disabled on the remote host");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonChatHostDisabled,
+                ));
             }
             let mut av = CommandAvailability::enabled(ctx.support_chat_open);
             if ctx.support_chat_unread > 0 {
@@ -479,24 +577,35 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
                 return CommandAvailability::hidden();
             };
             if info.protocol != HostProtocol::Native {
-                return CommandAvailability::disabled(
-                    "Integrated Remote Shell requires Versyx Native",
-                );
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonShellNativeOnly,
+                ));
             }
             if !info.connected {
-                return CommandAvailability::disabled("Session is disconnected or reconnecting");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonDisconnected,
+                ));
             }
             if !info.remote_shell_supported {
-                return CommandAvailability::disabled("Requires VersyxDesk-Host v0.1.28+");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonHostV028,
+                ));
             }
             let is_owner = !matches!(info.token_role, Some(role) if role != TokenRole::Owner);
             if !is_owner {
-                return CommandAvailability::disabled("Remote Shell requires a primary Owner token");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonShellOwnerOnly,
+                ));
             }
             if !info.remote_shell_allowed && !ctx.shell_drawer_open {
-                return CommandAvailability::disabled(
-                    "Remote Shell is opt-in — enable it in Host Card Settings",
-                );
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonShellOptIn,
+                ));
             }
             let mut av = CommandAvailability::enabled(ctx.shell_drawer_open);
             if ctx.shell_live_tabs > 0 {
@@ -509,22 +618,35 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
                 return CommandAvailability::hidden();
             };
             if info.protocol != HostProtocol::Native {
-                return CommandAvailability::disabled("Remote File Browser requires Versyx Native");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonFilesNativeOnly,
+                ));
             }
             if !info.connected {
-                return CommandAvailability::disabled("Session is disconnected or reconnecting");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonDisconnected,
+                ));
             }
             if !info.file_browser_supported {
-                return CommandAvailability::disabled("Requires VersyxDesk-Host v0.1.28+");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonHostV028,
+                ));
             }
             let is_owner = !matches!(info.token_role, Some(role) if role != TokenRole::Owner);
             if !is_owner {
-                return CommandAvailability::disabled("File Browser requires a primary Owner token");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonFilesOwnerOnly,
+                ));
             }
             if !info.file_browser_allowed && !ctx.file_browser_open {
-                return CommandAvailability::disabled(
-                    "Remote File Browser is opt-in — enable it in Host Card Settings",
-                );
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonFilesOptIn,
+                ));
             }
             CommandAvailability::enabled(ctx.file_browser_open)
         }
@@ -535,9 +657,10 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
                 return CommandAvailability::hidden();
             };
             if mode != ControlMode::Watch && !info.input_allowed {
-                return CommandAvailability::disabled(
-                    "View-only access token: session is locked to Watch mode",
-                );
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonViewOnlyWatchLock,
+                ));
             }
             CommandAvailability::enabled(info.control_mode == mode)
         }
@@ -552,22 +675,32 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
                 return CommandAvailability::hidden();
             };
             if info.protocol != HostProtocol::Native {
-                return CommandAvailability::disabled("Privacy Curtain requires Versyx Native");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonCurtainNativeOnly,
+                ));
             }
             if !info.connected {
-                return CommandAvailability::disabled("Session is disconnected or reconnecting");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonDisconnected,
+                ));
             }
             if !info.privacy_curtain_supported {
-                return CommandAvailability::disabled("Requires VersyxDesk-Host v0.1.17+");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonHostV017,
+                ));
             }
             if !info.privacy_curtain_allowed && !info.privacy_curtain_active {
-                return CommandAvailability::disabled(
-                    "Privacy Curtain is disabled in the remote Host Card",
-                );
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonCurtainHostDisabled,
+                ));
             }
             let mut av = CommandAvailability::enabled(info.privacy_curtain_active);
             if info.privacy_curtain_active {
-                av = av.with_badge("On");
+                av = av.with_badge(i18n::t(lang, MsgKey::CommonOn));
             }
             av
         }
@@ -576,7 +709,10 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
                 return CommandAvailability::hidden();
             };
             if info.protocol == HostProtocol::Sandbox {
-                return CommandAvailability::disabled("Local Windows Sandbox does not reconnect");
+                return CommandAvailability::disabled(i18n::t(
+                    lang,
+                    MsgKey::ChromeCmdReasonSandboxNoReconnect,
+                ));
             }
             CommandAvailability::enabled(false)
         }
@@ -586,6 +722,7 @@ pub fn evaluate_command(cmd: ChromeCommandId, ctx: &CommandEvalContext<'_>) -> C
         | ChromeCommandId::OpenHelpMcp
         | ChromeCommandId::OpenHelpGuides
         | ChromeCommandId::OpenSecurityVault
+        | ChromeCommandId::OpenLanguagePicker
         | ChromeCommandId::CheckUpdates => CommandAvailability::enabled(false),
         ChromeCommandId::LockVaultNow => {
             if ctx.vault_lock_mode == VaultLockMode::DpapiOnly || ctx.vault_locked {
@@ -815,6 +952,20 @@ pub fn dispatch_command(
         ChromeCommandId::OpenSecurityVault => {
             wb.open_vault_modal(VaultModalTab::VaultLock, window, cx);
         }
+        ChromeCommandId::OpenLanguagePicker => {
+            let (anchor_x, opener) = if wb.active_chrome_popover.is_some() {
+                (wb.popover_anchor_x, wb.popover_opener_focus.clone())
+            } else {
+                (None, None)
+            };
+            wb.open_chrome_popover(
+                crate::state::ActiveChromePopover::LanguagePicker,
+                anchor_x,
+                opener,
+                window,
+                cx,
+            );
+        }
         ChromeCommandId::LockVaultNow => {
             wb.lock_vault_now(window, cx);
         }
@@ -826,10 +977,10 @@ pub fn dispatch_command(
 
 /// Helper to keep unused import clean until Phase 2/3 wires annotation enter directly.
 #[allow(dead_code)]
-pub fn annotation_mode_label(mode: AnnotationToolMode) -> &'static str {
+pub fn annotation_mode_label(mode: AnnotationToolMode, lang: ResolvedLanguage) -> Cow<'static, str> {
     match mode {
-        AnnotationToolMode::Laser => "Laser Pointer",
-        AnnotationToolMode::Draw => "Freehand Draw",
+        AnnotationToolMode::Laser => i18n::t(lang, MsgKey::ChromeAnnotationLaser),
+        AnnotationToolMode::Draw => i18n::t(lang, MsgKey::ChromeAnnotationDraw),
     }
 }
 
@@ -929,6 +1080,7 @@ mod tests {
 
     fn eval_ctx<'a>(info: Option<&'a SessionInfo>) -> CommandEvalContext<'a> {
         CommandEvalContext {
+            lang: ResolvedLanguage::ENGLISH,
             active_info: info,
             scale_mode: ScaleMode::Fit,
             show_grid: false,
@@ -1049,5 +1201,53 @@ mod tests {
         let rdp = sample_session(HostProtocol::Rdp);
         let ctx_rdp = eval_ctx(Some(&rdp));
         assert!(evaluate_command(ChromeCommandId::OpenHelpGuides, &ctx_rdp).enabled);
+    }
+
+    #[test]
+    fn language_picker_command_is_always_available_on_home_and_sessions() {
+        let ctx_home = eval_ctx(None);
+        let home_av = evaluate_command(ChromeCommandId::OpenLanguagePicker, &ctx_home);
+        assert!(home_av.visible && home_av.enabled && home_av.disabled_reason.is_none());
+
+        let mut watch_offline = sample_session(HostProtocol::Native);
+        watch_offline.control_mode = ControlMode::Watch;
+        watch_offline.input_allowed = false;
+        watch_offline.connected = false;
+        let ctx_watch = eval_ctx(Some(&watch_offline));
+        let watch_av = evaluate_command(ChromeCommandId::OpenLanguagePicker, &ctx_watch);
+        assert!(watch_av.visible && watch_av.enabled && watch_av.disabled_reason.is_none());
+
+        let rdp = sample_session(HostProtocol::Rdp);
+        let ctx_rdp = eval_ctx(Some(&rdp));
+        assert!(evaluate_command(ChromeCommandId::OpenLanguagePicker, &ctx_rdp).enabled);
+    }
+
+    #[test]
+    fn pseudo_locale_command_eval_localizes_reasons_and_preserves_stop_badge_tone() {
+        let mut native = sample_session(HostProtocol::Native);
+        native.control_mode = ControlMode::Watch;
+        {
+            let ctx_en = eval_ctx(Some(&native));
+            let mut ctx_pseudo = eval_ctx(Some(&native));
+            ctx_pseudo.lang = ResolvedLanguage::pseudo();
+
+            let en_win = evaluate_command(ChromeCommandId::SendWin, &ctx_en);
+            let pseudo_win = evaluate_command(ChromeCommandId::SendWin, &ctx_pseudo);
+            assert!(!en_win.enabled && !pseudo_win.enabled);
+            assert_ne!(en_win.disabled_reason, pseudo_win.disabled_reason);
+        }
+
+        // Active recording badge preserves `CommandBadgeTone::Stop` even when badge text is localized!
+        native.control_mode = ControlMode::Human;
+        native.video_recording = Some(versyxdesk_core::types::SessionRecordingStatus {
+            recording: true,
+            ..Default::default()
+        });
+        let mut ctx_pseudo = eval_ctx(Some(&native));
+        ctx_pseudo.lang = ResolvedLanguage::pseudo();
+        let rec_pseudo = evaluate_command(ChromeCommandId::ToggleVideoRecording, &ctx_pseudo);
+        assert!(rec_pseudo.enabled && rec_pseudo.active);
+        assert_eq!(rec_pseudo.badge_tone, CommandBadgeTone::Stop);
+        assert_ne!(rec_pseudo.badge.as_deref(), Some("REC"));
     }
 }

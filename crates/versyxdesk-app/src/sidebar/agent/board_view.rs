@@ -1,6 +1,6 @@
 use crate::assets::VersyxIcon;
 use crate::sidebar::agent::{
-    describe_run_scope_badge, format_roster_agent_status, stable_hash_id,
+    describe_run_scope_badge_localized, format_roster_agent_status_localized, stable_hash_id,
 };
 use crate::state::{CoAgentScopeDraft, VersyxDeskWorkbench};
 use crate::theme;
@@ -12,7 +12,10 @@ use gpui::{
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, IconName};
 use versyxdesk_core::desktop::coop::sanitize_single_line_text;
-use versyxdesk_core::types::{AgentRunState, CoopBoardKind, SessionInfo, SessionLeaseSnapshot};
+use versyxdesk_core::i18n::{self, MsgKey, ResolvedLanguage, t, t_fmt};
+use versyxdesk_core::types::{
+    AgentRunState, AgentRunStatus, CoopBoardKind, SessionInfo, SessionLeaseSnapshot,
+};
 
 pub fn render_board_view(
     wb: &VersyxDeskWorkbench,
@@ -21,6 +24,7 @@ pub fn render_board_view(
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let Some(info) = active_info else {
         return div()
             .size_full()
@@ -40,15 +44,16 @@ pub fn render_board_view(
                     .text_size(px(theme::TEXT_SM))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(theme::text_secondary())
-                    .child("Coordination Board"),
+                    .child(t(lang, MsgKey::SidebarBoardTitle).into_owned()),
             )
             .child(
                 div()
                     .max_w(px(260.))
+                    .text_center()
                     .text_size(px(theme::TEXT_XS))
                     .line_height(px(18.))
                     .text_color(theme::text_dim())
-                    .child("Connect to a Windows host to manage concurrent co-agents, input leases, claims, and shared notes."),
+                    .child(t(lang, MsgKey::SidebarBoardDisconnectedHint).into_owned()),
             )
             .into_any_element();
     };
@@ -117,10 +122,12 @@ pub fn render_board_view(
                                 // Active Input Lease & FIFO Waiters Card
                                 .when_some(
                                     lease.filter(|l| l.active.is_some() || !l.waiters.is_empty()),
-                                    |col, l| col.child(render_lease_card(l)),
+                                    |col, l| col.child(render_lease_card(l, lang)),
                                 )
                                 // Active Claims
                                 .when(!claims.is_empty(), |col| {
+                                    let claims_cnt =
+                                        i18n::format_integer(lang.locale, claims.len() as u64);
                                     col.child(
                                         div()
                                             .w_full()
@@ -138,9 +145,10 @@ pub fn render_board_view(
                                                     .text_size(px(10.))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(theme::text_muted())
-                                                    .child(format!(
-                                                        "ACTIVE CLAIMS ({})",
-                                                        claims.len()
+                                                    .child(t_fmt(
+                                                        lang,
+                                                        MsgKey::SidebarBoardActiveClaims,
+                                                        &[("count", claims_cnt.as_str())],
                                                     )),
                                             )
                                             .child(
@@ -199,6 +207,8 @@ pub fn render_board_view(
                                 })
                                 // Shared Notes Feed
                                 .when(!notes.is_empty(), |col| {
+                                    let notes_cnt =
+                                        i18n::format_integer(lang.locale, notes.len() as u64);
                                     col.child(
                                         div()
                                             .w_full()
@@ -211,9 +221,10 @@ pub fn render_board_view(
                                                     .text_size(px(10.))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(theme::text_muted())
-                                                    .child(format!(
-                                                        "SHARED NOTES ({})",
-                                                        notes.len()
+                                                    .child(t_fmt(
+                                                        lang,
+                                                        MsgKey::SidebarBoardSharedNotes,
+                                                        &[("count", notes_cnt.as_str())],
                                                     )),
                                             )
                                             .children(notes.iter().map(|entry| {
@@ -228,18 +239,26 @@ pub fn render_board_view(
                                                 let msg =
                                                     sanitize_single_line_text(&entry.message, 240);
                                                 let (kind_tag, kind_col) = match entry.kind {
-                                                    CoopBoardKind::Operator => {
-                                                        ("OPERATOR", theme::amber_200())
-                                                    }
-                                                    CoopBoardKind::Claim => {
-                                                        ("CLAIM", theme::sky_200())
-                                                    }
-                                                    CoopBoardKind::Done => {
-                                                        ("DONE", theme::signal_live_text())
-                                                    }
-                                                    CoopBoardKind::Note => {
-                                                        ("NOTE", theme::text_muted())
-                                                    }
+                                                    CoopBoardKind::Operator => (
+                                                        t(lang, MsgKey::SidebarBoardKindOperator)
+                                                            .into_owned(),
+                                                        theme::amber_200(),
+                                                    ),
+                                                    CoopBoardKind::Claim => (
+                                                        t(lang, MsgKey::SidebarBoardKindClaim)
+                                                            .into_owned(),
+                                                        theme::sky_200(),
+                                                    ),
+                                                    CoopBoardKind::Done => (
+                                                        t(lang, MsgKey::SidebarBoardKindDone)
+                                                            .into_owned(),
+                                                        theme::signal_live_text(),
+                                                    ),
+                                                    CoopBoardKind::Note => (
+                                                        t(lang, MsgKey::SidebarBoardKindNote)
+                                                            .into_owned(),
+                                                        theme::text_muted(),
+                                                    ),
                                                 };
                                                 let target_str = entry
                                                     .target
@@ -359,7 +378,10 @@ pub fn render_board_view(
                                                     .font_family(theme::MONO_FONT)
                                                     .text_size(px(9.5))
                                                     .text_color(theme::text_dim())
-                                                    .child("RECENT PEER ACTIONS"),
+                                                    .child(
+                                                        t(lang, MsgKey::SidebarBoardRecentPeerActions)
+                                                            .into_owned(),
+                                                    ),
                                             )
                                             .children(peer_actions.iter().rev().take(10).map(
                                                 |line| {
@@ -391,15 +413,16 @@ pub fn render_board_view(
                                                     .text_size(px(theme::TEXT_SM))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::text_secondary())
-                                                    .child("No active co-agent coordination"),
+                                                    .child(t(lang, MsgKey::SidebarBoardEmptyTitle).into_owned()),
                                             )
                                             .child(
                                                 div()
                                                     .max_w(px(280.))
+                                                    .text_center()
                                                     .text_size(px(theme::TEXT_XS))
                                                     .line_height(px(18.))
                                                     .text_color(theme::text_dim())
-                                                    .child("Spawn parallel co-agents scoped to regions or windows, monitor FIFO input leases, or broadcast steering notes below."),
+                                                    .child(t(lang, MsgKey::SidebarBoardEmptyHint).into_owned()),
                                             ),
                                     )
                                 }),
@@ -432,6 +455,7 @@ pub fn render_board_view(
                     div()
                         .id("coop-board-send")
                         .flex_none()
+                        .whitespace_nowrap()
                         .h(px(30.))
                         .px(px(10.))
                         .rounded(px(theme::RADIUS_SM))
@@ -449,13 +473,17 @@ pub fn render_board_view(
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.submit_coop_board_note(window, cx);
                         }))
-                        .child("Steer"),
+                        .child(t(lang, MsgKey::SidebarBoardSteerBtn).into_owned()),
                 ),
         )
         .into_any_element()
 }
 
-fn render_lease_card(lease: &SessionLeaseSnapshot) -> impl IntoElement + use<> {
+fn render_lease_card(
+    lease: &SessionLeaseSnapshot,
+    lang: ResolvedLanguage,
+) -> impl IntoElement + use<> {
+    let epoch_s = i18n::format_integer(lang.locale, lease.input_epoch);
     div()
         .w_full()
         .rounded(px(theme::RADIUS_MD))
@@ -472,7 +500,11 @@ fn render_lease_card(lease: &SessionLeaseSnapshot) -> impl IntoElement + use<> {
                 .text_size(px(10.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme::text_muted())
-                .child(format!("INPUT LEASE · EPOCH {}", lease.input_epoch)),
+                .child(t_fmt(
+                    lang,
+                    MsgKey::SidebarBoardLeaseEpoch,
+                    &[("epoch", epoch_s.as_str())],
+                )),
         )
         .when_some(lease.active.as_ref(), |col, active| {
             let dot = theme::agent_color_hsla(Some(active.agent_color.as_str()), 0xff);
@@ -521,11 +553,12 @@ fn render_lease_card(lease: &SessionLeaseSnapshot) -> impl IntoElement + use<> {
                     .child(
                         div()
                             .flex_none()
+                            .whitespace_nowrap()
                             .font_family(theme::MONO_FONT)
                             .text_size(px(9.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme::signal_live_text())
-                            .child("ACTIVE"),
+                            .child(t(lang, MsgKey::CommonActive).into_owned()),
                     ),
             )
         })
@@ -587,10 +620,11 @@ fn render_lease_card(lease: &SessionLeaseSnapshot) -> impl IntoElement + use<> {
                             .child(
                                 div()
                                     .flex_none()
+                                    .whitespace_nowrap()
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(9.5))
                                     .text_color(theme::text_dim())
-                                    .child("QUEUED"),
+                                    .child(t(lang, MsgKey::SidebarBoardQueued).into_owned()),
                             )
                     })),
             )
@@ -605,6 +639,7 @@ fn render_session_roster_header(
     board_has_content: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
+    let lang = wb.resolved_language;
     let live_count = session_live_runs.len();
     let at_cap = live_count >= max_agents;
     let composer_open = wb.co_agent_composer_open;
@@ -623,22 +658,28 @@ fn render_session_roster_header(
                 .as_deref()
                 .map(|s| sanitize_single_line_text(s, 22))
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Agent".to_string());
-            let scope = describe_run_scope_badge(run);
-            let status = format_roster_agent_status(run, lease);
+                .unwrap_or_else(|| t(lang, MsgKey::ViewportDefaultAgent).into_owned());
+            let scope = describe_run_scope_badge_localized(run, lang);
+            let status = format_roster_agent_status_localized(run, lease, lang);
+            let is_approval = run.status == AgentRunStatus::AwaitingApproval;
+            let is_lease = !is_approval
+                && run.status != AgentRunStatus::Paused
+                && lease
+                    .and_then(|l| l.active.as_ref())
+                    .is_some_and(|a| a.holder_id == run.run_id);
             let dot_col = theme::agent_color_hsla(run.agent_color.as_deref(), 0xff);
             let border_col = if is_selected {
                 theme::agent_color_hsla(run.agent_color.as_deref(), 0xcc)
-            } else if status == "APPROVAL" {
+            } else if is_approval {
                 theme::amber_border()
-            } else if status == "LEASE" {
+            } else if is_lease {
                 theme::signal_live_border()
             } else {
                 theme::border_subtle()
             };
-            let status_col = if status == "APPROVAL" {
+            let status_col = if is_approval {
                 theme::amber_300()
-            } else if status == "LEASE" {
+            } else if is_lease {
                 theme::signal_live_text()
             } else {
                 theme::text_dim()
@@ -737,6 +778,7 @@ fn render_session_roster_header(
                 .w_full()
                 .min_w_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(6.))
@@ -750,18 +792,28 @@ fn render_session_roster_header(
                         } else {
                             theme::text_muted()
                         })
-                        .child(format!("TEAM {live_count} / {max_agents}")),
+                        .child({
+                            let live_s = live_count.to_string();
+                            let max_s = max_agents.to_string();
+                            t_fmt(
+                                lang,
+                                MsgKey::SidebarBoardTeamCount,
+                                &[("live", live_s.as_str()), ("max", max_s.as_str())],
+                            )
+                        }),
                 )
                 .child(
                     div()
                         .flex_none()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(5.))
                         .when(board_has_content, |row| {
                             row.child(
                                 div()
                                     .id("coop-board-clear")
+                                    .whitespace_nowrap()
                                     .px(px(6.))
                                     .py(px(2.))
                                     .rounded(px(theme::RADIUS_XS))
@@ -774,7 +826,7 @@ fn render_session_roster_header(
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.clear_coop_board(window, cx);
                                     }))
-                                    .child("Clear Board"),
+                                    .child(t(lang, MsgKey::SidebarBoardClearBoard).into_owned()),
                             )
                         })
                         .when(live_count >= 1, |row| {
@@ -782,6 +834,7 @@ fn render_session_roster_header(
                             row.child(
                                 div()
                                     .id("roster-stop-all")
+                                    .whitespace_nowrap()
                                     .px(px(6.))
                                     .py(px(2.))
                                     .rounded(px(theme::RADIUS_SM))
@@ -798,13 +851,24 @@ fn render_session_roster_header(
                                             this.stop_agent_run_for_session(sid, false, cx);
                                         }
                                     }))
-                                    .child(if live_count > 1 { "Stop All" } else { "Stop" }),
+                                    .child(
+                                        t(
+                                            lang,
+                                            if live_count > 1 {
+                                                MsgKey::SidebarBoardStopAll
+                                            } else {
+                                                MsgKey::SidebarBoardStop
+                                            },
+                                        )
+                                        .into_owned(),
+                                    ),
                             )
                         })
                         .when(max_agents > 1, |row| {
                             row.child(
                                 div()
                                     .id("roster-add-coagent")
+                                    .whitespace_nowrap()
                                     .px(px(7.))
                                     .py(px(2.))
                                     .rounded(px(theme::RADIUS_SM))
@@ -843,11 +907,17 @@ fn render_session_roster_header(
                                             this.open_co_agent_composer(window, cx);
                                         }
                                     }))
-                                    .child(if composer_open {
-                                        "Close"
-                                    } else {
-                                        "+ Co-Agent"
-                                    }),
+                                    .child(
+                                        t(
+                                            lang,
+                                            if composer_open {
+                                                MsgKey::CommonClose
+                                            } else {
+                                                MsgKey::SidebarBoardAddCoAgent
+                                            },
+                                        )
+                                        .into_owned(),
+                                    ),
                             )
                         }),
                 ),
@@ -865,6 +935,7 @@ fn render_co_agent_composer(
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
+    let lang = wb.resolved_language;
     let at_cap = live_count >= max_agents;
     let is_full = matches!(wb.co_agent_scope, CoAgentScopeDraft::FullDesktop);
     let win_supported = info.window_control_supported;
@@ -908,7 +979,11 @@ fn render_co_agent_composer(
                     this.co_agent_scope = CoAgentScopeDraft::SavedRegion(rname.clone());
                     cx.notify();
                 }))
-                .child(format!("Region: {display}"))
+                .child(t_fmt(
+                    lang,
+                    MsgKey::SidebarAgentScopeRegion,
+                    &[("name", display.as_str())],
+                ))
         })
         .collect();
 
@@ -981,7 +1056,11 @@ fn render_co_agent_composer(
                             theme::text_secondary()
                         })
                         .child(if win.minimized {
-                            format!("[min] {label}")
+                            t_fmt(
+                                lang,
+                                MsgKey::SidebarBoardMinWindow,
+                                &[("label", label.as_str())],
+                            )
                         } else {
                             label
                         }),
@@ -1008,15 +1087,26 @@ fn render_co_agent_composer(
                 .gap(px(6.))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .font_family(theme::MONO_FONT)
                         .text_size(px(theme::TEXT_2XS))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::text_white())
-                        .child(format!("SPAWN CO-AGENT ({live_count}/{max_agents})")),
+                        .child({
+                            let live_s = live_count.to_string();
+                            let max_s = max_agents.to_string();
+                            t_fmt(
+                                lang,
+                                MsgKey::SidebarBoardSpawnTitle,
+                                &[("live", live_s.as_str()), ("max", max_s.as_str())],
+                            )
+                        }),
                 )
                 .child(
                     div()
                         .id("co-close-btn")
+                        .flex_none()
                         .size(px(20.))
                         .rounded(px(theme::RADIUS_XS))
                         .flex()
@@ -1042,7 +1132,7 @@ fn render_co_agent_composer(
                         .font_family(theme::MONO_FONT)
                         .text_size(px(10.))
                         .text_color(theme::text_muted())
-                        .child("NAME / ROLE (OPTIONAL)"),
+                        .child(t(lang, MsgKey::SidebarBoardSpawnRoleLabel).into_owned()),
                 )
                 .child(theme::styled_compact_input(
                     &wb.agent_coop_inputs.co_agent_label,
@@ -1060,17 +1150,22 @@ fn render_co_agent_composer(
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(6.))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(10.))
                                 .text_color(theme::text_muted())
-                                .child("WORKSPACE SCOPE"),
+                                .child(t(lang, MsgKey::SidebarBoardSpawnScopeLabel).into_owned()),
                         )
                         .when(win_supported, |row| {
                             row.child(
                                 div()
                                     .id("co-refresh-wins")
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .px(px(6.))
                                     .py(px(1.5))
                                     .rounded(px(theme::RADIUS_XS))
@@ -1085,11 +1180,17 @@ fn render_co_agent_composer(
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.refresh_session_windows_async(cx);
                                     }))
-                                    .child(if wb.session_windows_loading {
-                                        "Scanning…"
-                                    } else {
-                                        "Refresh Windows"
-                                    }),
+                                    .child(
+                                        t(
+                                            lang,
+                                            if wb.session_windows_loading {
+                                                MsgKey::ModalHostNearbyScanning
+                                            } else {
+                                                MsgKey::SidebarBoardSpawnRefreshWins
+                                            },
+                                        )
+                                        .into_owned(),
+                                    ),
                             )
                         }),
                 )
@@ -1102,6 +1203,7 @@ fn render_co_agent_composer(
                         .child(
                             div()
                                 .id("co-scope-full")
+                                .whitespace_nowrap()
                                 .px(px(7.))
                                 .py(px(2.5))
                                 .rounded(px(theme::RADIUS_SM))
@@ -1130,7 +1232,9 @@ fn render_co_agent_composer(
                                     this.co_agent_scope = CoAgentScopeDraft::FullDesktop;
                                     cx.notify();
                                 }))
-                                .child("Full Desktop"),
+                                .child(
+                                    t(lang, MsgKey::SidebarBoardSpawnFullDesktop).into_owned(),
+                                ),
                         )
                         .children(region_chips),
                 )
@@ -1164,9 +1268,7 @@ fn render_co_agent_composer(
                         div()
                             .text_size(px(10.))
                             .text_color(theme::text_dim())
-                            .child(
-                                "Live window targeting requires Versyx Native v0.1.24+ or Windows Sandbox.",
-                            ),
+                            .child(t(lang, MsgKey::SidebarBoardSpawnWinRequires).into_owned()),
                     )
                 }),
         )
@@ -1181,7 +1283,7 @@ fn render_co_agent_composer(
                         .font_family(theme::MONO_FONT)
                         .text_size(px(10.))
                         .text_color(theme::text_muted())
-                        .child("SUBTASK GOAL"),
+                        .child(t(lang, MsgKey::SidebarBoardSpawnGoalLabel).into_owned()),
                 )
                 .child(theme::styled_textarea(
                     &wb.agent_coop_inputs.co_agent_goal,
@@ -1194,6 +1296,7 @@ fn render_co_agent_composer(
             div()
                 .w_full()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(6.))
@@ -1201,7 +1304,7 @@ fn render_co_agent_composer(
                     div()
                         .text_size(px(10.))
                         .text_color(theme::text_dim())
-                        .child("Ctrl+Enter to spawn"),
+                        .child(t(lang, MsgKey::SidebarBoardSpawnHint).into_owned()),
                 )
                 .child(
                     div()
@@ -1211,6 +1314,7 @@ fn render_co_agent_composer(
                         .child(
                             div()
                                 .id("co-cancel-btn")
+                                .whitespace_nowrap()
                                 .px(px(8.))
                                 .py(px(3.5))
                                 .rounded(px(theme::RADIUS_SM))
@@ -1224,11 +1328,12 @@ fn render_co_agent_composer(
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.close_co_agent_composer(cx);
                                 }))
-                                .child("Cancel"),
+                                .child(t(lang, MsgKey::CommonCancel).into_owned()),
                         )
                         .child(
                             div()
                                 .id("co-spawn-submit")
+                                .whitespace_nowrap()
                                 .px(px(10.))
                                 .py(px(3.5))
                                 .rounded(px(theme::RADIUS_SM))
@@ -1258,7 +1363,7 @@ fn render_co_agent_composer(
                                         this.submit_co_agent_spawn(window, cx);
                                     }
                                 }))
-                                .child("▶ Spawn Co-Agent"),
+                                .child(t(lang, MsgKey::SidebarBoardSpawnSubmit).into_owned()),
                         ),
                 ),
         )

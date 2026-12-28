@@ -37,6 +37,24 @@ pub mod update_exit {
             _ => "Elevated service updater exited unexpectedly — inspect service.log",
         }
     }
+
+    pub fn localized_describe(
+        code: u32,
+        lang: versyxdesk_core::i18n::ResolvedLanguage,
+    ) -> std::borrow::Cow<'static, str> {
+        use versyxdesk_core::i18n::{self, MsgKey};
+        let key = match code {
+            SUCCESS => MsgKey::HostServiceUpdateExitSuccess,
+            NOT_ADMIN => MsgKey::HostServiceUpdateExitNotAdmin,
+            INVALID_REQUEST => MsgKey::HostServiceUpdateExitInvalidRequest,
+            VERIFICATION_FAILED => MsgKey::HostServiceUpdateExitVerificationFailed,
+            SWAP_FAILED => MsgKey::HostServiceUpdateExitSwapFailed,
+            HEALTH_CHECK_ROLLED_BACK => MsgKey::HostServiceUpdateExitHealthCheckRolledBack,
+            ROLLBACK_FAILED => MsgKey::HostServiceUpdateExitRollbackFailed,
+            _ => MsgKey::HostServiceUpdateExitUnexpected,
+        };
+        i18n::t(lang, key)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -309,6 +327,22 @@ impl ServiceState {
             Self::Running => "Running (SYSTEM)",
             Self::Unknown => "Unknown",
         }
+    }
+
+    pub fn localized_label(
+        self,
+        lang: versyxdesk_core::i18n::ResolvedLanguage,
+    ) -> std::borrow::Cow<'static, str> {
+        use versyxdesk_core::i18n::{self, MsgKey};
+        let key = match self {
+            Self::NotInstalled => MsgKey::HostServiceStateNotInstalled,
+            Self::Stopped => MsgKey::HostServiceStateStopped,
+            Self::StartPending => MsgKey::HostServiceStateStarting,
+            Self::StopPending => MsgKey::HostServiceStateStopping,
+            Self::Running => MsgKey::HostServiceStateRunningSystem,
+            Self::Unknown => MsgKey::HostServiceStateUnknown,
+        };
+        i18n::t(lang, key)
     }
 }
 

@@ -33,11 +33,15 @@ pub struct DesktopNotifier {
     queue: Arc<Mutex<VecDeque<PendingToast>>>,
     #[cfg(target_os = "windows")]
     last_session_id: Arc<Mutex<Option<String>>>,
+    #[cfg(target_os = "windows")]
+    tray_tip: Arc<Mutex<String>>,
 }
 
 impl DesktopNotifier {
-    pub fn new(main_hwnd: isize) -> (Self, mpsc::UnboundedReceiver<String>) {
+    pub fn new(main_hwnd: isize, initial_tray_tip: String) -> (Self, mpsc::UnboundedReceiver<String>) {
         let (click_tx, click_rx) = mpsc::unbounded_channel();
+        #[cfg(not(target_os = "windows"))]
+        let _ = initial_tray_tip;
         (
             Self {
                 main_hwnd: Arc::new(AtomicIsize::new(main_hwnd)),
@@ -54,9 +58,30 @@ impl DesktopNotifier {
                 queue: Arc::new(Mutex::new(VecDeque::new())),
                 #[cfg(target_os = "windows")]
                 last_session_id: Arc::new(Mutex::new(None)),
+                #[cfg(target_os = "windows")]
+                tray_tip: Arc::new(Mutex::new(initial_tray_tip)),
             },
             click_rx,
         )
+    }
+
+    /// Updates the localized tray icon tooltip text without spawning a background worker thread
+    /// if no alerts have been emitted yet. If the worker is already live, refreshes `szTip` via Win32.
+    pub fn set_tray_tooltip(&self, tip: String) {
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(mut guard) = self.tray_tip.lock() {
+                *guard = tip;
+            }
+            let raw = self.worker_hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                win_notify::post_update_tip(raw);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = tip;
+        }
     }
 
     /// Clears queued toasts and the remembered click-to-jump session (called on Security Vault Lock
@@ -136,6 +161,7 @@ impl DesktopNotifier {
         let shutdown_requested = self.shutdown_requested.clone();
         let queue = self.queue.clone();
         let last_session_id = self.last_session_id.clone();
+        let tray_tip = self.tray_tip.clone();
         let click_tx = self.click_tx.clone();
         if let Ok(handle) = std::thread::Builder::new()
             .name("versyxdesk-app-notify".into())
@@ -146,6 +172,7 @@ impl DesktopNotifier {
                     shutdown_requested,
                     queue,
                     last_session_id,
+                    tray_tip,
                     click_tx,
                 );
             })
@@ -214,6 +241,7 @@ mod win_notify {
     const WM_NOTIFY_CALLBACK: u32 = WM_APP + 11;
     const WM_NOTIFY_FLUSH: u32 = WM_APP + 12;
     const WM_NOTIFY_QUIT: u32 = WM_APP + 13;
+    const WM_NOTIFY_UPDATE_TIP: u32 = WM_APP + 14;
 
     struct ComStaGuard(bool);
     impl Drop for ComStaGuard {
@@ -230,7 +258,17 @@ mod win_notify {
         click_tx: mpsc::UnboundedSender<String>,
         icon: HICON,
         last_session_id: Arc<Mutex<Option<String>>>,
+        tray_tip: Arc<Mutex<String>>,
         taskbar_created_msg: u32,
+    }
+
+    impl NotifyContext {
+        fn current_tip(&self) -> String {
+            self.tray_tip
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
     }
 
     pub fn post_flush(raw_hwnd: isize) {
@@ -238,6 +276,17 @@ mod win_notify {
             let _ = PostMessageW(
                 Some(HWND(raw_hwnd as *mut c_void)),
                 WM_NOTIFY_FLUSH,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+
+    pub fn post_update_tip(raw_hwnd: isize) {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(raw_hwnd as *mut c_void)),
+                WM_NOTIFY_UPDATE_TIP,
                 WPARAM(0),
                 LPARAM(0),
             );
@@ -290,7 +339,7 @@ mod win_notify {
         }
     }
 
-    unsafe fn add_tray_icon(hwnd: HWND, icon: HICON) {
+    unsafe fn add_tray_icon(hwnd: HWND, icon: HICON, tip: &str) {
         let mut add_nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -300,9 +349,23 @@ mod win_notify {
             hIcon: icon,
             ..Default::default()
         };
-        write_utf16_nul_truncated(&mut add_nid.szTip, "VersyxDesk Alerts");
+        write_utf16_nul_truncated(&mut add_nid.szTip, tip);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_ADD, &add_nid);
+        }
+    }
+
+    unsafe fn update_tray_tip(hwnd: HWND, tip: &str) {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: NOTIFY_ICON_UID,
+            uFlags: NIF_TIP,
+            ..Default::default()
+        };
+        write_utf16_nul_truncated(&mut nid.szTip, tip);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
     }
 
@@ -332,7 +395,8 @@ mod win_notify {
             dwInfoFlags: NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
             ..Default::default()
         };
-        write_utf16_nul_truncated(&mut nid.szTip, "VersyxDesk Alerts");
+        let tip = ctx.current_tip();
+        write_utf16_nul_truncated(&mut nid.szTip, &tip);
         write_utf16_nul_truncated(&mut nid.szInfoTitle, &toast.title);
         write_utf16_nul_truncated(&mut nid.szInfo, &toast.body);
         unsafe {
@@ -362,7 +426,8 @@ mod win_notify {
         if !ptr.is_null() {
             let ctx = unsafe { &*ptr };
             if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
-                unsafe { add_tray_icon(hwnd, ctx.icon) };
+                let tip = ctx.current_tip();
+                unsafe { add_tray_icon(hwnd, ctx.icon, &tip) };
                 return LRESULT(0);
             }
         }
@@ -371,6 +436,14 @@ mod win_notify {
                 if !ptr.is_null() {
                     let ctx = unsafe { &*ptr };
                     unsafe { flush_queue(hwnd, ctx) };
+                }
+                LRESULT(0)
+            }
+            WM_NOTIFY_UPDATE_TIP => {
+                if !ptr.is_null() {
+                    let ctx = unsafe { &*ptr };
+                    let tip = ctx.current_tip();
+                    unsafe { update_tray_tip(hwnd, &tip) };
                 }
                 LRESULT(0)
             }
@@ -409,6 +482,7 @@ mod win_notify {
         shutdown_requested: Arc<AtomicBool>,
         queue: Arc<Mutex<VecDeque<PendingToast>>>,
         last_session_id: Arc<Mutex<Option<String>>>,
+        tray_tip: Arc<Mutex<String>>,
         click_tx: mpsc::UnboundedSender<String>,
     ) {
         if shutdown_requested.load(Ordering::SeqCst) {
@@ -478,6 +552,7 @@ mod win_notify {
             click_tx,
             icon,
             last_session_id,
+            tray_tip,
             taskbar_created_msg,
         });
         let ctx_ptr = Box::into_raw(ctx);
@@ -499,7 +574,8 @@ mod win_notify {
         }
 
         unsafe {
-            add_tray_icon(hwnd, icon);
+            let tip = (*ctx_ptr).current_tip();
+            add_tray_icon(hwnd, icon, &tip);
             flush_queue(hwnd, &*ctx_ptr);
         }
 
@@ -559,5 +635,113 @@ mod tests {
         assert_eq!(exact[3], 0);
         let decoded = String::from_utf16(&exact[..3]).unwrap();
         assert_eq!(decoded, "A🚀");
+    }
+
+    #[test]
+    fn write_utf16_nul_truncated_handles_multilingual_cjk_cyrillic_polish_and_pseudo() {
+        for sample in [
+            "VersyxDesk アラート · 監視トリガー",
+            "Оповещения VersyxDesk · Событие 🚀",
+            "Alerty VersyxDesk · Zażółć gęślą jaźń",
+            "VersyxDesk 알림 · 한국어 테스트",
+            "[ṼéŕšýẋĎéšǩ Äĺéŕţš ~~~~]",
+        ] {
+            let mut sz_tip = [0xFFFFu16; 128];
+            write_utf16_nul_truncated(&mut sz_tip, sample);
+            assert_eq!(sz_tip[127], 0);
+            let nul_pos = sz_tip.iter().position(|&u| u == 0).expect("NUL terminator");
+            assert_eq!(String::from_utf16(&sz_tip[..nul_pos]).unwrap(), sample);
+
+            // Tight truncation across arbitrary multi-script & surrogate boundaries must always stay valid UTF-16
+            let mut tiny = [0xFFFFu16; 9];
+            write_utf16_nul_truncated(&mut tiny, sample);
+            assert_eq!(tiny[8], 0);
+            let end = tiny.iter().position(|&u| u == 0).expect("NUL terminator");
+            assert!(String::from_utf16(&tiny[..end]).is_ok());
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn desktop_notifier_updates_tray_tip_lazily_without_spawning_worker() {
+        let (notifier, _rx) = DesktopNotifier::new(0, "VersyxDesk Alerts".to_string());
+        assert!(!notifier.started.load(Ordering::Acquire));
+        assert_eq!(
+            notifier.tray_tip.lock().unwrap().as_str(),
+            "VersyxDesk Alerts"
+        );
+
+        notifier.set_tray_tooltip("[ṼéŕšýẋĎéšǩ Äĺéŕţš ~~~~]".to_string());
+        assert!(!notifier.started.load(Ordering::Acquire));
+        assert_eq!(
+            notifier.tray_tip.lock().unwrap().as_str(),
+            "[ṼéŕšýẋĎéšǩ Äĺéŕţš ~~~~]"
+        );
+    }
+
+    #[test]
+    fn european_locale_tray_tooltips_and_toasts_survive_utf16_truncation() {
+        use versyxdesk_core::i18n::{self, Locale, MsgKey, ResolvedLanguage};
+
+        for loc in [
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::It,
+            Locale::PtBr,
+            Locale::Pl,
+            Locale::Ru,
+            Locale::Uk,
+        ] {
+            let lang = ResolvedLanguage::new(loc);
+            let tip = i18n::t(lang, MsgKey::NotifyTrayTip);
+            assert!(!tip.trim().is_empty());
+            assert_ne!(
+                tip.as_ref(),
+                "VersyxDesk Alerts",
+                "{loc:?} NotifyTrayTip must be translated"
+            );
+            let mut sz_tip = [0xFFFFu16; 128];
+            write_utf16_nul_truncated(&mut sz_tip, &tip);
+            assert_eq!(sz_tip[127], 0);
+            let nul = sz_tip.iter().position(|&u| u == 0).expect("NUL terminator");
+            assert_eq!(String::from_utf16(&sz_tip[..nul]).unwrap(), tip.as_ref());
+
+            // Also verify long translated toast messages truncate cleanly inside Win32 szInfoTitle (64)
+            let body = i18n::t(lang, MsgKey::StateToastDvrMp4NeedsFfmpeg);
+            let mut sz_title = [0xFFFFu16; 64];
+            write_utf16_nul_truncated(&mut sz_title, &body);
+            assert_eq!(sz_title[63], 0);
+            let end = sz_title.iter().position(|&u| u == 0).expect("NUL terminator");
+            assert!(String::from_utf16(&sz_title[..end]).is_ok());
+        }
+    }
+
+    #[test]
+    fn cjk_locale_tray_tooltips_and_toasts_survive_utf16_truncation() {
+        use versyxdesk_core::i18n::{self, Locale, MsgKey, ResolvedLanguage};
+
+        for loc in [Locale::Ja, Locale::ZhCn, Locale::Ko] {
+            let lang = ResolvedLanguage::new(loc);
+            let tip = i18n::t(lang, MsgKey::NotifyTrayTip);
+            assert!(!tip.trim().is_empty());
+            assert_ne!(
+                tip.as_ref(),
+                "VersyxDesk Alerts",
+                "{loc:?} NotifyTrayTip must be translated"
+            );
+            let mut sz_tip = [0xFFFFu16; 128];
+            write_utf16_nul_truncated(&mut sz_tip, &tip);
+            assert_eq!(sz_tip[127], 0);
+            let nul = sz_tip.iter().position(|&u| u == 0).expect("NUL terminator");
+            assert_eq!(String::from_utf16(&sz_tip[..nul]).unwrap(), tip.as_ref());
+
+            let body = i18n::t(lang, MsgKey::StateToastDvrMp4NeedsFfmpeg);
+            let mut sz_title = [0xFFFFu16; 64];
+            write_utf16_nul_truncated(&mut sz_title, &body);
+            assert_eq!(sz_title[63], 0);
+            let end = sz_title.iter().position(|&u| u == 0).expect("NUL terminator");
+            assert!(String::from_utf16(&sz_title[..end]).is_ok());
+        }
     }
 }

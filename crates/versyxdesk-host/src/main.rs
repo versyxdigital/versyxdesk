@@ -256,6 +256,12 @@ struct HostAgentConfig {
     /// Additional scoped & expiring guest access tokens (DPAPI-sealed on disk).
     #[serde(default)]
     scoped_tokens: Vec<ScopedAccessToken>,
+    /// Display language preference persisted in `host.json` (`"system"` or BCP-47 tag).
+    #[serde(
+        default,
+        deserialize_with = "versyxdesk_core::i18n::deserialize_language_preference_or_default"
+    )]
+    language: versyxdesk_core::i18n::LanguagePreference,
 }
 
 #[derive(Debug, Clone)]
@@ -818,6 +824,7 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
                 allow_file_browser: false,
                 allow_quic: true,
                 scoped_tokens: Vec::new(),
+                language: versyxdesk_core::i18n::LanguagePreference::System,
             })
     } else {
         HostAgentConfig {
@@ -840,8 +847,13 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
             allow_file_browser: false,
             allow_quic: true,
             scoped_tokens: Vec::new(),
+            language: versyxdesk_core::i18n::LanguagePreference::System,
         }
     };
+
+    cfg.language = cfg
+        .language
+        .normalize_for_runtime(versyxdesk_core::i18n::is_pseudo_locale_allowed());
 
     let mut dirty = !cfg_path.is_file();
     if !cfg.token.is_empty() {
@@ -1623,6 +1635,8 @@ pub struct SharedHostState {
 
     access_token: RwLock<String>,
     scoped_tokens: RwLock<Vec<ScopedAccessToken>>,
+    os_detected_locale: versyxdesk_core::i18n::Locale,
+    language: RwLock<versyxdesk_core::i18n::LanguagePreference>,
     token_epoch: AtomicU64,
     config_snapshot: Mutex<HostAgentConfig>,
     persist_config: bool,
@@ -2363,6 +2377,43 @@ impl SharedHostState {
         }
     }
 
+    pub fn current_language(&self) -> versyxdesk_core::i18n::LanguagePreference {
+        *self.language.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_language(
+        &self,
+        language: versyxdesk_core::i18n::LanguagePreference,
+    ) -> Result<versyxdesk_core::i18n::LanguagePreference, String> {
+        let language = language
+            .validate_for_write(versyxdesk_core::i18n::is_pseudo_locale_allowed())
+            .map_err(|msg| msg.to_string())?;
+        let mut cfg = self
+            .config_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = cfg.language;
+        cfg.language = language;
+        let json = match serialize_host_config_for_disk(&cfg) {
+            Ok(j) => j,
+            Err(err) => {
+                cfg.language = prev;
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.persist_config_json(json.as_bytes()) {
+            cfg.language = prev;
+            return Err(err);
+        }
+        *self.language.write().unwrap_or_else(|e| e.into_inner()) = language;
+        drop(cfg);
+        let resolved =
+            versyxdesk_core::i18n::resolve_runtime_language(language, self.os_detected_locale);
+        self.curtain_manager.set_language(resolved);
+        self.ui_notify.notify_waiters();
+        Ok(language)
+    }
+
     fn persist_config_json(&self, json: &[u8]) -> Result<(), String> {
         if !self.persist_config {
             return Ok(());
@@ -2793,6 +2844,8 @@ impl SharedHostState {
             pending_knocks: Mutex::new(PendingKnockManager::default()),
             access_token: RwLock::new("VXD-DEMO-1111-2222-3333".into()),
             scoped_tokens: RwLock::new(Vec::new()),
+            os_detected_locale: versyxdesk_core::i18n::Locale::En,
+            language: RwLock::new(versyxdesk_core::i18n::LanguagePreference::System),
             token_epoch: AtomicU64::new(1),
             config_snapshot: Mutex::new(HostAgentConfig {
                 bind: "127.0.0.1".into(),
@@ -2814,6 +2867,7 @@ impl SharedHostState {
                 allow_file_browser: false,
                 allow_quic: true,
                 scoped_tokens: Vec::new(),
+                language: versyxdesk_core::i18n::LanguagePreference::System,
             }),
             persist_config: false,
             cert_sha256: [0u8; 32],
@@ -4310,6 +4364,7 @@ fn main() -> anyhow::Result<()> {
 
     let initial_audit_log = AuditLog::load_from_dir(&data_dir);
     let audit_needs_initial_flush = initial_audit_log.revision() > 0;
+    let os_detected_locale = versyxdesk_core::i18n::detect_system_locale();
 
     let shared = Arc::new(SharedHostState {
         host_name,
@@ -4334,7 +4389,14 @@ fn main() -> anyhow::Result<()> {
         display_manager: Arc::new(display::HostDisplayManager::new()),
         display_mode_event_tx,
         display_reinit_gen: Arc::new(AtomicU64::new(0)),
-        curtain_manager: Arc::new(curtain::HostCurtainManager::new()),
+        curtain_manager: {
+            let cm = Arc::new(curtain::HostCurtainManager::new());
+            cm.set_language(versyxdesk_core::i18n::resolve_runtime_language(
+                cfg.language,
+                os_detected_locale,
+            ));
+            cm
+        },
         privacy_curtain_status_tx,
         privacy_curtain_policy_lock: Mutex::new(()),
         annotation_manager: Arc::new(annotations::HostAnnotationManager::new()),
@@ -4349,6 +4411,8 @@ fn main() -> anyhow::Result<()> {
         pending_knocks: Mutex::new(PendingKnockManager::default()),
         access_token: RwLock::new(cfg.token.clone()),
         scoped_tokens: RwLock::new(cfg.scoped_tokens.clone()),
+        os_detected_locale,
+        language: RwLock::new(cfg.language),
         token_epoch: AtomicU64::new(1),
         config_snapshot: Mutex::new(cfg),
         persist_config: true,
@@ -20397,6 +20461,7 @@ mod tests {
                     revoked: false,
                 },
             ],
+            language: versyxdesk_core::i18n::LanguagePreference::System,
         };
         std::fs::write(
             cfg_dir.join("host.json"),

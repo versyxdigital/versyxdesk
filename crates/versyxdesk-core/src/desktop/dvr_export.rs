@@ -668,7 +668,8 @@ fn bounded_frames_slice(frames: &[TimelineFrame]) -> &[TimelineFrame] {
 }
 
 /// Main entry point: exports a session's DVR timeline and recorded actions into Animated WebP,
-/// Animated GIF, optional MP4 (via local `ffmpeg`), or a sanitized Markdown audit summary.
+/// Animated GIF, optional MP4 (via local `ffmpeg`), or a sanitized Markdown audit summary
+/// (canonical English).
 ///
 /// Streams one decoded frame at a time into each encoder so peak memory remains O(1) frame even
 /// for full 120-frame timelines. Intended to run on a blocking worker thread.
@@ -676,6 +677,22 @@ pub fn export_dvr_replay(
     snapshot: &DvrExportSnapshot,
     raw_options: DvrExportOptions,
     replay_embed_filename: Option<&str>,
+) -> Result<DvrExportArtifact, DvrExportError> {
+    export_dvr_replay_localized(
+        snapshot,
+        raw_options,
+        replay_embed_filename,
+        crate::i18n::ResolvedLanguage::ENGLISH,
+    )
+}
+
+/// Localized variant of [`export_dvr_replay`]: uses `lang` for Markdown audit reports while
+/// keeping the embedded 5×7 pixel bitmap HUD in video/WebP/GIF exports strictly ASCII-safe.
+pub fn export_dvr_replay_localized(
+    snapshot: &DvrExportSnapshot,
+    raw_options: DvrExportOptions,
+    replay_embed_filename: Option<&str>,
+    lang: crate::i18n::ResolvedLanguage,
 ) -> Result<DvrExportArtifact, DvrExportError> {
     let options = normalize_export_options(raw_options);
     let suggested_filename = build_dvr_export_filename(&snapshot.host_name, options.format);
@@ -714,7 +731,7 @@ pub fn export_dvr_replay(
     }
 
     if options.format == DvrExportFormat::Markdown {
-        let md = render_dvr_markdown_audit(snapshot, &options, replay_embed_filename);
+        let md = render_dvr_markdown_audit_localized(snapshot, &options, replay_embed_filename, lang);
         return Ok(DvrExportArtifact {
             format: DvrExportFormat::Markdown,
             bytes: md.into_bytes(),
@@ -928,54 +945,108 @@ fn compute_export_video_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u3
 }
 
 /// Generates a clean, sanitized GitHub-Flavored Markdown audit report for QA reports and AI run
-/// reviews. Never includes raw host IPs/hostnames, access tokens, passwords, or API keys.
+/// reviews (canonical English). Never includes raw host IPs/hostnames, access tokens, passwords,
+/// or API keys.
 pub fn render_dvr_markdown_audit(
     snapshot: &DvrExportSnapshot,
     options: &DvrExportOptions,
     replay_embed_filename: Option<&str>,
 ) -> String {
+    render_dvr_markdown_audit_localized(
+        snapshot,
+        options,
+        replay_embed_filename,
+        crate::i18n::ResolvedLanguage::ENGLISH,
+    )
+}
+
+/// Generates a localized UTF-8 GitHub-Flavored Markdown audit report for `lang`.
+///
+/// Preserves user-authored host names, action labels, timestamps, session IDs, and technical
+/// coordinates verbatim while localizing headings, field labels, table headers, empty states,
+/// and redaction notices.
+pub fn render_dvr_markdown_audit_localized(
+    snapshot: &DvrExportSnapshot,
+    options: &DvrExportOptions,
+    replay_embed_filename: Option<&str>,
+    lang: crate::i18n::ResolvedLanguage,
+) -> String {
+    use crate::i18n::{self, MsgKey};
+
     let frames_slice = bounded_frames_slice(&snapshot.frames);
     let mut md = String::with_capacity(4096);
     let host_label = escape_md_cell(&snapshot.host_name);
     let proto_label = match snapshot.protocol {
-        HostProtocol::Native => "Versyx Native (TLS 1.3)",
-        HostProtocol::Rdp => "Direct RDP",
-        HostProtocol::Vnc => "Direct VNC",
-        HostProtocol::Sandbox => "Windows 11 Sandbox",
+        HostProtocol::Native => i18n::t(lang, MsgKey::CoreDvrProtoNative),
+        HostProtocol::Rdp => i18n::t(lang, MsgKey::CoreDvrProtoRdp),
+        HostProtocol::Vnc => i18n::t(lang, MsgKey::CoreDvrProtoVnc),
+        HostProtocol::Sandbox => i18n::t(lang, MsgKey::CoreDvrProtoSandbox),
     };
 
-    md.push_str("# VersyxDesk Session DVR Audit Report\n\n");
-    md.push_str("| Field | Value |\n");
-    md.push_str("| :--- | :--- |\n");
-    md.push_str(&format!("| **Target** | {host_label} |\n"));
-    md.push_str(&format!("| **Protocol** | {proto_label} |\n"));
+    md.push_str(&format!("# {}\n\n", i18n::t(lang, MsgKey::CoreDvrReportTitle)));
     md.push_str(&format!(
-        "| **Desktop Resolution** | {}×{} |\n",
-        snapshot.desktop_width, snapshot.desktop_height
+        "| {} | {} |\n",
+        escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrColField)),
+        escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrColValue)),
+    ));
+    md.push_str("| :--- | :--- |\n");
+    md.push_str(&format!(
+        "| **{}** | {host_label} |\n",
+        escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrFieldTarget))
     ));
     md.push_str(&format!(
-        "| **Session ID** | `{}` |\n",
+        "| **{}** | {} |\n",
+        escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrFieldProtocol)),
+        escape_md_cell(&proto_label)
+    ));
+    md.push_str(&format!(
+        "| **{}** | {}×{} |\n",
+        escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrFieldResolution)),
+        snapshot.desktop_width,
+        snapshot.desktop_height
+    ));
+    md.push_str(&format!(
+        "| **{}** | `{}` |\n",
+        escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrFieldSessionId)),
         sanitize_md_code_span(&snapshot.session_id)
     ));
     md.push_str(&format!(
-        "| **Captured DVR Frames** | {} |\n",
+        "| **{}** | {} |\n",
+        escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrFieldFrames)),
         frames_slice.len()
     ));
     md.push_str(&format!(
-        "| **Recorded Actions** | {} |\n",
+        "| **{}** | {} |\n",
+        escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrFieldActions)),
         snapshot.actions.len()
     ));
     md.push_str(&format!(
-        "| **Exported At (UTC)** | `{}` |\n",
+        "| **{}** | `{}` |\n",
+        escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrFieldExportedAt)),
         Utc::now().to_rfc3339()
     ));
     if options.redact_text_inputs {
-        md.push_str("| **Text Input Redaction** | Enabled (`TypeText` & `ClipboardSet` redacted) |\n");
+        let redaction_tpl = escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrRedactionEnabled));
+        let redaction_val = i18n::interpolate_single_pass(
+            &redaction_tpl,
+            &[
+                ("type_text", "`TypeText`"),
+                ("clipboard_set", "`ClipboardSet`"),
+            ],
+        );
+        md.push_str(&format!(
+            "| **{}** | {redaction_val} |\n",
+            escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrFieldRedaction)),
+        ));
     }
     if let Some(reg) = options.region {
         md.push_str(&format!(
-            "| **Cropped Region** | `x={}, y={}, {}×{}` |\n",
-            reg.x, reg.y, reg.width, reg.height
+            "| **{}** | `x={}, y={}, {}×{}` |\n",
+            escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrFieldCroppedRegion)),
+            reg.x,
+            reg.y,
+            reg.width,
+            reg.height
         ));
     }
     md.push('\n');
@@ -990,23 +1061,46 @@ pub fn render_dvr_markdown_audit(
     {
         let encoded_target = percent_encode_md_href(safe_name);
         if safe_name.to_ascii_lowercase().ends_with(".mp4") {
+            // Escape brackets in the localized template outside `{filename}` so pseudo-locale
+            // `[...]` wrappers or translated brackets cannot break Markdown link syntax, and
+            // always wrap the sanitized filename in a Rust-controlled backtick code span.
+            let escaped_tpl = escape_md_inline_brackets(&i18n::t(lang, MsgKey::CoreDvrOpenReplayLink));
+            let safe_code_span = format!("`{}`", sanitize_md_code_span_inline(safe_name));
+            let link_text = i18n::interpolate_single_pass(
+                &escaped_tpl,
+                &[("filename", safe_code_span.as_str())],
+            );
             md.push_str(&format!(
-                "## Replay Video\n\n- [Open Session DVR Replay (`{}`)](./{})\n\n",
-                sanitize_md_code_span(safe_name),
-                encoded_target
+                "## {}\n\n- [{link_text}](./{encoded_target})\n\n",
+                i18n::t(lang, MsgKey::CoreDvrSectionReplayVideo)
             ));
         } else {
+            let alt_text = escape_md_inline_brackets(&i18n::t(lang, MsgKey::CoreDvrReplayAlt));
             md.push_str(&format!(
-                "## Replay Preview\n\n![Session DVR Replay](./{encoded_target})\n\n"
+                "## {}\n\n![{alt_text}](./{encoded_target})\n\n",
+                i18n::t(lang, MsgKey::CoreDvrSectionReplayPreview),
             ));
         }
     }
 
-    md.push_str("## DVR Visual Timeline\n\n");
+    md.push_str(&format!(
+        "## {}\n\n",
+        i18n::t(lang, MsgKey::CoreDvrSectionTimeline)
+    ));
     if frames_slice.is_empty() {
-        md.push_str("_No DVR frames were captured in this session._\n\n");
+        md.push_str(&format!(
+            "_{}_\n\n",
+            i18n::t(lang, MsgKey::CoreDvrTimelineEmpty)
+        ));
     } else {
-        md.push_str("| # | Timestamp (UTC) | Source | Action | Coordinates | Description |\n");
+        md.push_str(&format!(
+            "| # | {} | {} | {} | {} | {} |\n",
+            escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrColTimestamp)),
+            escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrColSource)),
+            escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrColAction)),
+            escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrColCoordinates)),
+            escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrColDescription)),
+        ));
         md.push_str("| ---: | :--- | :--- | :--- | :--- | :--- |\n");
         for (idx, frame) in frames_slice.iter().enumerate() {
             let coords = frame
@@ -1017,16 +1111,17 @@ pub fn render_dvr_markdown_audit(
                     _ => format!("({}, {})", h.x, h.y),
                 })
                 .unwrap_or_else(|| "—".to_string());
-            let label = sanitize_timeline_label(
+            let label = sanitize_timeline_label_localized(
                 &frame.action_type,
                 &frame.label,
                 options.redact_text_inputs,
+                lang,
             );
             md.push_str(&format!(
                 "| {} | `{}` | `{}` | `{}` | `{}` | {} |\n",
                 idx + 1,
                 escape_md_cell(&frame.timestamp),
-                format_source(frame.source),
+                sanitize_md_code_span(&format_source_localized(frame.source, lang)),
                 escape_md_cell(&frame.action_type),
                 escape_md_cell(&coords),
                 escape_md_cell(&label),
@@ -1035,19 +1130,30 @@ pub fn render_dvr_markdown_audit(
         md.push('\n');
     }
 
-    md.push_str("## Recorded Action Log\n\n");
+    md.push_str(&format!(
+        "## {}\n\n",
+        i18n::t(lang, MsgKey::CoreDvrSectionActions)
+    ));
     if snapshot.actions.is_empty() {
-        md.push_str("_No recorded actions in this session._\n");
+        md.push_str(&format!(
+            "_{}_\n",
+            i18n::t(lang, MsgKey::CoreDvrActionsEmpty)
+        ));
     } else {
-        md.push_str("| # | Timestamp (UTC) | Source | Action Details |\n");
+        md.push_str(&format!(
+            "| # | {} | {} | {} |\n",
+            escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrColTimestamp)),
+            escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrColSource)),
+            escape_md_cell(&i18n::t(lang, MsgKey::CoreDvrColActionDetails)),
+        ));
         md.push_str("| ---: | :--- | :--- | :--- |\n");
         for (idx, rec) in snapshot.actions.iter().enumerate() {
-            let desc = format_recorded_action_summary(rec, options.redact_text_inputs);
+            let desc = format_recorded_action_summary(rec, options.redact_text_inputs, lang);
             md.push_str(&format!(
                 "| {} | `{}` | `{}` | {} |\n",
                 idx + 1,
                 escape_md_cell(&rec.timestamp),
-                format_source(rec.source),
+                sanitize_md_code_span(&format_source_localized(rec.source, lang)),
                 escape_md_cell(&desc),
             ));
         }
@@ -1056,12 +1162,26 @@ pub fn render_dvr_markdown_audit(
     md
 }
 
+/// Strictly ASCII source tag used by the 5×7 pixel bitmap HUD (`paint_hud_caption_bar`).
 fn format_source(source: ActionSource) -> &'static str {
     match source {
         ActionSource::Human => "HUMAN",
         ActionSource::Agent => "AGENT",
         ActionSource::Mcp => "MCP",
         ActionSource::Api => "API",
+    }
+}
+
+fn format_source_localized(
+    source: ActionSource,
+    lang: crate::i18n::ResolvedLanguage,
+) -> std::borrow::Cow<'static, str> {
+    use crate::i18n::{self, MsgKey};
+    match source {
+        ActionSource::Human => i18n::t(lang, MsgKey::CoreDvrSourceHuman),
+        ActionSource::Agent => i18n::t(lang, MsgKey::CoreDvrSourceAgent),
+        ActionSource::Mcp => std::borrow::Cow::Borrowed("MCP"),
+        ActionSource::Api => std::borrow::Cow::Borrowed("API"),
     }
 }
 
@@ -1073,21 +1193,43 @@ fn sanitize_timeline_label(action_type: &str, label: &str, redact_text: bool) ->
     truncate_chars(label, 140)
 }
 
-fn format_recorded_action_summary(rec: &RecordedAction, redact_text: bool) -> String {
+fn sanitize_timeline_label_localized(
+    action_type: &str,
+    label: &str,
+    redact_text: bool,
+    lang: crate::i18n::ResolvedLanguage,
+) -> String {
+    let norm = action_type.trim().to_ascii_lowercase();
+    if redact_text && matches!(norm.as_str(), "type_text" | "clipboard_set" | "paste" | "type") {
+        return crate::i18n::t_fmt(
+            lang,
+            crate::i18n::MsgKey::CoreDvrRedactedTimeline,
+            &[("action", norm.as_str())],
+        );
+    }
+    truncate_chars(label, 140)
+}
+
+fn format_recorded_action_summary(
+    rec: &RecordedAction,
+    redact_text: bool,
+    lang: crate::i18n::ResolvedLanguage,
+) -> String {
+    use crate::i18n::{self, MsgKey};
     if redact_text {
         match &rec.action {
             DesktopAction::TypeText { text, submit, .. } => {
-                let len = text.chars().count();
-                let sub = if submit.unwrap_or(false) {
-                    " + Enter"
+                let len = text.chars().count() as u64;
+                let key = if submit.unwrap_or(false) {
+                    MsgKey::CoreDvrRedactedTypeTextSubmit
                 } else {
-                    ""
+                    MsgKey::CoreDvrRedactedTypeText
                 };
-                return format!("Type text ([redacted, {len} chars]{sub})");
+                return i18n::t_plural(lang, key, len, &[]);
             }
             DesktopAction::ClipboardSet { text } => {
-                let len = text.chars().count();
-                return format!("Set clipboard ([redacted, {len} chars])");
+                let len = text.chars().count() as u64;
+                return i18n::t_plural(lang, MsgKey::CoreDvrRedactedClipboard, len, &[]);
             }
             _ => {}
         }
@@ -1115,8 +1257,8 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Sanitizes text interpolated inside a Markdown backtick code span (`...`) without inserting
-/// literal backslash escapes or HTML entities that CommonMark renders verbatim inside code spans.
+/// Sanitizes text interpolated inside a Markdown backtick code span (`...`) within a GFM table
+/// without inserting literal backslash escapes or HTML entities that CommonMark renders verbatim.
 fn sanitize_md_code_span(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -1124,6 +1266,41 @@ fn sanitize_md_code_span(s: &str) -> String {
             '\r' | '\n' | '\t' => out.push(' '),
             '`' => out.push('\''),
             '|' => out.push_str("\\|"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Sanitizes text inside a non-table Markdown inline code span (preserving literal `|` without
+/// adding a table-cell backslash).
+fn sanitize_md_code_span_inline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' | '\n' | '\t' => out.push(' '),
+            '`' => out.push('\''),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escapes inline Markdown link/image label delimiters (`\`, `[`, `]`, `<`, `>`, control/newlines)
+/// so localized labels (including `+35%` pseudo-locale `[...]` wrappers) never break `[label](url)`
+/// or `![alt](url)` syntax.
+fn escape_md_inline_brackets(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' | '\n' | '\t' => out.push(' '),
+            '\\' => out.push_str("\\\\"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
             c if c.is_control() => {}
             c => out.push(c),
         }
@@ -3030,5 +3207,81 @@ mod tests {
         assert_eq!(art.frame_count, 3);
         assert!(art.bytes.len() > 256);
         assert_eq!(&art.bytes[4..8], b"ftyp");
+    }
+
+    #[test]
+    fn localized_markdown_audit_localizes_chrome_and_keeps_hud_ascii_safe() {
+        let mut snap = sample_snapshot();
+        snap.actions.push(RecordedAction {
+            id: "act-secret-type".into(),
+            timestamp: "2026-12-28T00:00:01Z".into(),
+            source: ActionSource::Human,
+            label: "Type super-secret-value".into(),
+            action: DesktopAction::TypeText {
+                text: "super-secret-value".into(),
+                submit: Some(true),
+                newline_mode: None,
+                method: None,
+                restore_clipboard: None,
+            },
+        });
+        snap.actions.push(RecordedAction {
+            id: "act-secret-clip".into(),
+            timestamp: "2026-12-28T00:00:02Z".into(),
+            source: ActionSource::Agent,
+            label: "Set clipboard clipboard-secret-token".into(),
+            action: DesktopAction::ClipboardSet {
+                text: "clipboard-secret-token".into(),
+            },
+        });
+        let opts = DvrExportOptions {
+            format: DvrExportFormat::Markdown,
+            redact_text_inputs: true,
+            ..Default::default()
+        };
+        let pseudo = crate::i18n::ResolvedLanguage::pseudo();
+        let md_en = render_dvr_markdown_audit(&snap, &opts, Some("replay.webp"));
+        let md_pseudo = render_dvr_markdown_audit_localized(&snap, &opts, Some("replay.webp"), pseudo);
+        assert!(md_en.contains("# VersyxDesk Session DVR Audit Report"));
+        assert!(!md_pseudo.contains("# VersyxDesk Session DVR Audit Report"));
+        // User-authored host name & session ID stay verbatim in localized output.
+        assert!(md_pseudo.contains(&snap.host_name));
+        assert!(md_pseudo.contains(&snap.session_id));
+        // Secret text inputs & clipboard tokens MUST remain redacted under localized export.
+        assert!(!md_pseudo.contains("super-secret-value"));
+        assert!(!md_pseudo.contains("clipboard-secret-token"));
+        // Protocol identifiers in redaction cell stay unmangled inside backticks.
+        assert!(md_pseudo.contains("`TypeText`"));
+        assert!(md_pseudo.contains("`ClipboardSet`"));
+        // Pseudo-locale image alt escapes outer `[...]` so Markdown never emits `![[...]]`.
+        assert!(!md_pseudo.contains("![["));
+        assert!(md_pseudo.contains(r"![\["));
+
+        // .mp4 replay link escapes pseudo-locale outer brackets while keeping filename inside
+        // a Rust-controlled code span (and literal `|` without table backslash).
+        let md_mp4_pseudo =
+            render_dvr_markdown_audit_localized(&snap, &opts, Some("Demo [QA]|1.MP4"), pseudo);
+        assert!(!md_mp4_pseudo.contains("- [["));
+        assert!(md_mp4_pseudo.contains("`Demo [QA]|1.MP4`"));
+        assert!(!md_mp4_pseudo.contains(r"`Demo [QA]\|1.MP4`"));
+
+        // export_dvr_replay_localized produces UTF-8 localized Markdown bytes with secrets redacted.
+        let art = export_dvr_replay_localized(&snap, opts, Some("Demo [QA].MP4"), pseudo)
+            .expect("localized markdown export");
+        let art_md = String::from_utf8(art.bytes).expect("valid utf-8 markdown");
+        assert!(!art_md.contains("super-secret-value"));
+        assert!(!art_md.contains("clipboard-secret-token"));
+        assert!(art_md.contains("`Demo [QA].MP4`"));
+
+        // 5x7 bitmap HUD source tags remain strictly ASCII even in non-ASCII locales.
+        for src in [
+            ActionSource::Human,
+            ActionSource::Agent,
+            ActionSource::Mcp,
+            ActionSource::Api,
+        ] {
+            let hud_tag = format_source(src);
+            assert!(hud_tag.is_ascii() && !hud_tag.trim().is_empty());
+        }
     }
 }

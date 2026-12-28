@@ -46,6 +46,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   │   │  # session_recorder (MP4/MKV muxer), keysyms, protocol, visual_diff, watchers (Region Watchers/OCR), guardrails, session_manager
     │   │   ├── agent/                 # runner, threads (per-host threads, replies & branching), tools, providers/{anthropic,openai_sub,gemini,openai_compat,ollama,harness}
     │   │   ├── diagnostics.rs         # Zero-secret Markdown diagnostics builder, MCP setup snippets, local probe
+    │   │   ├── i18n/                  # Pure-Rust 12-locale engine (mod.rs, keys.rs, names.rs, catalog.rs) + 12 embedded locales/*.json (EN + 8 European + 3 CJK)
     │   │   ├── fleet.rs               # Multi-host Fleet Playbook dispatcher (Prompt & ActionSequence fan-out, human-only)
     │   │   ├── playbooks.rs           # Reusable Prompt & ActionSequence workflows (up to 24 steps), {{param}} interpolation, built-ins
     │   │   ├── recorder.rs            # Pure-Rust Record-to-Playbook workflow recorder, UIA snap & password masking compiler
@@ -63,7 +64,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │      # video_encode (Win MF H.264/HW-HEVC zero-copy + multi-monitor + ABR), clipboard (text+PNG), telemetry (CPU/RAM), desktop_switch, service, ipc, tray, ui, update_ui
     └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
         └── src/                       # main, assets, audio (cpal), clipboard (auto-sync), command_palette (Ctrl+K), file_browser (opt-in Remote File Browser),
-           # keyboard_grab (WH_KEYBOARD_LL), relative_mouse (WM_INPUT + ClipCursor), pen_input (WM_POINTER PT_PEN), monitor_window (pop-out GPUI windows),
+           # keyboard_grab (WH_KEYBOARD_LL), language_picker (monochrome 12-locale dropdown), relative_mouse (WM_INPUT + ClipCursor), pen_input (WM_POINTER PT_PEN), monitor_window (pop-out GPUI windows),
            # notifications (Win32 STA toasts), shell_drawer (focus-isolated ConPTY drawer), state, theme, topbar, viewport, launcher, host_modal, vault_modal,
            # help_drawer, update_modal, color_picker, markdown, mermaid, sidebar/{agent/{mod,chat_view,activity_view,board_view,playbooks_view},dvr_tab,controls_tab,providers_tab}
 ```
@@ -152,6 +153,7 @@ These invariants were established from real bugs discovered during live Windows 
 6. **No GPUI `RefCell` re-entrancy & safe shell launching inside `versyxdesk-host` UI:**
    - Never invoke Win32 modal loops, tray menu callbacks, or `ShellExecuteW`/`ShellExecuteExW` synchronously inside a GPUI `cx.update(...)` / `Window` borrow. Dispatch OS tray / shell actions via channels or background threads so GPUI's internal `RefCell` is never borrowed re-entrantly.
    - Always invoke `ShellExecuteExW` on a dedicated COM STA thread (`CoInitializeEx(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)`) with `SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI`, check file associations via `AssocQueryStringW` (`ASSOCF_INIT_IGNOREUNKNOWN`) with `notepad.exe` / `explorer.exe` fallbacks, and serve/clear `SYSTEM`-mode logs over local IPC (`IpcRequest::ReadLog` / `IpcRequest::ClearLog`) rather than loosening `%ProgramData%\VersyxDesk-Host` ACLs.
+   - Keep root views (`main.rs`, `vault_modal.rs`, `monitor_window.rs`, `versyxdesk-host/src/ui.rs`) styled with `.font(ui_font_for_locale(locale))` (locale-ordered DirectWrite `FontFallbacks`), key `ChromeMeasureCache` by `(scale_key, locale)`, synchronize `gpui_component::set_locale(...)` on startup and live switches, guard global keystroke interceptors (`Esc`, `F6`, picker/palette/popover navigation, `Ctrl+Enter`) and `InputEvent::PressEnter` handlers with `is_composing()` for Windows/CJK IME safety (keeping `Esc` out of bubble-phase `.on_key_down`), use CJK-aware `display_width_units` in `mermaid.rs`, externalize all new human-facing strings into `i18n/keys.rs` + all 12 active `locales/*.json` catalogs (`en`, `fr`, `it`, `de`, `pl`, `es`, `pt-BR`, `ru`, `uk`, `ja`, `zh-CN`, `ko`, aligned with `docs/LOCALIZATION-GLOSSARY.md`) using `t` / `t_fmt` / CLDR `t_plural` (refreshing open `InputState` placeholders via `window.defer` on language switch and preserving `+35%` pseudo-locale layout headroom), and keep all machine-facing contracts (25 MCP tools, Native v2 wire enums/notices, REST/config JSON keys, persisted `audit-history.json` / `builtin-*` IDs, Diagnostics keys, `tracing` logs) strictly canonical English.
 
 ### Core Engine, Streaming & OS Hygiene (`crates/versyxdesk-core` & `crates/versyxdesk-host`)
 

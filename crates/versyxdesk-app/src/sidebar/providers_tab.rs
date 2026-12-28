@@ -8,6 +8,7 @@ use versyxdesk_core::agent::providers::openai_sub;
 use versyxdesk_core::desktop::coop::{
     MAX_AGENTS_PER_SESSION_HARD_CAP, agent_color_for_slot,
 };
+use versyxdesk_core::i18n::{self, MsgKey, ResolvedLanguage};
 use versyxdesk_core::store::config::CONFIG_STORE;
 use versyxdesk_core::types::{
     HarnessMode, HarnessPreset, OpenAICompatAuthStyle, OpenAISubMode, ProviderId,
@@ -21,35 +22,52 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName};
 
-fn format_timeout_summary(ms: u64) -> String {
+fn format_timeout_summary_localized(ms: u64, lang: ResolvedLanguage) -> String {
     if ms == 0 {
-        return "Unlimited".to_string();
+        return i18n::t(lang, MsgKey::SidebarProvTimeoutUnlimited).into_owned();
     }
     let mins = (ms / 60_000).max(1);
     if mins >= 60 && mins.is_multiple_of(60) {
         let hrs = mins / 60;
-        if hrs == 1 {
-            "1 hour".to_string()
-        } else {
-            format!("{hrs} hours")
-        }
+        i18n::t_plural(lang, MsgKey::LangUnitHour, hrs, &[])
     } else if mins >= 60 {
-        format!("{}h {}m", mins / 60, mins % 60)
+        let hrs = i18n::format_integer(lang.locale, mins / 60);
+        let rem = i18n::format_integer(lang.locale, mins % 60);
+        i18n::t_fmt(
+            lang,
+            MsgKey::SidebarAgentDurHourMin,
+            &[("hr", &hrs), ("min", &rem)],
+        )
     } else {
-        format!("{mins} min")
+        let m = i18n::format_integer(lang.locale, mins);
+        i18n::t_fmt(lang, MsgKey::SidebarProvTimeoutMin, &[("mins", &m)])
     }
 }
 
-fn format_bytes_gb(bytes: u64) -> String {
+fn format_timeout_preset_localized(ms: u64, lang: ResolvedLanguage) -> String {
+    if ms == 0 {
+        return i18n::t(lang, MsgKey::SidebarProvTimeoutUnlimited).into_owned();
+    }
+    let mins = (ms / 60_000).max(1);
+    if mins >= 60 && mins.is_multiple_of(60) {
+        let hrs = i18n::format_integer(lang.locale, mins / 60);
+        i18n::t_fmt(lang, MsgKey::SidebarAgentDurHour, &[("hr", &hrs)])
+    } else {
+        let m = i18n::format_integer(lang.locale, mins);
+        i18n::t_fmt(lang, MsgKey::SidebarAgentDurMin, &[("min", &m)])
+    }
+}
+
+fn format_bytes_gb_localized(bytes: u64, lang: ResolvedLanguage) -> String {
     if bytes == 0 {
         return String::new();
     }
     let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     if gb >= 0.95 {
-        format!("{gb:.1} GB")
+        format!("{} GB", i18n::format_decimal(lang.locale, gb, 1))
     } else {
-        let mb = bytes as f64 / (1024.0 * 1024.0);
-        format!("{mb:.0} MB")
+        let mb = (bytes as f64 / (1024.0 * 1024.0)).round() as u64;
+        format!("{} MB", i18n::format_integer(lang.locale, mb))
     }
 }
 
@@ -70,6 +88,7 @@ pub fn render_providers_tab(
     _window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let cfg = &wb.sanitized_config;
     let active_prov = cfg.agent.active_provider;
     let anth = &cfg.providers.anthropic;
@@ -77,40 +96,40 @@ pub fn render_providers_tab(
     let gem = &cfg.providers.gemini;
     let oc = &cfg.providers.openai_compat;
 
-    let cards: [(&str, &str, ProvidersSubTab, ProviderId); 6] = [
+    let cards: [(MsgKey, MsgKey, ProvidersSubTab, ProviderId); 6] = [
         (
-            "Anthropic API",
-            "Claude key + vision tools",
+            MsgKey::SidebarProvCardAnthropicTitle,
+            MsgKey::SidebarProvCardAnthropicSub,
             ProvidersSubTab::Anthropic,
             ProviderId::Anthropic,
         ),
         (
-            "OpenAI Sub",
-            "ChatGPT OAuth / Codex / Key",
+            MsgKey::SidebarProvCardOpenAiSubTitle,
+            MsgKey::SidebarProvCardOpenAiSubSub,
             ProvidersSubTab::OpenAISub,
             ProviderId::OpenAISub,
         ),
         (
-            "Google Gemini",
-            "Gemini 2.5 API + tools",
+            MsgKey::SidebarProvCardGeminiTitle,
+            MsgKey::SidebarProvCardGeminiSub,
             ProvidersSubTab::Gemini,
             ProviderId::Gemini,
         ),
         (
-            "OpenAI-Compat",
-            "OpenRouter, LM Studio, Azure",
+            MsgKey::SidebarProvCardOpenAiCompatTitle,
+            MsgKey::SidebarProvCardOpenAiCompatSub,
             ProvidersSubTab::OpenAICompat,
             ProviderId::OpenAICompat,
         ),
         (
-            "Local Harness",
-            "Claude, Codex, agy CLI",
+            MsgKey::SidebarProvCardHarnessTitle,
+            MsgKey::SidebarProvCardHarnessSub,
             ProvidersSubTab::LocalHarness,
             ProviderId::LocalHarness,
         ),
         (
-            "Local Ollama",
-            "Local vision models",
+            MsgKey::SidebarProvCardOllamaTitle,
+            MsgKey::SidebarProvCardOllamaSub,
             ProvidersSubTab::Ollama,
             ProviderId::Ollama,
         ),
@@ -135,7 +154,7 @@ pub fn render_providers_tab(
                         .grid_cols(2)
                         .gap(px(6.))
                         .children(cards.into_iter().enumerate().map(
-                            |(ix, (title, sub, st, pid))| {
+                            |(ix, (title_key, sub_key, st, pid))| {
                                 let selected = wb.providers_subtab == st;
                                 let is_active_engine = active_prov == pid;
                                 div()
@@ -187,7 +206,7 @@ pub fn render_providers_tab(
                                                     } else {
                                                         theme::text_primary()
                                                     })
-                                                    .child(title),
+                                                    .child(i18n::t(lang, title_key)),
                                             )
                                             .when(is_active_engine, |r| {
                                                 r.child(
@@ -205,7 +224,7 @@ pub fn render_providers_tab(
                                             .truncate()
                                             .text_size(px(theme::TEXT_XS))
                                             .text_color(theme::text_muted())
-                                            .child(sub),
+                                            .child(i18n::t(lang, sub_key)),
                                     )
                             },
                         )),
@@ -306,11 +325,12 @@ fn render_multi_agent_settings_card(
     wb: &VersyxDeskWorkbench,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let max_agents = wb.max_agents_per_session();
     let badge_text = if max_agents == 1 {
-        "Solo Only".to_string()
+        i18n::t(lang, MsgKey::SidebarProvMultiAgentSolo).into_owned()
     } else {
-        format!("Up to {max_agents} Agents")
+        i18n::t_plural(lang, MsgKey::SidebarProvMultiAgentUpTo, max_agents as u64, &[])
     };
 
     div()
@@ -336,11 +356,12 @@ fn render_multi_agent_settings_card(
                         .text_size(px(theme::TEXT_SM))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_white())
-                        .child("Multi-Agent Collaboration"),
+                        .child(i18n::t(lang, MsgKey::SidebarProvMultiAgentTitle)),
                 )
                 .child(
                     div()
                         .flex_none()
+                        .whitespace_nowrap()
                         .px(px(6.))
                         .py(px(2.))
                         .rounded(px(theme::RADIUS_XS))
@@ -363,9 +384,7 @@ fn render_multi_agent_settings_card(
             div()
                 .text_size(px(theme::TEXT_XS))
                 .text_color(theme::text_muted())
-                .child(
-                    "Max concurrent AI agents per desktop session. Set to 1 for solo-only mode with zero delegation prompt overhead.",
-                ),
+                .child(i18n::t(lang, MsgKey::SidebarProvMultiAgentDesc)),
         )
         .child(
             div()
@@ -443,11 +462,14 @@ fn render_multi_agent_settings_card(
             div()
                 .text_size(px(theme::TEXT_2XS))
                 .text_color(theme::text_dim())
-                .child(if max_agents == 1 {
-                    "Delegation disabled. Only one agent may run per session at a time."
-                } else {
-                    "Built-in providers can delegate depth-1 co-agents (approval-gated in Confirm mode); Local Harnesses coordinate native subagents via MCP."
-                }),
+                .child(i18n::t(
+                    lang,
+                    if max_agents == 1 {
+                        MsgKey::SidebarProvMultiAgentSoloFoot
+                    } else {
+                        MsgKey::SidebarProvMultiAgentMultiFoot
+                    },
+                )),
         )
 }
 
@@ -456,6 +478,7 @@ fn render_anthropic_card(
     anth: &versyxdesk_core::types::SanitizedAnthropicConfig,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let cur_model = wb.provider_inputs.anthropic_model.read(cx).value().to_string();
     let display_model = wb
         .anthropic_models
@@ -464,11 +487,20 @@ fn render_anthropic_card(
         .map(|m| m.display_name.clone())
         .unwrap_or_else(|| {
             if cur_model.trim().is_empty() {
-                "Select Claude model…".to_string()
+                i18n::t(lang, MsgKey::SidebarProvSelectClaude).into_owned()
             } else {
                 cur_model.clone()
             }
         });
+    let key_badge = if anth.has_api_key {
+        i18n::t_fmt(
+            lang,
+            MsgKey::SidebarProvKeyBadge,
+            &[("preview", &anth.api_key_preview)],
+        )
+    } else {
+        i18n::t(lang, MsgKey::SidebarProvNoKey).into_owned()
+    };
 
     div()
         .rounded(px(theme::RADIUS_MD))
@@ -484,15 +516,21 @@ fn render_anthropic_card(
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(6.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(theme::TEXT_BASE))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_white())
-                        .child("Anthropic API"),
+                        .child(i18n::t(lang, MsgKey::SidebarProvCardAnthropicTitle)),
                 )
                 .child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .px(px(6.))
                         .py(px(2.))
                         .rounded(px(theme::RADIUS_XS))
@@ -508,20 +546,17 @@ fn render_anthropic_card(
                         } else {
                             theme::amber_300()
                         })
-                        .child(if anth.has_api_key {
-                            format!("Key {}", anth.api_key_preview)
-                        } else {
-                            "No Key".to_string()
-                        }),
+                        .child(key_badge),
                 ),
         )
         .child(field(
-            "Anthropic API Key",
+            i18n::t(lang, MsgKey::SidebarProvAnthropicKeyLabel),
             theme::styled_secret_input(&wb.provider_inputs.anthropic_key),
         ))
         .child(render_model_dropdown(
+            lang,
             "anth-model",
-            "Model",
+            i18n::t(lang, MsgKey::SidebarProvFieldModel),
             None,
             &display_model,
             &cur_model,
@@ -553,7 +588,7 @@ fn render_anthropic_card(
             cx,
         ))
         .child(field(
-            "API Base URL",
+            i18n::t(lang, MsgKey::SidebarProvFieldApiBaseUrl),
             theme::styled_input(&wb.provider_inputs.anthropic_base_url),
         ))
         .child(
@@ -561,15 +596,16 @@ fn render_anthropic_card(
                 .flex()
                 .gap(px(10.))
                 .child(div().flex_1().min_w_0().child(field(
-                    "Max Tokens",
+                    i18n::t(lang, MsgKey::SidebarProvFieldMaxTokens),
                     theme::styled_input(&wb.provider_inputs.anthropic_max_tokens),
                 )))
                 .child(div().flex_1().min_w_0().child(field(
-                    "Thinking Budget",
+                    i18n::t(lang, MsgKey::SidebarProvFieldThinkingBudget),
                     theme::styled_input(&wb.provider_inputs.anthropic_thinking),
                 ))),
         )
         .child(provider_card_footer(
+            lang,
             wb.provider_testing,
             ProviderId::Anthropic,
             cx,
@@ -581,6 +617,7 @@ fn render_openai_sub_card(
     oai: &versyxdesk_core::types::SanitizedOpenAISubConfig,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let is_sub = wb.openai_mode_draft == OpenAISubMode::Subscription;
     let cur_model = wb.provider_inputs.openai_model.read(cx).value().to_string();
     let display_model = wb
@@ -590,16 +627,25 @@ fn render_openai_sub_card(
         .map(|m| m.display_name.clone())
         .unwrap_or_else(|| {
             if cur_model.trim().is_empty() {
-                "Select OpenAI model…".to_string()
+                i18n::t(lang, MsgKey::SidebarProvSelectOpenAi).into_owned()
             } else {
                 cur_model.clone()
             }
         });
 
-    let source_pill: Option<&'static str> = match wb.openai_models_source.as_str() {
-        "codex-live" => Some("LIVE CODEX"),
-        "api" => Some("LIVE API"),
+    let source_pill: Option<MsgKey> = match wb.openai_models_source.as_str() {
+        "codex-live" => Some(MsgKey::SidebarProvLiveCodex),
+        "api" => Some(MsgKey::SidebarProvLiveApi),
         _ => None,
+    };
+    let key_badge = if oai.has_api_key {
+        i18n::t_fmt(
+            lang,
+            MsgKey::SidebarProvKeyBadge,
+            &[("preview", &oai.api_key_preview)],
+        )
+    } else {
+        i18n::t(lang, MsgKey::SidebarProvNoKey).into_owned()
     };
 
     div()
@@ -616,21 +662,27 @@ fn render_openai_sub_card(
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(6.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(theme::TEXT_BASE))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_white())
-                        .child("OpenAI Sub"),
+                        .child(i18n::t(lang, MsgKey::SidebarProvCardOpenAiSubTitle)),
                 )
                 .child(
                     div()
+                        .flex_none()
                         .flex()
                         .items_center()
                         .gap(px(6.))
                         .when(!is_sub, |hdr| {
                             hdr.child(
                                 div()
+                                    .whitespace_nowrap()
                                     .px(px(6.))
                                     .py(px(2.))
                                     .rounded(px(theme::RADIUS_XS))
@@ -646,16 +698,13 @@ fn render_openai_sub_card(
                                     } else {
                                         theme::amber_300()
                                     })
-                                    .child(if oai.has_api_key {
-                                        format!("Key {}", oai.api_key_preview)
-                                    } else {
-                                        "No Key".to_string()
-                                    }),
+                                    .child(key_badge.clone()),
                             )
                         })
-                        .when_some(source_pill, |hdr, lbl| {
+                        .when_some(source_pill, |hdr, lbl_key| {
                             hdr.child(
                                 div()
+                                    .whitespace_nowrap()
                                     .px(px(6.))
                                     .py(px(2.))
                                     .rounded(px(theme::RADIUS_XS))
@@ -664,7 +713,7 @@ fn render_openai_sub_card(
                                     .text_size(px(theme::TEXT_2XS))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::signal_live_text())
-                                    .child(lbl),
+                                    .child(i18n::t(lang, lbl_key)),
                             )
                         }),
                 ),
@@ -681,7 +730,7 @@ fn render_openai_sub_card(
                 .gap(px(2.))
                 .child(seg_btn(
                     ("oai-mode", 0),
-                    "ChatGPT Sub (OAuth)",
+                    i18n::t(lang, MsgKey::SidebarProvOaiModeSub),
                     is_sub,
                     cx.listener(|this, _, _, cx| {
                         this.openai_mode_draft = OpenAISubMode::Subscription;
@@ -692,7 +741,7 @@ fn render_openai_sub_card(
                 ))
                 .child(seg_btn(
                     ("oai-mode", 1),
-                    "OpenAI API Key",
+                    i18n::t(lang, MsgKey::SidebarProvOaiModeKey),
                     !is_sub,
                     cx.listener(|this, _, _, cx| {
                         this.openai_mode_draft = OpenAISubMode::ApiKey;
@@ -740,6 +789,7 @@ fn render_openai_sub_card(
                                             .gap(px(6.))
                                             .child(
                                                 div()
+                                                    .flex_none()
                                                     .size(px(7.))
                                                     .rounded_full()
                                                     .bg(if oai.oauth_connected {
@@ -757,11 +807,14 @@ fn render_openai_sub_card(
                                                     } else {
                                                         theme::text_secondary()
                                                     })
-                                                    .child(if oai.oauth_connected {
-                                                        "Subscription Active"
-                                                    } else {
-                                                        "Not signed in"
-                                                    }),
+                                                    .child(i18n::t(
+                                                        lang,
+                                                        if oai.oauth_connected {
+                                                            MsgKey::SidebarProvOaiSubActive
+                                                        } else {
+                                                            MsgKey::SidebarProvOaiNotSignedIn
+                                                        },
+                                                    )),
                                             )
                                             .when_some(
                                                 oai.oauth_plan_type
@@ -791,14 +844,15 @@ fn render_openai_sub_card(
                                             .text_color(theme::text_muted())
                                             .child(if oai.oauth_connected {
                                                 oai.oauth_email.clone().unwrap_or_else(|| {
-                                                    "ChatGPT OAuth Connected".into()
+                                                    i18n::t(lang, MsgKey::SidebarProvOaiConnected)
+                                                        .into_owned()
                                                 })
                                             } else if oai.codex_cli_auth_found {
-                                                "Detected ~/.codex/auth.json — click Import ~/.codex."
-                                                    .into()
+                                                i18n::t(lang, MsgKey::SidebarProvOaiCodexFound)
+                                                    .into_owned()
                                             } else {
-                                                "Sign in via ChatGPT OAuth, Device Code, or Codex CLI."
-                                                    .into()
+                                                i18n::t(lang, MsgKey::SidebarProvOaiSignInHint)
+                                                    .into_owned()
                                             }),
                                     ),
                             )
@@ -807,6 +861,7 @@ fn render_openai_sub_card(
                                     div()
                                         .id("oai-disconnect")
                                         .flex_none()
+                                        .whitespace_nowrap()
                                         .px(px(7.))
                                         .py(px(3.))
                                         .rounded(px(theme::RADIUS_SM))
@@ -819,7 +874,11 @@ fn render_openai_sub_card(
                                             CONFIG_STORE.set_openai_oauth_tokens(None);
                                             this.provider_banner = Some((
                                                 BannerKind::Success,
-                                                "Disconnected OpenAI OAuth.".into(),
+                                                i18n::t(
+                                                    this.resolved_language,
+                                                    MsgKey::SidebarProvOaiDisconnectedToast,
+                                                )
+                                                .into_owned(),
                                             ));
                                             this.refresh_openai_models_for_mode(
                                                 OpenAISubMode::Subscription,
@@ -827,7 +886,7 @@ fn render_openai_sub_card(
                                             );
                                             this.refresh_all_snapshots(cx);
                                         }))
-                                        .child("Disconnect"),
+                                        .child(i18n::t(lang, MsgKey::CommonDisconnect)),
                                 )
                             }),
                     )
@@ -838,6 +897,7 @@ fn render_openai_sub_card(
                             .id("oai-browser-login")
                             .w_full()
                             .h(px(32.))
+                            .px(px(8.))
                             .rounded(px(theme::RADIUS_SM))
                             .bg(if oai.oauth_connected || oauth_pending {
                                 theme::btn_elevated_bg()
@@ -890,7 +950,11 @@ fn render_openai_sub_card(
                                             this.oauth_status = st;
                                             this.provider_banner = Some((
                                                 BannerKind::Info,
-                                                "Opened ChatGPT sign-in in your browser…".into(),
+                                                i18n::t(
+                                                    this.resolved_language,
+                                                    MsgKey::SidebarProvOaiBrowserOpened,
+                                                )
+                                                .into_owned(),
                                             ));
                                             cx.notify();
                                         }
@@ -902,13 +966,21 @@ fn render_openai_sub_card(
                                 })
                                 .detach();
                             }))
-                            .child(if oauth_pending {
-                                "Waiting for ChatGPT Browser Sign-In…"
-                            } else if oai.oauth_connected {
-                                "Re-authenticate with ChatGPT (OAuth)"
-                            } else {
-                                "Sign in with ChatGPT (OAuth)"
-                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(i18n::t(
+                                        lang,
+                                        if oauth_pending {
+                                            MsgKey::SidebarProvOaiWaitingBrowser
+                                        } else if oai.oauth_connected {
+                                            MsgKey::SidebarProvOaiReauthBtn
+                                        } else {
+                                            MsgKey::SidebarProvOaiSigninBtn
+                                        },
+                                    )),
+                            )
                     })
                     // 2-col row: Device Code Login | Import ~/.codex
                     .child(
@@ -920,7 +992,9 @@ fn render_openai_sub_card(
                             .child(
                                 div()
                                     .id("oai-device-start")
+                                    .min_w_0()
                                     .h(px(30.))
+                                    .px(px(6.))
                                     .rounded(px(theme::RADIUS_SM))
                                     .bg(theme::bg_pill())
                                     .flex()
@@ -960,12 +1034,19 @@ fn render_openai_sub_card(
                                         })
                                         .detach();
                                     }))
-                                    .child("Device Code Login"),
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(i18n::t(lang, MsgKey::SidebarProvOaiDeviceLogin)),
+                                    ),
                             )
                             .child(
                                 div()
                                     .id("oai-import-codex")
+                                    .min_w_0()
                                     .h(px(30.))
+                                    .px(px(6.))
                                     .rounded(px(theme::RADIUS_SM))
                                     .bg(if oai.codex_cli_auth_found {
                                         theme::signal_live_bg()
@@ -1002,13 +1083,16 @@ fn render_openai_sub_card(
                                                 .await;
                                             let _ = weak.update(cx, |this, cx| match res {
                                                 Ok(t) => {
+                                                    let acct = t
+                                                        .email
+                                                        .as_deref()
+                                                        .unwrap_or("ChatGPT");
                                                     this.provider_banner = Some((
                                                         BannerKind::Success,
-                                                        format!(
-                                                            "Imported ~/.codex auth ({}). Fetching live models…",
-                                                            t.email
-                                                                .as_deref()
-                                                                .unwrap_or("ChatGPT")
+                                                        i18n::t_fmt(
+                                                            this.resolved_language,
+                                                            MsgKey::SidebarProvOaiImportedToast,
+                                                            &[("account", acct)],
                                                         ),
                                                     ));
                                                     this.refresh_all_snapshots(cx);
@@ -1026,11 +1110,19 @@ fn render_openai_sub_card(
                                         })
                                         .detach();
                                     }))
-                                    .child(if oai.codex_cli_auth_found {
-                                        "Import ~/.codex ✓"
-                                    } else {
-                                        "Import ~/.codex"
-                                    }),
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(i18n::t(
+                                                lang,
+                                                if oai.codex_cli_auth_found {
+                                                    MsgKey::SidebarProvOaiImportCodexDone
+                                                } else {
+                                                    MsgKey::SidebarProvOaiImportCodex
+                                                },
+                                            )),
+                                    ),
                             ),
                     )
                     // Active Device Code Box
@@ -1056,12 +1148,17 @@ fn render_openai_sub_card(
                                         .text_size(px(theme::TEXT_BASE))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::text_white())
-                                        .child(format!("Code: {}", dc.user_code)),
+                                        .child(i18n::t_fmt(
+                                            lang,
+                                            MsgKey::SidebarProvOaiDeviceCodeLabel,
+                                            &[("code", &dc.user_code)],
+                                        )),
                                 )
                                 .child(
                                     div()
                                         .id("oai-device-poll")
                                         .flex_none()
+                                        .whitespace_nowrap()
                                         .px(px(10.))
                                         .py(px(5.))
                                         .rounded(px(theme::RADIUS_SM))
@@ -1091,7 +1188,11 @@ fn render_openai_sub_card(
                                                         this.device_code = None;
                                                         this.provider_banner = Some((
                                                             BannerKind::Success,
-                                                            "Device sign-in complete. Loading live models…".into(),
+                                                            i18n::t(
+                                                                this.resolved_language,
+                                                                MsgKey::SidebarProvOaiDeviceDoneToast,
+                                                            )
+                                                            .into_owned(),
                                                         ));
                                                         this.refresh_all_snapshots(cx);
                                                         this.refresh_openai_models_for_mode(
@@ -1103,7 +1204,11 @@ fn render_openai_sub_card(
                                                         this.provider_banner = Some((
                                                             BannerKind::Info,
                                                             r.error.unwrap_or_else(|| {
-                                                                "Still waiting in browser…".into()
+                                                                i18n::t(
+                                                                    this.resolved_language,
+                                                                    MsgKey::SidebarProvOaiDeviceWaitingToast,
+                                                                )
+                                                                .into_owned()
                                                             }),
                                                         ));
                                                         cx.notify();
@@ -1117,12 +1222,12 @@ fn render_openai_sub_card(
                                             })
                                             .detach();
                                         }))
-                                        .child("Complete"),
+                                        .child(i18n::t(lang, MsgKey::SidebarProvOaiDeviceComplete)),
                                 ),
                         )
                     })
                     .child(field(
-                        "Or Paste OAuth Access Token (optional)",
+                        i18n::t(lang, MsgKey::SidebarProvOaiPasteToken),
                         theme::styled_secret_input(&wb.provider_inputs.openai_oauth_token),
                     )),
             )
@@ -1135,21 +1240,23 @@ fn render_openai_sub_card(
                     .flex_col()
                     .gap(px(10.))
                     .child(field(
-                        "OpenAI API Key",
+                        i18n::t(lang, MsgKey::SidebarProvOaiApiKeyLabel),
                         theme::styled_secret_input(&wb.provider_inputs.openai_api_key),
                     ))
                     .child(field(
-                        "Base URL (OpenAI or compatible)",
+                        i18n::t(lang, MsgKey::SidebarProvOaiBaseUrlLabel),
                         theme::styled_input(&wb.provider_inputs.openai_base_url),
                     )),
             )
         })
         .child(render_model_dropdown(
+            lang,
             "oai-model",
-            "Model",
+            i18n::t(lang, MsgKey::SidebarProvFieldModel),
             Some(
                 div()
                     .id("oai-refresh-models")
+                    .whitespace_nowrap()
                     .px(px(6.))
                     .py(px(2.))
                     .rounded(px(4.))
@@ -1162,7 +1269,7 @@ fn render_openai_sub_card(
                         let mode = this.openai_mode_draft;
                         this.refresh_openai_models_for_mode(mode, cx);
                     }))
-                    .child("Refresh")
+                    .child(i18n::t(lang, MsgKey::CommonRefresh))
                     .into_any_element(),
             ),
             &display_model,
@@ -1195,6 +1302,7 @@ fn render_openai_sub_card(
             cx,
         ))
         .child(provider_card_footer(
+            lang,
             wb.provider_testing,
             ProviderId::OpenAISub,
             cx,
@@ -1206,6 +1314,7 @@ fn render_gemini_card(
     gem: &versyxdesk_core::types::SanitizedGeminiConfig,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let cur_model = wb.provider_inputs.gemini_model.read(cx).value().to_string();
     let display_model = wb
         .gemini_models
@@ -1214,12 +1323,21 @@ fn render_gemini_card(
         .map(|m| m.display_name.clone())
         .unwrap_or_else(|| {
             if cur_model.trim().is_empty() {
-                "Select Gemini model…".to_string()
+                i18n::t(lang, MsgKey::SidebarProvSelectGemini).into_owned()
             } else {
                 cur_model.clone()
             }
         });
     let is_live = wb.gemini_models_source == "api";
+    let key_badge = if gem.has_api_key {
+        i18n::t_fmt(
+            lang,
+            MsgKey::SidebarProvKeyBadge,
+            &[("preview", &gem.api_key_preview)],
+        )
+    } else {
+        i18n::t(lang, MsgKey::SidebarProvNoKey).into_owned()
+    };
 
     div()
         .rounded(px(theme::RADIUS_MD))
@@ -1246,7 +1364,7 @@ fn render_gemini_card(
                         .text_size(px(theme::TEXT_BASE))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_white())
-                        .child("Google Gemini API"),
+                        .child(i18n::t(lang, MsgKey::SidebarProvGeminiApiTitle)),
                 )
                 .child(
                     div()
@@ -1256,6 +1374,7 @@ fn render_gemini_card(
                         .gap(px(5.))
                         .child(
                             div()
+                                .whitespace_nowrap()
                                 .px(px(6.))
                                 .py(px(2.))
                                 .rounded(px(theme::RADIUS_XS))
@@ -1271,16 +1390,13 @@ fn render_gemini_card(
                                 } else {
                                     theme::amber_300()
                                 })
-                                .child(if gem.has_api_key {
-                                    format!("Key {}", gem.api_key_preview)
-                                } else {
-                                    "No Key".to_string()
-                                }),
+                                .child(key_badge),
                         )
                         .when(gem.has_api_key, |hdr| {
                             hdr.child(
                                 div()
                                     .id("gem-clear-key")
+                                    .whitespace_nowrap()
                                     .px(px(5.))
                                     .py(px(2.))
                                     .rounded(px(theme::RADIUS_XS))
@@ -1297,12 +1413,12 @@ fn render_gemini_card(
                                             cx,
                                         );
                                     }))
-                                    .child("Clear"),
+                                    .child(i18n::t(lang, MsgKey::CommonClear)),
                             )
                         })
                         .when(is_live, |hdr| {
                             hdr.child(cap_badge(
-                                "LIVE",
+                                i18n::t(lang, MsgKey::SidebarActivityLiveBadge),
                                 theme::signal_live_bg(),
                                 theme::signal_live_text(),
                             ))
@@ -1310,12 +1426,13 @@ fn render_gemini_card(
                 ),
         )
         .child(field(
-            "Gemini API Key (sent via x-goog-api-key header)",
+            i18n::t(lang, MsgKey::SidebarProvGeminiKeyLabel),
             theme::styled_secret_input(&wb.provider_inputs.gemini_key),
         ))
         .child(render_model_dropdown(
+            lang,
             "gem-model",
-            "Model",
+            i18n::t(lang, MsgKey::SidebarProvFieldModel),
             None,
             &display_model,
             &cur_model,
@@ -1347,7 +1464,7 @@ fn render_gemini_card(
             cx,
         ))
         .child(field(
-            "API Base URL",
+            i18n::t(lang, MsgKey::SidebarProvFieldApiBaseUrl),
             theme::styled_input(&wb.provider_inputs.gemini_base_url),
         ))
         .child(
@@ -1355,15 +1472,16 @@ fn render_gemini_card(
                 .flex()
                 .gap(px(10.))
                 .child(div().flex_1().min_w_0().child(field(
-                    "Max Tokens",
+                    i18n::t(lang, MsgKey::SidebarProvFieldMaxTokens),
                     theme::styled_input(&wb.provider_inputs.gemini_max_tokens),
                 )))
                 .child(div().flex_1().min_w_0().child(field(
-                    "Thinking Budget",
+                    i18n::t(lang, MsgKey::SidebarProvFieldThinkingBudget),
                     theme::styled_input(&wb.provider_inputs.gemini_thinking),
                 ))),
         )
         .child(provider_card_footer(
+            lang,
             wb.provider_testing,
             ProviderId::Gemini,
             cx,
@@ -1375,6 +1493,7 @@ fn render_openai_compat_card(
     oc: &versyxdesk_core::types::SanitizedOpenAICompatConfig,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let cur_model = wb
         .provider_inputs
         .openai_compat_model
@@ -1388,7 +1507,7 @@ fn render_openai_compat_card(
         .map(|m| m.display_name.clone())
         .unwrap_or_else(|| {
             if cur_model.trim().is_empty() {
-                "Select or enter model ID…".to_string()
+                i18n::t(lang, MsgKey::SidebarProvSelectCompatModel).into_owned()
             } else {
                 cur_model.clone()
             }
@@ -1396,6 +1515,15 @@ fn render_openai_compat_card(
     let auth = wb.openai_compat_auth_draft;
     let tools_on = wb.openai_compat_supports_tools_draft;
     let is_azure = wb.openai_compat_preset_draft.eq_ignore_ascii_case("azure");
+    let key_badge = if oc.has_api_key {
+        i18n::t_fmt(
+            lang,
+            MsgKey::SidebarProvKeyBadge,
+            &[("preview", &oc.api_key_preview)],
+        )
+    } else {
+        i18n::t(lang, MsgKey::SidebarProvNoKey).into_owned()
+    };
 
     div()
         .rounded(px(theme::RADIUS_MD))
@@ -1422,7 +1550,7 @@ fn render_openai_compat_card(
                         .text_size(px(theme::TEXT_BASE))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_white())
-                        .child("OpenAI-Compatible"),
+                        .child(i18n::t(lang, MsgKey::SidebarProvCompatTitle)),
                 )
                 .child(
                     div()
@@ -1433,6 +1561,7 @@ fn render_openai_compat_card(
                         .when(auth != OpenAICompatAuthStyle::None, |hdr| {
                             hdr.child(
                                 div()
+                                    .whitespace_nowrap()
                                     .px(px(6.))
                                     .py(px(2.))
                                     .rounded(px(theme::RADIUS_XS))
@@ -1448,16 +1577,13 @@ fn render_openai_compat_card(
                                     } else {
                                         theme::amber_300()
                                     })
-                                    .child(if oc.has_api_key {
-                                        format!("Key {}", oc.api_key_preview)
-                                    } else {
-                                        "No Key".to_string()
-                                    }),
+                                    .child(key_badge.clone()),
                             )
                             .when(oc.has_api_key, |h2| {
                                 h2.child(
                                     div()
                                         .id("oc-clear-key")
+                                        .whitespace_nowrap()
                                         .px(px(5.))
                                         .py(px(2.))
                                         .rounded(px(theme::RADIUS_XS))
@@ -1474,7 +1600,7 @@ fn render_openai_compat_card(
                                                 cx,
                                             );
                                         }))
-                                        .child("Clear"),
+                                        .child(i18n::t(lang, MsgKey::CommonClear)),
                                 )
                             })
                         }),
@@ -1491,7 +1617,7 @@ fn render_openai_compat_card(
                         .text_size(px(theme::TEXT_XS))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_muted())
-                        .child("Endpoint Preset"),
+                        .child(i18n::t(lang, MsgKey::SidebarProvCompatPresetLabel)),
                 )
                 .child(
                     div()
@@ -1503,8 +1629,14 @@ fn render_openai_compat_card(
                             let active = wb
                                 .openai_compat_preset_draft
                                 .eq_ignore_ascii_case(pid);
+                            let chip_label = if pid == "custom" {
+                                i18n::t(lang, MsgKey::SidebarProvCustomBtn).into_owned()
+                            } else {
+                                p.label.to_string()
+                            };
                             div()
                                 .id(("oc-preset", ix))
+                                .whitespace_nowrap()
                                 .px(px(8.))
                                 .py(px(4.))
                                 .rounded(px(theme::RADIUS_SM))
@@ -1537,12 +1669,12 @@ fn render_openai_compat_card(
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.apply_openai_compat_preset(pid, window, cx);
                                 }))
-                                .child(p.label)
+                                .child(chip_label)
                         })),
                 ),
         )
         .child(field(
-            "Base URL",
+            i18n::t(lang, MsgKey::SidebarProvCompatBaseUrl),
             theme::styled_input(&wb.provider_inputs.openai_compat_base_url),
         ))
         // Auth style segmented switcher
@@ -1556,7 +1688,7 @@ fn render_openai_compat_card(
                         .text_size(px(theme::TEXT_XS))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_muted())
-                        .child("Authentication Header"),
+                        .child(i18n::t(lang, MsgKey::SidebarProvCompatAuthHeader)),
                 )
                 .child(
                     div()
@@ -1588,7 +1720,7 @@ fn render_openai_compat_card(
                         ))
                         .child(seg_btn(
                             ("oc-auth", 2),
-                            "None (Local)",
+                            i18n::t(lang, MsgKey::SidebarProvCompatAuthNone),
                             auth == OpenAICompatAuthStyle::None,
                             cx.listener(|this, _, _, cx| {
                                 this.openai_compat_auth_draft = OpenAICompatAuthStyle::None;
@@ -1599,20 +1731,25 @@ fn render_openai_compat_card(
         )
         .when(auth != OpenAICompatAuthStyle::None, |card| {
             card.child(field(
-                if auth == OpenAICompatAuthStyle::ApiKeyHeader {
-                    "API Key (api-key header)"
-                } else {
-                    "API Key (Bearer token)"
-                },
+                i18n::t(
+                    lang,
+                    if auth == OpenAICompatAuthStyle::ApiKeyHeader {
+                        MsgKey::SidebarProvCompatKeyHeader
+                    } else {
+                        MsgKey::SidebarProvCompatKeyBearer
+                    },
+                ),
                 theme::styled_secret_input(&wb.provider_inputs.openai_compat_key),
             ))
         })
         .child(render_model_dropdown(
+            lang,
             "oc-model",
-            "Model",
+            i18n::t(lang, MsgKey::SidebarProvFieldModel),
             Some(
                 div()
                     .id("oc-refresh-btn")
+                    .whitespace_nowrap()
                     .px(px(6.))
                     .py(px(2.))
                     .rounded(px(4.))
@@ -1631,7 +1768,7 @@ fn render_openai_compat_card(
                         }
                         this.refresh_openai_compat_models(true, cx);
                     }))
-                    .child("Fetch Models")
+                    .child(i18n::t(lang, MsgKey::SidebarProvCompatFetchModels))
                     .into_any_element(),
             ),
             &display_model,
@@ -1668,15 +1805,18 @@ fn render_openai_compat_card(
                 .flex()
                 .gap(px(10.))
                 .child(div().flex_1().min_w_0().child(field(
-                    "Max Tokens",
+                    i18n::t(lang, MsgKey::SidebarProvFieldMaxTokens),
                     theme::styled_input(&wb.provider_inputs.openai_compat_max_tokens),
                 )))
                 .child(div().flex_1().min_w_0().child(field(
-                    if is_azure {
-                        "Azure api-version"
-                    } else {
-                        "API Version (optional)"
-                    },
+                    i18n::t(
+                        lang,
+                        if is_azure {
+                            MsgKey::SidebarProvCompatAzureVer
+                        } else {
+                            MsgKey::SidebarProvCompatApiVerOpt
+                        },
+                    ),
                     theme::styled_input(&wb.provider_inputs.openai_compat_api_version),
                 ))),
         )
@@ -1707,11 +1847,12 @@ fn render_openai_compat_card(
                         .min_w_0()
                         .text_size(px(theme::TEXT_XS))
                         .text_color(theme::text_primary())
-                        .child("Native Function Calling (auto-falls back to JSON if unsupported)"),
+                        .child(i18n::t(lang, MsgKey::SidebarProvCompatToolsToggle)),
                 )
                 .child(
                     div()
                         .flex_none()
+                        .whitespace_nowrap()
                         .px(px(6.))
                         .py(px(1.5))
                         .rounded(px(theme::RADIUS_XS))
@@ -1727,10 +1868,18 @@ fn render_openai_compat_card(
                         } else {
                             theme::text_muted()
                         })
-                        .child(if tools_on { "TOOLS ON" } else { "JSON MODE" }),
+                        .child(i18n::t(
+                            lang,
+                            if tools_on {
+                                MsgKey::SidebarProvCompatToolsOn
+                            } else {
+                                MsgKey::SidebarProvCompatJsonMode
+                            },
+                        )),
                 ),
         )
         .child(provider_card_footer(
+            lang,
             wb.provider_testing,
             ProviderId::OpenAICompat,
             cx,
@@ -1741,6 +1890,7 @@ fn render_local_harness_card(
     wb: &VersyxDeskWorkbench,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let is_mcp_only = wb.harness_preset_draft.is_mcp_only();
     let is_antigravity = wb.harness_preset_draft == HarnessPreset::Antigravity;
     let is_mcp = is_mcp_only || wb.harness_mode_draft == HarnessMode::Mcp;
@@ -1760,7 +1910,9 @@ fn render_local_harness_card(
             }
         })
         .unwrap_or(wb.harness_timeout_ms_draft);
-    let timeout_summary = format_timeout_summary(effective_timeout_ms);
+    let timeout_summary = format_timeout_summary_localized(effective_timeout_ms, lang);
+    let agy_mcp_tip = i18n::t(lang, MsgKey::SidebarProvHarnessAgyMcpTip).into_owned();
+    let agy_count_str = i18n::format_integer(lang.locale, wb.antigravity_models.len() as u64);
 
     div()
         .rounded(px(theme::RADIUS_MD))
@@ -1776,16 +1928,22 @@ fn render_local_harness_card(
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(6.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(theme::TEXT_BASE))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_white())
-                        .child("Local CLI Harness"),
+                        .child(i18n::t(lang, MsgKey::SidebarProvHarnessTitle)),
                 )
                 .child(
                     div()
                         .id("cli-rescan-btn")
+                        .flex_none()
+                        .whitespace_nowrap()
                         .px(px(7.))
                         .py(px(3.))
                         .rounded(px(theme::RADIUS_SM))
@@ -1797,7 +1955,7 @@ fn render_local_harness_card(
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.trigger_discovery(cx);
                         }))
-                        .child("Rescan"),
+                        .child(i18n::t(lang, MsgKey::SidebarProvHarnessRescan)),
                 ),
         )
         .child(
@@ -1813,9 +1971,11 @@ fn render_local_harness_card(
                         h.version
                             .clone()
                             .or_else(|| h.path.clone())
-                            .unwrap_or_else(|| "installed".into())
+                            .unwrap_or_else(|| {
+                                i18n::t(lang, MsgKey::SidebarProvHarnessInstalledLower).into_owned()
+                            })
                     } else {
-                        "Not found on PATH".to_string()
+                        i18n::t(lang, MsgKey::SidebarProvHarnessNotFound).into_owned()
                     };
                     div()
                         .id(("harness-row", ix))
@@ -1903,6 +2063,7 @@ fn render_local_harness_card(
                         .child(
                             div()
                                 .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(5.))
                                 .py(px(1.))
                                 .rounded(px(theme::RADIUS_XS))
@@ -1919,7 +2080,14 @@ fn render_local_harness_card(
                                 } else {
                                     theme::text_dim()
                                 })
-                                .child(if h.found { "INSTALLED" } else { "MISSING" }),
+                                .child(i18n::t(
+                                    lang,
+                                    if h.found {
+                                        MsgKey::SidebarProvHarnessInstalledUpper
+                                    } else {
+                                        MsgKey::SidebarProvHarnessMissingUpper
+                                    },
+                                )),
                         )
                 }))
                 .child(
@@ -1968,7 +2136,7 @@ fn render_local_harness_card(
                                         } else {
                                             theme::text_primary()
                                         })
-                                        .child("Custom CLI Harness"),
+                                        .child(i18n::t(lang, MsgKey::SidebarProvHarnessCustomTitle)),
                                 )
                                 .child(
                                     div()
@@ -1977,12 +2145,17 @@ fn render_local_harness_card(
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::text_dim())
-                                        .child("Custom command template with {{prompt}}"),
+                                        .child(i18n::t_fmt(
+                                            lang,
+                                            MsgKey::SidebarProvHarnessCustomSub,
+                                            &[("token", "{{prompt}}")],
+                                        )),
                                 ),
                         )
                         .child(
                             div()
                                 .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(5.))
                                 .py(px(1.))
                                 .rounded(px(theme::RADIUS_XS))
@@ -1990,7 +2163,7 @@ fn render_local_harness_card(
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_2XS))
                                 .text_color(theme::text_secondary())
-                                .child("CUSTOM"),
+                                .child(i18n::t(lang, MsgKey::SidebarProvHarnessCustomUpper)),
                         ),
                 ),
         )
@@ -2005,7 +2178,7 @@ fn render_local_harness_card(
                 .gap(px(2.))
                 .child(seg_btn(
                     ("hmode", 0),
-                    "MCP Native Tools",
+                    i18n::t(lang, MsgKey::SidebarProvHarnessModeMcp),
                     is_mcp,
                     cx.listener(|this, _, _, cx| {
                         this.harness_mode_draft = HarnessMode::Mcp;
@@ -2022,11 +2195,8 @@ fn render_local_harness_card(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .tooltip(|window, cx| {
-                            Tooltip::new(
-                                "Antigravity CLI (agy) runs exclusively in MCP Native mode so Antigravity remains the agent harness (ToS Section 6 compliant).",
-                            )
-                            .build(window, cx)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(agy_mcp_tip.clone()).build(window, cx)
                         })
                         .child(
                             div()
@@ -2034,13 +2204,13 @@ fn render_local_harness_card(
                                 .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_dim())
-                                .child("MCP Only (ToS)"),
+                                .child(i18n::t(lang, MsgKey::SidebarProvHarnessMcpOnlyTos)),
                         )
                         .into_any_element()
                 } else {
                     seg_btn(
                         ("hmode", 1),
-                        "Vision-Loop JSON",
+                        i18n::t(lang, MsgKey::SidebarProvHarnessModeVision),
                         !is_mcp,
                         cx.listener(|this, _, _, cx| {
                             this.harness_mode_draft = HarnessMode::VisionLoop;
@@ -2071,6 +2241,7 @@ fn render_local_harness_card(
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap(px(6.))
@@ -2080,14 +2251,16 @@ fn render_local_harness_card(
                                     .text_size(px(theme::TEXT_2XS))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_secondary())
-                                    .child(format!(
-                                        "ANTIGRAVITY MODELS ({})",
-                                        wb.antigravity_models.len()
+                                    .child(i18n::t_fmt(
+                                        lang,
+                                        MsgKey::SidebarProvHarnessAgyModelsHdr,
+                                        &[("count", &agy_count_str)],
                                     )),
                             )
                             .child(
                                 div()
                                     .id("agy-models-refresh")
+                                    .whitespace_nowrap()
                                     .px(px(6.))
                                     .py(px(2.))
                                     .rounded(px(theme::RADIUS_XS))
@@ -2100,11 +2273,14 @@ fn render_local_harness_card(
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.refresh_antigravity_models(cx);
                                     }))
-                                    .child(if wb.antigravity_models_loading {
-                                        "Loading…"
-                                    } else {
-                                        "Refresh `agy models`"
-                                    }),
+                                    .child(i18n::t(
+                                        lang,
+                                        if wb.antigravity_models_loading {
+                                            MsgKey::SidebarProvHarnessLoading
+                                        } else {
+                                            MsgKey::SidebarProvHarnessRefreshAgy
+                                        },
+                                    )),
                             ),
                     )
                     .when(wb.antigravity_models.is_empty(), |box_div| {
@@ -2112,7 +2288,7 @@ fn render_local_harness_card(
                             div()
                                 .text_size(px(theme::TEXT_XS))
                                 .text_color(theme::text_dim())
-                                .child("Leave Model Override blank to use your default Antigravity model, or click Refresh to list live `agy models`."),
+                                .child(i18n::t(lang, MsgKey::SidebarProvHarnessAgyEmptyHint)),
                         )
                     })
                     .when(!wb.antigravity_models.is_empty(), |box_div| {
@@ -2168,7 +2344,7 @@ fn render_local_harness_card(
             )
         })
         .child(field(
-            "Binary Override",
+            i18n::t(lang, MsgKey::SidebarProvHarnessBinaryOverride),
             theme::styled_input(&wb.provider_inputs.harness_binary),
         ))
         .child(
@@ -2176,17 +2352,17 @@ fn render_local_harness_card(
                 .flex()
                 .gap(px(8.))
                 .child(div().flex_1().min_w_0().child(field(
-                    "Model Override",
+                    i18n::t(lang, MsgKey::SidebarProvHarnessModelOverride),
                     theme::styled_input(&wb.provider_inputs.harness_model),
                 )))
                 .child(div().flex_1().min_w_0().child(field(
-                    "Extra CLI Args",
+                    i18n::t(lang, MsgKey::SidebarProvHarnessExtraArgs),
                     theme::styled_input(&wb.provider_inputs.harness_extra_args),
                 ))),
         )
         .when(is_custom, |card| {
             card.child(field(
-                "Custom Command Template",
+                i18n::t(lang, MsgKey::SidebarProvHarnessCustomCmd),
                 theme::styled_input(&wb.provider_inputs.harness_custom_cmd),
             ))
         })
@@ -2203,12 +2379,13 @@ fn render_local_harness_card(
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(6.))
                         .child(
                             div()
                                 .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_secondary())
-                                .child("Run Timeout"),
+                                .child(i18n::t(lang, MsgKey::SidebarProvHarnessRunTimeout)),
                         )
                         .child(
                             div()
@@ -2229,6 +2406,7 @@ fn render_local_harness_card(
                             let active = effective_timeout_ms == ms;
                             div()
                                 .id(("htp", ix))
+                                .whitespace_nowrap()
                                 .px(px(8.))
                                 .py(px(4.))
                                 .rounded(px(theme::RADIUS_SM))
@@ -2263,7 +2441,7 @@ fn render_local_harness_card(
                                         });
                                     cx.notify();
                                 }))
-                                .child(tp.label)
+                                .child(format_timeout_preset_localized(ms, lang))
                         })),
                 )
                 .child(
@@ -2281,13 +2459,16 @@ fn render_local_harness_card(
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(theme::TEXT_XS))
                                 .text_color(theme::text_muted())
-                                .child("minutes (set 0 for no timeout)"),
+                                .child(i18n::t(lang, MsgKey::SidebarProvHarnessMinsHint)),
                         ),
                 ),
         )
         .child(provider_card_footer(
+            lang,
             wb.provider_testing,
             ProviderId::LocalHarness,
             cx,
@@ -2298,6 +2479,7 @@ fn render_ollama_card(
     wb: &VersyxDeskWorkbench,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let ol_online = wb
         .ollama_discovery
         .as_ref()
@@ -2309,6 +2491,7 @@ fn render_ollama_card(
         .map(|o| o.models.as_slice())
         .unwrap_or(&[]);
     let cur_model = wb.provider_inputs.ollama_model.read(cx).value().to_string();
+    let ol_count_str = i18n::format_integer(lang.locale, ol_models.len() as u64);
 
     div()
         .rounded(px(theme::RADIUS_MD))
@@ -2324,20 +2507,26 @@ fn render_ollama_card(
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(6.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(theme::TEXT_BASE))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_white())
-                        .child("Local Ollama"),
+                        .child(i18n::t(lang, MsgKey::SidebarProvCardOllamaTitle)),
                 )
                 .child(
                     div()
+                        .flex_none()
                         .flex()
                         .items_center()
                         .gap(px(6.))
                         .child(
                             div()
+                                .whitespace_nowrap()
                                 .px(px(6.))
                                 .py(px(2.))
                                 .rounded(px(theme::RADIUS_XS))
@@ -2354,11 +2543,19 @@ fn render_ollama_card(
                                 } else {
                                     theme::rose_300()
                                 })
-                                .child(if ol_online { "ONLINE" } else { "OFFLINE" }),
+                                .child(i18n::t(
+                                    lang,
+                                    if ol_online {
+                                        MsgKey::SidebarProvOllamaOnlineUpper
+                                    } else {
+                                        MsgKey::SidebarProvOllamaOfflineUpper
+                                    },
+                                )),
                         )
                         .child(
                             div()
                                 .id("ol-refresh-btn")
+                                .whitespace_nowrap()
                                 .px(px(7.))
                                 .py(px(3.))
                                 .rounded(px(theme::RADIUS_SM))
@@ -2370,7 +2567,7 @@ fn render_ollama_card(
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.trigger_discovery(cx);
                                 }))
-                                .child("Refresh"),
+                                .child(i18n::t(lang, MsgKey::CommonRefresh)),
                         ),
                 ),
         )
@@ -2383,7 +2580,7 @@ fn render_ollama_card(
                         .flex_1()
                         .min_w_0()
                         .child(field(
-                            "Ollama Base URL",
+                            i18n::t(lang, MsgKey::SidebarProvOllamaBaseUrl),
                             theme::styled_input(&wb.provider_inputs.ollama_base_url),
                         )),
                 )
@@ -2408,7 +2605,11 @@ fn render_ollama_card(
                         .text_size(px(theme::TEXT_2XS))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_muted())
-                        .child(format!("INSTALLED MODELS ({})", ol_models.len())),
+                        .child(i18n::t_fmt(
+                            lang,
+                            MsgKey::SidebarProvOllamaInstalledHdr,
+                            &[("count", &ol_count_str)],
+                        )),
                 )
                 .when(ol_models.is_empty(), |col| {
                     col.child(
@@ -2419,17 +2620,20 @@ fn render_ollama_card(
                             .bg(theme::bg_input())
                             .text_size(px(theme::TEXT_XS))
                             .text_color(theme::text_dim())
-                            .child(if ol_online {
-                                "No Ollama models installed yet — pull a vision model below."
-                            } else {
-                                "Ollama not reachable. Start Ollama or check Base URL."
-                            }),
+                            .child(i18n::t(
+                                lang,
+                                if ol_online {
+                                    MsgKey::SidebarProvOllamaEmptyOnline
+                                } else {
+                                    MsgKey::SidebarProvOllamaEmptyOffline
+                                },
+                            )),
                     )
                 })
                 .children(ol_models.iter().enumerate().map(|(ix, m)| {
                     let mname = m.name.clone();
                     let active = mname == cur_model;
-                    let sz = format_bytes_gb(m.size_bytes);
+                    let sz = format_bytes_gb_localized(m.size_bytes, lang);
                     div()
                         .id(("ol-model-card", ix))
                         .w_full()
@@ -2464,7 +2668,11 @@ fn render_ollama_card(
                             );
                             this.provider_banner = Some((
                                 BannerKind::Success,
-                                format!("Active Ollama model set to {mname}."),
+                                i18n::t_fmt(
+                                    this.resolved_language,
+                                    MsgKey::SidebarProvOllamaActiveModelToast,
+                                    &[("model", &mname)],
+                                ),
                             ));
                             this.refresh_all_snapshots(cx);
                         }))
@@ -2497,21 +2705,21 @@ fn render_ollama_card(
                                         .gap(px(4.))
                                         .when(m.capabilities.vision, |r| {
                                             r.child(cap_badge(
-                                                "VISION",
+                                                i18n::t(lang, MsgKey::SidebarProvOllamaBadgeVision),
                                                 theme::signal_live_bg(),
                                                 theme::signal_live_text(),
                                             ))
                                         })
                                         .when(m.capabilities.tools, |r| {
                                             r.child(cap_badge(
-                                                "TOOLS",
+                                                i18n::t(lang, MsgKey::SidebarProvOllamaBadgeTools),
                                                 theme::bg_pill(),
                                                 theme::text_secondary(),
                                             ))
                                         })
                                         .when(m.capabilities.thinking, |r| {
                                             r.child(cap_badge(
-                                                "THINK",
+                                                i18n::t(lang, MsgKey::SidebarProvOllamaBadgeThink),
                                                 theme::bg_pill(),
                                                 theme::text_secondary(),
                                             ))
@@ -2545,6 +2753,7 @@ fn render_ollama_card(
                     div()
                         .id("ol-pull-btn")
                         .flex_none()
+                        .whitespace_nowrap()
                         .h(px(32.))
                         .px(px(13.))
                         .rounded(px(theme::RADIUS_SM))
@@ -2576,7 +2785,11 @@ fn render_ollama_card(
                             if model.is_empty() {
                                 this.provider_banner = Some((
                                     BannerKind::Error,
-                                    "Enter an Ollama model tag to pull (e.g. qwen2.5vl:7b).".into(),
+                                    i18n::t(
+                                        this.resolved_language,
+                                        MsgKey::SidebarProvOllamaPullEmptyErr,
+                                    )
+                                    .into_owned(),
                                 ));
                                 cx.notify();
                                 return;
@@ -2593,7 +2806,11 @@ fn render_ollama_card(
                             this.ollama_pulling = true;
                             this.provider_banner = Some((
                                 BannerKind::Info,
-                                format!("Pulling Ollama model {model}…"),
+                                i18n::t_fmt(
+                                    this.resolved_language,
+                                    MsgKey::SidebarProvOllamaPullingToast,
+                                    &[("model", &model)],
+                                ),
                             ));
                             cx.notify();
                             cx.spawn(async move |_, cx| {
@@ -2609,7 +2826,11 @@ fn render_ollama_card(
                                         Ok(_) => {
                                             this.provider_banner = Some((
                                                 BannerKind::Success,
-                                                "Ollama model pull completed.".into(),
+                                                i18n::t(
+                                                    this.resolved_language,
+                                                    MsgKey::SidebarProvOllamaPulledToast,
+                                                )
+                                                .into_owned(),
                                             ));
                                             this.trigger_discovery(cx);
                                         }
@@ -2622,10 +2843,18 @@ fn render_ollama_card(
                             })
                             .detach();
                         }))
-                        .child(if wb.ollama_pulling { "Pulling…" } else { "Pull" }),
+                        .child(i18n::t(
+                            lang,
+                            if wb.ollama_pulling {
+                                MsgKey::SidebarProvOllamaPullingBtn
+                            } else {
+                                MsgKey::SidebarProvOllamaPullBtn
+                            },
+                        )),
                 ),
         )
         .child(provider_card_footer(
+            lang,
             wb.provider_testing,
             ProviderId::Ollama,
             cx,
@@ -2634,8 +2863,9 @@ fn render_ollama_card(
 
 #[allow(clippy::too_many_arguments)]
 fn render_model_dropdown(
+    lang: ResolvedLanguage,
     id_prefix: &'static str,
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
     right_action: Option<gpui::AnyElement>,
     display_label: &str,
     current_id: &str,
@@ -2660,12 +2890,13 @@ fn render_model_dropdown(
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(6.))
                 .child(
                     div()
                         .text_size(px(theme::TEXT_XS))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_muted())
-                        .child(label),
+                        .child(label.into()),
                 )
                 .child(
                     div()
@@ -2677,6 +2908,7 @@ fn render_model_dropdown(
                             r.child(
                                 div()
                                     .id((id_prefix, 900usize))
+                                    .whitespace_nowrap()
                                     .px(px(6.))
                                     .py(px(2.))
                                     .rounded(px(4.))
@@ -2688,7 +2920,14 @@ fn render_model_dropdown(
                                         s.bg(theme::bg_white_06()).text_color(theme::text_white())
                                     })
                                     .on_click(on_toggle_custom)
-                                    .child(if custom_mode { "Dropdown" } else { "Custom" }),
+                                    .child(i18n::t(
+                                        lang,
+                                        if custom_mode {
+                                            MsgKey::SidebarProvDropdownBtn
+                                        } else {
+                                            MsgKey::SidebarProvCustomBtn
+                                        },
+                                    )),
                             )
                         }),
                 ),
@@ -2817,7 +3056,7 @@ fn render_model_dropdown(
                     .py(px(8.))
                     .text_size(px(theme::TEXT_XS))
                     .text_color(theme::text_dim())
-                    .child("No models discovered — click Custom to type any model ID."),
+                    .child(i18n::t(lang, MsgKey::SidebarProvNoModelsHint)),
             );
         }
 
@@ -2849,6 +3088,7 @@ fn render_model_dropdown(
 }
 
 fn provider_card_footer(
+    lang: ResolvedLanguage,
     testing: bool,
     provider: ProviderId,
     cx: &mut Context<VersyxDeskWorkbench>,
@@ -2862,7 +3102,9 @@ fn provider_card_footer(
             div()
                 .id("prov-save-use")
                 .flex_1()
+                .min_w_0()
                 .h(px(32.))
+                .px(px(8.))
                 .rounded(px(theme::RADIUS_SM))
                 .bg(theme::btn_primary_bg())
                 .border_1()
@@ -2882,12 +3124,18 @@ fn provider_card_footer(
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.save_provider_settings(window, cx);
                 }))
-                .child("Save & Use"),
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(i18n::t(lang, MsgKey::SidebarProvSaveUse)),
+                ),
         )
         .child(
             div()
                 .id("prov-test-btn")
                 .flex_none()
+                .whitespace_nowrap()
                 .h(px(32.))
                 .px(px(13.))
                 .rounded(px(theme::RADIUS_SM))
@@ -2911,13 +3159,20 @@ fn provider_card_footer(
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.test_provider_connection(provider, window, cx);
                 }))
-                .child(if testing { "Testing…" } else { "Test" }),
+                .child(i18n::t(
+                    lang,
+                    if testing {
+                        MsgKey::SidebarProvTesting
+                    } else {
+                        MsgKey::SidebarProvTest
+                    },
+                )),
         )
 }
 
 fn seg_btn(
     id: (&'static str, usize),
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
@@ -2954,12 +3209,17 @@ fn seg_btn(
                 } else {
                     theme::text_muted()
                 })
-                .child(label),
+                .child(label.into()),
         )
 }
 
-fn cap_badge(label: &'static str, bg: gpui::Hsla, fg: gpui::Hsla) -> impl IntoElement {
+fn cap_badge(
+    label: impl Into<gpui::SharedString>,
+    bg: gpui::Hsla,
+    fg: gpui::Hsla,
+) -> impl IntoElement {
     div()
+        .whitespace_nowrap()
         .px(px(5.))
         .py(px(1.))
         .rounded(px(theme::RADIUS_XS))
@@ -2968,10 +3228,10 @@ fn cap_badge(label: &'static str, bg: gpui::Hsla, fg: gpui::Hsla) -> impl IntoEl
         .text_size(px(theme::TEXT_2XS))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(fg)
-        .child(label)
+        .child(label.into())
 }
 
-fn field(label: &'static str, control: impl IntoElement) -> impl IntoElement {
+fn field(label: impl Into<gpui::SharedString>, control: impl IntoElement) -> impl IntoElement {
     div()
         .w_full()
         .min_w_0()
@@ -2983,7 +3243,45 @@ fn field(label: &'static str, control: impl IntoElement) -> impl IntoElement {
                 .text_size(px(theme::TEXT_XS))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme::text_muted())
-                .child(label),
+                .child(label.into()),
         )
         .child(control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_timeout_preset_localized, format_timeout_summary_localized};
+    use versyxdesk_core::i18n::ResolvedLanguage;
+
+    #[test]
+    fn timeout_summary_and_preset_format_cleanly_without_unreplaced_placeholders() {
+        let en = ResolvedLanguage::ENGLISH;
+        let pseudo = ResolvedLanguage::pseudo();
+
+        assert_eq!(format_timeout_summary_localized(0, en), "Unlimited");
+        assert_eq!(format_timeout_summary_localized(15 * 60_000, en), "15 min");
+        assert_eq!(format_timeout_summary_localized(60 * 60_000, en), "1 hour");
+        assert_eq!(format_timeout_summary_localized(120 * 60_000, en), "2 hours");
+        assert_eq!(format_timeout_summary_localized(90 * 60_000, en), "1h 30m");
+
+        assert_eq!(format_timeout_preset_localized(0, en), "Unlimited");
+        assert_eq!(format_timeout_preset_localized(15 * 60_000, en), "15m");
+        assert_eq!(format_timeout_preset_localized(60 * 60_000, en), "1h");
+        assert_eq!(format_timeout_preset_localized(120 * 60_000, en), "2h");
+
+        for ms in [0, 15 * 60_000, 60 * 60_000, 90 * 60_000, 120 * 60_000] {
+            let s = format_timeout_summary_localized(ms, pseudo);
+            let p = format_timeout_preset_localized(ms, pseudo);
+            assert!(
+                !s.contains('{') && !s.contains('}'),
+                "unreplaced placeholder in summary for {ms}ms: {s}"
+            );
+            assert!(
+                !p.contains('{') && !p.contains('}'),
+                "unreplaced placeholder in preset for {ms}ms: {p}"
+            );
+            assert!(s.starts_with('[') && s.ends_with(']'));
+            assert!(p.starts_with('[') && p.ends_with(']'));
+        }
+    }
 }

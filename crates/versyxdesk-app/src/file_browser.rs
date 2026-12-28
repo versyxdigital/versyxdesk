@@ -25,6 +25,10 @@ use std::time::Instant;
 use versyxdesk_core::desktop::native_proto::{
     RemoteBrowseEntry, RemoteBrowseRootKind, TokenRole,
 };
+use versyxdesk_core::i18n::{
+    MsgKey, ResolvedLanguage, format_datetime_short, format_decimal, format_integer, t, t_fmt,
+    t_plural,
+};
 use versyxdesk_core::types::{HostProtocol, SessionInfo};
 
 /// Splits a normalized Windows directory path (`C:\Users\Alice\Desktop`) into clickable
@@ -121,42 +125,53 @@ pub fn filter_and_sort_browse_entries(
     out
 }
 
-pub fn format_browse_bytes(bytes: u64) -> String {
+pub fn format_browse_bytes_for_locale(bytes: u64, lang: ResolvedLanguage) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
     const GB: f64 = MB * 1024.0;
     if bytes as f64 >= GB {
-        format!("{:.2} GB", bytes as f64 / GB)
+        format!("{} GB", format_decimal(lang.locale, bytes as f64 / GB, 2))
     } else if bytes as f64 >= MB {
-        format!("{:.1} MB", bytes as f64 / MB)
+        format!("{} MB", format_decimal(lang.locale, bytes as f64 / MB, 1))
     } else if bytes as f64 >= KB {
-        format!("{:.1} KB", bytes as f64 / KB)
+        format!("{} KB", format_decimal(lang.locale, bytes as f64 / KB, 1))
     } else {
-        format!("{bytes} B")
+        format!("{} B", format_integer(lang.locale, bytes))
     }
 }
 
-pub fn format_browse_modified_ms(ms: i64) -> String {
+pub fn format_browse_modified_ms_for_locale(ms: i64, lang: ResolvedLanguage) -> String {
     if ms <= 0 {
         return "—".to_string();
     }
     chrono::DateTime::from_timestamp_millis(ms)
-        .map(|dt| {
-            dt.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M")
-                .to_string()
-        })
+        .map(|dt| format_datetime_short(lang.locale, dt.with_timezone(&chrono::Local).naive_local()))
         .unwrap_or_else(|| "—".to_string())
 }
 
-fn root_kind_badge(kind: RemoteBrowseRootKind) -> &'static str {
+fn root_kind_badge(kind: RemoteBrowseRootKind, lang: ResolvedLanguage) -> Option<String> {
     match kind {
-        RemoteBrowseRootKind::Transfers => "DEFAULT",
+        RemoteBrowseRootKind::Transfers => Some(t(lang, MsgKey::FilesBadgeDefault).into_owned()),
         RemoteBrowseRootKind::Desktop
         | RemoteBrowseRootKind::Downloads
         | RemoteBrowseRootKind::Documents
-        | RemoteBrowseRootKind::Home => "",
-        RemoteBrowseRootKind::Drive => "DRIVE",
+        | RemoteBrowseRootKind::Home
+        | RemoteBrowseRootKind::Drive => None,
+    }
+}
+
+fn localized_root_label(
+    kind: RemoteBrowseRootKind,
+    raw_label: &str,
+    lang: ResolvedLanguage,
+) -> String {
+    match kind {
+        RemoteBrowseRootKind::Transfers => t(lang, MsgKey::FilesRootTransfers).into_owned(),
+        RemoteBrowseRootKind::Desktop => t(lang, MsgKey::FilesRootDesktop).into_owned(),
+        RemoteBrowseRootKind::Downloads => t(lang, MsgKey::FilesRootDownloads).into_owned(),
+        RemoteBrowseRootKind::Documents => t(lang, MsgKey::FilesRootDocuments).into_owned(),
+        RemoteBrowseRootKind::Home => t(lang, MsgKey::FilesRootHome).into_owned(),
+        RemoteBrowseRootKind::Drive => raw_label.to_string(),
     }
 }
 
@@ -176,6 +191,7 @@ pub fn render_file_browser_modal(
         return None;
     }
 
+    let lang = wb.resolved_language;
     let is_owner = !matches!(info.token_role, Some(role) if role != TokenRole::Owner);
     let can_browse =
         info.connected && info.file_browser_supported && is_owner && info.file_browser_allowed;
@@ -299,9 +315,10 @@ pub fn render_file_browser_modal(
                                             .text_size(px(theme::TEXT_SM))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::text_white())
-                                            .child(format!(
-                                                "Remote File Browser · {}",
-                                                info.host_name
+                                            .child(t_fmt(
+                                                lang,
+                                                MsgKey::FilesTitle,
+                                                &[("host", info.host_name.as_str())],
                                             )),
                                     ),
                             )
@@ -316,6 +333,8 @@ pub fn render_file_browser_modal(
                                         row.child(
                                             div()
                                                 .id("fb-open-shell-here")
+                                                .flex_none()
+                                                .whitespace_nowrap()
                                                 .h(px(26.))
                                                 .px(px(8.))
                                                 .rounded(px(theme::RADIUS_SM))
@@ -347,12 +366,16 @@ pub fn render_file_browser_modal(
                                                     Icon::new(IconName::SquareTerminal)
                                                         .size(px(12.)),
                                                 )
-                                                .child("Open Shell Here"),
+                                                .child(
+                                                    t(lang, MsgKey::FilesOpenShellHere)
+                                                        .into_owned(),
+                                                ),
                                         )
                                     })
                                     .child(
                                         div()
                                             .id("fb-close")
+                                            .flex_none()
                                             .size(px(26.))
                                             .rounded(px(theme::RADIUS_SM))
                                             .flex()
@@ -374,26 +397,26 @@ pub fn render_file_browser_modal(
                     // ---------------- BODY ----------------
                     .child(if !info.connected {
                         render_fb_gate(
-                            "Session Disconnected",
-                            "Reconnect to the remote Windows host before browsing its filesystem.",
+                            t(lang, MsgKey::CommonSessionDisconnected).into_owned(),
+                            t(lang, MsgKey::FilesDisconnectedBody).into_owned(),
                             None,
                         )
                     } else if !info.file_browser_supported {
                         render_fb_gate(
-                            "Host Upgrade Required",
-                            "Remote File Browser and recursive folder sync require VersyxDesk-Host v0.1.28 or later.",
+                            t(lang, MsgKey::CommonHostUpgradeRequired).into_owned(),
+                            t(lang, MsgKey::FilesUpgradeBody).into_owned(),
                             None,
                         )
                     } else if !is_owner {
                         render_fb_gate(
-                            "Primary Owner Token Required",
-                            "Remote File Browser is restricted to the primary Owner access token and is never exposed to guest or AI tokens.",
+                            t(lang, MsgKey::CommonOwnerTokenRequired).into_owned(),
+                            t(lang, MsgKey::FilesOwnerOnlyBody).into_owned(),
                             None,
                         )
                     } else if !info.file_browser_allowed {
                         render_fb_gate(
-                            "Remote File Browser Disabled on Host",
-                            "Remote File Browser is strictly opt-in. Open the Host Card on the remote Windows PC → Settings → enable \"Allow remote file browser\". This view refreshes automatically once enabled.",
+                            t(lang, MsgKey::FilesDisabledTitle).into_owned(),
+                            t(lang, MsgKey::FilesDisabledBody).into_owned(),
                             wb.file_browser_error.clone(),
                         )
                     } else {
@@ -444,7 +467,10 @@ pub fn render_file_browser_modal(
                                                     .text_size(px(10.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme::text_dim())
-                                                    .child("QUICK PLACES"),
+                                                    .child(
+                                                        t(lang, MsgKey::FilesQuickPlaces)
+                                                            .into_owned(),
+                                                    ),
                                             )
                                             .children(quick_places.into_iter().enumerate().map(
                                                 |(ix, root)| {
@@ -454,7 +480,12 @@ pub fn render_file_browser_modal(
                                                             p.eq_ignore_ascii_case(&root.path)
                                                         });
                                                     let target_path = root.path.clone();
-                                                    let badge = root_kind_badge(root.kind);
+                                                    let badge = root_kind_badge(root.kind, lang);
+                                                    let display_label = localized_root_label(
+                                                        root.kind,
+                                                        &root.label,
+                                                        lang,
+                                                    );
                                                     div()
                                                         .id(("fb-quick", ix))
                                                         .w_full()
@@ -514,17 +545,18 @@ pub fn render_file_browser_modal(
                                                                         } else {
                                                                             theme::text_secondary()
                                                                         })
-                                                                        .child(root.label),
+                                                                        .child(display_label),
                                                                 ),
                                                         )
-                                                        .when(!badge.is_empty(), |r| {
+                                                        .when_some(badge, |r, badge_text| {
                                                             r.child(
                                                                 div()
                                                                     .flex_none()
+                                                                    .whitespace_nowrap()
                                                                     .font_family(theme::MONO_FONT)
                                                                     .text_size(px(9.))
                                                                     .text_color(theme::text_dim())
-                                                                    .child(badge),
+                                                                    .child(badge_text),
                                                             )
                                                         })
                                                 },
@@ -544,7 +576,10 @@ pub fn render_file_browser_modal(
                                                         .text_size(px(10.))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(theme::text_dim())
-                                                        .child("LOCAL DRIVES"),
+                                                        .child(
+                                                            t(lang, MsgKey::FilesLocalDrives)
+                                                                .into_owned(),
+                                                        ),
                                                 )
                                                 .children(drives.into_iter().enumerate().map(
                                                     |(ix, root)| {
@@ -662,9 +697,14 @@ pub fn render_file_browser_modal(
                                                                 },
                                                             ))
                                                     })
-                                                    .tooltip(|window, cx| {
-                                                        Tooltip::new("Parent folder")
-                                                            .build(window, cx)
+                                                    .tooltip({
+                                                        let parent_tip =
+                                                            t(lang, MsgKey::FilesParentFolderTip)
+                                                                .into_owned();
+                                                        move |window, cx| {
+                                                            Tooltip::new(parent_tip.clone())
+                                                                .build(window, cx)
+                                                        }
                                                     })
                                                     .child(
                                                         Icon::new(VersyxIcon::ArrowUp).size(px(12.)),
@@ -813,9 +853,14 @@ pub fn render_file_browser_modal(
                                                         s.bg(theme::bg_hover())
                                                             .text_color(theme::text_white())
                                                     })
-                                                    .tooltip(|window, cx| {
-                                                        Tooltip::new("Refresh folder")
-                                                            .build(window, cx)
+                                                    .tooltip({
+                                                        let refresh_tip =
+                                                            t(lang, MsgKey::FilesRefreshFolderTip)
+                                                                .into_owned();
+                                                        move |window, cx| {
+                                                            Tooltip::new(refresh_tip.clone())
+                                                                .build(window, cx)
+                                                        }
                                                     })
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.refresh_remote_file_browser(window, cx);
@@ -840,12 +885,13 @@ pub fn render_file_browser_modal(
                                             .border_b_1()
                                             .border_color(theme::border_subtle())
                                             .flex()
+                                            .flex_wrap()
                                             .items_center()
                                             .gap(px(6.))
                                             .child(
                                                 div()
                                                     .flex_1()
-                                                    .min_w_0()
+                                                    .min_w(px(140.))
                                                     .child(
                                                         <Input as gpui::Styled>::h(
                                                             Input::new(
@@ -863,6 +909,7 @@ pub fn render_file_browser_modal(
                                                 div()
                                                     .id("fb-new-folder-btn")
                                                     .flex_none()
+                                                    .whitespace_nowrap()
                                                     .h(px(26.))
                                                     .px(px(8.))
                                                     .rounded(px(theme::RADIUS_SM))
@@ -898,7 +945,10 @@ pub fn render_file_browser_modal(
                                                         Icon::new(VersyxIcon::FolderPlus)
                                                             .size(px(12.)),
                                                     )
-                                                    .child("New Folder")
+                                                    .child(
+                                                        t(lang, MsgKey::FilesNewFolder)
+                                                            .into_owned(),
+                                                    )
                                             })
                                             .child({
                                                 let has_dir =
@@ -907,6 +957,7 @@ pub fn render_file_browser_modal(
                                                 div()
                                                     .id("fb-upload-files")
                                                     .flex_none()
+                                                    .whitespace_nowrap()
                                                     .h(px(26.))
                                                     .px(px(8.))
                                                     .rounded(px(theme::RADIUS_SM))
@@ -934,7 +985,10 @@ pub fn render_file_browser_modal(
                                                                 },
                                                             ))
                                                     })
-                                                    .child("Upload Files")
+                                                    .child(
+                                                        t(lang, MsgKey::FilesUploadFiles)
+                                                            .into_owned(),
+                                                    )
                                             })
                                             .child({
                                                 let has_dir = current_path.is_some()
@@ -944,6 +998,7 @@ pub fn render_file_browser_modal(
                                                 div()
                                                     .id("fb-upload-folder")
                                                     .flex_none()
+                                                    .whitespace_nowrap()
                                                     .h(px(26.))
                                                     .px(px(8.))
                                                     .rounded(px(theme::RADIUS_SM))
@@ -973,7 +1028,10 @@ pub fn render_file_browser_modal(
                                                                 },
                                                             ))
                                                     })
-                                                    .child("Upload Folder")
+                                                    .child(
+                                                        t(lang, MsgKey::FilesUploadFolder)
+                                                            .into_owned(),
+                                                    )
                                             }),
                                     )
                                     // Inline New Folder composer
@@ -1010,6 +1068,7 @@ pub fn render_file_browser_modal(
                                                     div()
                                                         .id("fb-create-folder-confirm")
                                                         .flex_none()
+                                                        .whitespace_nowrap()
                                                         .h(px(26.))
                                                         .px(px(10.))
                                                         .rounded(px(theme::RADIUS_SM))
@@ -1030,12 +1089,13 @@ pub fn render_file_browser_modal(
                                                                 );
                                                             },
                                                         ))
-                                                        .child("Create"),
+                                                        .child(t(lang, MsgKey::CommonCreate).into_owned()),
                                                 )
                                                 .child(
                                                     div()
                                                         .id("fb-create-folder-cancel")
                                                         .flex_none()
+                                                        .whitespace_nowrap()
                                                         .h(px(26.))
                                                         .px(px(8.))
                                                         .rounded(px(theme::RADIUS_SM))
@@ -1061,7 +1121,7 @@ pub fn render_file_browser_modal(
                                                                 cx.notify();
                                                             },
                                                         ))
-                                                        .child("Cancel"),
+                                                        .child(t(lang, MsgKey::CommonCancel).into_owned()),
                                                 ),
                                         )
                                     })
@@ -1117,7 +1177,13 @@ pub fn render_file_browser_modal(
                                                                 div()
                                                                     .text_size(px(theme::TEXT_XS))
                                                                     .text_color(theme::text_muted())
-                                                                    .child("Loading remote directory…"),
+                                                                    .child(
+                                                                        t(
+                                                                            lang,
+                                                                            MsgKey::FilesLoadingDir,
+                                                                        )
+                                                                        .into_owned(),
+                                                                    ),
                                                             )
                                                             .into_any_element()
                                                     } else if filtered_entries.is_empty() {
@@ -1134,17 +1200,32 @@ pub fn render_file_browser_modal(
                                                                     .text_color(
                                                                         theme::text_secondary(),
                                                                     )
-                                                                    .child(if filter_query.trim().is_empty() {
-                                                                        "Folder is empty"
-                                                                    } else {
-                                                                        "No matching entries"
-                                                                    }),
+                                                                    .child(
+                                                                        t(
+                                                                            lang,
+                                                                            if filter_query
+                                                                                .trim()
+                                                                                .is_empty()
+                                                                            {
+                                                                                MsgKey::FilesEmptyFolder
+                                                                            } else {
+                                                                                MsgKey::FilesNoMatches
+                                                                            },
+                                                                        )
+                                                                        .into_owned(),
+                                                                    ),
                                                             )
                                                             .child(
                                                                 div()
                                                                     .text_size(px(theme::TEXT_2XS))
                                                                     .text_color(theme::text_dim())
-                                                                    .child("Use Upload Files or Upload Folder to copy items directly here."),
+                                                                    .child(
+                                                                        t(
+                                                                            lang,
+                                                                            MsgKey::FilesEmptyHint,
+                                                                        )
+                                                                        .into_owned(),
+                                                                    ),
                                                             )
                                                             .into_any_element()
                                                     } else {
@@ -1204,23 +1285,33 @@ pub fn render_file_browser_modal(
                                     .child(if let Some(ref op) = wb.file_browser_busy_op {
                                         op.clone()
                                     } else if can_browse {
-                                        let trunc = if wb.file_browser_truncated {
-                                            " · Truncated at host cap"
-                                        } else {
-                                            ""
-                                        };
                                         if shown_entries == total_entries {
-                                            format!(
-                                                "{total_entries} item(s){trunc} · Symlinks & junctions skipped"
+                                            t_plural(
+                                                lang,
+                                                if wb.file_browser_truncated {
+                                                    MsgKey::FilesFooterItemsTrunc
+                                                } else {
+                                                    MsgKey::FilesFooterItems
+                                                },
+                                                total_entries as u64,
+                                                &[],
                                             )
                                         } else {
-                                            format!(
-                                                "Showing {shown_entries} of {total_entries} item(s){trunc}"
+                                            let shown_str =
+                                                format_integer(lang.locale, shown_entries as u64);
+                                            t_plural(
+                                                lang,
+                                                if wb.file_browser_truncated {
+                                                    MsgKey::FilesFooterFilteredTrunc
+                                                } else {
+                                                    MsgKey::FilesFooterFiltered
+                                                },
+                                                total_entries as u64,
+                                                &[("shown", shown_str.as_str())],
                                             )
                                         }
                                     } else {
-                                        "Interactive user scope · Owner-only · Zero MCP exposure"
-                                            .to_string()
+                                        t(lang, MsgKey::FilesFooterScope).into_owned()
                                     }),
                             )
                             .when(active_xfer_count > 0, |bar| {
@@ -1228,6 +1319,7 @@ pub fn render_file_browser_modal(
                                     div()
                                         .id("fb-view-transfers")
                                         .flex_none()
+                                        .whitespace_nowrap()
                                         .px(px(8.))
                                         .py(px(2.))
                                         .rounded(px(theme::RADIUS_XS))
@@ -1245,8 +1337,11 @@ pub fn render_file_browser_modal(
                                             this.sidebar_tab = theme::SidebarTab::Controls;
                                             cx.notify();
                                         }))
-                                        .child(format!(
-                                            "{active_xfer_count} active transfer(s) →"
+                                        .child(t_plural(
+                                            lang,
+                                            MsgKey::FilesActiveTransfers,
+                                            active_xfer_count as u64,
+                                            &[],
                                         )),
                                 )
                             }),
@@ -1265,6 +1360,7 @@ fn render_browse_entry_row(
     now: Instant,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let is_renaming = wb.file_browser_renaming_entry.as_deref() == Some(entry.name.as_str());
     let is_delete_armed = wb
         .file_browser_pending_delete
@@ -1306,6 +1402,7 @@ fn render_browse_entry_row(
                 div()
                     .id(("fb-rename-save", ix))
                     .flex_none()
+                    .whitespace_nowrap()
                     .px(px(8.))
                     .py(px(3.))
                     .rounded(px(theme::RADIUS_XS))
@@ -1318,12 +1415,13 @@ fn render_browse_entry_row(
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.submit_remote_rename_entry(window, cx);
                     }))
-                    .child("Save"),
+                    .child(t(lang, MsgKey::CommonSave).into_owned()),
             )
             .child(
                 div()
                     .id(("fb-rename-cancel", ix))
                     .flex_none()
+                    .whitespace_nowrap()
                     .px(px(6.))
                     .py(px(3.))
                     .rounded(px(theme::RADIUS_XS))
@@ -1335,7 +1433,7 @@ fn render_browse_entry_row(
                         this.file_browser_renaming_entry = None;
                         cx.notify();
                     }))
-                    .child("Cancel"),
+                    .child(t(lang, MsgKey::CommonCancel).into_owned()),
             )
             .into_any_element();
     }
@@ -1420,7 +1518,7 @@ fn render_browse_entry_row(
                             .font_family(theme::MONO_FONT)
                             .text_size(px(9.))
                             .text_color(theme::amber_200())
-                            .child("LINK"),
+                            .child(t(lang, MsgKey::FilesBadgeLink).into_owned()),
                     )
                 }),
         )
@@ -1428,32 +1526,37 @@ fn render_browse_entry_row(
         .child(
             div()
                 .flex_none()
-                .w(px(176.))
+                .w(px(224.))
                 .flex()
                 .items_center()
                 .justify_end()
-                .gap(px(12.))
+                .gap(px(10.))
                 .child(
                     div()
-                        .w(px(66.))
+                        .w(px(74.))
+                        .truncate()
                         .text_right()
                         .font_family(theme::MONO_FONT)
                         .text_size(px(theme::TEXT_2XS))
                         .text_color(theme::text_dim())
                         .child(if entry.is_dir {
-                            "Folder".to_string()
+                            t(lang, MsgKey::FilesFolderType).into_owned()
                         } else {
-                            format_browse_bytes(entry.size)
+                            format_browse_bytes_for_locale(entry.size, lang)
                         }),
                 )
                 .child(
                     div()
-                        .w(px(98.))
+                        .w(px(140.))
+                        .truncate()
                         .text_right()
                         .font_family(theme::MONO_FONT)
                         .text_size(px(theme::TEXT_2XS))
                         .text_color(theme::text_dim())
-                        .child(format_browse_modified_ms(entry.modified_ms)),
+                        .child(format_browse_modified_ms_for_locale(
+                            entry.modified_ms,
+                            lang,
+                        )),
                 ),
         )
         // Right: Pull / Rename / Delete
@@ -1470,6 +1573,7 @@ fn render_browse_entry_row(
                     row.child(
                         div()
                             .id(("fb-pull", ix))
+                            .whitespace_nowrap()
                             .px(px(6.))
                             .py(px(2.))
                             .rounded(px(theme::RADIUS_XS))
@@ -1494,7 +1598,17 @@ fn render_browse_entry_row(
                                     );
                                 }
                             }))
-                            .child(if is_dir { "Pull Dir" } else { "Pull" }),
+                            .child(
+                                t(
+                                    lang,
+                                    if is_dir {
+                                        MsgKey::FilesPullDir
+                                    } else {
+                                        MsgKey::FilesPull
+                                    },
+                                )
+                                .into_owned(),
+                            ),
                     )
                 })
                 .when(can_act, |row| {
@@ -1503,6 +1617,7 @@ fn render_browse_entry_row(
                     row.child(
                         div()
                             .id(("fb-rename", ix))
+                            .whitespace_nowrap()
                             .px(px(6.))
                             .py(px(2.))
                             .rounded(px(theme::RADIUS_XS))
@@ -1513,11 +1628,12 @@ fn render_browse_entry_row(
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.start_remote_rename_entry(rename_name.clone(), window, cx);
                             }))
-                            .child("Rename"),
+                            .child(t(lang, MsgKey::CommonRename).into_owned()),
                     )
                     .child(
                         div()
                             .id(("fb-delete", ix))
+                            .whitespace_nowrap()
                             .px(px(6.))
                             .py(px(2.))
                             .rounded(px(theme::RADIUS_XS))
@@ -1548,7 +1664,17 @@ fn render_browse_entry_row(
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.arm_or_delete_remote_entry(delete_name.clone(), window, cx);
                             }))
-                            .child(if is_delete_armed { "Confirm?" } else { "Delete" }),
+                            .child(
+                                t(
+                                    lang,
+                                    if is_delete_armed {
+                                        MsgKey::CommonConfirmQuestion
+                                    } else {
+                                        MsgKey::CommonDelete
+                                    },
+                                )
+                                .into_owned(),
+                            ),
                     )
                 }),
         )
@@ -1556,8 +1682,8 @@ fn render_browse_entry_row(
 }
 
 fn render_fb_gate(
-    title: &'static str,
-    body: &'static str,
+    title: String,
+    body: String,
     error_banner: Option<String>,
 ) -> AnyElement {
     div()
@@ -1681,5 +1807,41 @@ mod tests {
         let filtered = filter_and_sort_browse_entries(&entries, "AL");
         let f_names: Vec<_> = filtered.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(f_names, vec!["Alpha.txt"]);
+    }
+
+    #[test]
+    fn localized_browse_formatters_and_root_labels_respect_locale_and_pseudo() {
+        use versyxdesk_core::i18n::Locale;
+
+        let en = ResolvedLanguage::ENGLISH;
+        let de = ResolvedLanguage::new(Locale::De);
+        let pseudo = ResolvedLanguage::pseudo();
+
+        assert_eq!(format_browse_bytes_for_locale(512, en), "512 B");
+        assert_eq!(format_browse_bytes_for_locale(1_536, en), "1.5 KB");
+        assert_eq!(format_browse_bytes_for_locale(1_536, de), "1,5 KB");
+        assert_eq!(format_browse_bytes_for_locale(2_621_440, de), "2,5 MB");
+        assert_eq!(format_browse_bytes_for_locale(1_610_612_736, en), "1.50 GB");
+        assert_eq!(format_browse_bytes_for_locale(1_610_612_736, de), "1,50 GB");
+
+        assert_eq!(format_browse_modified_ms_for_locale(0, en), "—");
+        let ts_ms = 1_766_925_240_000_i64; // 2025-12-28T12:34:00Z
+        let en_ts = format_browse_modified_ms_for_locale(ts_ms, en);
+        let de_ts = format_browse_modified_ms_for_locale(ts_ms, de);
+        assert!(en_ts.contains("AM") || en_ts.contains("PM"));
+        assert!(de_ts.contains('.'));
+
+        assert_eq!(
+            localized_root_label(RemoteBrowseRootKind::Desktop, "Desktop", en),
+            "Desktop"
+        );
+        assert!(
+            localized_root_label(RemoteBrowseRootKind::Downloads, "Downloads", pseudo)
+                .starts_with('[')
+        );
+        assert_eq!(
+            localized_root_label(RemoteBrowseRootKind::Drive, "C:\\", pseudo),
+            "C:\\"
+        );
     }
 }

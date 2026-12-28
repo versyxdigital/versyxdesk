@@ -1,8 +1,8 @@
 use crate::assets::VersyxIcon;
 use crate::markdown::{MarkdownVariant, render_markdown};
 use crate::sidebar::agent::{
-    distinct_step_output, format_duration_ms, format_time_hhmm, is_inspect_ui_step,
-    is_semantic_ui_step, stable_hash_id,
+    distinct_step_output, format_duration_ms_localized, format_time_hhmm_localized,
+    is_inspect_ui_step, is_semantic_ui_step, stable_hash_id,
 };
 use crate::state::VersyxDeskWorkbench;
 use crate::theme::{self, ActivityFilterKind, AgentSubView};
@@ -15,6 +15,7 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ElementExt as _, Icon, IconName};
 use versyxdesk_core::agent::runner::AGENT_RUNNER;
 use versyxdesk_core::desktop::coop::sanitize_single_line_text;
+use versyxdesk_core::i18n::{self, MsgKey, t, t_fmt};
 use versyxdesk_core::types::{
     AgentRunState, AgentStepRecord, AgentStepStatus, McpActivityRecord, McpActivityStatus,
     SessionInfo,
@@ -115,6 +116,7 @@ pub fn render_activity_view(
     active_info: Option<&SessionInfo>,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let filter_run_id = wb.activity_filter_run_id.as_deref();
     let is_executing = wb.is_activity_executing();
 
@@ -153,14 +155,22 @@ pub fn render_activity_view(
                 .as_deref()
                 .map(|s| sanitize_single_line_text(s, 20))
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Agent".to_string());
+                .unwrap_or_else(|| t(lang, MsgKey::ViewportDefaultAgent).into_owned());
             let goal = sanitize_single_line_text(&run.goal, 44);
             (lbl, goal)
         } else {
             let short = sanitize_single_line_text(frid, 8);
-            ("Execution".to_string(), format!("run {short}"))
+            (
+                t(lang, MsgKey::SidebarActivityExecFallback).into_owned(),
+                t_fmt(
+                    lang,
+                    MsgKey::SidebarActivityRunFallback,
+                    &[("id", short.as_str())],
+                ),
+            )
         }
     });
+    let total_count_s = i18n::format_integer(lang.locale, total_count as u64);
 
     div()
         .size_full()
@@ -203,12 +213,19 @@ pub fn render_activity_view(
                                     .gap(px(1.))
                                     .child(
                                         div()
+                                            .w_full()
+                                            .truncate()
                                             .font_family(theme::MONO_FONT)
                                             .text_size(px(10.))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme::signal_live_text())
-                                            .child(format!(
-                                                "FILTERED · {agent_lbl} ({total_count})"
+                                            .child(t_fmt(
+                                                lang,
+                                                MsgKey::SidebarActivityFilteredHeader,
+                                                &[
+                                                    ("agent", agent_lbl.as_str()),
+                                                    ("count", total_count_s.as_str()),
+                                                ],
                                             )),
                                     )
                                     .child(
@@ -229,6 +246,7 @@ pub fn render_activity_view(
                                     .child(
                                         div()
                                             .id("act-back-chat")
+                                            .whitespace_nowrap()
                                             .px(px(6.))
                                             .py(px(2.))
                                             .rounded(px(theme::RADIUS_XS))
@@ -243,11 +261,15 @@ pub fn render_activity_view(
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.set_agent_sub_view(AgentSubView::Chat, cx);
                                             }))
-                                            .child("← Chat"),
+                                            .child(
+                                                t(lang, MsgKey::SidebarActivityBackChat)
+                                                    .into_owned(),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .id("act-clear-filter")
+                                            .whitespace_nowrap()
                                             .px(px(6.))
                                             .py(px(2.))
                                             .rounded(px(theme::RADIUS_XS))
@@ -262,7 +284,10 @@ pub fn render_activity_view(
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.clear_activity_run_filter(cx);
                                             }))
-                                            .child("Show All"),
+                                            .child(
+                                                t(lang, MsgKey::SidebarActivityShowAll)
+                                                    .into_owned(),
+                                            ),
                                     ),
                             ),
                     )
@@ -272,38 +297,40 @@ pub fn render_activity_view(
                     div()
                         .w_full()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(6.))
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(3.))
                                 .child(activity_filter_pill(
                                     0,
-                                    "All",
+                                    t(lang, MsgKey::SidebarActivityFilterAll).into_owned(),
                                     ActivityFilterKind::All,
                                     wb.activity_filter_kind,
                                     cx,
                                 ))
                                 .child(activity_filter_pill(
                                     1,
-                                    "MCP Tools",
+                                    t(lang, MsgKey::SidebarActivityFilterTools).into_owned(),
                                     ActivityFilterKind::Tools,
                                     wb.activity_filter_kind,
                                     cx,
                                 ))
                                 .child(activity_filter_pill(
                                     2,
-                                    "Steps",
+                                    t(lang, MsgKey::SidebarActivityFilterSteps).into_owned(),
                                     ActivityFilterKind::Steps,
                                     wb.activity_filter_kind,
                                     cx,
                                 ))
                                 .child(activity_filter_pill(
                                     3,
-                                    "Errors",
+                                    t(lang, MsgKey::SidebarActivityFilterErrors).into_owned(),
                                     ActivityFilterKind::Errors,
                                     wb.activity_filter_kind,
                                     cx,
@@ -318,16 +345,21 @@ pub fn render_activity_view(
                                 .when(is_executing, |r| {
                                     r.child(
                                         div()
+                                            .flex_none()
                                             .size(px(6.))
                                             .rounded_full()
                                             .bg(theme::signal_live()),
                                     )
                                     .child(
                                         div()
+                                            .whitespace_nowrap()
                                             .font_family(theme::MONO_FONT)
                                             .text_size(px(10.))
                                             .text_color(theme::signal_live_text())
-                                            .child("LIVE"),
+                                            .child(
+                                                t(lang, MsgKey::SidebarActivityLiveBadge)
+                                                    .into_owned(),
+                                            ),
                                     )
                                 })
                                 .when(!is_executing, |r| {
@@ -336,7 +368,7 @@ pub fn render_activity_view(
                                             .font_family(theme::MONO_FONT)
                                             .text_size(px(10.))
                                             .text_color(theme::text_dim())
-                                            .child(format!("{total_count}")),
+                                            .child(total_count_s.clone()),
                                     )
                                 }),
                         ),
@@ -384,21 +416,30 @@ pub fn render_activity_view(
                                             )
                                             .child(
                                                 div()
+                                                    .text_center()
                                                     .text_size(px(theme::TEXT_SM))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::text_secondary())
-                                                    .child(if filter_run_id.is_some() {
-                                                        "No recorded tool calls or steps for this run"
-                                                    } else {
-                                                        "No execution activity yet"
-                                                    }),
+                                                    .child(
+                                                        t(
+                                                            lang,
+                                                            if filter_run_id.is_some() {
+                                                                MsgKey::SidebarActivityEmptyRun
+                                                            } else {
+                                                                MsgKey::SidebarActivityEmptyGlobal
+                                                            },
+                                                        )
+                                                        .into_owned(),
+                                                    ),
                                             )
                                             .child(
                                                 div()
+                                                    .text_center()
                                                     .text_size(px(theme::TEXT_XS))
                                                     .text_color(theme::text_dim())
                                                     .child(
-                                                        "Live MCP calls, tool arguments, results, and agent reasoning appear here without shifting Chat.",
+                                                        t(lang, MsgKey::SidebarActivityEmptyHint)
+                                                            .into_owned(),
                                                     ),
                                             ),
                                     )
@@ -424,7 +465,7 @@ pub fn render_activity_view(
 
 fn activity_filter_pill(
     ix: usize,
-    label: &'static str,
+    label: String,
     kind: ActivityFilterKind,
     current: ActivityFilterKind,
     cx: &mut Context<VersyxDeskWorkbench>,
@@ -432,6 +473,7 @@ fn activity_filter_pill(
     let active = kind == current;
     div()
         .id(("act-flt", ix))
+        .whitespace_nowrap()
         .px(px(7.))
         .py(px(2.5))
         .rounded(px(theme::RADIUS_SM))
@@ -468,6 +510,7 @@ fn render_mcp_activity_row(
     rec: &McpActivityRecord,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
+    let lang = wb.resolved_language;
     let key = format!("mcp:{}", rec.id);
     let key_hash = stable_hash_id(&key);
     let is_wait = rec.status == McpActivityStatus::AwaitingApproval;
@@ -488,11 +531,26 @@ fn render_mcp_activity_row(
         "desktop_inspect_ui" | "desktop_click_element" | "desktop_type_element"
     );
     let (status_txt, status_col) = match rec.status {
-        McpActivityStatus::AwaitingApproval => ("awaiting", theme::amber_300()),
-        McpActivityStatus::Running => ("running", theme::signal_live()),
-        McpActivityStatus::Completed => ("ok", theme::signal_live_text()),
-        McpActivityStatus::Denied => ("denied", theme::rose_300()),
-        McpActivityStatus::Error => ("error", theme::rose_300()),
+        McpActivityStatus::AwaitingApproval => (
+            t(lang, MsgKey::SidebarActivityStatusAwaiting).into_owned(),
+            theme::amber_300(),
+        ),
+        McpActivityStatus::Running => (
+            t(lang, MsgKey::SidebarActivityStatusRunning).into_owned(),
+            theme::signal_live(),
+        ),
+        McpActivityStatus::Completed => (
+            t(lang, MsgKey::SidebarActivityStatusOk).into_owned(),
+            theme::signal_live_text(),
+        ),
+        McpActivityStatus::Denied => (
+            t(lang, MsgKey::SidebarActivityStatusDenied).into_owned(),
+            theme::rose_300(),
+        ),
+        McpActivityStatus::Error => (
+            t(lang, MsgKey::SidebarActivityStatusError).into_owned(),
+            theme::rose_300(),
+        ),
     };
     let agent_lbl = rec
         .agent_label
@@ -500,8 +558,10 @@ fn render_mcp_activity_row(
         .map(|s| sanitize_single_line_text(s, 22))
         .filter(|s| !s.is_empty());
     let agent_dot = theme::agent_color_hsla(rec.agent_color.as_deref(), 0xff);
-    let dur_txt = rec.duration_ms.map(format_duration_ms);
-    let ts_txt = format_time_hhmm(&rec.timestamp);
+    let dur_txt = rec
+        .duration_ms
+        .map(|ms| format_duration_ms_localized(ms, lang));
+    let ts_txt = format_time_hhmm_localized(&rec.timestamp, lang);
     let key_toggle = key.clone();
     let aid_ok = rec.id.clone();
     let aid_no = rec.id.clone();
@@ -702,7 +762,10 @@ fn render_mcp_activity_row(
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(9.5))
                                         .text_color(theme::text_dim())
-                                        .child("ARGUMENTS"),
+                                        .child(
+                                            t(lang, MsgKey::SidebarActivitySectionArgs)
+                                                .into_owned(),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -737,7 +800,10 @@ fn render_mcp_activity_row(
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(9.5))
                                         .text_color(theme::text_dim())
-                                        .child("RESULT"),
+                                        .child(
+                                            t(lang, MsgKey::SidebarActivitySectionResult)
+                                                .into_owned(),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -794,7 +860,7 @@ fn render_mcp_activity_row(
                                     this.refresh_all_snapshots(cx);
                                 }
                             }))
-                            .child("Approve"),
+                            .child(t(lang, MsgKey::CommonApprove).into_owned()),
                     )
                     .child(
                         div()
@@ -820,7 +886,7 @@ fn render_mcp_activity_row(
                                     this.refresh_all_snapshots(cx);
                                 }
                             }))
-                            .child("Deny"),
+                            .child(t(lang, MsgKey::CommonDeny).into_owned()),
                     ),
             )
         })
@@ -833,6 +899,7 @@ fn render_agent_step_row(
     step: &AgentStepRecord,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
+    let lang = wb.resolved_language;
     let key = format!("step:{}:{}", run.run_id, step.id);
     let key_hash = stable_hash_id(&key);
     let thought_text = step
@@ -857,14 +924,12 @@ fn render_agent_step_row(
         default_open
     };
 
+    let step_fallback = match step.status {
+        AgentStepStatus::Thinking => t(lang, MsgKey::SidebarActivityStepObserving),
+        _ => t(lang, MsgKey::SidebarActivityStepFallback),
+    };
     let step_action = sanitize_single_line_text(
-        match step.status {
-            AgentStepStatus::Thinking => step
-                .action_summary
-                .as_deref()
-                .unwrap_or("Observing & planning…"),
-            _ => step.action_summary.as_deref().unwrap_or("Step"),
-        },
+        step.action_summary.as_deref().unwrap_or(step_fallback.as_ref()),
         180,
     );
     let is_inspect_ui = is_inspect_ui_step(step);
@@ -878,7 +943,9 @@ fn render_agent_step_row(
             (IconName::LoaderCircle, theme::signal_live())
         }
     };
-    let dur_label = step.duration_ms.map(format_duration_ms);
+    let dur_label = step
+        .duration_ms
+        .map(|ms| format_duration_ms_localized(ms, lang));
     let agent_lbl = run
         .agent_label
         .as_deref()
@@ -993,7 +1060,7 @@ fn render_agent_step_row(
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(9.5))
                                     .text_color(theme::text_secondary())
-                                    .child("UI"),
+                                    .child(t(lang, MsgKey::SidebarActivityBadgeUi).into_owned()),
                             )
                         })
                         .child(
@@ -1059,7 +1126,10 @@ fn render_agent_step_row(
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(9.5))
                                         .text_color(theme::text_dim())
-                                        .child("REASONING"),
+                                        .child(
+                                            t(lang, MsgKey::SidebarActivitySectionReasoning)
+                                                .into_owned(),
+                                        ),
                                 )
                                 .child(render_markdown(
                                     key_hash.wrapping_add(1),
@@ -1081,7 +1151,10 @@ fn render_agent_step_row(
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(9.5))
                                         .text_color(theme::text_dim())
-                                        .child("OUTPUT"),
+                                        .child(
+                                            t(lang, MsgKey::SidebarActivitySectionOutput)
+                                                .into_owned(),
+                                        ),
                                 )
                                 .child(render_markdown(
                                     key_hash.wrapping_add(2),
@@ -1144,7 +1217,7 @@ fn render_agent_step_row(
                                 AGENT_RUNNER.resolve_approval(&approve_step_id, true);
                                 this.refresh_all_snapshots(cx);
                             }))
-                            .child("Approve"),
+                            .child(t(lang, MsgKey::CommonApprove).into_owned()),
                     )
                     .child(
                         div()
@@ -1168,7 +1241,7 @@ fn render_agent_step_row(
                                 AGENT_RUNNER.resolve_approval(&deny_step_id, false);
                                 this.refresh_all_snapshots(cx);
                             }))
-                            .child("Skip"),
+                            .child(t(lang, MsgKey::SidebarActivitySkip).into_owned()),
                     ),
             )
         })

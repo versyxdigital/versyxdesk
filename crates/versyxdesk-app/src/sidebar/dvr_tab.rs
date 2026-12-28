@@ -1,7 +1,10 @@
 use crate::assets::VersyxIcon;
 use crate::state::{VersyxDeskWorkbench, ViewportDrawTarget};
 use crate::theme;
-use versyxdesk_core::types::{DvrExportFormat, SessionInfo, TimelineActionHighlight};
+use versyxdesk_core::i18n::{self, MsgKey, ResolvedLanguage};
+use versyxdesk_core::types::{
+    ActionSource, DvrExportFormat, SessionInfo, TimelineActionHighlight,
+};
 use gpui::{
     AnyElement, Context, Corners, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
@@ -21,41 +24,136 @@ const DVR_EXPORT_FORMATS: [(DvrExportFormat, &str); 4] = [
     (DvrExportFormat::Markdown, "Markdown"),
 ];
 
-const DVR_EXPORT_PACES: [(u32, &str); 3] = [(500, "0.5s"), (850, "0.85s"), (1200, "1.2s")];
+const DVR_EXPORT_PACES: [u32; 3] = [500, 850, 1200];
 
-const DVR_EXPORT_RESOLUTIONS: [(u32, &str, &str); 3] = [
-    (640, "640w", "Compact (640px max width — smallest files)"),
-    (1280, "1280w", "HD (1280px max width — crisp text & compact size)"),
-    (1920, "1920w", "Full HD (1920px max width — sharpest native UI text)"),
+const DVR_EXPORT_RESOLUTIONS: [(u32, &str, MsgKey); 3] = [
+    (640, "640w", MsgKey::SidebarDvrResCompactTip),
+    (1280, "1280w", MsgKey::SidebarDvrResHdTip),
+    (1920, "1920w", MsgKey::SidebarDvrResFhdTip),
 ];
 
+fn format_pace_seconds(delay_ms: u32, lang: ResolvedLanguage) -> String {
+    if delay_ms.is_multiple_of(1000) {
+        return i18n::format_integer(lang.locale, (delay_ms / 1000) as u64);
+    }
+    let formatted = i18n::format_decimal(lang.locale, delay_ms as f64 / 1000.0, 2);
+    formatted
+        .trim_end_matches('0')
+        .trim_end_matches(['.', ','])
+        .to_string()
+}
+
+fn format_action_source_label(source: ActionSource, lang: ResolvedLanguage) -> String {
+    match source {
+        ActionSource::Human => i18n::t(lang, MsgKey::CoreDvrSourceHuman).into_owned(),
+        ActionSource::Agent => i18n::t(lang, MsgKey::CoreDvrSourceAgent).into_owned(),
+        ActionSource::Api => "API".to_string(),
+        ActionSource::Mcp => "MCP".to_string(),
+    }
+}
+
 /// Formats a DVR frame's recorded click/drag/scroll highlight as a compact mono coordinate badge.
-pub fn format_highlight_badge(hl: &TimelineActionHighlight) -> String {
+pub fn format_highlight_badge_localized(
+    hl: &TimelineActionHighlight,
+    lang: ResolvedLanguage,
+) -> String {
+    let x = hl.x.to_string();
+    let y = hl.y.to_string();
     if let (Some(fx), Some(fy)) = (hl.from_x, hl.from_y) {
-        return format!("drag ({fx},{fy})→({},{})", hl.x, hl.y);
+        let fx_s = fx.to_string();
+        let fy_s = fy.to_string();
+        return i18n::t_fmt(
+            lang,
+            MsgKey::SidebarDvrHlDrag,
+            &[("fx", &fx_s), ("fy", &fy_s), ("x", &x), ("y", &y)],
+        );
     }
-    match hl.kind.as_str() {
-        "right_click" => format!("right ({},{})", hl.x, hl.y),
-        "double_click" => format!("2× ({},{})", hl.x, hl.y),
-        "scroll" => format!("scroll ({},{})", hl.x, hl.y),
-        _ => format!("click ({},{})", hl.x, hl.y),
-    }
+    let key = match hl.kind.as_str() {
+        "right_click" => MsgKey::SidebarDvrHlRight,
+        "double_click" => MsgKey::SidebarDvrHlDouble,
+        "scroll" => MsgKey::SidebarDvrHlScroll,
+        _ => MsgKey::SidebarDvrHlClick,
+    };
+    i18n::t_fmt(lang, key, &[("x", &x), ("y", &y)])
+}
+
+#[cfg(test)]
+pub fn format_highlight_badge(hl: &TimelineActionHighlight) -> String {
+    format_highlight_badge_localized(hl, ResolvedLanguage::ENGLISH)
 }
 
 /// Returns the primary Export Replay button label for the active format & busy state.
-pub fn format_export_cta_label(format: DvrExportFormat, exporting: bool) -> &'static str {
-    if exporting {
-        return "Exporting replay…";
-    }
-    match format {
-        DvrExportFormat::Webp => "Export WebP Replay…",
-        DvrExportFormat::Gif => "Export GIF Replay…",
-        DvrExportFormat::Mp4 => "Export MP4 Replay…",
-        DvrExportFormat::Markdown => "Export Markdown Audit…",
-    }
+pub fn format_export_cta_label_localized(
+    format: DvrExportFormat,
+    exporting: bool,
+    lang: ResolvedLanguage,
+) -> String {
+    let key = if exporting {
+        MsgKey::SidebarDvrExportBusy
+    } else {
+        match format {
+            DvrExportFormat::Webp => MsgKey::SidebarDvrExportWebp,
+            DvrExportFormat::Gif => MsgKey::SidebarDvrExportGif,
+            DvrExportFormat::Mp4 => MsgKey::SidebarDvrExportMp4,
+            DvrExportFormat::Markdown => MsgKey::SidebarDvrExportMd,
+        }
+    };
+    i18n::t(lang, key).into_owned()
+}
+
+#[cfg(test)]
+pub fn format_export_cta_label(format: DvrExportFormat, exporting: bool) -> String {
+    format_export_cta_label_localized(format, exporting, ResolvedLanguage::ENGLISH)
 }
 
 /// Formats the compact subline describing what the export action will produce.
+pub fn format_export_summary_localized(
+    format: DvrExportFormat,
+    delay_ms: u32,
+    max_width: u32,
+    crop_region_name: Option<&str>,
+    include_md: bool,
+    redact_text: bool,
+    lang: ResolvedLanguage,
+) -> String {
+    if format == DvrExportFormat::Markdown {
+        return i18n::t(
+            lang,
+            if redact_text {
+                MsgKey::SidebarDvrSummaryMdRedacted
+            } else {
+                MsgKey::SidebarDvrSummaryMdFull
+            },
+        )
+        .into_owned();
+    }
+
+    let pace = format_pace_seconds(delay_ms, lang);
+    let max_width_str = max_width.to_string();
+    let base_key = match format {
+        DvrExportFormat::Webp => MsgKey::SidebarDvrSummaryWebp,
+        DvrExportFormat::Gif => MsgKey::SidebarDvrSummaryGif,
+        DvrExportFormat::Mp4 => MsgKey::SidebarDvrSummaryMp4,
+        DvrExportFormat::Markdown => unreachable!(),
+    };
+    let mut parts = vec![i18n::t_fmt(
+        lang,
+        base_key,
+        &[("pace", &pace), ("max_width", &max_width_str)],
+    )];
+    if let Some(name) = crop_region_name.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(i18n::t_fmt(lang, MsgKey::SidebarDvrSummaryCrop, &[("name", name)]));
+    }
+    if include_md && format.is_animated() {
+        parts.push(i18n::t(lang, MsgKey::SidebarDvrSummarySidecar).into_owned());
+    }
+    if redact_text {
+        parts.push(i18n::t(lang, MsgKey::SidebarDvrSummaryRedacted).into_owned());
+    }
+    parts.join(" · ")
+}
+
+#[cfg(test)]
 pub fn format_export_summary(
     format: DvrExportFormat,
     delay_ms: u32,
@@ -64,46 +162,15 @@ pub fn format_export_summary(
     include_md: bool,
     redact_text: bool,
 ) -> String {
-    let pace = format!("{:.2}", delay_ms as f32 / 1000.0)
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_string();
-    let crop = crop_region_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|name| format!(" · crop: {name}"))
-        .unwrap_or_default();
-    let sidecar = if include_md && format.is_animated() {
-        " · + paired -audit.md"
-    } else {
-        ""
-    };
-    let redact = if redact_text {
-        " · typed text redacted"
-    } else {
-        ""
-    };
-    match format {
-        DvrExportFormat::Webp => {
-            format!("24-bit Animated WebP · {pace}s/frame · ≤{max_width}px{crop}{sidecar}{redact}")
-        }
-        DvrExportFormat::Gif => {
-            format!("Animated GIF · {pace}s/frame · ≤{max_width}px{crop}{sidecar}{redact}")
-        }
-        DvrExportFormat::Mp4 => {
-            format!(
-                "H.264 MP4 (15 fps via ffmpeg) · {pace}s/frame · ≤{max_width}px{crop}{sidecar}{redact}"
-            )
-        }
-        DvrExportFormat::Markdown => {
-            if redact_text {
-                "GFM Markdown audit · typed text & clipboard redacted (no host secrets/IPs)"
-                    .to_string()
-            } else {
-                "GFM Markdown audit · no host secrets or IPs (typed text included)".to_string()
-            }
-        }
-    }
+    format_export_summary_localized(
+        format,
+        delay_ms,
+        max_width,
+        crop_region_name,
+        include_md,
+        redact_text,
+        ResolvedLanguage::ENGLISH,
+    )
 }
 
 pub fn render_dvr_tab(
@@ -112,6 +179,7 @@ pub fn render_dvr_tab(
     _window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let total = wb.timeline_frames.len();
     let sel_idx = wb
         .dvr_selected_index
@@ -121,20 +189,35 @@ pub fn render_dvr_tab(
     let session_connected = active_info.is_some_and(|s| s.connected);
     let can_snap = session_connected && !wb.dvr_capturing_snapshot;
     let can_toggle_export = total > 0 || wb.dvr_export_panel_open;
-    let snap_tooltip = if wb.dvr_capturing_snapshot {
-        "Capturing DVR snapshot…"
-    } else if !session_connected {
-        "Connect to a Windows target to capture a snapshot"
-    } else {
-        "Capture manual DVR frame now"
-    };
-    let export_tooltip = if wb.dvr_exporting {
-        "Exporting DVR replay…"
-    } else if !can_toggle_export {
-        "Capture at least 1 DVR frame to export"
-    } else {
-        "Export replay (WebP, GIF, MP4, Markdown)"
-    };
+    let snap_tooltip = i18n::t(
+        lang,
+        if wb.dvr_capturing_snapshot {
+            MsgKey::SidebarDvrSnapBusyTip
+        } else if !session_connected {
+            MsgKey::SidebarDvrSnapConnectTip
+        } else {
+            MsgKey::SidebarDvrSnapReadyTip
+        },
+    )
+    .into_owned();
+    let export_tooltip = i18n::t(
+        lang,
+        if wb.dvr_exporting {
+            MsgKey::SidebarDvrExportBusyTip
+        } else if !can_toggle_export {
+            MsgKey::SidebarDvrExportEmptyTip
+        } else {
+            MsgKey::SidebarDvrExportReadyTip
+        },
+    )
+    .into_owned();
+    let total_str = i18n::format_integer(lang.locale, total as u64);
+    let max_str = i18n::format_integer(lang.locale, 120);
+    let checkpoints_label = i18n::t_fmt(
+        lang,
+        MsgKey::SidebarDvrCheckpoints,
+        &[("total", &total_str), ("max", &max_str)],
+    );
 
     div()
         .relative()
@@ -151,13 +234,14 @@ pub fn render_dvr_tab(
                 .border_b_1()
                 .border_color(theme::border_hairline())
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(100.))
                         .flex()
                         .flex_col()
                         .gap(px(2.))
@@ -178,7 +262,7 @@ pub fn render_dvr_tab(
                                         .text_size(px(theme::TEXT_SM))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::text_white())
-                                        .child("Session DVR"),
+                                        .child(i18n::t(lang, MsgKey::SidebarDvrTitle)),
                                 ),
                         )
                         .child(
@@ -187,18 +271,21 @@ pub fn render_dvr_tab(
                                 .truncate()
                                 .text_size(px(theme::TEXT_XS))
                                 .text_color(theme::text_muted())
-                                .child(format!("{total}/120 checkpoints")),
+                                .child(checkpoints_label),
                         ),
                 )
                 .child(
                     div()
                         .flex_none()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(4.))
                         .child(
                             div()
                                 .id("dvr-snap")
+                                .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(7.))
                                 .py(px(3.))
                                 .rounded(px(theme::RADIUS_SM))
@@ -224,7 +311,7 @@ pub fn render_dvr_tab(
                                     })
                                 })
                                 .tooltip(move |window, cx| {
-                                    Tooltip::new(snap_tooltip).build(window, cx)
+                                    Tooltip::new(snap_tooltip.clone()).build(window, cx)
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if can_snap {
@@ -244,11 +331,13 @@ pub fn render_dvr_tab(
                                         theme::text_dim()
                                     }),
                                 )
-                                .child("Snap"),
+                                .child(i18n::t(lang, MsgKey::SidebarDvrSnapBtn)),
                         )
                         .child(
                             div()
                                 .id("dvr-export-toggle")
+                                .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(7.))
                                 .py(px(3.))
                                 .rounded(px(theme::RADIUS_SM))
@@ -282,7 +371,7 @@ pub fn render_dvr_tab(
                                     })
                                 })
                                 .tooltip(move |window, cx| {
-                                    Tooltip::new(export_tooltip).build(window, cx)
+                                    Tooltip::new(export_tooltip.clone()).build(window, cx)
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if can_toggle_export {
@@ -306,13 +395,14 @@ pub fn render_dvr_tab(
                                         })
                                         .into_any_element()
                                 })
-                                .child("Export"),
+                                .child(i18n::t(lang, MsgKey::SidebarDvrExportBtn)),
                         )
                         .when(total > 0, |hdr| {
                             hdr.child(
                                 div()
                                     .id("dvr-clear")
                                     .flex_none()
+                                    .whitespace_nowrap()
                                     .px(px(6.))
                                     .py(px(3.))
                                     .rounded(px(theme::RADIUS_SM))
@@ -339,7 +429,7 @@ pub fn render_dvr_tab(
                                             this.refresh_all_snapshots(cx);
                                         }
                                     }))
-                                    .child("Clear"),
+                                    .child(i18n::t(lang, MsgKey::CommonClear)),
                             )
                         }),
                 ),
@@ -396,21 +486,29 @@ pub fn render_dvr_tab(
                                                     .text_size(px(theme::TEXT_SM))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::text_secondary())
-                                                    .child("No DVR frames captured yet"),
+                                                    .child(i18n::t(
+                                                        lang,
+                                                        MsgKey::SidebarDvrEmptyTitle,
+                                                    )),
                                             )
                                             .child(
                                                 div()
                                                     .text_center()
                                                     .text_size(px(theme::TEXT_XS))
                                                     .text_color(theme::text_dim())
-                                                    .child("Frames are captured automatically on agent actions, MCP calls, and screenshots."),
+                                                    .child(i18n::t(
+                                                        lang,
+                                                        MsgKey::SidebarDvrEmptyDesc,
+                                                    )),
                                             ),
                                     )
                                 })
                                 // Active Frame Player Card
                                 .when_some(active_frame, |col, frame| {
                                     let idx = sel_idx.unwrap_or(0);
-                                    let src_label = format!("{:?}", frame.source).to_uppercase();
+                                    let src_label =
+                                        format_action_source_label(frame.source, lang)
+                                            .to_uppercase();
                                     let preview_opt = wb.dvr_preview_image.clone();
                                     col.child(
                                         div()
@@ -570,8 +668,8 @@ pub fn render_dvr_tab(
                                                                                 theme::sky_200(),
                                                                             )
                                                                             .child(
-                                                                                format_highlight_badge(
-                                                                                    hl,
+                                                                                format_highlight_badge_localized(
+                                                                                    hl, lang,
                                                                                 ),
                                                                             ),
                                                                     )
@@ -627,6 +725,7 @@ pub fn render_dvr_tab(
                                                                                 .text_color(theme::text_white())
                                                                         })
                                                                     })
+                                                                    .whitespace_nowrap()
                                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                                         if !can_prev {
                                                                             return;
@@ -636,15 +735,20 @@ pub fn render_dvr_tab(
                                                                             Some(idx.saturating_sub(1));
                                                                         cx.notify();
                                                                     }))
-                                                                    .child("◀ Prev"),
+                                                                    .child(i18n::t(
+                                                                        lang,
+                                                                        MsgKey::SidebarDvrPrev,
+                                                                    )),
                                                             )
                                                             .child(
                                                                 div()
                                                                     .id("dvr-play")
                                                                     .flex_1()
+                                                                    .min_w_0()
                                                                     .flex()
                                                                     .items_center()
                                                                     .justify_center()
+                                                                    .px(px(6.))
                                                                     .py(px(5.))
                                                                     .rounded(px(theme::RADIUS_SM))
                                                                     .bg(if wb.dvr_playing {
@@ -685,16 +789,25 @@ pub fn render_dvr_tab(
                                                                         this.dvr_last_tick = std::time::Instant::now();
                                                                         cx.notify();
                                                                     }))
-                                                                    .child(if wb.dvr_playing {
-                                                                        "❚❚  Pause"
-                                                                    } else {
-                                                                        "▶  Play Replay"
-                                                                    }),
+                                                                    .child(
+                                                                        div()
+                                                                            .min_w_0()
+                                                                            .truncate()
+                                                                            .child(i18n::t(
+                                                                                lang,
+                                                                                if wb.dvr_playing {
+                                                                                    MsgKey::SidebarDvrPause
+                                                                                } else {
+                                                                                    MsgKey::SidebarDvrPlay
+                                                                                },
+                                                                            )),
+                                                                    ),
                                                             )
                                                             .child(
                                                                 div()
                                                                     .id("dvr-next")
                                                                     .flex_none()
+                                                                    .whitespace_nowrap()
                                                                     .px(px(9.))
                                                                     .py(px(5.))
                                                                     .rounded(px(theme::RADIUS_SM))
@@ -719,7 +832,10 @@ pub fn render_dvr_tab(
                                                                         this.dvr_selected_index = Some((idx + 1).min(max_i));
                                                                         cx.notify();
                                                                     }))
-                                                                    .child("Next ▶"),
+                                                                    .child(i18n::t(
+                                                                        lang,
+                                                                        MsgKey::SidebarDvrNext,
+                                                                    )),
                                                             )
                                                     }),
                                             ),
@@ -738,7 +854,10 @@ pub fn render_dvr_tab(
                                                     .text_size(px(theme::TEXT_2XS))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::text_muted())
-                                                    .child("CAPTURED FRAMES"),
+                                                    .child(i18n::t(
+                                                        lang,
+                                                        MsgKey::SidebarDvrCapturedFrames,
+                                                    )),
                                             )
                                             .children(wb.timeline_frames.iter().enumerate().rev().map(
                                                 |(ix, frame)| {
@@ -835,10 +954,12 @@ pub fn render_dvr_tab(
                                                                         .text_color(
                                                                             theme::text_dim(),
                                                                         )
-                                                                        .child(format!(
-                                                                            "{:?}",
-                                                                            frame.source
-                                                                        )),
+                                                                        .child(
+                                                                            format_action_source_label(
+                                                                                frame.source,
+                                                                                lang,
+                                                                            ),
+                                                                        ),
                                                                 ),
                                                         )
                                                 },
@@ -859,6 +980,7 @@ pub fn render_dvr_zoom_modal(
     if !wb.dvr_zoom_open {
         return None;
     }
+    let lang = wb.resolved_language;
     let preview_opt = wb.dvr_preview_image.clone();
     let total = wb.timeline_frames.len();
     let sel_idx = wb
@@ -868,14 +990,19 @@ pub fn render_dvr_zoom_modal(
     let caption = sel_idx
         .and_then(|i| wb.timeline_frames.get(i).map(|f| (i, f)))
         .map(|(i, f)| {
-            format!(
-                "#{} / {} · {} — Click anywhere or press Esc to close",
-                i + 1,
-                total,
-                f.label
+            let idx_str = i18n::format_integer(lang.locale, (i + 1) as u64);
+            let total_str = i18n::format_integer(lang.locale, total as u64);
+            i18n::t_fmt(
+                lang,
+                MsgKey::SidebarDvrZoomCaption,
+                &[
+                    ("index", &idx_str),
+                    ("total", &total_str),
+                    ("label", &f.label),
+                ],
             )
         })
-        .unwrap_or_else(|| "Click anywhere or press Esc to close".to_string());
+        .unwrap_or_else(|| i18n::t(lang, MsgKey::SidebarDvrZoomFallback).into_owned());
 
     Some(
         div()
@@ -958,22 +1085,26 @@ fn render_dvr_export_card(
     session_connected: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let format = wb.dvr_export_format;
     let is_animated = format.is_animated();
     let mp4_blocked = format == DvrExportFormat::Mp4 && !wb.dvr_ffmpeg_available;
     let can_export = total_frames > 0 && !wb.dvr_exporting && !mp4_blocked;
     let active_crop_name = wb.active_dvr_export_region().map(|r| r.name.clone());
-    let summary = format_export_summary(
+    let summary = format_export_summary_localized(
         format,
         wb.dvr_export_delay_ms,
         wb.dvr_export_max_width,
         active_crop_name.as_deref(),
         wb.dvr_export_include_markdown,
         wb.dvr_export_redact_text,
+        lang,
     );
-    let cta_label = format_export_cta_label(format, wb.dvr_exporting);
+    let cta_label = format_export_cta_label_localized(format, wb.dvr_exporting, lang);
     let busy = wb.dvr_exporting;
     let saved_regions = wb.active_host_regions.clone();
+    let frame_count_badge = i18n::t_plural(lang, MsgKey::SidebarDvrFrameCount, total_frames as u64, &[]);
+    let ffmpeg_tip = i18n::t(lang, MsgKey::SidebarDvrFfmpegTip).into_owned();
 
     div()
         .w_full()
@@ -1006,11 +1137,12 @@ fn render_dvr_export_card(
                                 .text_size(px(theme::TEXT_SM))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_white())
-                                .child("Export DVR Replay"),
+                                .child(i18n::t(lang, MsgKey::SidebarDvrCardTitle)),
                         )
                         .child(
                             div()
                                 .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(5.))
                                 .py(px(1.))
                                 .rounded(px(theme::RADIUS_XS))
@@ -1018,10 +1150,7 @@ fn render_dvr_export_card(
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_2XS))
                                 .text_color(theme::text_muted())
-                                .child(format!(
-                                    "{total_frames} {}",
-                                    if total_frames == 1 { "frame" } else { "frames" }
-                                )),
+                                .child(frame_count_badge),
                         ),
                 )
                 .child(
@@ -1054,7 +1183,7 @@ fn render_dvr_export_card(
                         .font_family(theme::MONO_FONT)
                         .text_size(px(theme::TEXT_2XS))
                         .text_color(theme::text_dim())
-                        .child("FORMAT"),
+                        .child(i18n::t(lang, MsgKey::SidebarDvrFormatLabel)),
                 )
                 .child(
                     div()
@@ -1068,6 +1197,7 @@ fn render_dvr_export_card(
                                     fmt == DvrExportFormat::Mp4 && !wb.dvr_ffmpeg_available;
                                 let disabled = mp4_missing || busy;
                                 let selected = !mp4_missing && format == fmt;
+                                let tip_clone = ffmpeg_tip.clone();
                                 div()
                                     .id(("dvr-fmt", ix))
                                     .flex_1()
@@ -1116,11 +1246,8 @@ fn render_dvr_export_card(
                                     })
                                     .when(mp4_missing && !busy, |btn| btn.cursor_pointer())
                                     .when(mp4_missing, |btn| {
-                                        btn.tooltip(|window, cx| {
-                                            Tooltip::new(
-                                                "Requires local ffmpeg on PATH (click to re-check)",
-                                            )
-                                            .build(window, cx)
+                                        btn.tooltip(move |window, cx| {
+                                            Tooltip::new(tip_clone.clone()).build(window, cx)
                                         })
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1152,6 +1279,7 @@ fn render_dvr_export_card(
             card.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
@@ -1161,7 +1289,7 @@ fn render_dvr_export_card(
                             .font_family(theme::MONO_FONT)
                             .text_size(px(theme::TEXT_2XS))
                             .text_color(theme::text_dim())
-                            .child("RESOLUTION"),
+                            .child(i18n::t(lang, MsgKey::SidebarDvrResLabel)),
                     )
                     .child(
                         div()
@@ -1169,10 +1297,12 @@ fn render_dvr_export_card(
                             .items_center()
                             .gap(px(4.))
                             .children(DVR_EXPORT_RESOLUTIONS.into_iter().enumerate().map(
-                                |(ix, (mw, lbl, tip))| {
+                                |(ix, (mw, lbl, tip_key))| {
                                     let selected = wb.dvr_export_max_width == mw;
+                                    let tip = i18n::t(lang, tip_key).into_owned();
                                     div()
                                         .id(("dvr-res", ix))
+                                        .whitespace_nowrap()
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -1205,7 +1335,7 @@ fn render_dvr_export_card(
                                             })
                                         })
                                         .tooltip(move |window, cx| {
-                                            Tooltip::new(tip).build(window, cx)
+                                            Tooltip::new(tip.clone()).build(window, cx)
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if this.dvr_exporting {
@@ -1222,6 +1352,7 @@ fn render_dvr_export_card(
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
@@ -1231,59 +1362,64 @@ fn render_dvr_export_card(
                             .font_family(theme::MONO_FONT)
                             .text_size(px(theme::TEXT_2XS))
                             .text_color(theme::text_dim())
-                            .child("FRAME PACE"),
+                            .child(i18n::t(lang, MsgKey::SidebarDvrPaceLabel)),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(4.))
-                            .children(DVR_EXPORT_PACES.into_iter().enumerate().map(
-                                |(ix, (ms, lbl))| {
-                                    let selected = wb.dvr_export_delay_ms == ms;
-                                    div()
-                                        .id(("dvr-pace", ix))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .px(px(8.))
-                                        .py(px(3.))
-                                        .rounded(px(theme::RADIUS_SM))
-                                        .bg(if selected {
-                                            theme::bg_selected()
-                                        } else {
-                                            theme::bg_input()
-                                        })
-                                        .font_family(theme::MONO_FONT)
-                                        .text_size(px(theme::TEXT_2XS))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(if busy && !selected {
-                                            theme::text_dim()
-                                        } else if selected {
-                                            theme::text_white()
-                                        } else {
-                                            theme::text_muted()
-                                        })
-                                        .when(!busy, |btn| {
-                                            btn.cursor_pointer().hover(move |s| {
-                                                if selected {
-                                                    s
-                                                } else {
-                                                    s.bg(theme::bg_card_hover())
-                                                        .text_color(theme::text_white())
-                                                }
-                                            })
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if this.dvr_exporting {
-                                                return;
+                            .children(DVR_EXPORT_PACES.into_iter().enumerate().map(|(ix, ms)| {
+                                let selected = wb.dvr_export_delay_ms == ms;
+                                let sec_str = format_pace_seconds(ms, lang);
+                                let lbl = i18n::t_fmt(
+                                    lang,
+                                    MsgKey::SidebarAgentDurSec,
+                                    &[("sec", &sec_str)],
+                                );
+                                div()
+                                    .id(("dvr-pace", ix))
+                                    .whitespace_nowrap()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(if selected {
+                                        theme::bg_selected()
+                                    } else {
+                                        theme::bg_input()
+                                    })
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if busy && !selected {
+                                        theme::text_dim()
+                                    } else if selected {
+                                        theme::text_white()
+                                    } else {
+                                        theme::text_muted()
+                                    })
+                                    .when(!busy, |btn| {
+                                        btn.cursor_pointer().hover(move |s| {
+                                            if selected {
+                                                s
+                                            } else {
+                                                s.bg(theme::bg_card_hover())
+                                                    .text_color(theme::text_white())
                                             }
-                                            this.dvr_export_delay_ms = ms;
-                                            cx.notify();
-                                        }))
-                                        .child(lbl)
-                                },
-                            )),
+                                        })
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.dvr_exporting {
+                                            return;
+                                        }
+                                        this.dvr_export_delay_ms = ms;
+                                        cx.notify();
+                                    }))
+                                    .child(lbl)
+                            })),
                     ),
             )
             .child(
@@ -1296,6 +1432,7 @@ fn render_dvr_export_card(
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap(px(6.))
@@ -1305,7 +1442,7 @@ fn render_dvr_export_card(
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(theme::TEXT_2XS))
                                     .text_color(theme::text_dim())
-                                    .child("CROP REGION"),
+                                    .child(i18n::t(lang, MsgKey::SidebarDvrCropLabel)),
                             )
                             .child(
                                 div()
@@ -1318,18 +1455,26 @@ fn render_dvr_export_card(
                                                 .font_family(theme::MONO_FONT)
                                                 .text_size(px(theme::TEXT_2XS))
                                                 .text_color(theme::text_muted())
-                                                .child("Full screen"),
+                                                .child(i18n::t(
+                                                    lang,
+                                                    MsgKey::SidebarDvrCropFullScreen,
+                                                )),
                                         )
                                     })
                                     .child({
                                         let can_draw_region = !busy && session_connected;
-                                        let draw_tip = if !session_connected {
-                                            "Connect to a Windows target to draw a crop region"
-                                        } else {
-                                            "Draw a desktop region on the viewport to crop exported replays to 1:1 native pixels"
-                                        };
+                                        let draw_tip = i18n::t(
+                                            lang,
+                                            if !session_connected {
+                                                MsgKey::SidebarDvrCropDrawConnectTip
+                                            } else {
+                                                MsgKey::SidebarDvrCropDrawTip
+                                            },
+                                        )
+                                        .into_owned();
                                         div()
                                             .id("dvr-crop-draw")
+                                            .whitespace_nowrap()
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -1354,7 +1499,7 @@ fn render_dvr_export_card(
                                                 })
                                             })
                                             .tooltip(move |window, cx| {
-                                                Tooltip::new(draw_tip).build(window, cx)
+                                                Tooltip::new(draw_tip.clone()).build(window, cx)
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 if this.dvr_exporting || !can_draw_region {
@@ -1368,7 +1513,7 @@ fn render_dvr_export_card(
                                                     cx,
                                                 );
                                             }))
-                                            .child("+ Draw")
+                                            .child(i18n::t(lang, MsgKey::SidebarDvrCropDrawBtn))
                                     }),
                             ),
                     )
@@ -1385,6 +1530,7 @@ fn render_dvr_export_card(
                                 .child(
                                     div()
                                         .id("dvr-crop-full")
+                                        .whitespace_nowrap()
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -1423,7 +1569,7 @@ fn render_dvr_export_card(
                                             this.dvr_export_region_name = None;
                                             cx.notify();
                                         }))
-                                        .child("Full"),
+                                        .child(i18n::t(lang, MsgKey::SidebarDvrCropFullBtn)),
                                 )
                                 .children(saved_regions.into_iter().enumerate().map(|(ix, reg)| {
                                     let reg_lower = reg.name.to_lowercase();
@@ -1431,9 +1577,20 @@ fn render_dvr_export_card(
                                         .as_deref()
                                         .is_some_and(|sel| sel.to_lowercase() == reg_lower);
                                     let name_for_click = reg.name.clone();
-                                    let tip = format!(
-                                        "Crop to \"{}\" ({}×{} @ {},{})",
-                                        reg.name, reg.width, reg.height, reg.x, reg.y
+                                    let w_s = reg.width.to_string();
+                                    let h_s = reg.height.to_string();
+                                    let x_s = reg.x.to_string();
+                                    let y_s = reg.y.to_string();
+                                    let tip = i18n::t_fmt(
+                                        lang,
+                                        MsgKey::SidebarDvrCropRegionTip,
+                                        &[
+                                            ("name", &reg.name),
+                                            ("width", &w_s),
+                                            ("height", &h_s),
+                                            ("x", &x_s),
+                                            ("y", &y_s),
+                                        ],
                                     );
                                     div()
                                         .id(("dvr-crop-reg", ix))
@@ -1503,7 +1660,7 @@ fn render_dvr_export_card(
                 .text_size(px(theme::TEXT_XS))
                 .checked(wb.dvr_export_redact_text)
                 .disabled(busy)
-                .label("Redact typed text")
+                .label(i18n::t(lang, MsgKey::SidebarDvrOptRedact).into_owned())
                 .on_click(cx.listener(|this, v: &bool, _, cx| {
                     if !this.dvr_exporting {
                         this.dvr_export_redact_text = *v;
@@ -1526,7 +1683,7 @@ fn render_dvr_export_card(
                                 .text_size(px(theme::TEXT_XS))
                                 .checked(wb.dvr_export_highlights)
                                 .disabled(busy)
-                                .label("Click highlights")
+                                .label(i18n::t(lang, MsgKey::SidebarDvrOptHighlights).into_owned())
                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
                                     if !this.dvr_exporting {
                                         this.dvr_export_highlights = *v;
@@ -1543,7 +1700,7 @@ fn render_dvr_export_card(
                                 .text_size(px(theme::TEXT_XS))
                                 .checked(wb.dvr_export_hud)
                                 .disabled(busy)
-                                .label("Caption HUD")
+                                .label(i18n::t(lang, MsgKey::SidebarDvrOptHud).into_owned())
                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
                                     if !this.dvr_exporting {
                                         this.dvr_export_hud = *v;
@@ -1560,7 +1717,7 @@ fn render_dvr_export_card(
                                 .text_size(px(theme::TEXT_XS))
                                 .checked(wb.dvr_export_include_markdown)
                                 .disabled(busy)
-                                .label("Paired .md audit")
+                                .label(i18n::t(lang, MsgKey::SidebarDvrOptSidecar).into_owned())
                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
                                     if !this.dvr_exporting {
                                         this.dvr_export_include_markdown = *v;
@@ -1589,7 +1746,7 @@ fn render_dvr_export_card(
                 .text_size(px(theme::TEXT_2XS))
                 .text_color(theme::text_dim())
                 .child(if total_frames == 0 {
-                    "Capture at least 1 frame to export a replay".to_string()
+                    i18n::t(lang, MsgKey::SidebarDvrEmptyExportHint).into_owned()
                 } else {
                     summary
                 }),
@@ -1658,9 +1815,13 @@ fn render_dvr_export_card(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_export_cta_label, format_export_summary, format_highlight_badge};
+    use super::{
+        format_export_cta_label, format_export_cta_label_localized, format_export_summary,
+        format_export_summary_localized, format_highlight_badge, format_highlight_badge_localized,
+    };
     use crate::state::ensure_export_extension;
     use std::path::Path;
+    use versyxdesk_core::i18n::ResolvedLanguage;
     use versyxdesk_core::types::{DvrExportFormat, TimelineActionHighlight};
 
     #[test]
@@ -1813,5 +1974,42 @@ mod tests {
 
         let md_redacted = format_export_summary(DvrExportFormat::Markdown, 850, 1280, None, true, true);
         assert!(md_redacted.contains("typed text & clipboard redacted"));
+
+        let pseudo = ResolvedLanguage::pseudo();
+        let pseudo_cta = format_export_cta_label_localized(DvrExportFormat::Mp4, false, pseudo);
+        assert!(pseudo_cta.starts_with('[') && pseudo_cta.ends_with(']'));
+        assert!(pseudo_cta.contains("MP4"));
+        let pseudo_busy = format_export_cta_label_localized(DvrExportFormat::Webp, true, pseudo);
+        assert!(pseudo_busy.starts_with('[') && pseudo_busy.ends_with(']'));
+        assert_ne!(
+            pseudo_busy,
+            format_export_cta_label_localized(DvrExportFormat::Webp, true, ResolvedLanguage::ENGLISH)
+        );
+
+        let pseudo_summary = format_export_summary_localized(
+            DvrExportFormat::Gif,
+            1000,
+            640,
+            Some("terminal"),
+            false,
+            true,
+            pseudo,
+        );
+        assert!(pseudo_summary.contains("terminal"));
+        assert!(pseudo_summary.contains("640"));
+        assert!(pseudo_summary.contains('[') && pseudo_summary.contains(']'));
+
+        let pseudo_badge = format_highlight_badge_localized(
+            &TimelineActionHighlight {
+                kind: "drag".into(),
+                x: 400,
+                y: 250,
+                from_x: Some(100),
+                from_y: Some(120),
+            },
+            pseudo,
+        );
+        assert!(pseudo_badge.contains("(100,120)→(400,250)"));
+        assert!(pseudo_badge.contains('[') && pseudo_badge.contains(']'));
     }
 }

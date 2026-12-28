@@ -6,6 +6,7 @@ pub mod providers_tab;
 
 use crate::state::VersyxDeskWorkbench;
 use crate::theme::{self, SidebarTab};
+use versyxdesk_core::i18n::{MsgKey, t};
 use versyxdesk_core::types::SessionInfo;
 use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -19,6 +20,7 @@ pub fn render_sidebar(
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let dvr_count = wb.timeline_frames.len();
 
     let body = match wb.sidebar_tab {
@@ -58,7 +60,7 @@ pub fn render_sidebar(
                 .items_center()
                 .child(sidebar_tab_btn(
                     0,
-                    "Agent",
+                    t(lang, MsgKey::SidebarTabAgent).into_owned(),
                     IconName::Bot,
                     SidebarTab::Agent,
                     wb.sidebar_tab,
@@ -67,7 +69,7 @@ pub fn render_sidebar(
                 ))
                 .child(sidebar_tab_btn(
                     1,
-                    "DVR",
+                    t(lang, MsgKey::SidebarTabDvr).into_owned(),
                     IconName::GalleryVerticalEnd,
                     SidebarTab::Dvr,
                     wb.sidebar_tab,
@@ -76,7 +78,7 @@ pub fn render_sidebar(
                 ))
                 .child(sidebar_tab_btn(
                     2,
-                    "Controls",
+                    t(lang, MsgKey::SidebarTabControls).into_owned(),
                     IconName::SquareTerminal,
                     SidebarTab::Controls,
                     wb.sidebar_tab,
@@ -85,7 +87,7 @@ pub fn render_sidebar(
                 ))
                 .child(sidebar_tab_btn(
                     3,
-                    "Providers",
+                    t(lang, MsgKey::SidebarTabProviders).into_owned(),
                     IconName::Settings,
                     SidebarTab::Providers,
                     wb.sidebar_tab,
@@ -108,7 +110,7 @@ pub fn render_sidebar(
 
 fn sidebar_tab_btn(
     ix: usize,
-    label: &'static str,
+    label: String,
     icon: IconName,
     tab: SidebarTab,
     current: SidebarTab,
@@ -177,6 +179,7 @@ fn sidebar_tab_btn(
         )
         .child(
             div()
+                .min_w_0()
                 .whitespace_nowrap()
                 .truncate()
                 .text_size(px(theme::TEXT_XS))

@@ -2017,6 +2017,7 @@ impl ConfigStore {
                     crate::types::RELATIVE_MOUSE_SENSITIVITY_MIN_PCT,
                     crate::types::RELATIVE_MOUSE_SENSITIVITY_MAX_PCT,
                 );
+                ui.language = ui.language.sanitized_for_portable_storage();
                 cfg.ui = ui;
                 preferences_imported = true;
             }
@@ -2172,6 +2173,10 @@ impl ConfigStore {
             crate::types::RELATIVE_MOUSE_SENSITIVITY_MIN_PCT,
             crate::types::RELATIVE_MOUSE_SENSITIVITY_MAX_PCT,
         );
+        parsed.ui.language = parsed
+            .ui
+            .language
+            .normalize_for_runtime(crate::i18n::is_pseudo_locale_allowed());
         parsed.playbooks = sanitize_loaded_playbooks(parsed.playbooks, &parsed.hosts);
         parsed
     }
@@ -2252,6 +2257,9 @@ impl ConfigStore {
                     crate::types::RELATIVE_MOUSE_SENSITIVITY_MIN_PCT,
                     crate::types::RELATIVE_MOUSE_SENSITIVITY_MAX_PCT,
                 );
+            ui_prefs.language = ui_prefs
+                .language
+                .normalize_for_runtime(crate::i18n::is_pseudo_locale_allowed());
             defaults.ui = ui_prefs;
         }
         if let Some(v) = val.get("vault")
@@ -3681,6 +3689,18 @@ impl ConfigStore {
     pub fn set_mission_control_group_by_tag(&self, enabled: bool) -> UiPreferences {
         let mut cfg = self.inner.write().expect("config rwlock");
         cfg.ui.mission_control_group_by_tag = enabled;
+        let out = cfg.ui.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
+    pub fn set_language(
+        &self,
+        language: crate::i18n::LanguagePreference,
+    ) -> UiPreferences {
+        let normalized = language.normalize_for_runtime(crate::i18n::is_pseudo_locale_allowed());
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.ui.language = normalized;
         let out = cfg.ui.clone();
         self.save_locked(&cfg);
         out

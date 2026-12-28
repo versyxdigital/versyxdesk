@@ -26,7 +26,7 @@ use axum::extract::Query;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -83,6 +83,11 @@ pub(crate) fn parse_optional_json_body<T: Default>(
 pub fn build_router(web_dist: Option<&Path>) -> Router {
     let mut app = Router::new()
         .route("/api/health", get(health_handler))
+        .route("/api/config", get(get_config_handler))
+        .route(
+            "/api/config/ui",
+            put(update_ui_preferences_handler).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/vault/status", get(vault_status_handler))
         .route("/api/backup/export", post(backup_export_handler))
         .route(
@@ -418,6 +423,92 @@ async fn health_handler() -> impl IntoResponse {
 
 async fn vault_status_handler() -> impl IntoResponse {
     Json(CONFIG_STORE.get_vault_status())
+}
+
+async fn get_config_handler() -> Response {
+    if let Some(resp) = vault_lock_gate_response("/api/config", CONFIG_STORE.is_vault_locked()) {
+        return resp;
+    }
+    match tokio::task::spawn_blocking(|| {
+        if CONFIG_STORE.is_vault_locked() {
+            return Err(StatusCode::LOCKED);
+        }
+        Ok(CONFIG_STORE.get_sanitized_config())
+    })
+    .await
+    {
+        Ok(Ok(cfg)) => Json(cfg).into_response(),
+        Ok(Err(StatusCode::LOCKED)) => vault_lock_gate_response("/api/config", true)
+            .unwrap_or_else(|| StatusCode::LOCKED.into_response()),
+        Ok(Err(code)) => code.into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Config worker failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateUiPreferencesRequest {
+    #[serde(default)]
+    language: Option<crate::i18n::LanguagePreference>,
+}
+
+async fn update_ui_preferences_handler(
+    body: Result<Json<UpdateUiPreferencesRequest>, JsonRejection>,
+) -> Response {
+    if let Some(resp) = vault_lock_gate_response("/api/config/ui", CONFIG_STORE.is_vault_locked()) {
+        return resp;
+    }
+    let req = match body {
+        Ok(Json(b)) => b,
+        Err(JsonRejection::BytesRejection(rej)) => return rej.into_response(),
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid UI preferences payload: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    let validated_lang = match req.language {
+        Some(lang) => match lang.validate_for_write(crate::i18n::is_pseudo_locale_allowed()) {
+            Ok(valid) => Some(valid),
+            Err(msg) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+            }
+        },
+        None => None,
+    };
+    match tokio::task::spawn_blocking(move || {
+        if CONFIG_STORE.is_vault_locked() {
+            return Err(StatusCode::LOCKED);
+        }
+        let ui = match validated_lang {
+            Some(lang) => CONFIG_STORE.set_language(lang),
+            None => CONFIG_STORE.get_ui_preferences(),
+        };
+        let config = CONFIG_STORE.get_sanitized_config();
+        Ok((ui, config))
+    })
+    .await
+    {
+        Ok(Ok((ui, config))) => (
+            StatusCode::OK,
+            Json(json!({ "ui": ui, "config": config })),
+        )
+            .into_response(),
+        Ok(Err(StatusCode::LOCKED)) => vault_lock_gate_response("/api/config/ui", true)
+            .unwrap_or_else(|| StatusCode::LOCKED.into_response()),
+        Ok(Err(code)) => code.into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Config worker failed: {err}") })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1504,6 +1595,8 @@ mod vault_gate_tests {
         assert!(vault_lock_gate_response("/api/health", true).is_none());
 
         for path in [
+            "/api/config",
+            "/api/config/ui",
             "/api/vault/status",
             "/api/backup/export",
             "/api/backup/preview",

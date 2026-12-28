@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.37**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.2.0**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -272,57 +272,57 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 21. Localization Foundation, Language Picker & Multi-Script Typography *(Next Up)*
+## 21. Localization Foundation, Language Picker & Multi-Script Typography *(Shipped in v0.2.0)*
 
-- `[ ]` **Core i18n Engine, 12-Locale Registry, CLDR Pluralization & Endonym/Exonym Formatter**
+- `[x]` **Core i18n Engine, 12-Locale Registry, CLDR Pluralization & Endonym/Exonym Formatter** *(v0.2.0)*
   - **Target crates:** `versyxdesk-core`
-  - **Scope:** Introduce a pure-Rust `versyxdesk_core::i18n` engine supporting **English (`en`)** plus all 11 target locales (**French `fr`**, **Italian `it`**, **German `de`**, **Polish `pl`**, **Spanish `es`**, **Portuguese (Brazil) `pt-BR`**, **Russian `ru`**, **Ukrainian `uk`**, **Japanese `ja`**, **Chinese (Standard / Simplified) `zh-CN`**, and **Korean `ko`**) alongside an optional `System Default` OS-locale resolver (`GetUserDefaultUILanguage` / `sys-locale` with clean fallback to `en`). Provide typed/validated message lookup with English fallback, named `{placeholder}` interpolation (preserving non-English SOV word order with zero string-fragment concatenation), CLDR-compliant plural rules (`one`/`other` for `en`/`de`/`it`/`es`, `0–1` singular for `fr`/`pt-BR`, 4-form Slavic `one`/`few`/`many`/`other` for `pl`/`ru`/`uk`, and `other` for `ja`/`zh-CN`/`ko`), locale-aware date/time/number formatting helpers, a full `12 × 12` language-name matrix formatting dropdown entries as `<Native Name> (<Name in Enabled Language>)` (e.g., `Deutsch (German)` when English is active, omitting redundant brackets on the currently enabled language and avoiding double-nested brackets on regional variants), and automated unit-test gates verifying 100% key/placeholder parity and Apache-2.0 license compliance (`scripts/audit-licenses.ps1 -Check`).
-- `[ ]` **Locale Persistence, Backup, Host IPC & `gpui-component` Synchronization**
+  - **Scope:** Introduce a pure-Rust `versyxdesk_core::i18n` engine supporting **English (`en`)** plus all 11 target locales (**French `fr`**, **Italian `it`**, **German `de`**, **Polish `pl`**, **Spanish `es`**, **Portuguese (Brazil) `pt-BR`**, **Russian `ru`**, **Ukrainian `uk`**, **Japanese `ja`**, **Chinese (Standard / Simplified) `zh-CN`**, and **Korean `ko`**) alongside an optional `System Default` OS-locale resolver (`GetUserPreferredUILanguages` → `GetUserDefaultLocaleName` on Windows with clean fallback to `en`). Provide typed/validated message lookup with English fallback, named `{placeholder}` interpolation (preserving non-English SOV word order with zero string-fragment concatenation), CLDR-compliant plural rules (`one`/`other` for `en`/`de`/`it`/`es`, `0–1` singular for `fr`/`pt-BR`, 4-form Slavic `one`/`few`/`many`/`other` for `pl`/`ru`/`uk`, and `other` for `ja`/`zh-CN`/`ko`), locale-aware date/time/number formatting helpers, a full `12 × 12` language-name matrix formatting dropdown entries as `<Native Name> (<Name in Enabled Language>)` (e.g., `Deutsch (German)` when English is active, omitting redundant brackets on the currently enabled language and avoiding double-nested brackets on regional variants), and automated unit-test gates verifying 100% key/placeholder parity and Apache-2.0 license compliance (`scripts/audit-licenses.ps1 -Check`).
+- `[x]` **Locale Persistence, Backup, Host IPC & `gpui-component` Synchronization** *(v0.2.0)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`
   - **Scope:** Persist `UiPreferences.language` in `config.json` (exposed via `/api/config` and preserved in `.vxdbackup` archives while remaining human-only and excluded from MCP mutation) and persist `language` in `host.json` with Named Pipe IPC (`IpcRequest::SetLanguage` + `HostSnapshot.language`) for `SYSTEM` service mode. Synchronize `gpui_component::set_locale(...)` live on every locale change so built-in widget chrome (text input context menus, dialogs) updates seamlessly, while keeping machine-facing contracts strictly canonical English (MCP tool names/schemas/responses, Native v2 wire enums, REST/WS/config JSON keys, Diagnostics technical bundle keys, and internal `tracing` logs).
-- `[ ]` **Language Picker Dropdown UI, Multi-Script Font Fallbacks & Pseudo-Locale Layout Harness**
+- `[x]` **Language Picker Dropdown UI, Multi-Script Font Fallbacks & Pseudo-Locale Layout Harness** *(v0.2.0)*
   - **Target crates:** `versyxdesk-app`, `versyxdesk-host`, `versyxdesk-core`
   - **Scope:** Build VersyxDesk's monochrome **Language Picker Dropdown** displaying `<Native Name> (<Localized Name>)` entries in both the **Client** (accessible from the Title Bar Help/Preferences menu, Mission Control Home header, and `Ctrl+K` Command Palette) and the **Host Card** (`⚙` Settings popover), hot-reloading all UI text instantaneously without restart across the main workbench, pop-out monitor windows, Host Card, and Win32 tray menu. Configure locale-ordered Windows DirectWrite `FontFallbacks` over bundled `Geist` / `Geist Mono` (which natively cover Latin extended, Polish, and Russian/Ukrainian Cyrillic) so Japanese (`Yu Gothic UI` / `Meiryo`), Standard Chinese (`Microsoft YaHei UI`), and Korean (`Malgun Gothic`) resolve accurate regional glyphs without Han-unification drift or binary font bloat. Invalidate `topbar/layout.rs` DirectWrite width caches on locale change, verify `12 px` hysteresis and `>= 48 px` `WindowControlArea::Drag` preservation under a dev-only `+35%` expanded pseudo-locale (`qps-ploc`), and expose only locales with 100% verified catalog coverage in production builds so no release ever shows half-translated screens.
 
 ---
 
-## 22. Full UI String Externalization (Client Workbench, Host Card & Core) *(Planned)*
+## 22. Full UI String Externalization (Client Workbench, Host Card & Core) *(Shipped in v0.2.0)*
 
-- `[ ]` **Client Chrome, Mission Control, Command Palette, Modals & Help Drawer Externalization**
+- `[x]` **Client Chrome, Mission Control, Command Palette, Modals & Help Drawer Externalization** *(v0.2.0)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Externalize every user-facing string into the canonical `en` catalog across `topbar/*` (Title Bar, Session Row, Popovers, `commands.rs` labels and disabled reasons, Fullscreen strip), `launcher.rs` (Mission Control cards, tag filters, reachability states, Sandbox card, Wake-on-LAN actions), `command_palette.rs` (searchable by both active localized label and canonical English keywords), `host_modal.rs` (including SSH Jump Host & discovery pairing), `vault_modal.rs` (Vault Lock screen, Windows Hello/Passphrase setup, `.vxdbackup` wizard), `update_modal.rs`, and `help_drawer.rs` (`About`, `Shortcuts`, `MCP Setup`, `Diagnostics` chrome, `Licenses`). Harden fixed-width controls, tabs, and popovers against `+35%` pseudo-locale expansion down to `480 × 420` without clipping or breaking `Display::Flex` scrolling invariants.
-- `[ ]` **Client Viewport, Pop-Out Windows, Sidebars, Drawers & Notifications Externalization**
+- `[x]` **Client Viewport, Pop-Out Windows, Sidebars, Drawers & Notifications Externalization** *(v0.2.0)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Externalize all remaining client UI surfaces into typed translation keys: `viewport.rs` and `monitor_window.rs` (connection HUDs, Auto-Reconnect, Knock-to-Connect overlay, 15-second Display Keep/Revert banner, Ghost Action Previews, Privacy Curtain pill, Annotations toolbar, Support Chat drawer), `sidebar/mod.rs` and all 4 Agent views (`Chat`, `Activity`, `Board`, `Playbooks`), `sidebar/controls_tab.rs` (Display, Curtain, Video Codec, Key Deck, File Transfers, Remote Power confirmation, Region Watchers, RDP Drive), `sidebar/dvr_tab.rs`, `sidebar/providers_tab.rs`, `file_browser.rs`, `shell_drawer.rs` chrome, `color_picker.rs`, `markdown.rs`/`mermaid.rs` controls, `notifications.rs` Win32 Action Center toasts (preserving surrogate-safe UTF-16 truncation), and `state.rs` user-facing toasts and error banners — while preserving user-authored content, hostnames, terminal PTY streams, and LLM responses verbatim.
-- `[ ]` **Host Agent Card, Win32 Tray, Privacy Curtain Overlay & Core Copy Externalization**
+- `[x]` **Host Agent Card, Win32 Tray, Privacy Curtain Overlay & Core Copy Externalization** *(v0.2.0)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`
   - **Scope:** Externalize all user-facing strings across `versyxdesk-host`: the `408 × 712` Host Card (`Overview | Access | Activity`, Scoped Token creator, Knock-to-Connect approval banners, VDD quick-setup guidance, Support Chat, Settings & Help popovers), `update_ui.rs` dialogs and service mismatch notices, `tray.rs` Win32 system tray right-click menu and tooltip (dynamically refreshed in UTF-16 on locale change), and `curtain.rs` physical-monitor Privacy Curtain GDI notice (using Unicode `DrawTextW` / `DEFAULT_CHARSET` so `Ctrl+Alt+Esc` and `Ctrl+Alt+Del` escape instructions are immediately readable in the local owner's language). Localize built-in Playbook display titles/descriptions (`playbooks.rs`), updater progress stages (`updater.rs`), and human-facing DVR Markdown/HUD export captions (`dvr_export.rs`) without changing persisted IDs or wire formats, and verify full `+35%` pseudo-locale smoke QA across both Client and Host.
 
 ---
 
-## 23. European Locales — Western, Central & Slavic (`fr`, `it`, `de`, `pl`, `es`, `pt-BR`, `ru`, `uk`) *(Planned)*
+## 23. European Locales — Western, Central & Slavic (`fr`, `it`, `de`, `pl`, `es`, `pt-BR`, `ru`, `uk`) *(Shipped in v0.2.0)*
 
-- `[ ]` **Western European & Brazilian Portuguese Translations (`fr`, `it`, `de`, `es`, `pt-BR`)**
+- `[x]` **Western European & Brazilian Portuguese Translations (`fr`, `it`, `de`, `es`, `pt-BR`)** *(v0.2.0)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`
   - **Scope:** Author complete, native-quality, domain-consistent translations across the full Client, Host, Tray, Curtain, Toast, Playbook, and DVR export catalog for **French (`fr`)**, **Italian (`it`)**, **German (`de`)**, **Spanish (`es`)**, and **Portuguese (Brazil) (`pt-BR`)**. Establish a consistent remote-desktop & AI-workbench terminology glossary (*Host*, *Session*, *Playbook*, *Privacy Curtain*, *Knock to Connect*, *Security Vault*, *Scoped Token*, *Take over*, *Protected Zone*, *Saved Region*), apply locale-appropriate punctuation and spacing (including French non-breaking spaces before `:`, `?`, `!`, and guillemets `« »`), and activate all 5 locales in the Client and Host Language Picker dropdowns.
-- `[ ]` **Central & Eastern European / Slavic Translations (`pl`, `ru`, `uk`)**
+- `[x]` **Central & Eastern European / Slavic Translations (`pl`, `ru`, `uk`)** *(v0.2.0)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`
   - **Scope:** Author complete, native-quality translations for **Polish (`pl`)**, **Russian (`ru`)**, and **Ukrainian (`uk`)** across every catalog key with full 4-form Slavic CLDR pluralization (`one` / `few` / `many` / `other` across sessions, files, seconds, minutes, steps, tokens, and hosts) and natural grammatical case agreement in dynamic phrases. Verify crisp rendering of Polish diacritics (`ą ć ę ł ń ó ś ź ż`) and Russian/Ukrainian Cyrillic (`ё`, `і`, `ї`, `є`, `ґ`) across GPUI (`Geist` / `Geist Mono`), Win32 tray menus, Action Center toasts, and Privacy Curtain GDI overlays, and activate all 3 locales in the Language Picker dropdowns.
-- `[ ]` **Verbose-Locale Layout QA, Bilingual Search & Catalog Parity Tests**
+- `[x]` **Verbose-Locale Layout QA, Bilingual Search & Catalog Parity Tests** *(v0.2.0)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`
   - **Scope:** Perform isolated visual and automated layout QA across `480 px`–`4K` (`100%–200%` DPI) Client windows and the fixed `408 × 712` Host Card under verbose European locales (especially German, French, Polish, Russian, and Ukrainian) to confirm zero clipped controls, intact `topbar/layout.rs` measured tier transitions, and preserved `WindowControlArea::Drag` headroom. Verify bilingual `Ctrl+K` Command Palette matching, live hot-switching across open pop-out monitor windows and `SYSTEM`-service IPC, and 100% automated key/placeholder/plural-form unit test parity for all 8 European locales.
 
 ---
 
-## 24. East Asian (CJK) Locales & Complete 12-Language Polish (`ja`, `zh-CN`, `ko`) *(Planned)*
+## 24. East Asian (CJK) Locales & Complete 12-Language Polish (`ja`, `zh-CN`, `ko`) *(Shipped in v0.2.0)*
 
-- `[ ]` **East Asian (CJK) Translations — Japanese, Standard Chinese & Korean (`ja`, `zh-CN`, `ko`)**
+- `[x]` **East Asian (CJK) Translations — Japanese, Standard Chinese & Korean (`ja`, `zh-CN`, `ko`)** *(v0.2.0)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`
   - **Scope:** Author complete, native-quality, domain-accurate translations across the entire Client, Host, Tray, Curtain, Toast, Playbook, and DVR export catalog for **Japanese (`ja` — `日本語`)**, **Chinese (Standard / Simplified `zh-CN` — `简体中文`)**, and **Korean (`ko` — `한국어`)**, using idiomatic native computing terminology, consistent register/politeness, clean full-width/half-width spacing, and SOV-safe named placeholder ordering (`{host}`, `{count}`, `{shortcut}`) with zero English word-order concatenation.
-- `[ ]` **CJK DirectWrite Typography, Character Wrapping & Windows IME Composition Hardening**
+- `[x]` **CJK DirectWrite Typography, Character Wrapping & Windows IME Composition Hardening** *(v0.2.0)*
   - **Target crates:** `versyxdesk-app`, `versyxdesk-host`
   - **Scope:** Verify crisp regional Han/Kana/Hangul rendering via locale-ordered DirectWrite font fallbacks (`Yu Gothic UI` / `Meiryo`, `Microsoft YaHei UI`, `Malgun Gothic`) across GPUI chrome, `topbar/layout.rs` DirectWrite text measurement, Markdown tables, Mermaid diagrams, Win32 tray menus, Action Center toasts, and Privacy Curtain GDI overlays with zero tofu (`□`) glyphs or baseline jitter. Verify clean CJK wrapping without horizontal overflow in narrow (`480 px`) client layouts and the `408 × 712` Host Card, and smoke-test Windows Japanese/Chinese/Korean IME composition across Mission Control search, Host modal, Agent Chat composer, `Ctrl+K` Command Palette, and Remote File Browser filter.
-- `[ ]` **Complete `12 × 12` Language Picker Matrix, Regression Gates & Documentation Sync**
+- `[x]` **Complete `12 × 12` Language Picker Matrix, Regression Gates & Documentation Sync** *(v0.2.0)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`
   - **Scope:** Activate `日本語`, `简体中文`, and `한국어` in both Client and Host Language Picker dropdowns, completing the full `12 × 12` `<Native Name> (<Name in Enabled Language>)` display matrix (e.g., `Deutsch (German)` in English, `Deutsch (ドイツ語)` in Japanese, `Deutsch (德语)` in Standard Chinese, `Deutsch (독일어)` in Korean). Enforce full 12-locale automated tests (key parity, placeholder parity, plural coverage, untranslated-leak guard, and picker display invariants), and update `README.md`, `docs/UI-GUIDE.md`, and `docs/ARCHITECTURE.md` with supported languages and localization engineering invariants.
 

@@ -24,6 +24,11 @@
   <img src="docs/assets/workbench-live.png" alt="VersyxDesk live remote desktop workbench with the threaded AI co-pilot sidebar" width="100%" />
 </p>
 
+> [!IMPORTANT]
+> **VersyxDesk speaks 12 languages out of the box.** Switch live across the desktop app, Host Card, system tray, and Privacy Curtain — or follow your Windows display language automatically with no restart.
+>
+> 🇬🇧 English · 🇫🇷 Français · 🇮🇹 Italiano · 🇩🇪 Deutsch · 🇵🇱 Polski · 🇪🇸 Español · 🇧🇷 Português (Brasil) · 🇷🇺 Русский · 🇺🇦 Українська · 🇯🇵 日本語 · 🇨🇳 简体中文 · 🇰🇷 한국어
+
 ---
 
 ## What is VersyxDesk?
@@ -49,6 +54,7 @@ When you want help with a task, open the optional **Agent sidebar** to work alon
 - **Share files, folders, and shells:** Drag and drop files or folders up to 2 GB with automatic resume, browse remote folders when enabled, or open an optional PowerShell drawer with `Ctrl+\``.
 - **Record and replay:** Save live video directly to MP4 or MKV, scrub recent activity in the DVR tab, and export animated WebP, GIF, or Markdown logs.
 - **Help someone live or test offline:** Guide a remote user with an optional laser pointer, screen drawing, and support chat — or launch the built-in Windows 11 Sandbox to test every feature offline.
+- **Switch languages on the fly:** Pick any of 12 languages from the top bar, Mission Control, Host Card, or `Ctrl+K` — with bilingual search and full Windows IME support.
 
 ### Optional AI Co-Pilot & Conversation Threads
 - **One thread per task, per PC:** Keep each task in its own thread with automatic titles, message replies, branching, and saved scroll positions.

@@ -10,6 +10,7 @@ use gpui_component::{Icon, IconName};
 use image::{Frame, ImageBuffer, Rgba};
 use smallvec::SmallVec;
 use std::sync::Arc;
+use versyxdesk_core::i18n::{MsgKey, t};
 
 pub const SPECTRUM_W: f32 = 192.0;
 pub const SPECTRUM_H: f32 = 188.0;
@@ -198,9 +199,18 @@ pub fn render_grid_popover(
     let mode = wb.grid_color_mode;
     let mode_dropdown_open = wb.grid_mode_dropdown_open;
 
+    let lang = wb.resolved_language;
     let (ch1_lbl, ch2_lbl, ch3_lbl) = match mode {
-        ColorInputMode::Rgb => ("Red", "Green", "Blue"),
-        ColorInputMode::Hsv => ("Hue", "Sat", "Val"),
+        ColorInputMode::Rgb => (
+            t(lang, MsgKey::ColorRed),
+            t(lang, MsgKey::ColorGreen),
+            t(lang, MsgKey::ColorBlue),
+        ),
+        ColorInputMode::Hsv => (
+            t(lang, MsgKey::ColorHue),
+            t(lang, MsgKey::ColorSat),
+            t(lang, MsgKey::ColorVal),
+        ),
     };
 
     let spec_img = wb.grid_spectrum_image.clone();
@@ -251,18 +261,23 @@ pub fn render_grid_popover(
                 .gap_2()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(8.))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(theme::TEXT_SM))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_white())
-                                .child("Grid Overlay"),
+                                .child(t(lang, MsgKey::ColorGridOverlay).into_owned()),
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .px(px(5.))
                                 .py(px(1.))
                                 .rounded(px(theme::RADIUS_XS))
@@ -275,6 +290,7 @@ pub fn render_grid_popover(
                 )
                 .child(
                     div()
+                        .flex_none()
                         .flex()
                         .items_center()
                         .gap(px(6.))
@@ -285,8 +301,18 @@ pub fn render_grid_popover(
                                 .flex()
                                 .items_center()
                                 .gap(px(2.))
-                                .child(grid_toggle_pill(true, "On", wb.show_grid, cx))
-                                .child(grid_toggle_pill(false, "Off", wb.show_grid, cx)),
+                                .child(grid_toggle_pill(
+                                    true,
+                                    t(lang, MsgKey::CommonOn).into_owned(),
+                                    wb.show_grid,
+                                    cx,
+                                ))
+                                .child(grid_toggle_pill(
+                                    false,
+                                    t(lang, MsgKey::CommonOff).into_owned(),
+                                    wb.show_grid,
+                                    cx,
+                                )),
                         )
                         .child(
                             div()
@@ -535,11 +561,11 @@ pub fn render_grid_popover(
                                 ),
                         )
                         // Channel 1 (Red / Hue)
-                        .child(channel_input_row(&wb.grid_ch1_input, ch1_lbl))
+                        .child(channel_input_row(&wb.grid_ch1_input, ch1_lbl.into_owned()))
                         // Channel 2 (Green / Sat)
-                        .child(channel_input_row(&wb.grid_ch2_input, ch2_lbl))
+                        .child(channel_input_row(&wb.grid_ch2_input, ch2_lbl.into_owned()))
                         // Channel 3 (Blue / Val)
-                        .child(channel_input_row(&wb.grid_ch3_input, ch3_lbl))
+                        .child(channel_input_row(&wb.grid_ch3_input, ch3_lbl.into_owned()))
                         // Floating RGB / HSV selector menu
                         .when(mode_dropdown_open, |col| {
                             col.child(
@@ -579,13 +605,17 @@ pub fn render_grid_popover(
                 .gap(px(6.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .font_family(theme::MONO_FONT)
                         .text_size(px(theme::TEXT_2XS))
                         .text_color(theme::text_dim())
-                        .child("PRESETS"),
+                        .child(t(lang, MsgKey::ColorPresets).into_owned()),
                 )
                 .child(
                     div()
+                        .flex_none()
                         .flex()
                         .items_center()
                         .gap(px(6.))
@@ -617,7 +647,7 @@ pub fn render_grid_popover(
 
 fn grid_toggle_pill(
     target_on: bool,
-    label: &'static str,
+    label: String,
     current_on: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
@@ -635,6 +665,7 @@ fn grid_toggle_pill(
         .flex()
         .items_center()
         .justify_center()
+        .whitespace_nowrap()
         .text_size(px(theme::TEXT_XS))
         .font_weight(gpui::FontWeight::MEDIUM)
         .bg(if active {
@@ -660,7 +691,7 @@ fn grid_toggle_pill(
 
 fn channel_input_row(
     state: &gpui::Entity<gpui_component::input::InputState>,
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
 ) -> impl IntoElement {
     div()
         .w_full()
@@ -677,9 +708,10 @@ fn channel_input_row(
             div()
                 .flex_1()
                 .min_w_0()
+                .truncate()
                 .text_size(px(theme::TEXT_XS))
                 .text_color(theme::text_secondary())
-                .child(label),
+                .child(label.into()),
         )
 }
 

@@ -9,6 +9,7 @@ mod file_browser;
 mod help_drawer;
 mod host_modal;
 mod keyboard_grab;
+mod language_picker;
 mod launcher;
 mod markdown;
 mod mermaid;
@@ -113,15 +114,13 @@ impl Render for VersyxDeskWorkbench {
             .flex()
             .flex_col()
             .bg(theme::bg_app())
-            .font_family(theme::UI_FONT)
+            .font(theme::ui_font_for_locale(self.resolved_language.locale))
             .text_color(theme::text_primary())
-            .on_key_down(cx.listener(|this, evt: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(|this, _evt: &KeyDownEvent, _window, _cx| {
+                // Global Escape is handled exclusively by `cx.intercept_keystrokes` in `state.rs`
+                // so active Windows/CJK IME pre-edit composition cancels cleanly on the first
+                // `Esc` without a bubble-phase duplicate closing modals or aborting agent runs.
                 this.note_user_activity();
-                if evt.keystroke.key.eq_ignore_ascii_case("escape")
-                    && this.handle_global_escape(window, cx)
-                {
-                    cx.stop_propagation();
-                }
             }))
             .on_mouse_down(
                 MouseButton::Left,
@@ -440,6 +439,14 @@ fn main() -> anyhow::Result<()> {
         .with_assets(assets::VersyxAssets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
+            let startup_os_locale = versyxdesk_core::i18n::detect_system_locale();
+            let startup_pref = versyxdesk_core::store::config::CONFIG_STORE
+                .get_ui_preferences()
+                .language;
+            theme::sync_gpui_locale(versyxdesk_core::i18n::resolve_runtime_language(
+                startup_pref,
+                startup_os_locale,
+            ));
             theme::register_versyx_fonts(cx);
 
             // Intercept Tab / Shift+Tab when the remote desktop viewport is focused so

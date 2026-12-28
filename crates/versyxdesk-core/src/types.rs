@@ -907,6 +907,11 @@ pub struct UiPreferences {
     pub probe_host_reachability: bool,
     #[serde(default)]
     pub mission_control_group_by_tag: bool,
+    #[serde(
+        default,
+        deserialize_with = "crate::i18n::deserialize_language_preference_or_default"
+    )]
+    pub language: crate::i18n::LanguagePreference,
 }
 
 impl Default for UiPreferences {
@@ -925,6 +930,7 @@ impl Default for UiPreferences {
             pinch_gesture_mode: PinchGestureMode::default(),
             probe_host_reachability: true,
             mission_control_group_by_tag: false,
+            language: crate::i18n::LanguagePreference::System,
         }
     }
 }

@@ -40,8 +40,8 @@ use versyxdesk_core::desktop::discovery::{
     DiscoveredHost, discover_nearby_hosts, parse_pairing_uri,
 };
 use versyxdesk_core::desktop::dvr_export::{
-    DvrExportError, build_dvr_export_filename, export_dvr_replay, is_ffmpeg_available,
-    paired_markdown_path, render_dvr_markdown_audit, write_export_bytes_atomic,
+    DvrExportError, build_dvr_export_filename, export_dvr_replay_localized, is_ffmpeg_available,
+    paired_markdown_path, render_dvr_markdown_audit_localized, write_export_bytes_atomic,
 };
 use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
 use versyxdesk_core::desktop::keysyms::{
@@ -80,9 +80,11 @@ use versyxdesk_core::diagnostics::{
     probe_local_mcp_engine,
 };
 use versyxdesk_core::fleet::{FLEET_DISPATCHER, FleetRunInput, MAX_FLEET_TARGETS};
+use versyxdesk_core::i18n::{self, MsgKey, ResolvedLanguage};
 use versyxdesk_core::playbooks::{
     MAX_PLAYBOOK_STEPS, RenderedPlaybook, UpsertPlaybookInput, extract_sequence_placeholders,
-    extract_template_placeholders, render_playbook_for_execution,
+    extract_template_placeholders, localize_builtin_playbook_display,
+    render_playbook_for_execution,
 };
 use versyxdesk_core::recorder::{
     PlaybookRecorder, RecordedControlSnap, RecordedStepKind, keysym_to_recordable_key_name,
@@ -108,7 +110,8 @@ use versyxdesk_core::types::{
     NativeTransportMode, NewlineMode, OcrFallbackMode, OcrMatchMode, OpenAISubMode,
     PendingApprovalItem, PendingApprovalKind, PinchGestureMode, Playbook, PlaybookKind,
     PlaybookParam, ProtectedZone, ProviderId, RdpDriveActivityEntry, RdpMonitorLayoutPreset,
-    RdpSecurity, RecordedAction, RegionWatcherAlert, RegionWatcherInfo, RegionWatcherTrigger,
+    RdpSecurity, RecordedAction, RegionWatcherAlert, RegionWatcherInfo, RegionWatcherStatus,
+    RegionWatcherTrigger,
     RemoteWindowInfo, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion,
     SessionCoopSnapshot, SessionInfo, SessionRecordingFormat, SessionRecordingOptions,
     SessionStreamEvent, SshAuthMethod, SshTunnelConfig, ThreadMessageRole,
@@ -233,7 +236,27 @@ pub fn is_scroll_near_bottom(offset_y: f32, max_offset_y: f32, threshold_px: f32
     dist_from_bottom <= threshold_px.max(0.0)
 }
 
-pub const NATIVE_TOKEN_PLACEHOLDER: &str = "VXD-XXXX-XXXX-XXXX-XXXX (from VersyxDesk-Host.exe)";
+/// Live active display language exposed as a GPUI Global so stateless `RenderOnce`
+/// elements and `OnceLock<MarkdownExtensions>` custom block renderers (`markdown.rs`,
+/// `mermaid.rs`) reflect live language switches immediately without signature churn.
+#[derive(Debug, Clone, Copy)]
+pub struct UiLanguageGlobal(pub versyxdesk_core::i18n::ResolvedLanguage);
+
+impl gpui::Global for UiLanguageGlobal {}
+
+pub(crate) fn current_ui_language(cx: &gpui::App) -> versyxdesk_core::i18n::ResolvedLanguage {
+    cx.try_global::<UiLanguageGlobal>()
+        .map(|g| g.0)
+        .unwrap_or(versyxdesk_core::i18n::ResolvedLanguage::ENGLISH)
+}
+
+pub(crate) fn native_token_placeholder(lang: ResolvedLanguage) -> String {
+    i18n::t_fmt(
+        lang,
+        MsgKey::ModalHostPlaceholderNativeToken,
+        &[("host_exe", "VersyxDesk-Host.exe")],
+    )
+}
 
 pub(crate) fn format_host_port(host: &str, port: u16) -> String {
     let trimmed = host.trim();
@@ -1209,14 +1232,29 @@ pub fn preseed_protected_zone_rect(z: &ProtectedZone) -> Option<ScreenRegion> {
 /// preventing silent overwrites of a different region and preventing case-only Unicode renames
 /// from triggering a post-upsert delete. Returns `Ok(Some(old_name))` only when `old_name`
 /// differs case-insensitively from `new_name` and must be removed after upsert.
+#[cfg(test)]
 pub fn validate_saved_region_commit(
     existing: &[SavedRegion],
     editing_name: Option<&str>,
     new_name: &str,
 ) -> Result<Option<String>, String> {
+    validate_saved_region_commit_localized(
+        existing,
+        editing_name,
+        new_name,
+        ResolvedLanguage::ENGLISH,
+    )
+}
+
+pub fn validate_saved_region_commit_localized(
+    existing: &[SavedRegion],
+    editing_name: Option<&str>,
+    new_name: &str,
+    lang: ResolvedLanguage,
+) -> Result<Option<String>, String> {
     let clean = new_name.trim();
     if clean.is_empty() {
-        return Err("Enter a name before saving".to_string());
+        return Err(i18n::t(lang, MsgKey::StateErrEnterNameBeforeSaving).into_owned());
     }
     let new_lower = clean.to_lowercase();
     let editing_lower = editing_name.map(|s| s.trim().to_lowercase());
@@ -1226,9 +1264,10 @@ pub fn validate_saved_region_commit(
         .find(|r| r.name.to_lowercase() == new_lower)
         && editing_lower.as_deref() != Some(new_lower.as_str())
     {
-        return Err(format!(
-            "A saved region named \"{}\" already exists — choose another name",
-            collision.name
+        return Err(i18n::t_fmt(
+            lang,
+            MsgKey::StateErrRegionDuplicate,
+            &[("name", &collision.name)],
         ));
     }
 
@@ -1242,15 +1281,32 @@ pub fn validate_saved_region_commit(
 /// Validates a Protected Zone create/edit commit against live zones, resolving external index
 /// shifts via `editing_original` and rejecting duplicate names (Unicode case-insensitive).
 /// Returns `Ok(Some(idx))` when updating in place or `Ok(None)` when appending a new zone.
+#[cfg(test)]
 pub fn validate_protected_zone_commit(
     existing: &[ProtectedZone],
     editing_index: Option<usize>,
     editing_original: Option<&ProtectedZone>,
     new_name: &str,
 ) -> Result<Option<usize>, String> {
+    validate_protected_zone_commit_localized(
+        existing,
+        editing_index,
+        editing_original,
+        new_name,
+        ResolvedLanguage::ENGLISH,
+    )
+}
+
+pub fn validate_protected_zone_commit_localized(
+    existing: &[ProtectedZone],
+    editing_index: Option<usize>,
+    editing_original: Option<&ProtectedZone>,
+    new_name: &str,
+    lang: ResolvedLanguage,
+) -> Result<Option<usize>, String> {
     let clean = new_name.trim();
     if clean.is_empty() {
-        return Err("Enter a name before saving".to_string());
+        return Err(i18n::t(lang, MsgKey::StateErrEnterNameBeforeSaving).into_owned());
     }
     let resolved_idx = match (editing_index, editing_original) {
         (Some(idx), Some(orig)) if existing.get(idx) == Some(orig) => Some(idx),
@@ -1264,9 +1320,10 @@ pub fn validate_protected_zone_commit(
         .enumerate()
         .find(|(ix, z)| Some(*ix) != resolved_idx && z.name.to_lowercase() == new_lower)
     {
-        return Err(format!(
-            "A protected zone named \"{}\" already exists — choose another name",
-            collision.name
+        return Err(i18n::t_fmt(
+            lang,
+            MsgKey::StateErrZoneDuplicate,
+            &[("name", &collision.name)],
         ));
     }
     Ok(resolved_idx)
@@ -1438,6 +1495,170 @@ pub enum CoAgentScopeDraft {
         title: String,
         process_name: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct KeyModsSnapshot {
+    control: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+    secondary: bool,
+}
+
+impl KeyModsSnapshot {
+    fn from_keystroke(ks: &gpui::Keystroke, cx: &App) -> Self {
+        Self {
+            control: ks.modifiers.control,
+            alt: ks.modifiers.alt,
+            shift: ks.modifiers.shift,
+            platform: ks.modifiers.platform,
+            secondary: ks.modifiers.secondary(cx),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandPaletteNavAction {
+    Up,
+    Down,
+    Execute,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposerPopoverNavAction {
+    Up,
+    Down,
+    Accept,
+}
+
+/// Returns `true` if the currently focused `gpui-component` input inside `window` has an active
+/// Windows / CJK IME pre-edit composition (`ime_marked_range.is_some()`).
+///
+/// Must only be called for `main_win_handle`, which always mounts `gpui_component::Root`.
+fn focused_input_is_composing(window: &mut Window, cx: &mut App) -> bool {
+    use gpui_component::WindowExt as _;
+    use gpui_component::input::AnyInputState;
+
+    match window.focused_input(cx) {
+        Some(AnyInputState::Input(state)) => state.read(cx).is_composing(),
+        Some(AnyInputState::Textarea(state)) => state.read(cx).is_composing(),
+        Some(AnyInputState::Editor(state)) => state.read(cx).is_composing(),
+        _ => false,
+    }
+}
+
+fn should_intercept_global_escape(key: &str, active_ime_composing: bool) -> bool {
+    key.eq_ignore_ascii_case("escape") && !active_ime_composing
+}
+
+fn should_intercept_chrome_f6(
+    key: &str,
+    mods: KeyModsSnapshot,
+    blocked_or_grabbed: bool,
+    active_ime_composing: bool,
+) -> bool {
+    key.eq_ignore_ascii_case("f6")
+        && !mods.control
+        && !mods.alt
+        && !mods.platform
+        && !blocked_or_grabbed
+        && !active_ime_composing
+}
+
+fn should_intercept_picker_enter(
+    key: &str,
+    mods: KeyModsSnapshot,
+    picker_open: bool,
+    picker_ime_composing: bool,
+) -> bool {
+    picker_open
+        && !picker_ime_composing
+        && !mods.control
+        && !mods.alt
+        && !mods.platform
+        && (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
+}
+
+fn resolve_command_palette_key(
+    key: &str,
+    mods: KeyModsSnapshot,
+    palette_open: bool,
+    palette_ime_composing: bool,
+) -> Option<CommandPaletteNavAction> {
+    if !palette_open || palette_ime_composing {
+        return None;
+    }
+    let is_up = key.eq_ignore_ascii_case("up")
+        || key.eq_ignore_ascii_case("arrowup")
+        || (key.eq_ignore_ascii_case("p")
+            && mods.control
+            && !mods.alt
+            && !mods.shift
+            && !mods.platform);
+    if is_up {
+        return Some(CommandPaletteNavAction::Up);
+    }
+    let is_down = key.eq_ignore_ascii_case("down")
+        || key.eq_ignore_ascii_case("arrowdown")
+        || (key.eq_ignore_ascii_case("n")
+            && mods.control
+            && !mods.alt
+            && !mods.shift
+            && !mods.platform);
+    if is_down {
+        return Some(CommandPaletteNavAction::Down);
+    }
+    let is_enter = (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
+        && !mods.control
+        && !mods.alt
+        && !mods.platform;
+    if is_enter {
+        return Some(CommandPaletteNavAction::Execute);
+    }
+    None
+}
+
+fn resolve_composer_popover_key(
+    key: &str,
+    mods: KeyModsSnapshot,
+    popover_active_and_focused: bool,
+    composer_ime_composing: bool,
+) -> Option<ComposerPopoverNavAction> {
+    if !popover_active_and_focused
+        || composer_ime_composing
+        || mods.control
+        || mods.alt
+        || mods.shift
+        || mods.platform
+    {
+        return None;
+    }
+    if key.eq_ignore_ascii_case("up") || key.eq_ignore_ascii_case("arrowup") {
+        Some(ComposerPopoverNavAction::Up)
+    } else if key.eq_ignore_ascii_case("down") || key.eq_ignore_ascii_case("arrowdown") {
+        Some(ComposerPopoverNavAction::Down)
+    } else if key.eq_ignore_ascii_case("tab")
+        || key.eq_ignore_ascii_case("enter")
+        || key.eq_ignore_ascii_case("return")
+    {
+        Some(ComposerPopoverNavAction::Accept)
+    } else {
+        None
+    }
+}
+
+fn should_intercept_composer_submit_chord(
+    key: &str,
+    mods: KeyModsSnapshot,
+    composer_focused: bool,
+    composer_ime_composing: bool,
+) -> bool {
+    composer_focused
+        && !composer_ime_composing
+        && (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
+        && (mods.control || mods.secondary)
+        && !mods.alt
 }
 
 pub struct PlaybookEditorParamDraft {
@@ -1726,6 +1947,7 @@ pub enum ActiveChromePopover {
     Zones,
     Audio,
     Help,
+    LanguagePicker,
 }
 
 /// Stable keyboard focus target across both chrome rows (preserved by ID across layout resizes).
@@ -1961,13 +2183,19 @@ pub struct VersyxDeskWorkbench {
     // v1.0 Title Bar & Session Row chrome state, popovers, focus & per-session isolation
     pub active_chrome_popover: Option<ActiveChromePopover>,
     pub popover_anchor_x: Option<f32>,
+    pub popover_anchor_y: Option<f32>,
     pub popover_selected_idx: usize,
     pub popover_opener_focus: Option<ChromeFocusTarget>,
+    pub language_picker_scroll: ScrollHandle,
+    pub mc_language_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub chrome_focus: FocusHandle,
     pub chrome_focus_target: Option<ChromeFocusTarget>,
     pub chrome_layout_resolver: crate::topbar::ChromeLayoutResolver,
     pub chrome_measure_cache: crate::topbar::ChromeMeasureCache,
     pub last_chrome_layout: Option<crate::topbar::ResolvedChromeLayout>,
+    pub language_pref: versyxdesk_core::i18n::LanguagePreference,
+    pub os_detected_locale: versyxdesk_core::i18n::Locale,
+    pub resolved_language: versyxdesk_core::i18n::ResolvedLanguage,
     pub session_picker_input: Entity<InputState>,
     pub new_session_picker_input: Entity<InputState>,
     pub pressed_tab_id: Option<String>,
@@ -2102,6 +2330,7 @@ pub struct VersyxDeskWorkbench {
     pub host_modal_ssh_auth_method: SshAuthMethod,
     pub host_modal_ssh_use_known_hosts: bool,
     pub host_modal_ssh_has_saved_password: bool,
+    pub host_modal_ssh_has_saved_key_passphrase: bool,
     host_modal_ssh_orig_jump_host: Option<String>,
     pub host_modal_ssh_probing: bool,
     pub host_modal_ssh_probe_status: Option<(bool, String)>,
@@ -2381,6 +2610,7 @@ pub struct VersyxDeskWorkbench {
     last_seen_coop_rev: u64,
     active_host_cache_id: Option<String>,
     last_rendered_countdown_secs: Option<u64>,
+    pending_refresh_placeholders: bool,
 
     event_rx: Option<broadcast::Receiver<SessionStreamEvent>>,
 }
@@ -2430,36 +2660,105 @@ impl VersyxDeskWorkbench {
         let hosts = CONFIG_STORE.list_public_hosts();
         let sessions = SESSION_MANAGER.list_sessions();
 
+        let os_detected_locale = i18n::detect_system_locale();
+        let initial_language_pref = cfg
+            .ui
+            .language
+            .normalize_for_runtime(i18n::is_pseudo_locale_allowed());
+        let initial_resolved_language =
+            i18n::resolve_runtime_language(initial_language_pref, os_detected_locale);
+        crate::theme::sync_gpui_locale(initial_resolved_language);
+        cx.set_global(UiLanguageGlobal(initial_resolved_language));
+        let lang = initial_resolved_language;
+
         let host_modal_inputs = HostModalInputs {
             pairing_uri: single_input(
-                "versyxdesk://pair?host=… (paste pairing link)",
+                &i18n::t_fmt(
+                    lang,
+                    MsgKey::StatePhPairingUri,
+                    &[("prefix", "versyxdesk://pair?host=")],
+                ),
                 "",
                 false,
                 window,
                 cx,
             ),
-            name: single_input("e.g. Lab Windows 11 Workstation", "", false, window, cx),
-            description: single_input("Optional notes", "", false, window, cx),
-            tags: single_input("e.g. prod, gpu, office", "", false, window, cx),
+            name: single_input(&i18n::t(lang, MsgKey::StatePhHostName), "", false, window, cx),
+            description: single_input(
+                &i18n::t(lang, MsgKey::StatePhOptionalNotes),
+                "",
+                false,
+                window,
+                cx,
+            ),
+            tags: single_input(&i18n::t(lang, MsgKey::StatePhHostTags), "", false, window, cx),
             hostname: single_input("192.168.1.50", "", false, window, cx),
             port: single_input("3389", "3389", false, window, cx),
             username: single_input("Administrator", "", false, window, cx),
-            password: single_input("Password", "", true, window, cx),
-            domain: single_input("Optional domain", "", false, window, cx),
+            password: single_input(&i18n::t(lang, MsgKey::CommonPassword), "", true, window, cx),
+            domain: single_input(
+                &i18n::t(lang, MsgKey::StatePhOptionalDomain),
+                "",
+                false,
+                window,
+                cx,
+            ),
             width: single_input("1280", "1280", false, window, cx),
             height: single_input("720", "720", false, window, cx),
             dpi: single_input("96", "96", false, window, cx),
-            mac_address: single_input("AA:BB:CC:DD:EE:FF (optional)", "", false, window, cx),
-            wol_broadcast: single_input("Auto (e.g. 192.0.2.255)", "", false, window, cx),
-            ssh_jump_host: single_input("e.g. bastion.example.com or 192.0.2.10", "", false, window, cx),
+            mac_address: single_input(
+                &i18n::t(lang, MsgKey::StatePhMacOptional),
+                "",
+                false,
+                window,
+                cx,
+            ),
+            wol_broadcast: single_input(
+                &i18n::t(lang, MsgKey::StatePhWolBroadcast),
+                "",
+                false,
+                window,
+                cx,
+            ),
+            ssh_jump_host: single_input(
+                &i18n::t(lang, MsgKey::StatePhSshJumpHost),
+                "",
+                false,
+                window,
+                cx,
+            ),
             ssh_jump_port: single_input("22", "22", false, window, cx),
-            ssh_username: single_input("e.g. ops or ubuntu", "", false, window, cx),
+            ssh_username: single_input(
+                &i18n::t(lang, MsgKey::StatePhSshUsername),
+                "",
+                false,
+                window,
+                cx,
+            ),
             ssh_key_path: single_input("~/.ssh/id_ed25519", "", false, window, cx),
-            ssh_key_passphrase: single_input("Optional key passphrase", "", true, window, cx),
-            ssh_password: single_input("SSH password", "", true, window, cx),
-            ssh_pinned_host_key: single_input("SHA256:… (click Probe & Pin)", "", false, window, cx),
+            ssh_key_passphrase: single_input(
+                &i18n::t(lang, MsgKey::StatePhSshKeyPassphrase),
+                "",
+                true,
+                window,
+                cx,
+            ),
+            ssh_password: single_input(
+                &i18n::t(lang, MsgKey::StatePhSshPassword),
+                "",
+                true,
+                window,
+                cx,
+            ),
+            ssh_pinned_host_key: single_input(
+                &i18n::t(lang, MsgKey::StatePhSshPinnedHostKey),
+                "",
+                false,
+                window,
+                cx,
+            ),
             rdp_shared_dir: single_input(
-                "Default (Downloads\\VersyxDesk RDP Share)",
+                &i18n::t(lang, MsgKey::StatePhRdpSharedDir),
                 "",
                 false,
                 window,
@@ -2468,34 +2767,86 @@ impl VersyxDeskWorkbench {
         };
 
         let control_inputs = ControlInputs {
-            type_text: multi_input("Type or paste text to inject…", 2, window, cx),
-            region_name: single_input("name (e.g. chat_input)", "", false, window, cx),
-            region_x: single_input("x", "100", false, window, cx),
-            region_y: single_input("y", "100", false, window, cx),
-            region_w: single_input("w", "500", false, window, cx),
-            region_h: single_input("h", "300", false, window, cx),
-            zone_name: single_input("No-click zone name", "", false, window, cx),
-            zone_x: single_input("x", "0", false, window, cx),
-            zone_y: single_input("y", "0", false, window, cx),
-            zone_w: single_input("w", "120", false, window, cx),
-            zone_h: single_input("h", "60", false, window, cx),
-            blocked_hotkey: single_input("Block hotkey (e.g. win+x)", "", false, window, cx),
-            watcher_name: single_input("Watcher name (e.g. build_output)", "", false, window, cx),
-            watcher_ocr_pattern: single_input(
-                "Text or wildcard (e.g. Finished*|*error*)",
+            type_text: multi_input(&i18n::t(lang, MsgKey::StatePhTypeText), 2, window, cx),
+            region_name: single_input(
+                &i18n::t(lang, MsgKey::StatePhRegionName),
                 "",
                 false,
                 window,
                 cx,
             ),
-            key_deck_label: single_input("Label (e.g. Clipboard History)", "", false, window, cx),
-            key_deck_chord: single_input("Chord (e.g. Win+V, Ctrl+Shift+P)", "", false, window, cx),
-            key_deck_desc: single_input("Optional description", "", false, window, cx),
+            region_x: single_input("x", "100", false, window, cx),
+            region_y: single_input("y", "100", false, window, cx),
+            region_w: single_input("w", "500", false, window, cx),
+            region_h: single_input("h", "300", false, window, cx),
+            zone_name: single_input(
+                &i18n::t(lang, MsgKey::StatePhZoneName),
+                "",
+                false,
+                window,
+                cx,
+            ),
+            zone_x: single_input("x", "0", false, window, cx),
+            zone_y: single_input("y", "0", false, window, cx),
+            zone_w: single_input("w", "120", false, window, cx),
+            zone_h: single_input("h", "60", false, window, cx),
+            blocked_hotkey: single_input(
+                &i18n::t(lang, MsgKey::StatePhBlockedHotkey),
+                "",
+                false,
+                window,
+                cx,
+            ),
+            watcher_name: single_input(
+                &i18n::t(lang, MsgKey::StatePhWatcherName),
+                "",
+                false,
+                window,
+                cx,
+            ),
+            watcher_ocr_pattern: single_input(
+                &i18n::t(lang, MsgKey::StatePhWatcherOcrPattern),
+                "",
+                false,
+                window,
+                cx,
+            ),
+            key_deck_label: single_input(
+                &i18n::t(lang, MsgKey::StatePhKeyDeckLabel),
+                "",
+                false,
+                window,
+                cx,
+            ),
+            key_deck_chord: single_input(
+                &i18n::t(lang, MsgKey::StatePhKeyDeckChord),
+                "",
+                false,
+                window,
+                cx,
+            ),
+            key_deck_desc: single_input(
+                &i18n::t(lang, MsgKey::StatePhOptionalDesc),
+                "",
+                false,
+                window,
+                cx,
+            ),
         };
 
         let p = &cfg.providers;
         let provider_inputs = ProviderInputs {
-            anthropic_key: single_input("sk-ant-api03-… (blank to keep)", "", true, window, cx),
+            anthropic_key: single_input(
+                &i18n::t_fmt(
+                    lang,
+                    MsgKey::StatePhKeyBlankToKeep,
+                    &[("prefix", "sk-ant-api03-…")],
+                ),
+                "",
+                true,
+                window,
+                cx,
+            ),
             anthropic_base_url: single_input(
                 "https://api.anthropic.com",
                 &p.anthropic.base_url,
@@ -2503,7 +2854,13 @@ impl VersyxDeskWorkbench {
                 window,
                 cx,
             ),
-            anthropic_model: single_input("Model ID", &p.anthropic.model, false, window, cx),
+            anthropic_model: single_input(
+                &i18n::t(lang, MsgKey::StatePhModelId),
+                &p.anthropic.model,
+                false,
+                window,
+                cx,
+            ),
             anthropic_max_tokens: single_input(
                 "4096",
                 &p.anthropic.max_tokens.to_string(),
@@ -2512,16 +2869,28 @@ impl VersyxDeskWorkbench {
                 cx,
             ),
             anthropic_thinking: single_input(
-                "0 (off)",
+                &i18n::t(lang, MsgKey::StatePhZeroOff),
                 &p.anthropic.thinking_budget.unwrap_or(0).to_string(),
                 false,
                 window,
                 cx,
             ),
-            openai_model: single_input("Model ID", &p.openai_sub.model, false, window, cx),
-            openai_api_key: single_input("sk-… (API Key mode)", "", true, window, cx),
+            openai_model: single_input(
+                &i18n::t(lang, MsgKey::StatePhModelId),
+                &p.openai_sub.model,
+                false,
+                window,
+                cx,
+            ),
+            openai_api_key: single_input(
+                &i18n::t(lang, MsgKey::StatePhOpenAiApiKey),
+                "",
+                true,
+                window,
+                cx,
+            ),
             openai_oauth_token: single_input(
-                "Paste ChatGPT OAuth access token (optional)",
+                &i18n::t(lang, MsgKey::StatePhOpenAiOauthToken),
                 "",
                 true,
                 window,
@@ -2541,7 +2910,13 @@ impl VersyxDeskWorkbench {
                 window,
                 cx,
             ),
-            gemini_key: single_input("AIza… (blank to keep)", "", true, window, cx),
+            gemini_key: single_input(
+                &i18n::t_fmt(lang, MsgKey::StatePhKeyBlankToKeep, &[("prefix", "AIza…")]),
+                "",
+                true,
+                window,
+                cx,
+            ),
             gemini_base_url: single_input(
                 "https://generativelanguage.googleapis.com",
                 &p.gemini.base_url,
@@ -2558,13 +2933,19 @@ impl VersyxDeskWorkbench {
                 cx,
             ),
             gemini_thinking: single_input(
-                "0 (off)",
+                &i18n::t(lang, MsgKey::StatePhZeroOff),
                 &p.gemini.thinking_budget.unwrap_or(0).to_string(),
                 false,
                 window,
                 cx,
             ),
-            openai_compat_key: single_input("API key (blank to keep)", "", true, window, cx),
+            openai_compat_key: single_input(
+                &i18n::t(lang, MsgKey::StatePhApiKeyBlankToKeep),
+                "",
+                true,
+                window,
+                cx,
+            ),
             openai_compat_base_url: single_input(
                 "https://openrouter.ai/api/v1",
                 &p.openai_compat.base_url,
@@ -2573,14 +2954,14 @@ impl VersyxDeskWorkbench {
                 cx,
             ),
             openai_compat_model: single_input(
-                "Model ID (e.g. google/gemini-2.5-flash)",
+                &i18n::t(lang, MsgKey::StatePhCompatModelId),
                 &p.openai_compat.model,
                 false,
                 window,
                 cx,
             ),
             openai_compat_api_version: single_input(
-                "Optional (e.g. 2024-10-21 for Azure)",
+                &i18n::t(lang, MsgKey::StatePhCompatApiVersion),
                 p.openai_compat.api_version.as_deref().unwrap_or(""),
                 false,
                 window,
@@ -2594,35 +2975,35 @@ impl VersyxDeskWorkbench {
                 cx,
             ),
             harness_binary: single_input(
-                "Auto-detected if blank",
+                &i18n::t(lang, MsgKey::StatePhHarnessBinary),
                 &p.local_harness.binary_path,
                 false,
                 window,
                 cx,
             ),
             harness_model: single_input(
-                "Optional model override",
+                &i18n::t(lang, MsgKey::StatePhHarnessModel),
                 &p.local_harness.model,
                 false,
                 window,
                 cx,
             ),
             harness_extra_args: single_input(
-                "Optional extra CLI flags",
+                &i18n::t(lang, MsgKey::StatePhHarnessExtraArgs),
                 &p.local_harness.extra_args,
                 false,
                 window,
                 cx,
             ),
             harness_custom_cmd: single_input(
-                "Custom CLI template (optional)",
+                &i18n::t(lang, MsgKey::StatePhHarnessCustomCmd),
                 &p.local_harness.custom_command_template,
                 false,
                 window,
                 cx,
             ),
             harness_custom_mins: single_input(
-                "Minutes (0 = Unlimited)",
+                &i18n::t(lang, MsgKey::StatePhHarnessCustomMins),
                 &(p.local_harness.timeout_ms / 60_000).to_string(),
                 false,
                 window,
@@ -2635,7 +3016,13 @@ impl VersyxDeskWorkbench {
                 window,
                 cx,
             ),
-            ollama_model: single_input("e.g. qwen3-vl:8b", &p.ollama.model, false, window, cx),
+            ollama_model: single_input(
+                &i18n::t_fmt(lang, MsgKey::StatePhExampleValue, &[("example", "qwen3-vl:8b")]),
+                &p.ollama.model,
+                false,
+                window,
+                cx,
+            ),
             ollama_num_ctx: single_input(
                 "16384",
                 &p.ollama.num_ctx.to_string(),
@@ -2644,35 +3031,90 @@ impl VersyxDeskWorkbench {
                 cx,
             ),
             ollama_keep_alive: single_input("15m", &p.ollama.keep_alive, false, window, cx),
-            ollama_pull_model: single_input("e.g. qwen2.5vl:7b", "", false, window, cx),
+            ollama_pull_model: single_input(
+                &i18n::t_fmt(
+                    lang,
+                    MsgKey::StatePhExampleValue,
+                    &[("example", "qwen2.5vl:7b")],
+                ),
+                "",
+                false,
+                window,
+                cx,
+            ),
         };
 
-        let clipboard_input = multi_input("Clipboard text to push to PC…", 4, window, cx);
-        let support_chat_input = single_input("Message remote host user…", "", false, window, cx);
+        let clipboard_input =
+            multi_input(&i18n::t(lang, MsgKey::StatePhClipboardInput), 4, window, cx);
+        let support_chat_input =
+            single_input(&i18n::t(lang, MsgKey::StatePhSupportChat), "", false, window, cx);
         let support_chat_focus = cx.focus_handle();
         let update_modal_focus = cx.focus_handle();
         let agent_feed_focus = cx.focus_handle();
-        let file_browser_filter_input =
-            single_input("Filter files & folders…", "", false, window, cx);
-        let file_browser_new_folder_input =
-            single_input("New folder name (Enter to create)", "", false, window, cx);
-        let file_browser_rename_input =
-            single_input("New name (Enter to save)", "", false, window, cx);
+        let file_browser_filter_input = single_input(
+            &i18n::t(lang, MsgKey::StatePhFileBrowserFilter),
+            "",
+            false,
+            window,
+            cx,
+        );
+        let file_browser_new_folder_input = single_input(
+            &i18n::t(lang, MsgKey::StatePhFileBrowserNewFolder),
+            "",
+            false,
+            window,
+            cx,
+        );
+        let file_browser_rename_input = single_input(
+            &i18n::t(lang, MsgKey::StatePhFileBrowserRename),
+            "",
+            false,
+            window,
+            cx,
+        );
         let shell_focus = cx.focus_handle();
-        let resize_w_input = single_input("Width", "1280", false, window, cx);
-        let resize_h_input = single_input("Height", "720", false, window, cx);
-        let agent_goal_input = multi_input("Reply in this thread…", 2, window, cx);
-        let thread_rename_input = single_input("Thread title…", "", false, window, cx);
+        let resize_w_input =
+            single_input(&i18n::t(lang, MsgKey::StatePhWidth), "1280", false, window, cx);
+        let resize_h_input =
+            single_input(&i18n::t(lang, MsgKey::StatePhHeight), "720", false, window, cx);
+        let agent_goal_input =
+            multi_input(&i18n::t(lang, MsgKey::StatePhAgentGoal), 2, window, cx);
+        let thread_rename_input =
+            single_input(&i18n::t(lang, MsgKey::StatePhThreadRename), "", false, window, cx);
         let agent_coop_inputs = AgentCoopInputs {
-            co_agent_label: single_input("Optional name (e.g. Form Filler, Painter)", "", false, window, cx),
-            co_agent_goal: multi_input("Describe subtask for this co-agent…", 2, window, cx),
-            coop_board_note: single_input("Steer team (broadcast note to active agents)…", "", false, window, cx),
+            co_agent_label: single_input(
+                &i18n::t(lang, MsgKey::StatePhCoAgentLabel),
+                "",
+                false,
+                window,
+                cx,
+            ),
+            co_agent_goal: multi_input(&i18n::t(lang, MsgKey::StatePhCoAgentGoal), 2, window, cx),
+            coop_board_note: single_input(
+                &i18n::t(lang, MsgKey::StatePhCoopBoardNote),
+                "",
+                false,
+                window,
+                cx,
+            ),
         };
         let playbook_editor_inputs = PlaybookEditorInputs {
-            name: single_input("Playbook name (e.g. Deploy & verify)", "", false, window, cx),
-            description: single_input("Short summary (optional)", "", false, window, cx),
+            name: single_input(
+                &i18n::t(lang, MsgKey::StatePhPlaybookName),
+                "",
+                false,
+                window,
+                cx,
+            ),
+            description: single_input(
+                &i18n::t(lang, MsgKey::StatePhPlaybookDesc),
+                "",
+                false,
+                window,
+                cx,
+            ),
             body: multi_input(
-                "Prompt template with {{param}} placeholders…",
+                &i18n::t_fmt(lang, MsgKey::StatePhPlaybookBody, &[("token", "{{param}}")]),
                 4,
                 window,
                 cx,
@@ -2683,19 +3125,40 @@ impl VersyxDeskWorkbench {
         let grid_ch1_input = single_input("0", "236", false, window, cx);
         let grid_ch2_input = single_input("0", "236", false, window, cx);
         let grid_ch3_input = single_input("0", "236", false, window, cx);
-        let draw_name_input = single_input("Name (e.g. taskbar_tray)", "", false, window, cx);
+        let draw_name_input = single_input(
+            &i18n::t(lang, MsgKey::StatePhDrawNameDefault),
+            "",
+            false,
+            window,
+            cx,
+        );
         let vault_unlock_passphrase_input =
-            single_input("Enter Master Passphrase", "", true, window, cx);
+            single_input(&i18n::t(lang, MsgKey::StatePhVaultUnlock), "", true, window, cx);
         let vault_new_passphrase_input =
-            single_input("New Master Passphrase (min 8 chars)", "", true, window, cx);
+            single_input(&i18n::t(lang, MsgKey::StatePhVaultNew), "", true, window, cx);
         let vault_confirm_passphrase_input =
-            single_input("Confirm Master Passphrase", "", true, window, cx);
-        let backup_export_passphrase_input =
-            single_input("Backup passphrase (min 8 chars)", "", true, window, cx);
-        let backup_export_confirm_input =
-            single_input("Confirm backup passphrase", "", true, window, cx);
-        let backup_import_passphrase_input =
-            single_input("Enter backup passphrase", "", true, window, cx);
+            single_input(&i18n::t(lang, MsgKey::StatePhVaultConfirm), "", true, window, cx);
+        let backup_export_passphrase_input = single_input(
+            &i18n::t(lang, MsgKey::StatePhBackupExportPass),
+            "",
+            true,
+            window,
+            cx,
+        );
+        let backup_export_confirm_input = single_input(
+            &i18n::t(lang, MsgKey::StatePhBackupExportConfirm),
+            "",
+            true,
+            window,
+            cx,
+        );
+        let backup_import_passphrase_input = single_input(
+            &i18n::t(lang, MsgKey::StatePhBackupImportPass),
+            "",
+            true,
+            window,
+            cx,
+        );
         let initial_vault_status = CONFIG_STORE.get_vault_status();
         let initial_playbooks = if initial_vault_status.locked {
             Vec::new()
@@ -2763,13 +3226,24 @@ impl VersyxDeskWorkbench {
         let initial_probe_reachability = cfg.ui.probe_host_reachability;
         let initial_mc_group_by_tag = cfg.ui.mission_control_group_by_tag;
         let initial_remote_cursor_sync = cfg.ui.remote_cursor_sync;
-        let mc_search_input = single_input("Search targets or tags…", "", false, window, cx);
+        let mc_search_input =
+            single_input(&i18n::t(lang, MsgKey::StatePhMcSearch), "", false, window, cx);
         let command_palette_input =
-            single_input("Jump to session, target, playbook, or action…", "", false, window, cx);
-        let session_picker_input =
-            single_input("Filter open sessions…", "", false, window, cx);
-        let new_session_picker_input =
-            single_input("Search saved PCs or tags…", "", false, window, cx);
+            single_input(&i18n::t(lang, MsgKey::StatePhCmdPalette), "", false, window, cx);
+        let session_picker_input = single_input(
+            &i18n::t(lang, MsgKey::StatePhSessionPicker),
+            "",
+            false,
+            window,
+            cx,
+        );
+        let new_session_picker_input = single_input(
+            &i18n::t(lang, MsgKey::StatePhNewSessionPicker),
+            "",
+            false,
+            window,
+            cx,
+        );
         let chrome_focus = cx.focus_handle();
         crate::theme::refresh_system_accessibility_visuals();
         let initial_escape_chord = cfg.ui.keyboard_grab_escape_chord;
@@ -2781,7 +3255,13 @@ impl VersyxDeskWorkbench {
         let clipboard_watcher = ClientClipboardWatcher::new(initial_clipboard_auto_sync);
         let window_hwnd = extract_win32_hwnd(window);
         let win_handle_for_notify = window.window_handle();
-        let (desktop_notifier, mut notify_click_rx) = DesktopNotifier::new(window_hwnd);
+        let initial_notify_tip = versyxdesk_core::i18n::t(
+            initial_resolved_language,
+            versyxdesk_core::i18n::MsgKey::NotifyTrayTip,
+        )
+        .into_owned();
+        let (desktop_notifier, mut notify_click_rx) =
+            DesktopNotifier::new(window_hwnd, initial_notify_tip);
         let notify_click_task = cx.spawn(async move |weak, cx| {
             while let Some(session_id) = notify_click_rx.recv().await {
                 let alive = cx
@@ -2974,13 +3454,19 @@ impl VersyxDeskWorkbench {
             sidebar_resizable,
             active_chrome_popover: None,
             popover_anchor_x: None,
+            popover_anchor_y: None,
             popover_selected_idx: 0,
             popover_opener_focus: None,
+            language_picker_scroll: ScrollHandle::new(),
+            mc_language_trigger_bounds: Rc::new(Cell::new(None)),
             chrome_focus,
             chrome_focus_target: None,
             chrome_layout_resolver: crate::topbar::ChromeLayoutResolver::new(),
             chrome_measure_cache: crate::topbar::ChromeMeasureCache::new(),
             last_chrome_layout: None,
+            language_pref: initial_language_pref,
+            os_detected_locale,
+            resolved_language: initial_resolved_language,
             session_picker_input,
             new_session_picker_input,
             pressed_tab_id: None,
@@ -3094,6 +3580,7 @@ impl VersyxDeskWorkbench {
             host_modal_ssh_auth_method: SshAuthMethod::PrivateKey,
             host_modal_ssh_use_known_hosts: true,
             host_modal_ssh_has_saved_password: false,
+            host_modal_ssh_has_saved_key_passphrase: false,
             host_modal_ssh_orig_jump_host: None,
             host_modal_ssh_probing: false,
             host_modal_ssh_probe_status: None,
@@ -3335,6 +3822,7 @@ impl VersyxDeskWorkbench {
             last_seen_coop_rev: 0,
             active_host_cache_id: None,
             last_rendered_countdown_secs: None,
+            pending_refresh_placeholders: false,
             event_rx: None,
         };
 
@@ -3434,6 +3922,8 @@ impl VersyxDeskWorkbench {
                 return;
             }
             let key = evt.keystroke.key.as_str();
+            let mods = KeyModsSnapshot::from_keystroke(&evt.keystroke, cx);
+            let ime_composing = focused_input_is_composing(window, cx);
             let shell_focused = wb_weak_keys
                 .update(cx, |this, _| {
                     this.shell_drawer_open
@@ -3447,7 +3937,7 @@ impl VersyxDeskWorkbench {
                             .is_some_and(|t| t.status.is_live())
                 })
                 .unwrap_or(false);
-            if key.eq_ignore_ascii_case("escape")
+            if should_intercept_global_escape(key, ime_composing)
                 && let Ok(handled) =
                     wb_weak_keys.update(cx, |this, cx| this.handle_global_escape(window, cx))
                 && handled
@@ -3462,6 +3952,7 @@ impl VersyxDeskWorkbench {
                                 | ActiveChromePopover::InputMenu
                                 | ActiveChromePopover::MoreMenu
                                 | ActiveChromePopover::Help
+                                | ActiveChromePopover::LanguagePicker
                         )
                     )
                 })
@@ -3535,52 +4026,52 @@ impl VersyxDeskWorkbench {
                 });
                 cx.stop_propagation();
             } else if wb_weak_keys
-                .update(cx, |this, _| {
-                    matches!(
-                        this.active_chrome_popover,
-                        Some(
-                            ActiveChromePopover::SessionOverflowPicker
-                                | ActiveChromePopover::NewSessionPicker
-                        )
+                .update(cx, |this, cx| {
+                    let (picker_open, picker_composing) = match this.active_chrome_popover {
+                        Some(ActiveChromePopover::SessionOverflowPicker) => {
+                            (true, this.session_picker_input.read(cx).is_composing())
+                        }
+                        Some(ActiveChromePopover::NewSessionPicker) => {
+                            (true, this.new_session_picker_input.read(cx).is_composing())
+                        }
+                        _ => (false, false),
+                    };
+                    should_intercept_picker_enter(
+                        key,
+                        mods,
+                        picker_open,
+                        picker_composing || ime_composing,
                     )
                 })
                 .unwrap_or(false)
-                && !evt.keystroke.modifiers.control
-                && !evt.keystroke.modifiers.alt
-                && !evt.keystroke.modifiers.platform
-                && (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
             {
                 let _ = wb_weak_keys.update(cx, |this, cx| {
                     this.activate_first_picker_match(window, cx);
                     this.suppress_enter_keyup();
                 });
                 cx.stop_propagation();
-            } else if key.eq_ignore_ascii_case("f6")
-                && !evt.keystroke.modifiers.control
-                && !evt.keystroke.modifiers.alt
-                && !evt.keystroke.modifiers.platform
-                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
-                    if this.has_blocking_modal_or_popover() || this.is_keyboard_grab_armed(window)
-                    {
-                        return false;
-                    }
-                    if this.chrome_focus.is_focused(window) {
-                        this.chrome_focus_target = None;
-                        this.restore_viewport_focus_if_unblocked(window, cx);
-                    } else {
-                        let initial = this
-                            .active_session_id
-                            .clone()
-                            .map(ChromeFocusTarget::SessionTab)
-                            .unwrap_or(ChromeFocusTarget::HomeTab);
-                        this.chrome_focus_target = Some(this.resolve_visible_focus_target(initial));
-                        window.focus(&this.chrome_focus, cx);
-                    }
-                    this.suppressed_keyups.insert("f6".to_string());
-                    cx.notify();
-                    true
-                })
-                && handled
+            } else if let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
+                let blocked_or_grabbed =
+                    this.has_blocking_modal_or_popover() || this.is_keyboard_grab_armed(window);
+                if !should_intercept_chrome_f6(key, mods, blocked_or_grabbed, ime_composing) {
+                    return false;
+                }
+                if this.chrome_focus.is_focused(window) {
+                    this.chrome_focus_target = None;
+                    this.restore_viewport_focus_if_unblocked(window, cx);
+                } else {
+                    let initial = this
+                        .active_session_id
+                        .clone()
+                        .map(ChromeFocusTarget::SessionTab)
+                        .unwrap_or(ChromeFocusTarget::HomeTab);
+                    this.chrome_focus_target = Some(this.resolve_visible_focus_target(initial));
+                    window.focus(&this.chrome_focus, cx);
+                }
+                this.suppressed_keyups.insert("f6".to_string());
+                cx.notify();
+                true
+            }) && handled
             {
                 cx.stop_propagation();
             } else if (key == "`"
@@ -3639,46 +4130,34 @@ impl VersyxDeskWorkbench {
                 && handled
             {
                 cx.stop_propagation();
-            } else if wb_weak_keys
-                .update(cx, |this, _| this.command_palette_open)
-                .unwrap_or(false)
+            } else if let Some(nav_action) = wb_weak_keys
+                .update(cx, |this, cx| {
+                    let composing =
+                        ime_composing || this.command_palette_input.read(cx).is_composing();
+                    resolve_command_palette_key(key, mods, this.command_palette_open, composing)
+                })
+                .ok()
+                .flatten()
             {
-                let is_up = key.eq_ignore_ascii_case("up")
-                    || key.eq_ignore_ascii_case("arrowup")
-                    || (key.eq_ignore_ascii_case("p")
-                        && evt.keystroke.modifiers.control
-                        && !evt.keystroke.modifiers.alt
-                        && !evt.keystroke.modifiers.shift
-                        && !evt.keystroke.modifiers.platform);
-                let is_down = key.eq_ignore_ascii_case("down")
-                    || key.eq_ignore_ascii_case("arrowdown")
-                    || (key.eq_ignore_ascii_case("n")
-                        && evt.keystroke.modifiers.control
-                        && !evt.keystroke.modifiers.alt
-                        && !evt.keystroke.modifiers.shift
-                        && !evt.keystroke.modifiers.platform);
-                let is_enter = (key.eq_ignore_ascii_case("enter")
-                    || key.eq_ignore_ascii_case("return"))
-                    && !evt.keystroke.modifiers.control
-                    && !evt.keystroke.modifiers.alt
-                    && !evt.keystroke.modifiers.platform;
-                if is_up {
-                    let _ = wb_weak_keys
-                        .update(cx, |this, cx| this.move_command_palette_selection(-1, cx));
-                    cx.stop_propagation();
-                } else if is_down {
-                    let _ = wb_weak_keys
-                        .update(cx, |this, cx| this.move_command_palette_selection(1, cx));
-                    cx.stop_propagation();
-                } else if is_enter {
-                    let _ = wb_weak_keys.update(cx, |this, cx| {
-                        this.execute_selected_palette_command(window, cx);
-                        // Suppress orphan Enter key-UP *after* executing the command because
-                        // AttachSession / ConnectHost / ReconnectSession clear `suppressed_keyups`.
-                        this.suppress_enter_keyup();
-                    });
-                    cx.stop_propagation();
+                match nav_action {
+                    CommandPaletteNavAction::Up => {
+                        let _ = wb_weak_keys
+                            .update(cx, |this, cx| this.move_command_palette_selection(-1, cx));
+                    }
+                    CommandPaletteNavAction::Down => {
+                        let _ = wb_weak_keys
+                            .update(cx, |this, cx| this.move_command_palette_selection(1, cx));
+                    }
+                    CommandPaletteNavAction::Execute => {
+                        let _ = wb_weak_keys.update(cx, |this, cx| {
+                            this.execute_selected_palette_command(window, cx);
+                            // Suppress orphan Enter key-UP *after* executing the command because
+                            // AttachSession / ConnectHost / ReconnectSession clear `suppressed_keyups`.
+                            this.suppress_enter_keyup();
+                        });
+                    }
                 }
+                cx.stop_propagation();
             } else if key.eq_ignore_ascii_case("f11")
                 && !evt.keystroke.modifiers.control
                 && !evt.keystroke.modifiers.alt
@@ -3797,9 +4276,9 @@ impl VersyxDeskWorkbench {
                 && handled
             {
                 cx.stop_propagation();
-            } else if wb_weak_keys
+            } else if let Some(pop_action) = wb_weak_keys
                 .update(cx, |this, cx| {
-                    this.show_sidebar
+                    let active_and_focused = this.show_sidebar
                         && this.sidebar_tab == SidebarTab::Agent
                         && this.agent_sub_view == AgentSubView::Chat
                         && !this.is_viewing_readonly_other_host_thread()
@@ -3810,41 +4289,28 @@ impl VersyxDeskWorkbench {
                             .agent_goal_input
                             .read(cx)
                             .focus_handle(cx)
-                            .is_focused(window)
+                            .is_focused(window);
+                    let composing =
+                        ime_composing || this.agent_goal_input.read(cx).is_composing();
+                    resolve_composer_popover_key(key, mods, active_and_focused, composing)
                 })
-                .unwrap_or(false)
-                && !evt.keystroke.modifiers.control
-                && !evt.keystroke.modifiers.alt
-                && !evt.keystroke.modifiers.shift
-                && !evt.keystroke.modifiers.platform
-                && (key.eq_ignore_ascii_case("up")
-                    || key.eq_ignore_ascii_case("arrowup")
-                    || key.eq_ignore_ascii_case("down")
-                    || key.eq_ignore_ascii_case("arrowdown")
-                    || key.eq_ignore_ascii_case("tab")
-                    || key.eq_ignore_ascii_case("enter")
-                    || key.eq_ignore_ascii_case("return"))
-                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
-                    let is_up =
-                        key.eq_ignore_ascii_case("up") || key.eq_ignore_ascii_case("arrowup");
-                    let is_down =
-                        key.eq_ignore_ascii_case("down") || key.eq_ignore_ascii_case("arrowdown");
-                    if is_up {
-                        this.move_composer_popover_selection(-1, cx)
-                    } else if is_down {
-                        this.move_composer_popover_selection(1, cx)
-                    } else {
+                .ok()
+                .flatten()
+                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| match pop_action {
+                    ComposerPopoverNavAction::Up => this.move_composer_popover_selection(-1, cx),
+                    ComposerPopoverNavAction::Down => this.move_composer_popover_selection(1, cx),
+                    ComposerPopoverNavAction::Accept => {
                         this.accept_composer_popover_selection(window, cx)
                     }
                 })
                 && handled
             {
                 cx.stop_propagation();
-            } else if (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
-                && (evt.keystroke.modifiers.control || evt.keystroke.modifiers.secondary(cx))
-                && !evt.keystroke.modifiers.alt
-                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
-                    let goal_focused = this.show_sidebar
+            } else if let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
+                let goal_focused = should_intercept_composer_submit_chord(
+                    key,
+                    mods,
+                    this.show_sidebar
                         && this.sidebar_tab == SidebarTab::Agent
                         && this.agent_sub_view == AgentSubView::Chat
                         && !this.is_viewing_readonly_other_host_thread()
@@ -3852,31 +4318,37 @@ impl VersyxDeskWorkbench {
                             .agent_goal_input
                             .read(cx)
                             .focus_handle(cx)
-                            .is_focused(window);
-                    let co_goal_focused = this.is_coop_board_visible()
+                            .is_focused(window),
+                    ime_composing || this.agent_goal_input.read(cx).is_composing(),
+                );
+                let co_goal_focused = should_intercept_composer_submit_chord(
+                    key,
+                    mods,
+                    this.is_coop_board_visible()
                         && this.co_agent_composer_open
                         && this
                             .agent_coop_inputs
                             .co_agent_goal
                             .read(cx)
                             .focus_handle(cx)
-                            .is_focused(window);
-                    if !goal_focused && !co_goal_focused {
-                        return false;
-                    }
-                    if this.has_blocking_modal_or_popover() {
-                        // Swallow Ctrl+Enter while an overlay/drawer is open so it neither submits
-                        // a hidden prompt nor inserts a stray newline into the background input.
-                        return true;
-                    }
-                    if co_goal_focused {
-                        this.submit_co_agent_spawn(window, cx);
-                    } else {
-                        this.submit_agent_goal_shortcut(window, cx);
-                    }
-                    true
-                })
-                && handled
+                            .is_focused(window),
+                    ime_composing || this.agent_coop_inputs.co_agent_goal.read(cx).is_composing(),
+                );
+                if !goal_focused && !co_goal_focused {
+                    return false;
+                }
+                if this.has_blocking_modal_or_popover() {
+                    // Swallow Ctrl+Enter while an overlay/drawer is open so it neither submits
+                    // a hidden prompt nor inserts a stray newline into the background input.
+                    return true;
+                }
+                if co_goal_focused {
+                    this.submit_co_agent_spawn(window, cx);
+                } else {
+                    this.submit_agent_goal_shortcut(window, cx);
+                }
+                true
+            }) && handled
             {
                 cx.stop_propagation();
             }
@@ -3890,7 +4362,7 @@ impl VersyxDeskWorkbench {
             |this, ent, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter {
                     secondary: true, ..
-                } => {
+                } if !ent.read(cx).is_composing() => {
                     this.submit_agent_goal_shortcut(window, cx);
                 }
                 InputEvent::Change => {
@@ -3906,8 +4378,9 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.thread_rename_input,
             window,
-            |this, _, ev: &InputEvent, window, cx| {
+            |this, ent, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { secondary: false, .. })
+                    && !ent.read(cx).is_composing()
                     && this.thread_rename_id.is_some()
                 {
                     this.suppress_enter_keyup();
@@ -3922,8 +4395,9 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.agent_coop_inputs.co_agent_goal,
             window,
-            |this, _, ev: &InputEvent, window, cx| {
+            |this, ent, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { secondary: true, .. } = ev
+                    && !ent.read(cx).is_composing()
                     && this.is_coop_board_visible()
                     && this.co_agent_composer_open
                     && !this.has_blocking_modal_or_popover()
@@ -3936,8 +4410,9 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.agent_coop_inputs.coop_board_note,
             window,
-            |this, _, ev: &InputEvent, window, cx| {
+            |this, ent, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { secondary: false, .. } = ev
+                    && !ent.read(cx).is_composing()
                     && this.is_coop_board_visible()
                     && !this.has_blocking_modal_or_popover()
                 {
@@ -3964,7 +4439,7 @@ impl VersyxDeskWorkbench {
             &wb.host_modal_inputs.pairing_uri,
             window,
             |this, ent, evt: &InputEvent, window, cx| {
-                if matches!(evt, InputEvent::PressEnter { .. }) {
+                if matches!(evt, InputEvent::PressEnter { .. }) && !ent.read(cx).is_composing() {
                     let raw = ent.read(cx).value().to_string();
                     this.apply_pairing_uri_str(&raw, window, cx);
                 }
@@ -3988,8 +4463,8 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.draw_name_input,
             window,
-            |this, _, evt: &InputEvent, window, cx| {
-                if matches!(evt, InputEvent::PressEnter { .. }) {
+            |this, ent, evt: &InputEvent, window, cx| {
+                if matches!(evt, InputEvent::PressEnter { .. }) && !ent.read(cx).is_composing() {
                     this.suppress_enter_keyup();
                     this.commit_viewport_draw(window, cx);
                 }
@@ -4001,8 +4476,10 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.support_chat_input,
             window,
-            |this, _, evt: &InputEvent, window, cx| {
-                if matches!(evt, InputEvent::PressEnter { secondary: false, .. }) {
+            |this, ent, evt: &InputEvent, window, cx| {
+                if matches!(evt, InputEvent::PressEnter { secondary: false, .. })
+                    && !ent.read(cx).is_composing()
+                {
                     this.suppress_enter_keyup();
                     this.send_support_chat_message(window, cx);
                 }
@@ -4036,8 +4513,9 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.file_browser_new_folder_input,
             window,
-            |this, _, evt: &InputEvent, window, cx| {
+            |this, ent, evt: &InputEvent, window, cx| {
                 if matches!(evt, InputEvent::PressEnter { secondary: false, .. })
+                    && !ent.read(cx).is_composing()
                     && this.file_browser_open
                     && this.file_browser_new_folder_open
                 {
@@ -4050,8 +4528,9 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.file_browser_rename_input,
             window,
-            |this, _, evt: &InputEvent, window, cx| {
+            |this, ent, evt: &InputEvent, window, cx| {
                 if matches!(evt, InputEvent::PressEnter { secondary: false, .. })
+                    && !ent.read(cx).is_composing()
                     && this.file_browser_open
                     && this.file_browser_renaming_entry.is_some()
                 {
@@ -4066,7 +4545,7 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.command_palette_input,
             window,
-            |this, _, evt: &InputEvent, window, cx| match evt {
+            |this, ent, evt: &InputEvent, window, cx| match evt {
                 InputEvent::Change if this.command_palette_open => {
                     this.command_palette_selected = 0;
                     this.command_palette_scroll
@@ -4075,7 +4554,7 @@ impl VersyxDeskWorkbench {
                 }
                 InputEvent::PressEnter {
                     secondary: false, ..
-                } if this.command_palette_open => {
+                } if this.command_palette_open && !ent.read(cx).is_composing() => {
                     this.execute_selected_palette_command(window, cx);
                     this.suppress_enter_keyup();
                 }
@@ -4112,12 +4591,14 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.control_inputs.key_deck_chord,
             window,
-            |this, _, evt: &InputEvent, window, cx| match evt {
+            |this, ent, evt: &InputEvent, window, cx| match evt {
                 InputEvent::Change => {
                     this.key_deck_error = None;
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } if this.key_deck_edit_open => {
+                InputEvent::PressEnter { .. }
+                    if this.key_deck_edit_open && !ent.read(cx).is_composing() =>
+                {
                     this.save_key_deck_entry(window, cx);
                 }
                 _ => {}
@@ -4131,13 +4612,15 @@ impl VersyxDeskWorkbench {
             cx.subscribe_in(
                 kd_inp,
                 window,
-                |this, _, evt: &InputEvent, window, cx| match evt {
+                |this, ent, evt: &InputEvent, window, cx| match evt {
                     InputEvent::Change => {
                         if this.key_deck_error.take().is_some() {
                             cx.notify();
                         }
                     }
-                    InputEvent::PressEnter { .. } if this.key_deck_edit_open => {
+                    InputEvent::PressEnter { .. }
+                        if this.key_deck_edit_open && !ent.read(cx).is_composing() =>
+                    {
                         this.save_key_deck_entry(window, cx);
                     }
                     _ => {}
@@ -4150,8 +4633,11 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.vault_unlock_passphrase_input,
             window,
-            |this, _, evt: &InputEvent, window, cx| {
-                if matches!(evt, InputEvent::PressEnter { .. }) && this.vault_status.locked {
+            |this, ent, evt: &InputEvent, window, cx| {
+                if matches!(evt, InputEvent::PressEnter { .. })
+                    && !ent.read(cx).is_composing()
+                    && this.vault_status.locked
+                {
                     this.trigger_vault_unlock_passphrase(window, cx);
                 }
             },
@@ -4578,11 +5064,15 @@ impl VersyxDeskWorkbench {
         }
         self.sync_popout_preferences(cx);
         self.show_toast(
-            if next {
-                "Remote cursor shape sync enabled"
-            } else {
-                "Remote cursor shape sync disabled"
-            },
+            i18n::t(
+                self.resolved_language,
+                if next {
+                    MsgKey::StateToastCursorSyncEnabled
+                } else {
+                    MsgKey::StateToastCursorSyncDisabled
+                },
+            )
+            .into_owned(),
             "info",
             cx,
         );
@@ -4678,30 +5168,40 @@ impl VersyxDeskWorkbench {
     pub fn toggle_relative_mouse_lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.relative_mouse_locked {
             self.unlock_relative_mouse(true, cx);
-            self.show_toast("Relative Mouse Lock OFF", "info", cx);
+            let msg = i18n::t(self.resolved_language, MsgKey::StateToastRelMouseOff).into_owned();
+            self.show_toast(msg, "info", cx);
             return;
         }
         self.close_topbar_popovers();
+        let lang = self.resolved_language;
         let Some(sess) = self.active_session.clone() else {
-            self.show_toast("Connect to a Versyx Native session first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastRelMouseConnectNative).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         let info = sess.get_info();
         if info.protocol != HostProtocol::Native {
             self.show_toast(
-                "Relative Mouse Lock requires a Versyx Native session",
+                i18n::t(lang, MsgKey::StateToastRelMouseRequiresNative).into_owned(),
                 "warning",
                 cx,
             );
             return;
         }
         if !info.connected {
-            self.show_toast("Connect to the remote host first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastConnectRemoteHostFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         if !info.relative_mouse_supported {
             self.show_toast(
-                "Upgrade VersyxDesk-Host to v0.1.26+ for Relative Mouse Lock",
+                i18n::t(lang, MsgKey::StateToastRelMouseUpgradeHost).into_owned(),
                 "warning",
                 cx,
             );
@@ -4709,7 +5209,7 @@ impl VersyxDeskWorkbench {
         }
         if !info.input_allowed || !Self::is_human_input_mode(info.control_mode) {
             self.show_toast(
-                "Switch to Human or Co-Pilot mode with input allowed to lock relative mouse",
+                i18n::t(lang, MsgKey::StateToastRelMouseModeRequired).into_owned(),
                 "warning",
                 cx,
             );
@@ -4720,7 +5220,7 @@ impl VersyxDeskWorkbench {
             || self.has_blocking_modal_or_popover()
         {
             self.show_toast(
-                "Close overlays or exit Draw/Annotation Mode before locking relative mouse",
+                i18n::t(lang, MsgKey::StateToastRelMouseCloseOverlays).into_owned(),
                 "warning",
                 cx,
             );
@@ -4775,9 +5275,10 @@ impl VersyxDeskWorkbench {
             self.fullscreen_pill_hide_at = None;
         }
         self.show_toast(
-            format!(
-                "Relative Mouse Lock ON — Press {} to release",
-                self.keyboard_grab_escape_chord.label()
+            i18n::t_fmt(
+                self.resolved_language,
+                MsgKey::StateToastRelMouseOn,
+                &[("chord", self.keyboard_grab_escape_chord.label())],
             ),
             "info",
             cx,
@@ -5277,7 +5778,10 @@ impl VersyxDeskWorkbench {
                     RelativeMouseReleaseReason::WindowDestroyed
                         | RelativeMouseReleaseReason::SupersededByOtherWindow
                 ) {
-                    self.show_toast("Relative Mouse Lock released", "info", cx);
+                    let msg =
+                        i18n::t(self.resolved_language, MsgKey::StateToastRelMouseReleased)
+                            .into_owned();
+                    self.show_toast(msg, "info", cx);
                 }
                 cx.notify();
             }
@@ -5396,10 +5900,23 @@ impl VersyxDeskWorkbench {
         self.sync_pen_input_targets(window);
         self.sync_shell_drawer_resize(window, cx);
         self.sync_chat_scroll_state();
+        if self.pending_refresh_placeholders {
+            self.pending_refresh_placeholders = false;
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.refresh_localized_placeholders(window, cx);
+                });
+            });
+        }
         // Keep the Windows native title / taskbar / Alt+Tab label synced with the active host's full name.
         let desired_title = match self.active_session.as_ref() {
-            Some(s) => format!("{} — VersyxDesk", s.host.name),
-            None => "VersyxDesk — Versyx Digital".to_string(),
+            Some(s) => i18n::t_fmt(
+                self.resolved_language,
+                MsgKey::StateTitleSession,
+                &[("host", &s.host.name)],
+            ),
+            None => i18n::t(self.resolved_language, MsgKey::StateTitleDefault).into_owned(),
         };
         if desired_title != self.last_synced_window_title {
             self.last_synced_window_title = desired_title.clone();
@@ -5429,15 +5946,17 @@ impl VersyxDeskWorkbench {
             Ok(()) => {
                 if next {
                     self.show_toast(
-                        format!(
-                            "Keyboard Grab ON — Escape with {}",
-                            self.keyboard_grab_escape_chord.label()
+                        i18n::t_fmt(
+                            self.resolved_language,
+                            MsgKey::StateToastGrabOn,
+                            &[("chord", self.keyboard_grab_escape_chord.label())],
                         ),
                         "info",
                         cx,
                     );
                 } else {
-                    self.show_toast("Keyboard Grab OFF", "info", cx);
+                    let msg = i18n::t(self.resolved_language, MsgKey::StateToastGrabOff).into_owned();
+                    self.show_toast(msg, "info", cx);
                 }
             }
             Err(err) => {
@@ -5496,6 +6015,7 @@ impl VersyxDeskWorkbench {
         let chord = self.keyboard_grab_escape_chord;
         let auto_grab = self.auto_grab_in_fullscreen;
         let pinch_mode = self.pinch_gesture_mode;
+        let resolved_language = self.resolved_language;
         let views: Vec<Entity<MonitorWindowView>> = self
             .open_monitor_windows
             .values()
@@ -5503,9 +6023,627 @@ impl VersyxDeskWorkbench {
             .collect();
         for view in views {
             view.update(cx, |mv, cx| {
-                mv.sync_preferences(cursor_sync, chord, auto_grab, pinch_mode, cx);
+                mv.sync_preferences(
+                    cursor_sync,
+                    chord,
+                    auto_grab,
+                    pinch_mode,
+                    resolved_language,
+                    cx,
+                );
             });
         }
+    }
+
+    /// Recomputes live display-language runtime state across main window, `gpui-component`,
+    /// `topbar/layout.rs` text-measurement & hysteresis caches, and open pop-out windows without
+    /// requiring a `&mut Window` (safe to call from background `poll_tick` config-revision sync).
+    fn apply_language_state_inner(
+        &mut self,
+        pref: versyxdesk_core::i18n::LanguagePreference,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = pref.normalize_for_runtime(versyxdesk_core::i18n::is_pseudo_locale_allowed());
+        let resolved =
+            versyxdesk_core::i18n::resolve_runtime_language(normalized, self.os_detected_locale);
+        self.language_pref = normalized;
+        self.resolved_language = resolved;
+        crate::theme::sync_gpui_locale(resolved);
+        cx.set_global(UiLanguageGlobal(resolved));
+        self.desktop_notifier.set_tray_tooltip(
+            versyxdesk_core::i18n::t(resolved, versyxdesk_core::i18n::MsgKey::NotifyTrayTip)
+                .into_owned(),
+        );
+        self.chrome_measure_cache.invalidate();
+        self.chrome_layout_resolver.invalidate();
+        self.pending_refresh_placeholders = true;
+        self.sync_popout_preferences(cx);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    /// Recomputes live display-language runtime state (DirectWrite font fallbacks,
+    /// `gpui-component` locale, `topbar/layout.rs` text-measurement & hysteresis caches,
+    /// open input placeholders, and open pop-out monitor windows) without persisting to disk.
+    pub fn apply_language_state(
+        &mut self,
+        pref: versyxdesk_core::i18n::LanguagePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_language_state_inner(pref, cx);
+        self.pending_refresh_placeholders = false;
+        let weak = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.refresh_localized_placeholders(window, cx);
+            });
+        });
+        window.refresh();
+    }
+
+    fn refresh_localized_placeholders(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
+        let set_ph = |ent: &Entity<InputState>, ph: String, w: &mut Window, cx: &mut Context<Self>| {
+            ent.update(cx, |s, cx| s.set_placeholder(ph, w, cx));
+        };
+        let set_multi_ph =
+            |ent: &Entity<TextareaState>, ph: String, w: &mut Window, cx: &mut Context<Self>| {
+                ent.update(cx, |s, cx| s.set_placeholder(ph, w, cx));
+            };
+
+        set_ph(
+            &self.host_modal_inputs.pairing_uri,
+            i18n::t_fmt(
+                lang,
+                MsgKey::StatePhPairingUri,
+                &[("prefix", "versyxdesk://pair?host=")],
+            ),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.host_modal_inputs.name,
+            i18n::t(lang, MsgKey::StatePhHostName).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.host_modal_inputs.description,
+            i18n::t(lang, MsgKey::StatePhOptionalNotes).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.host_modal_inputs.tags,
+            i18n::t(lang, MsgKey::StatePhHostTags).into_owned(),
+            window,
+            cx,
+        );
+        let host_pw_ph =
+            if self.host_modal_edit_id.is_some() && !self.host_modal_require_new_password {
+                i18n::t(
+                    lang,
+                    if self.host_modal_protocol == HostProtocol::Native {
+                        MsgKey::ModalHostPlaceholderKeepToken
+                    } else {
+                        MsgKey::ModalHostPlaceholderKeepPassword
+                    },
+                )
+                .into_owned()
+            } else if self.host_modal_protocol == HostProtocol::Native {
+                native_token_placeholder(lang)
+            } else {
+                i18n::t(lang, MsgKey::CommonPassword).into_owned()
+            };
+        set_ph(&self.host_modal_inputs.password, host_pw_ph, window, cx);
+        set_ph(
+            &self.host_modal_inputs.domain,
+            i18n::t(lang, MsgKey::StatePhOptionalDomain).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.host_modal_inputs.mac_address,
+            i18n::t(lang, MsgKey::StatePhMacOptional).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.host_modal_inputs.wol_broadcast,
+            i18n::t(lang, MsgKey::StatePhWolBroadcast).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.host_modal_inputs.ssh_jump_host,
+            i18n::t(lang, MsgKey::StatePhSshJumpHost).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.host_modal_inputs.ssh_username,
+            i18n::t(lang, MsgKey::StatePhSshUsername).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.host_modal_inputs.ssh_key_passphrase,
+            i18n::t(
+                lang,
+                if self.host_modal_edit_id.is_some()
+                    && self.host_modal_ssh_has_saved_key_passphrase
+                {
+                    MsgKey::StatePhSshKeepPassphrase
+                } else {
+                    MsgKey::StatePhSshKeyPassphrase
+                },
+            )
+            .into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.host_modal_inputs.ssh_password,
+            i18n::t(
+                lang,
+                if self.host_modal_edit_id.is_some() && self.host_modal_ssh_has_saved_password {
+                    MsgKey::StatePhSshKeepPassword
+                } else {
+                    MsgKey::StatePhSshPassword
+                },
+            )
+            .into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.host_modal_inputs.ssh_pinned_host_key,
+            i18n::t(lang, MsgKey::StatePhSshPinnedHostKey).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.host_modal_inputs.rdp_shared_dir,
+            i18n::t(lang, MsgKey::StatePhRdpSharedDir).into_owned(),
+            window,
+            cx,
+        );
+
+        set_multi_ph(
+            &self.control_inputs.type_text,
+            i18n::t(lang, MsgKey::StatePhTypeText).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.control_inputs.region_name,
+            i18n::t(lang, MsgKey::StatePhRegionName).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.control_inputs.zone_name,
+            i18n::t(lang, MsgKey::StatePhZoneName).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.control_inputs.blocked_hotkey,
+            i18n::t(lang, MsgKey::StatePhBlockedHotkey).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.control_inputs.watcher_name,
+            i18n::t(lang, MsgKey::StatePhWatcherName).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.control_inputs.watcher_ocr_pattern,
+            i18n::t(lang, MsgKey::StatePhWatcherOcrPattern).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.control_inputs.key_deck_label,
+            i18n::t(lang, MsgKey::StatePhKeyDeckLabel).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.control_inputs.key_deck_chord,
+            i18n::t(lang, MsgKey::StatePhKeyDeckChord).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.control_inputs.key_deck_desc,
+            i18n::t(lang, MsgKey::StatePhOptionalDesc).into_owned(),
+            window,
+            cx,
+        );
+
+        set_ph(
+            &self.provider_inputs.anthropic_key,
+            i18n::t_fmt(
+                lang,
+                MsgKey::StatePhKeyBlankToKeep,
+                &[("prefix", "sk-ant-api03-…")],
+            ),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.provider_inputs.anthropic_model,
+            i18n::t(lang, MsgKey::StatePhModelId).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.provider_inputs.anthropic_thinking,
+            i18n::t(lang, MsgKey::StatePhZeroOff).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.provider_inputs.openai_model,
+            i18n::t(lang, MsgKey::StatePhModelId).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.provider_inputs.openai_api_key,
+            i18n::t(lang, MsgKey::StatePhOpenAiApiKey).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.provider_inputs.openai_oauth_token,
+            i18n::t(lang, MsgKey::StatePhOpenAiOauthToken).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.provider_inputs.gemini_key,
+            i18n::t_fmt(lang, MsgKey::StatePhKeyBlankToKeep, &[("prefix", "AIza…")]),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.provider_inputs.gemini_thinking,
+            i18n::t(lang, MsgKey::StatePhZeroOff).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.provider_inputs.openai_compat_key,
+            i18n::t(lang, MsgKey::StatePhApiKeyBlankToKeep).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.provider_inputs.openai_compat_model,
+            i18n::t(lang, MsgKey::StatePhCompatModelId).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.provider_inputs.openai_compat_api_version,
+            i18n::t(lang, MsgKey::StatePhCompatApiVersion).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.provider_inputs.harness_binary,
+            i18n::t(lang, MsgKey::StatePhHarnessBinary).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.provider_inputs.harness_model,
+            i18n::t(lang, MsgKey::StatePhHarnessModel).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.provider_inputs.harness_extra_args,
+            i18n::t(lang, MsgKey::StatePhHarnessExtraArgs).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.provider_inputs.harness_custom_cmd,
+            i18n::t(lang, MsgKey::StatePhHarnessCustomCmd).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.provider_inputs.harness_custom_mins,
+            i18n::t(lang, MsgKey::StatePhHarnessCustomMins).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.provider_inputs.ollama_model,
+            i18n::t_fmt(lang, MsgKey::StatePhExampleValue, &[("example", "qwen3-vl:8b")]),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.provider_inputs.ollama_pull_model,
+            i18n::t_fmt(
+                lang,
+                MsgKey::StatePhExampleValue,
+                &[("example", "qwen2.5vl:7b")],
+            ),
+            window,
+            cx,
+        );
+
+        set_multi_ph(
+            &self.clipboard_input,
+            i18n::t(lang, MsgKey::StatePhClipboardInput).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.support_chat_input,
+            i18n::t(lang, MsgKey::StatePhSupportChat).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.file_browser_filter_input,
+            i18n::t(lang, MsgKey::StatePhFileBrowserFilter).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.file_browser_new_folder_input,
+            i18n::t(lang, MsgKey::StatePhFileBrowserNewFolder).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.file_browser_rename_input,
+            i18n::t(lang, MsgKey::StatePhFileBrowserRename).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.resize_w_input,
+            i18n::t(lang, MsgKey::StatePhWidth).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.resize_h_input,
+            i18n::t(lang, MsgKey::StatePhHeight).into_owned(),
+            window,
+            cx,
+        );
+        set_multi_ph(
+            &self.agent_goal_input,
+            i18n::t(lang, MsgKey::StatePhAgentGoal).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.thread_rename_input,
+            i18n::t(lang, MsgKey::StatePhThreadRename).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.agent_coop_inputs.co_agent_label,
+            i18n::t(lang, MsgKey::StatePhCoAgentLabel).into_owned(),
+            window,
+            cx,
+        );
+        set_multi_ph(
+            &self.agent_coop_inputs.co_agent_goal,
+            i18n::t(lang, MsgKey::StatePhCoAgentGoal).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.agent_coop_inputs.coop_board_note,
+            i18n::t(lang, MsgKey::StatePhCoopBoardNote).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.playbook_editor_inputs.name,
+            i18n::t(lang, MsgKey::StatePhPlaybookName).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.playbook_editor_inputs.description,
+            i18n::t(lang, MsgKey::StatePhPlaybookDesc).into_owned(),
+            window,
+            cx,
+        );
+        set_multi_ph(
+            &self.playbook_editor_inputs.body,
+            i18n::t_fmt(lang, MsgKey::StatePhPlaybookBody, &[("token", "{{param}}")]),
+            window,
+            cx,
+        );
+        let draw_ph = match self.viewport_draw.as_ref().map(|d| &d.target) {
+            Some(ViewportDrawTarget::SavedRegion { .. }) => MsgKey::StatePhDrawRegionName,
+            Some(ViewportDrawTarget::ProtectedZone { .. }) => MsgKey::StatePhDrawZoneName,
+            Some(ViewportDrawTarget::RegionWatcher) => MsgKey::StatePhWatcherName,
+            None => MsgKey::StatePhDrawNameDefault,
+        };
+        set_ph(
+            &self.draw_name_input,
+            i18n::t(lang, draw_ph).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.vault_unlock_passphrase_input,
+            i18n::t(lang, MsgKey::StatePhVaultUnlock).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.vault_new_passphrase_input,
+            i18n::t(lang, MsgKey::StatePhVaultNew).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.vault_confirm_passphrase_input,
+            i18n::t(lang, MsgKey::StatePhVaultConfirm).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.backup_export_passphrase_input,
+            i18n::t(lang, MsgKey::StatePhBackupExportPass).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.backup_export_confirm_input,
+            i18n::t(lang, MsgKey::StatePhBackupExportConfirm).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.backup_import_passphrase_input,
+            i18n::t(lang, MsgKey::StatePhBackupImportPass).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.mc_search_input,
+            i18n::t(lang, MsgKey::StatePhMcSearch).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.command_palette_input,
+            i18n::t(lang, MsgKey::StatePhCmdPalette).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.session_picker_input,
+            i18n::t(lang, MsgKey::StatePhSessionPicker).into_owned(),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.new_session_picker_input,
+            i18n::t(lang, MsgKey::StatePhNewSessionPicker).into_owned(),
+            window,
+            cx,
+        );
+        for param in &self.playbook_editor_params {
+            set_ph(
+                &param.default_input,
+                i18n::t_fmt(lang, MsgKey::StatePhParamDefaultFor, &[("name", &param.name)]),
+                window,
+                cx,
+            );
+        }
+        if let Some(ref rec) = self.playbook_recording {
+            set_ph(
+                &rec.inputs.name,
+                i18n::t(lang, MsgKey::StatePhPlaybookName).into_owned(),
+                window,
+                cx,
+            );
+            set_ph(
+                &rec.inputs.description,
+                i18n::t(lang, MsgKey::StatePhOptionalDesc).into_owned(),
+                window,
+                cx,
+            );
+            for (_, def_in) in rec.inputs.step_param_inputs.values() {
+                set_ph(
+                    def_in,
+                    i18n::t(lang, MsgKey::StatePhDefaultValueOptional).into_owned(),
+                    window,
+                    cx,
+                );
+            }
+        }
+        if let Some(ref runner) = self.playbook_runner
+            && let Some(pb) = self.playbooks.iter().find(|p| p.id == runner.playbook_id)
+        {
+            let localized_pb = localize_builtin_playbook_display(pb, lang);
+            for (ix, (p, input)) in runner.fields.iter().enumerate() {
+                let loc_param = localized_pb.params.get(ix);
+                let placeholder = loc_param
+                    .and_then(|lp| lp.description.as_deref().or(lp.label.as_deref()))
+                    .or(p.description.as_deref())
+                    .or(p.label.as_deref())
+                    .unwrap_or(&p.name);
+                set_ph(input, placeholder.to_string(), window, cx);
+            }
+        }
+        if let Some(ref drawer) = self.fleet_drawer
+            && let Some(pb) = self.playbooks.iter().find(|p| p.id == drawer.playbook_id)
+        {
+            let localized_pb = localize_builtin_playbook_display(pb, lang);
+            for (ix, (p, input)) in drawer.fields.iter().enumerate() {
+                let loc_param = localized_pb.params.get(ix);
+                let placeholder = loc_param
+                    .and_then(|lp| lp.description.clone())
+                    .or_else(|| p.description.clone())
+                    .unwrap_or_else(|| {
+                        let lbl = loc_param
+                            .and_then(|lp| lp.label.as_deref())
+                            .or(p.label.as_deref())
+                            .unwrap_or(&p.name);
+                        i18n::t_fmt(lang, MsgKey::StatePhEnterParam, &[("label", lbl)])
+                    });
+                set_ph(input, placeholder, window, cx);
+            }
+        }
+    }
+
+    /// Persists a user-selected display language to `config.json` and hot-reloads the client UI,
+    /// `gpui-component` built-in widgets, and open pop-out windows immediately without restart.
+    pub fn set_language_preference(
+        &mut self,
+        pref: versyxdesk_core::i18n::LanguagePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let allow_pseudo = versyxdesk_core::i18n::is_pseudo_locale_allowed();
+        if let Err(err) = pref.validate_for_write(allow_pseudo) {
+            let msg = versyxdesk_core::i18n::t_fmt(
+                self.resolved_language,
+                versyxdesk_core::i18n::MsgKey::LangPickerToastSaveFailed,
+                &[("error", err)],
+            );
+            self.show_toast(msg, "warning", cx);
+            return;
+        }
+        self.sanitized_config.ui = CONFIG_STORE.set_language(pref);
+        let saved_pref = self.sanitized_config.ui.language;
+        self.close_topbar_popovers();
+        self.apply_language_state(saved_pref, window, cx);
+        let label = crate::language_picker::preference_display_label(
+            saved_pref,
+            self.os_detected_locale,
+            self.resolved_language,
+        );
+        let toast = versyxdesk_core::i18n::t_fmt(
+            self.resolved_language,
+            versyxdesk_core::i18n::MsgKey::LangPickerToastUpdated,
+            &[("language", label.as_str())],
+        );
+        self.show_toast(toast, "success", cx);
+        self.restore_viewport_focus_if_unblocked(window, cx);
+        self.sync_keyboard_grab_arming(window);
     }
 
     fn set_keyboard_grab_inner(
@@ -5516,11 +6654,12 @@ impl VersyxDeskWorkbench {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if enabled {
+            let lang = self.resolved_language;
             let Some(ref s) = self.active_session else {
-                return Err("Connect to a remote session to enable Keyboard Grab".into());
+                return Err(i18n::t(lang, MsgKey::StateErrGrabConnectFirst).into_owned());
             };
             if !Self::is_human_input_mode(s.get_info().control_mode) {
-                return Err("Switch to Human or Co-Pilot mode to enable Keyboard Grab".into());
+                return Err(i18n::t(lang, MsgKey::StateErrGrabModeRequired).into_owned());
             }
             self.grab_drain_task = None;
             self.pending_fullscreen_auto_grab = false;
@@ -5570,7 +6709,11 @@ impl VersyxDeskWorkbench {
         self.sanitized_config.ui = CONFIG_STORE.set_keyboard_grab_escape_chord(chord);
         self.sync_popout_preferences(cx);
         self.show_toast(
-            format!("Keyboard Grab escape chord set to {}", chord.label()),
+            i18n::t_fmt(
+                self.resolved_language,
+                MsgKey::StateToastGrabEscapeSet,
+                &[("chord", chord.label())],
+            ),
             "info",
             cx,
         );
@@ -5586,11 +6729,15 @@ impl VersyxDeskWorkbench {
         self.sanitized_config.ui = CONFIG_STORE.set_auto_grab_in_fullscreen(next);
         self.sync_popout_preferences(cx);
         self.show_toast(
-            if next {
-                "Auto-Grab in Fullscreen enabled"
-            } else {
-                "Auto-Grab in Fullscreen disabled"
-            },
+            i18n::t(
+                self.resolved_language,
+                if next {
+                    MsgKey::StateToastAutoGrabEnabled
+                } else {
+                    MsgKey::StateToastAutoGrabDisabled
+                },
+            )
+            .into_owned(),
             "info",
             cx,
         );
@@ -5669,12 +6816,14 @@ impl VersyxDeskWorkbench {
                 let next_mon = &info.remote_monitors[(cur_pos + 1) % info.remote_monitors.len()];
                 s.select_monitor(next_mon.index);
                 self.sync_multi_monitor_subscriptions_for_session(&s);
+                let num_str = (next_mon.index + 1).to_string();
+                let w_str = next_mon.width.to_string();
+                let h_str = next_mon.height.to_string();
                 self.show_toast(
-                    format!(
-                        "Switched to Display {} ({}×{})",
-                        next_mon.index + 1,
-                        next_mon.width,
-                        next_mon.height
+                    i18n::t_fmt(
+                        self.resolved_language,
+                        MsgKey::StateToastSwitchedDisplay,
+                        &[("num", &num_str), ("width", &w_str), ("height", &h_str)],
                     ),
                     "info",
                     cx,
@@ -5739,7 +6888,9 @@ impl VersyxDeskWorkbench {
             self.exit_side_by_side_monitors(window, cx);
             self.close_topbar_popovers();
             self.restore_viewport_focus_if_unblocked(window, cx);
-            self.show_toast("Switched back to Single Monitor view", "info", cx);
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::StateToastSingleMonitorView).into_owned();
+            self.show_toast(msg, "info", cx);
             cx.notify();
             return;
         }
@@ -5748,15 +6899,15 @@ impl VersyxDeskWorkbench {
         };
         let info = sess.get_info();
         if !info.multi_monitor_supported {
-            self.show_toast(
-                "Side-by-Side requires Versyx Native v0.1.14+ or Direct RDP multi-monitor",
-                "warning",
-                cx,
-            );
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::StateToastSideBySideRequires).into_owned();
+            self.show_toast(msg, "warning", cx);
             return;
         }
         if info.remote_monitors.len() < 2 {
-            self.show_toast("Only 1 display detected on remote PC", "info", cx);
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::StateToastOnlyOneDisplay).into_owned();
+            self.show_toast(msg, "info", cx);
             return;
         }
         self.viewport_draw = None;
@@ -5779,7 +6930,16 @@ impl VersyxDeskWorkbench {
         self.sync_multi_monitor_subscriptions_for_session(&sess);
         self.close_topbar_popovers();
         self.restore_viewport_focus_if_unblocked(window, cx);
-        self.show_toast(format!("Side-by-Side view ({count} displays)"), "info", cx);
+        self.show_toast(
+            i18n::t_plural(
+                self.resolved_language,
+                MsgKey::StateToastSideBySideCount,
+                count as u64,
+                &[],
+            ),
+            "info",
+            cx,
+        );
         cx.notify();
     }
 
@@ -5830,11 +6990,9 @@ impl VersyxDeskWorkbench {
         };
         let info = sess.get_info();
         if !info.multi_monitor_supported {
-            self.show_toast(
-                "Pop-out monitor windows require Versyx Native v0.1.14+ or Direct RDP multi-monitor",
-                "warning",
-                cx,
-            );
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::StateToastPopoutRequires).into_owned();
+            self.show_toast(msg, "warning", cx);
             return;
         }
         let key = (sess.id.clone(), monitor_index);
@@ -5859,11 +7017,8 @@ impl VersyxDeskWorkbench {
             .chain(self.pending_monitor_windows.values().copied())
             .collect();
         let Some(grab_slot) = (1..MAX_GRAB_WINDOWS).find(|s| !used_slots.contains(s)) else {
-            self.show_toast(
-                "Maximum 7 pop-out display windows are already open",
-                "warning",
-                cx,
-            );
+            let msg = i18n::t(self.resolved_language, MsgKey::StateToastPopoutMaxOpen).into_owned();
+            self.show_toast(msg, "warning", cx);
             return;
         };
 
@@ -5892,9 +7047,13 @@ impl VersyxDeskWorkbench {
             }
         }
         if !active_set.contains(&monitor_index) && active_set.len() >= MAX_SUBSCRIBED_MONITORS {
+            let max_str =
+                i18n::format_integer(self.resolved_language.locale, MAX_SUBSCRIBED_MONITORS as u64);
             self.show_toast(
-                format!(
-                    "Maximum {MAX_SUBSCRIBED_MONITORS} simultaneous displays per session — close another pop-out or exit Side-by-Side first"
+                i18n::t_fmt(
+                    self.resolved_language,
+                    MsgKey::StateToastPopoutMaxSubscribed,
+                    &[("max", &max_str)],
                 ),
                 "warning",
                 cx,
@@ -5902,13 +7061,30 @@ impl VersyxDeskWorkbench {
             return;
         }
 
+        let resolved_language = self.resolved_language;
         let mon_label = info
             .remote_monitors
             .iter()
             .find(|m| m.index == monitor_index)
-            .map(|m| format!("Display {} ({}×{})", m.index + 1, m.width, m.height))
-            .unwrap_or_else(|| format!("Display {}", monitor_index + 1));
-        let title = format!("{} — {mon_label} — VersyxDesk", info.host_name);
+            .map(|m| {
+                let num_s = (m.index + 1).to_string();
+                let w_s = m.width.to_string();
+                let h_s = m.height.to_string();
+                i18n::t_fmt(
+                    resolved_language,
+                    MsgKey::StateDisplayRes,
+                    &[("num", &num_s), ("width", &w_s), ("height", &h_s)],
+                )
+            })
+            .unwrap_or_else(|| {
+                let num_s = (monitor_index + 1).to_string();
+                i18n::t_fmt(resolved_language, MsgKey::StateDisplayNum, &[("num", &num_s)])
+            });
+        let title = i18n::t_fmt(
+            resolved_language,
+            MsgKey::StateTitlePopout,
+            &[("host", &info.host_name), ("display", &mon_label)],
+        );
         let bounds = Bounds::centered(None, size(px(1180.), px(720.)), cx);
         let grab_handle = self.keyboard_grab.slot_handle();
         let rel_mouse_handle = self.relative_mouse.handle();
@@ -5962,6 +7138,7 @@ impl VersyxDeskWorkbench {
                         escape_chord,
                         auto_grab,
                         pinch_mode,
+                        resolved_language,
                         win,
                         cx,
                     )
@@ -5998,13 +7175,26 @@ impl VersyxDeskWorkbench {
                                 this.sync_multi_monitor_subscriptions_for_session(&sess);
                                 this.close_topbar_popovers();
                                 this.restore_viewport_focus_if_unblocked(window, cx);
-                                this.show_toast(format!("Popped out {mon_label}"), "info", cx);
+                                this.show_toast(
+                                    i18n::t_fmt(
+                                        this.resolved_language,
+                                        MsgKey::StateToastPoppedOutDisplay,
+                                        &[("display", &mon_label)],
+                                    ),
+                                    "info",
+                                    cx,
+                                );
                                 cx.notify();
                             }
                         }
                         Err(err) => {
+                            let err_s = err.to_string();
                             this.show_toast(
-                                format!("Failed opening pop-out display window: {err}"),
+                                i18n::t_fmt(
+                                    this.resolved_language,
+                                    MsgKey::StateToastPopoutOpenFailed,
+                                    &[("error", &err_s)],
+                                ),
                                 "error",
                                 cx,
                             );
@@ -6308,17 +7498,15 @@ impl VersyxDeskWorkbench {
                     self.reveal_fullscreen_pill(Duration::from_secs(4), cx);
                 }
                 self.show_toast(
-                    if was_rel_locked {
-                        format!(
-                            "Relative mouse & keyboard grab released ({})",
-                            chord.label()
-                        )
-                    } else {
-                        format!(
-                            "Keyboard grab released ({}) — click Grab to resume",
-                            chord.label()
-                        )
-                    },
+                    i18n::t_fmt(
+                        self.resolved_language,
+                        if was_rel_locked {
+                            MsgKey::StateToastRelAndGrabReleased
+                        } else {
+                            MsgKey::StateToastGrabReleased
+                        },
+                        &[("chord", chord.label())],
+                    ),
                     "info",
                     cx,
                 );
@@ -6618,7 +7806,11 @@ impl VersyxDeskWorkbench {
                             },
                         );
                         self.hud_toast = Some(HudToast {
-                            text: format!("Recording error: {err}"),
+                            text: i18n::t_fmt(
+                                self.resolved_language,
+                                MsgKey::StateToastRecordingError,
+                                &[("error", err)],
+                            ),
                             kind: "error".into(),
                             expires_at: Instant::now() + Duration::from_millis(4000),
                         });
@@ -6763,6 +7955,14 @@ impl VersyxDeskWorkbench {
                         .clamp(1, MAX_AGENTS_PER_SESSION_HARD_CAP);
                     self.sanitized_config.agent.max_agents_per_session = store_max_agents;
                     self.sanitized_config.key_deck = CONFIG_STORE.get_global_key_deck();
+                    let store_ui = CONFIG_STORE.get_ui_preferences();
+                    self.sanitized_config.ui = store_ui.clone();
+                    let store_lang = store_ui
+                        .language
+                        .normalize_for_runtime(versyxdesk_core::i18n::is_pseudo_locale_allowed());
+                    if store_lang != self.language_pref {
+                        self.apply_language_state_inner(store_lang, cx);
+                    }
                     self.hosts = CONFIG_STORE.list_public_hosts();
                     self.prune_mission_control_state();
                     if self.key_deck_scope == KeyDeckScope::ThisHost
@@ -7028,7 +8228,11 @@ impl VersyxDeskWorkbench {
                             if let Some(new_ver) = updated_to {
                                 self.was_reconnecting = false;
                                 self.hud_toast = Some(HudToast {
-                                    text: format!("Remote host {host_name} updated to v{new_ver}"),
+                                    text: i18n::t_fmt(
+                                        self.resolved_language,
+                                        MsgKey::StateToastHostUpdated,
+                                        &[("host", &host_name), ("version", &new_ver)],
+                                    ),
                                     kind: "info".into(),
                                     expires_at: Instant::now() + Duration::from_millis(4500),
                                 });
@@ -7036,7 +8240,11 @@ impl VersyxDeskWorkbench {
                                 self.was_reconnecting = false;
                                 self.pending_remote_updates.remove(&session_id);
                                 self.hud_toast = Some(HudToast {
-                                    text: format!("Reconnected to {host_name}"),
+                                    text: i18n::t_fmt(
+                                        self.resolved_language,
+                                        MsgKey::StateToastReconnected,
+                                        &[("host", &host_name)],
+                                    ),
                                     kind: "info".into(),
                                     expires_at: Instant::now() + Duration::from_millis(3200),
                                 });
@@ -7198,7 +8406,11 @@ impl VersyxDeskWorkbench {
                                     },
                                 );
                                 self.hud_toast = Some(HudToast {
-                                    text: format!("Recording error: {err}"),
+                                    text: i18n::t_fmt(
+                                        self.resolved_language,
+                                        MsgKey::StateToastRecordingError,
+                                        &[("error", err)],
+                                    ),
                                     kind: "error".into(),
                                     expires_at: Instant::now() + Duration::from_millis(4000),
                                 });
@@ -7349,9 +8561,10 @@ impl VersyxDeskWorkbench {
             if let Some(new_ver) = self.reconcile_remote_update_completion(&active_info) {
                 self.was_reconnecting = false;
                 self.hud_toast = Some(HudToast {
-                    text: format!(
-                        "Remote host {} updated to v{new_ver}",
-                        active_info.host_name
+                    text: i18n::t_fmt(
+                        self.resolved_language,
+                        MsgKey::StateToastHostUpdated,
+                        &[("host", &active_info.host_name), ("version", &new_ver)],
                     ),
                     kind: "info".into(),
                     expires_at: Instant::now() + Duration::from_millis(4500),
@@ -7688,7 +8901,8 @@ impl VersyxDeskWorkbench {
                 if succeeded {
                     self.provider_banner = Some((
                         BannerKind::Success,
-                        "Signed in with ChatGPT Subscription.".into(),
+                        i18n::t(self.resolved_language, MsgKey::StateBannerOpenAiSignedIn)
+                            .into_owned(),
                     ));
                     self.refresh_openai_models_for_mode(OpenAISubMode::Subscription, cx);
                 }
@@ -8007,58 +9221,78 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn copy_agent_run_by_id(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         let formatted = self
             .active_runs
             .iter()
             .chain(self.run_history.iter())
             .find(|r| r.run_id == run_id)
-            .map(crate::sidebar::agent_tab::format_run_markdown);
+            .map(|r| crate::sidebar::agent_tab::format_run_markdown_localized(r, lang));
         if let Some(text) = formatted
             && !text.trim().is_empty()
         {
             self.copy_to_local(&format!("run-turn:{run_id}"), &text, cx);
-            self.show_toast("Copied agent turn to clipboard", "success", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastCopiedAgentTurn).into_owned(),
+                "success",
+                cx,
+            );
         }
     }
 
     pub fn copy_visible_agent_conversation(&mut self, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         if let Some(thread) = self.active_thread() {
             if thread.messages.is_empty() {
-                self.show_toast("No messages in this thread to copy", "warning", cx);
+                self.show_toast(
+                    i18n::t(lang, MsgKey::StateToastNoThreadMessagesToCopy).into_owned(),
+                    "warning",
+                    cx,
+                );
                 return;
             }
-            let text = crate::sidebar::agent_tab::format_thread_markdown(thread);
+            let text = crate::sidebar::agent_tab::format_thread_markdown_localized(thread, lang);
             if text.trim().is_empty() {
-                self.show_toast("No messages in this thread to copy", "warning", cx);
+                self.show_toast(
+                    i18n::t(lang, MsgKey::StateToastNoThreadMessagesToCopy).into_owned(),
+                    "warning",
+                    cx,
+                );
                 return;
             }
             let count = thread.messages.len();
             self.copy_to_local("agent-conv", &text, cx);
             self.show_toast(
-                if count == 1 {
-                    "Copied 1 message to clipboard".to_string()
-                } else {
-                    format!("Copied {count} messages to clipboard")
-                },
+                i18n::t_plural(
+                    lang,
+                    MsgKey::StateToastCopiedMessages,
+                    count as u64,
+                    &[],
+                ),
                 "success",
                 cx,
             );
             return;
         }
         let runs = self.visible_agent_runs();
-        let text = crate::sidebar::agent_tab::format_conversation_markdown(&runs);
+        let text = crate::sidebar::agent_tab::format_conversation_markdown_localized(&runs, lang);
         if text.trim().is_empty() {
-            self.show_toast("No agent conversation to copy", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastNoAgentConvToCopy).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         let count = runs.len();
         self.copy_to_local("agent-conv", &text, cx);
         self.show_toast(
-            if count == 1 {
-                "Copied 1 agent turn to clipboard".to_string()
-            } else {
-                format!("Copied {count} agent turns to clipboard")
-            },
+            i18n::t_plural(
+                lang,
+                MsgKey::StateToastCopiedAgentTurns,
+                count as u64,
+                &[],
+            ),
             "success",
             cx,
         );
@@ -8540,10 +9774,12 @@ impl VersyxDeskWorkbench {
             }
         }
         if let Some(st) = self.remote_shells.get_mut(sid) {
+            let disconnected_msg =
+                i18n::t(self.resolved_language, MsgKey::StateShellRemoteDisconnected).into_owned();
             for tab in &mut st.tabs {
                 if tab.status.is_live() {
                     tab.status = crate::shell_drawer::ShellTabStatus::Disconnected(
-                        "Remote session disconnected.".into(),
+                        disconnected_msg.clone(),
                     );
                 }
             }
@@ -8600,7 +9836,10 @@ impl VersyxDeskWorkbench {
         if let Some(ref s) = self.active_session {
             self.was_reconnecting = false;
             s.cancel_auto_reconnect();
-            self.show_toast("Auto-reconnect cancelled", "info", cx);
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::StateToastAutoReconnectCancelled)
+                    .into_owned();
+            self.show_toast(msg, "info", cx);
             self.refresh_all_snapshots(cx);
         }
     }
@@ -8807,7 +10046,8 @@ impl VersyxDeskWorkbench {
         let s = self.active_session.clone()?;
         if s.host.protocol != HostProtocol::Sandbox && !s.get_info().connected {
             self.show_toast(
-                "Display resize requires a connected session",
+                i18n::t(self.resolved_language, MsgKey::StateToastDisplayResizeConnect)
+                    .into_owned(),
                 "warning",
                 cx,
             );
@@ -9110,13 +10350,18 @@ impl VersyxDeskWorkbench {
             return;
         };
         let info = s.get_info();
+        let lang = self.resolved_language;
         if !info.connected {
-            self.show_toast("Session is not connected", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastSessionNotConnected).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         if !info.input_allowed {
             self.show_toast(
-                "View-only access token: remote keyboard & mouse input is disabled",
+                i18n::t(lang, MsgKey::StateToastViewOnlyInputDisabled).into_owned(),
                 "warning",
                 cx,
             );
@@ -9124,7 +10369,7 @@ impl VersyxDeskWorkbench {
         }
         if matches!(info.control_mode, ControlMode::Watch | ControlMode::Autonomous) {
             self.show_toast(
-                "Switch to Human or Co-Pilot mode to send shortcuts",
+                i18n::t(lang, MsgKey::StateToastSwitchModeShortcuts).into_owned(),
                 "warning",
                 cx,
             );
@@ -9148,7 +10393,7 @@ impl VersyxDeskWorkbench {
             });
         if is_cad && info.protocol == HostProtocol::Native {
             self.show_toast(
-                "Ctrl+Alt+Del requires Direct RDP (Versyx Native runs in user mode)",
+                i18n::t(lang, MsgKey::StateToastCadRequiresRdp).into_owned(),
                 "warning",
                 cx,
             );
@@ -9158,7 +10403,12 @@ impl VersyxDeskWorkbench {
             s.send_human_key(step.pressed == 1, step.keysym);
         }
         self.record_human_hotkey(keys, cx);
-        self.show_toast(format!("Sent {}", format_key_deck_combo(keys)), "key", cx);
+        let combo = format_key_deck_combo(keys);
+        self.show_toast(
+            i18n::t_fmt(lang, MsgKey::StateToastSentKeyCombo, &[("combo", &combo)]),
+            "key",
+            cx,
+        );
     }
 
     pub fn send_human_hotkey_strings(&mut self, keys: &[String], cx: &mut Context<Self>) {
@@ -9283,8 +10533,10 @@ impl VersyxDeskWorkbench {
         let chord_raw = self.control_inputs.key_deck_chord.read(cx).value().trim().to_string();
         let desc = self.control_inputs.key_deck_desc.read(cx).value().trim().to_string();
 
+        let lang = self.resolved_language;
         if label.is_empty() {
-            self.key_deck_error = Some("Enter a shortcut label.".into());
+            self.key_deck_error =
+                Some(i18n::t(lang, MsgKey::StateErrKeyDeckLabelRequired).into_owned());
             cx.notify();
             return;
         }
@@ -9303,10 +10555,8 @@ impl VersyxDeskWorkbench {
             KeyDeckScope::Global => CONFIG_STORE.get_global_key_deck(),
             KeyDeckScope::ThisHost => {
                 let Some(host_id) = self.active_host().map(|h| h.id.clone()) else {
-                    self.key_deck_error = Some(
-                        "Connect to a saved host to save per-host shortcuts (or switch to Global)."
-                            .into(),
-                    );
+                    self.key_deck_error =
+                        Some(i18n::t(lang, MsgKey::StateErrKeyDeckConnectHost).into_owned());
                     cx.notify();
                     return;
                 };
@@ -9328,13 +10578,16 @@ impl VersyxDeskWorkbench {
             description: (!desc.is_empty()).then_some(desc),
         };
 
+        let max_str = i18n::format_integer(lang.locale, MAX_KEY_DECK_ENTRIES as u64);
         if let Some(ref edit_id) = self.key_deck_editing_id {
             if let Some(slot) = list.iter_mut().find(|e| &e.id == edit_id) {
                 *slot = entry;
             } else {
                 if list.len() >= MAX_KEY_DECK_ENTRIES {
-                    self.key_deck_error = Some(format!(
-                        "Key Deck supports at most {MAX_KEY_DECK_ENTRIES} shortcuts per scope."
+                    self.key_deck_error = Some(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrKeyDeckMaxEntries,
+                        &[("max", &max_str)],
                     ));
                     cx.notify();
                     return;
@@ -9343,8 +10596,10 @@ impl VersyxDeskWorkbench {
             }
         } else {
             if list.len() >= MAX_KEY_DECK_ENTRIES {
-                self.key_deck_error = Some(format!(
-                    "Key Deck supports at most {MAX_KEY_DECK_ENTRIES} shortcuts per scope."
+                self.key_deck_error = Some(i18n::t_fmt(
+                    lang,
+                    MsgKey::StateErrKeyDeckMaxEntries,
+                    &[("max", &max_str)],
                 ));
                 cx.notify();
                 return;
@@ -9366,11 +10621,15 @@ impl VersyxDeskWorkbench {
                 self.sync_key_deck_caches();
                 self.cancel_edit_key_deck_entry(window, cx);
                 self.show_toast(
-                    if was_edit {
-                        format!("Updated shortcut \"{label}\"")
-                    } else {
-                        format!("Added shortcut \"{label}\"")
-                    },
+                    i18n::t_fmt(
+                        lang,
+                        if was_edit {
+                            MsgKey::StateToastShortcutUpdated
+                        } else {
+                            MsgKey::StateToastShortcutAdded
+                        },
+                        &[("label", &label)],
+                    ),
                     "success",
                     cx,
                 );
@@ -9461,7 +10720,9 @@ impl VersyxDeskWorkbench {
                     self.cancel_edit_key_deck_entry(window, cx);
                 }
                 self.sync_key_deck_caches();
-                self.show_toast("Shortcut removed from Key Deck", "info", cx);
+                let msg =
+                    i18n::t(self.resolved_language, MsgKey::StateToastShortcutRemoved).into_owned();
+                self.show_toast(msg, "info", cx);
             }
             Err(err) => {
                 self.show_toast(err.to_string(), "error", cx);
@@ -9474,7 +10735,9 @@ impl VersyxDeskWorkbench {
             Ok(_) => {
                 self.sync_key_deck_caches();
                 self.cancel_edit_key_deck_entry(window, cx);
-                self.show_toast("Restored default Windows Key Deck", "success", cx);
+                let msg =
+                    i18n::t(self.resolved_language, MsgKey::StateToastKeyDeckRestored).into_owned();
+                self.show_toast(msg, "success", cx);
             }
             Err(err) => {
                 self.show_toast(err.to_string(), "error", cx);
@@ -9490,8 +10753,13 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn toggle_session_video_recording(&mut self, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         let Some(sess) = self.active_session.clone() else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         let target_sid = sess.id.clone();
@@ -9512,8 +10780,13 @@ impl VersyxDeskWorkbench {
                     .spawn_blocking(move || sess.stop_video_recording())
                     .await
                     .unwrap_or_else(|e| {
+                        let e_s = e.to_string();
                         Err(versyxdesk_core::desktop::session_manager::SessionRecordingError::Failed(
-                            format!("Recording finalize task failed: {e}"),
+                            i18n::t_fmt(
+                                lang,
+                                MsgKey::StateErrRecordingFinalizeTaskFailed,
+                                &[("error", &e_s)],
+                            ),
                         ))
                     });
                 let _ = weak.update(cx, |this, cx| {
@@ -9541,7 +10814,15 @@ impl VersyxDeskWorkbench {
                                     .file_name()
                                     .and_then(|n| n.to_str())
                                     .unwrap_or(path.as_str());
-                                this.show_toast(format!("Saved recording: {fname}"), "success", cx);
+                                this.show_toast(
+                                    i18n::t_fmt(
+                                        this.resolved_language,
+                                        MsgKey::StateToastSavedRecording,
+                                        &[("name", fname)],
+                                    ),
+                                    "success",
+                                    cx,
+                                );
                             } else if let Some(ref err) = status.last_error {
                                 this.recording_ui_phase.insert(
                                     target_sid.clone(),
@@ -9550,11 +10831,24 @@ impl VersyxDeskWorkbench {
                                         reason: err.clone(),
                                     },
                                 );
-                                this.show_toast(format!("Recording error: {err}"), "error", cx);
+                                this.show_toast(
+                                    i18n::t_fmt(
+                                        this.resolved_language,
+                                        MsgKey::StateToastRecordingError,
+                                        &[("error", err)],
+                                    ),
+                                    "error",
+                                    cx,
+                                );
                             } else if let Some(ref note) = status.notice {
                                 this.show_toast(note.clone(), "info", cx);
                             } else {
-                                this.show_toast("Recording stopped", "info", cx);
+                                let msg = i18n::t(
+                                    this.resolved_language,
+                                    MsgKey::StateToastRecordingStopped,
+                                )
+                                .into_owned();
+                                this.show_toast(msg, "info", cx);
                             }
                         }
                         Err(err) => {
@@ -9579,19 +10873,23 @@ impl VersyxDeskWorkbench {
         let info = sess.get_info();
         if info.protocol != HostProtocol::Native {
             self.show_toast(
-                "Zero-re-encode recording requires Versyx Native (use DVR Export for RDP/VNC/Sandbox)",
+                i18n::t(lang, MsgKey::StateToastRecordingRequiresNative).into_owned(),
                 "warning",
                 cx,
             );
             return;
         }
         if !info.connected {
-            self.show_toast("Session is not connected", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastSessionNotConnected).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         if !info.video_codec_supported {
             self.show_toast(
-                "Update VersyxDesk-Host to v0.1.17+ for H.264/HEVC video recording",
+                i18n::t(lang, MsgKey::StateToastRecordingUpgradeHost).into_owned(),
                 "warning",
                 cx,
             );
@@ -9613,8 +10911,13 @@ impl VersyxDeskWorkbench {
                 .spawn_blocking(move || sess.start_video_recording(opts, None))
                 .await
                 .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
                     Err(versyxdesk_core::desktop::session_manager::SessionRecordingError::Failed(
-                        format!("Recording start task failed: {e}"),
+                        i18n::t_fmt(
+                            lang,
+                            MsgKey::StateErrRecordingStartTaskFailed,
+                            &[("error", &e_s)],
+                        ),
                     ))
                 });
             let _ = weak.update(cx, |this, cx| {
@@ -9637,7 +10940,11 @@ impl VersyxDeskWorkbench {
                             existing.video_recording = Some(latest);
                         }
                         this.show_toast(
-                            format!("Recording session ({fmt_lbl}, zero re-encode)…"),
+                            i18n::t_fmt(
+                                this.resolved_language,
+                                MsgKey::StateToastRecordingStarted,
+                                &[("format", fmt_lbl)],
+                            ),
                             "success",
                             cx,
                         );
@@ -9725,7 +11032,8 @@ impl VersyxDeskWorkbench {
         let info = s.get_info();
         if !info.connected || !info.annotations_supported || !info.annotations_allowed {
             self.show_toast(
-                "On-screen annotations are unavailable on this session",
+                i18n::t(self.resolved_language, MsgKey::StateToastAnnotationsUnavailable)
+                    .into_owned(),
                 "warning",
                 cx,
             );
@@ -10001,7 +11309,8 @@ impl VersyxDeskWorkbench {
         let info = s.get_info();
         if !info.connected || !info.support_chat_supported {
             self.show_toast(
-                "Host ↔ Client chat requires VersyxDesk Host v0.1.27+",
+                i18n::t(self.resolved_language, MsgKey::StateToastSupportChatUpgradeHost)
+                    .into_owned(),
                 "warning",
                 cx,
             );
@@ -10595,6 +11904,8 @@ impl VersyxDeskWorkbench {
     pub fn close_topbar_popovers(&mut self) {
         self.active_chrome_popover = None;
         self.popover_anchor_x = None;
+        self.popover_anchor_y = None;
+        self.popover_opener_focus = None;
         self.popover_selected_idx = 0;
         self.grid_mode_dropdown_open = false;
         self.grid_dragging = GridColorDrag::None;
@@ -10662,6 +11973,23 @@ impl VersyxDeskWorkbench {
                     inp.focus(window, cx);
                 });
             }
+            ActiveChromePopover::LanguagePicker => {
+                let allow_pseudo = versyxdesk_core::i18n::is_pseudo_locale_allowed();
+                let options = crate::language_picker::language_picker_options(
+                    versyxdesk_core::i18n::is_dev_locale_preview_enabled(),
+                    allow_pseudo,
+                );
+                self.popover_selected_idx = options
+                    .iter()
+                    .position(|&opt| opt == self.language_pref)
+                    .unwrap_or(0);
+                crate::language_picker::scroll_language_picker_into_view(
+                    &self.language_picker_scroll,
+                    self.popover_selected_idx,
+                    options.len(),
+                    allow_pseudo,
+                );
+            }
             _ => {}
         }
         self.active_chrome_popover = Some(pop);
@@ -10677,10 +12005,24 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.toggle_chrome_popover_anchored(pop, anchor_x, None, opener, window, cx);
+    }
+
+    pub fn toggle_chrome_popover_anchored(
+        &mut self,
+        pop: ActiveChromePopover,
+        anchor_x: Option<f32>,
+        anchor_y: Option<f32>,
+        opener: Option<ChromeFocusTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.active_chrome_popover.as_ref() == Some(&pop) {
             self.close_topbar_popovers_and_restore_focus(window, cx);
         } else {
             self.open_chrome_popover(pop, anchor_x, opener, window, cx);
+            self.popover_anchor_y = anchor_y;
+            cx.notify();
         }
     }
 
@@ -10698,8 +12040,11 @@ impl VersyxDeskWorkbench {
             client_w,
             window.is_fullscreen(),
         );
-        let mut measurer =
-            crate::topbar::WindowTextMeasurer::new(window, &mut self.chrome_measure_cache);
+        let mut measurer = crate::topbar::WindowTextMeasurer::new(
+            window,
+            &mut self.chrome_measure_cache,
+            self.resolved_language.locale,
+        );
         let resolved = self.chrome_layout_resolver.resolve(&input, &mut measurer);
         self.last_chrome_layout = Some(resolved.clone());
         resolved
@@ -10762,10 +12107,16 @@ impl VersyxDeskWorkbench {
         if let Some(sess) = SESSION_MANAGER.get_session(session_id) {
             sess.coop().record_human_input();
         }
+        let lang = self.resolved_language;
         let msg = if stopped.len() > 1 {
-            format!("Stopping {} agents — returning control", stopped.len())
+            i18n::t_plural(
+                lang,
+                MsgKey::StateToastTakeoverStoppingAgents,
+                stopped.len() as u64,
+                &[],
+            )
         } else {
-            "Stopping agent — returning control".to_string()
+            i18n::t(lang, MsgKey::StateToastTakeoverStoppingOne).into_owned()
         };
         self.show_toast(msg, "warning", cx);
         self.refresh_all_snapshots(cx);
@@ -10794,7 +12145,11 @@ impl VersyxDeskWorkbench {
                 self.taking_over_sessions.insert(
                     sid,
                     TakeoverUiState::Failed {
-                        message: "Agent did not release input yet — click Retry".into(),
+                        message: i18n::t(
+                            self.resolved_language,
+                            MsgKey::StateTakeoverTimeoutRetry,
+                        )
+                        .into_owned(),
                     },
                 );
                 changed = true;
@@ -10813,12 +12168,14 @@ impl VersyxDeskWorkbench {
         }
     }
 
-    /// Returns a brief description if `session_id` has active work that warrants close confirmation.
-    pub fn session_has_active_work(&self, session_id: &str) -> Option<&'static str> {
+    /// Returns the localized confirmation body key if `session_id` has active work that warrants
+    /// close confirmation.
+    pub fn session_has_active_work(&self, session_id: &str) -> Option<versyxdesk_core::i18n::MsgKey> {
+        use versyxdesk_core::i18n::MsgKey;
         if self.sessions.iter().any(|s| {
             s.id == session_id && s.video_recording.as_ref().is_some_and(|r| r.recording)
         }) {
-            return Some("an active video recording");
+            return Some(MsgKey::ChromeTabsCloseBodyRecording);
         }
         if self
             .active_runs
@@ -10826,19 +12183,19 @@ impl VersyxDeskWorkbench {
             .any(|r| r.session_id == session_id && r.status.is_live())
             || self.all_session_leases.contains_key(session_id)
         {
-            return Some("an active AI agent run");
+            return Some(MsgKey::ChromeTabsCloseBodyAgent);
         }
         if self.playbook_recording.as_ref().is_some_and(|r| {
             r.session_id == session_id && r.mode == RecorderUiMode::Recording
         }) {
-            return Some("an active workflow recording");
+            return Some(MsgKey::ChromeTabsCloseBodyWorkflow);
         }
         if self
             .remote_shells
             .get(session_id)
             .is_some_and(|st| st.live_tab_count() > 0)
         {
-            return Some("an active Remote Shell session");
+            return Some(MsgKey::ChromeTabsCloseBodyShell);
         }
         None
     }
@@ -11262,6 +12619,30 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn move_popover_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if matches!(
+            self.active_chrome_popover,
+            Some(ActiveChromePopover::LanguagePicker)
+        ) {
+            let allow_pseudo = versyxdesk_core::i18n::is_pseudo_locale_allowed();
+            let options = crate::language_picker::language_picker_options(
+                versyxdesk_core::i18n::is_dev_locale_preview_enabled(),
+                allow_pseudo,
+            );
+            if options.is_empty() {
+                return;
+            }
+            let len = options.len() as isize;
+            let next = (self.popover_selected_idx as isize + delta).rem_euclid(len) as usize;
+            self.popover_selected_idx = next;
+            crate::language_picker::scroll_language_picker_into_view(
+                &self.language_picker_scroll,
+                next,
+                options.len(),
+                allow_pseudo,
+            );
+            cx.notify();
+            return;
+        }
         let cmds = crate::topbar::popovers::active_popover_commands(
             self,
             self.last_chrome_layout.as_ref(),
@@ -11280,6 +12661,20 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if matches!(
+            self.active_chrome_popover,
+            Some(ActiveChromePopover::LanguagePicker)
+        ) {
+            let options = crate::language_picker::language_picker_options(
+                versyxdesk_core::i18n::is_dev_locale_preview_enabled(),
+                versyxdesk_core::i18n::is_pseudo_locale_allowed(),
+            );
+            let Some(&pref) = options.get(self.popover_selected_idx) else {
+                return false;
+            };
+            self.set_language_preference(pref, window, cx);
+            return true;
+        }
         let cmds = crate::topbar::popovers::active_popover_commands(
             self,
             self.last_chrome_layout.as_ref(),
@@ -11371,13 +12766,17 @@ impl VersyxDeskWorkbench {
                 .iter()
                 .any(|s| s.protocol == HostProtocol::Sandbox);
         self.show_toast(
-            if next {
-                "Windows Sandbox shown in Mission Control"
-            } else if has_live_sandbox_session {
-                "Windows Sandbox hidden from Mission Control (active session stays open until ended)"
-            } else {
-                "Windows Sandbox hidden — show anytime from the Help menu"
-            },
+            i18n::t(
+                self.resolved_language,
+                if next {
+                    MsgKey::StateToastSandboxShown
+                } else if has_live_sandbox_session {
+                    MsgKey::StateToastSandboxHiddenActive
+                } else {
+                    MsgKey::StateToastSandboxHidden
+                },
+            )
+            .into_owned(),
             "info",
             cx,
         );
@@ -11781,7 +13180,12 @@ impl VersyxDeskWorkbench {
         cx: &mut Context<Self>,
     ) {
         let Some(sess) = self.active_session.clone() else {
-            self.show_toast("Connect to a Windows host first", "warning", cx);
+            let msg = i18n::t(
+                self.resolved_language,
+                MsgKey::StateToastConnectWindowsHostFirst,
+            )
+            .into_owned();
+            self.show_toast(msg, "warning", cx);
             return;
         };
         let info = sess.get_info();
@@ -11844,7 +13248,11 @@ impl VersyxDeskWorkbench {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Select RDP Shared Folder".into()),
+            prompt: Some(
+                i18n::t(self.resolved_language, MsgKey::StatePromptSelectRdpDir)
+                    .into_owned()
+                    .into(),
+            ),
         });
         cx.spawn_in(window, async move |weak, cx| {
             let Ok(Ok(Some(paths))) = prompt_rx.await else {
@@ -11886,20 +13294,27 @@ impl VersyxDeskWorkbench {
                 .insert(sess.id.clone(), preset);
             self.close_topbar_popovers();
             self.restore_viewport_focus_if_unblocked(window, cx);
-            let label = match preset {
-                RdpMonitorLayoutPreset::Single => "Single",
-                RdpMonitorLayoutPreset::MatchLocal => "Match Local",
-                RdpMonitorLayoutPreset::Dual1080p => "Dual 1080p",
-                RdpMonitorLayoutPreset::Dual1440p => "Dual 1440p",
+            let lang = self.resolved_language;
+            let layout_key = match preset {
+                RdpMonitorLayoutPreset::Single => MsgKey::ModalHostRdpLayoutSingle,
+                RdpMonitorLayoutPreset::MatchLocal => MsgKey::ModalHostRdpLayoutMatchLocal,
+                RdpMonitorLayoutPreset::Dual1080p => MsgKey::ModalHostRdpLayoutDual1080p,
+                RdpMonitorLayoutPreset::Dual1440p => MsgKey::ModalHostRdpLayoutDual1440p,
             };
+            let label = i18n::t(lang, layout_key);
             self.show_toast(
-                format!("Requested {label} RDP layout (requires server Display Control)…"),
+                i18n::t_fmt(
+                    lang,
+                    MsgKey::StateToastRdpLayoutRequested,
+                    &[("layout", label.as_ref())],
+                ),
                 "info",
                 cx,
             );
         } else {
             self.show_toast(
-                "RDP multi-monitor layout change requires an active Direct RDP session",
+                i18n::t(self.resolved_language, MsgKey::StateToastRdpLayoutRequiresRdp)
+                    .into_owned(),
                 "warning",
                 cx,
             );
@@ -11909,16 +13324,25 @@ impl VersyxDeskWorkbench {
     /// Opens the active Direct RDP session's local shared folder (`\\tsclient\VersyxDesk`) in
     /// Windows Explorer on a background thread (`CREATE_NO_WINDOW`).
     pub fn open_active_rdp_shared_folder(&mut self, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         let Some(ref sess) = self.active_session else {
             return;
         };
         let info = sess.get_info();
         if !info.rdp_drive_enabled {
-            self.show_toast("RDP Shared Drive is not active on this session", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastRdpDriveInactive).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         let Some(dir) = info.rdp_shared_dir.filter(|s| !s.trim().is_empty()) else {
-            self.show_toast("RDP shared folder path is unavailable", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastRdpDrivePathUnavailable).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         self.open_local_path_in_explorer(std::path::PathBuf::from(dir), false, cx);
@@ -11929,7 +13353,11 @@ impl VersyxDeskWorkbench {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select SSH Private Key".into()),
+            prompt: Some(
+                i18n::t(self.resolved_language, MsgKey::StatePromptSelectSshKey)
+                    .into_owned()
+                    .into(),
+            ),
         });
         cx.spawn_in(window, async move |weak, cx| {
             let Ok(Ok(Some(paths))) = prompt_rx.await else {
@@ -11960,7 +13388,11 @@ impl VersyxDeskWorkbench {
         if jump_host.is_empty() {
             self.host_modal_ssh_probe_status = Some((
                 false,
-                "Enter the SSH Jump Host address before probing.".into(),
+                i18n::t(
+                    self.resolved_language,
+                    MsgKey::StateErrSshEnterJumpBeforeProbe,
+                )
+                .into_owned(),
             ));
             cx.notify();
             return;
@@ -11978,8 +13410,10 @@ impl VersyxDeskWorkbench {
             match port_raw.parse::<u16>() {
                 Ok(p) if p > 0 => p,
                 _ => {
-                    self.host_modal_ssh_probe_status =
-                        Some((false, "SSH port must be between 1 and 65535.".into()));
+                    self.host_modal_ssh_probe_status = Some((
+                        false,
+                        i18n::t(self.resolved_language, MsgKey::StateErrSshPortRange).into_owned(),
+                    ));
                     cx.notify();
                     return;
                 }
@@ -12017,7 +13451,11 @@ impl VersyxDeskWorkbench {
                             .update(cx, |s, cx| s.set_value(fp.clone(), window, cx));
                         this.host_modal_ssh_probe_status = Some((
                             true,
-                            format!("Pinned {} ({fp})", probe.algorithm),
+                            i18n::t_fmt(
+                                this.resolved_language,
+                                MsgKey::StateErrSshPinned,
+                                &[("algorithm", &probe.algorithm), ("fingerprint", &fp)],
+                            ),
                         ));
                     }
                     Err(err) => {
@@ -12047,6 +13485,7 @@ impl VersyxDeskWorkbench {
         self.host_modal_ssh_auth_method = SshAuthMethod::PrivateKey;
         self.host_modal_ssh_use_known_hosts = true;
         self.host_modal_ssh_has_saved_password = false;
+        self.host_modal_ssh_has_saved_key_passphrase = false;
         self.host_modal_ssh_orig_jump_host = None;
         self.host_modal_ssh_probe_status = None;
         self.cancel_ssh_host_key_probe();
@@ -12091,8 +13530,9 @@ impl VersyxDeskWorkbench {
     ) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            self.host_modal_pairing_error =
-                Some("Paste a versyxdesk://pair?... link from VersyxDesk Host.".into());
+            self.host_modal_pairing_error = Some(
+                i18n::t(self.resolved_language, MsgKey::StateErrPairingEmpty).into_owned(),
+            );
             cx.notify();
             return;
         }
@@ -12170,11 +13610,12 @@ impl VersyxDeskWorkbench {
                 }
                 let has_pin = parsed.fingerprint.is_some();
                 self.host_modal_pinned_cert = parsed.fingerprint;
+                let lang = self.resolved_language;
                 let placeholder =
                     if self.host_modal_edit_id.is_some() && !self.host_modal_require_new_password {
-                        "Leave blank to keep saved access token"
+                        i18n::t(lang, MsgKey::ModalHostPlaceholderKeepToken).into_owned()
                     } else {
-                        NATIVE_TOKEN_PLACEHOLDER
+                        native_token_placeholder(lang)
                     };
                 self.host_modal_inputs
                     .password
@@ -12194,11 +13635,15 @@ impl VersyxDeskWorkbench {
                         .update(cx, |s, cx| s.focus(window, cx));
                 }
                 self.show_toast(
-                    if has_pin {
-                        "Pairing link applied (TLS fingerprint pinned)"
-                    } else {
-                        "Pairing link applied"
-                    },
+                    i18n::t(
+                        lang,
+                        if has_pin {
+                            MsgKey::StateToastPairingAppliedPinned
+                        } else {
+                            MsgKey::StateToastPairingApplied
+                        },
+                    )
+                    .into_owned(),
                     "info",
                     cx,
                 );
@@ -12219,7 +13664,13 @@ impl VersyxDeskWorkbench {
             .read_from_clipboard()
             .and_then(|item| item.text().map(|s| s.to_string()))
         else {
-            self.host_modal_pairing_error = Some("Clipboard does not contain a pairing link.".into());
+            self.host_modal_pairing_error = Some(
+                i18n::t(
+                    self.resolved_language,
+                    MsgKey::StateErrClipboardNoPairingLink,
+                )
+                .into_owned(),
+            );
             cx.notify();
             return;
         };
@@ -12321,11 +13772,12 @@ impl VersyxDeskWorkbench {
         if self.host_modal_edit_id.is_some() && !same_host {
             self.host_modal_require_new_password = true;
         }
+        let lang = self.resolved_language;
         let placeholder =
             if self.host_modal_edit_id.is_some() && !self.host_modal_require_new_password {
-                "Leave blank to keep saved access token"
+                i18n::t(lang, MsgKey::ModalHostPlaceholderKeepToken).into_owned()
             } else {
-                NATIVE_TOKEN_PLACEHOLDER
+                native_token_placeholder(lang)
             };
         self.host_modal_inputs
             .password
@@ -12335,9 +13787,10 @@ impl VersyxDeskWorkbench {
             .update(cx, |s, cx| s.focus(window, cx));
         let addr_display = format_host_port(&host.ip, host.port);
         self.show_toast(
-            format!(
-                "Filled {} ({addr_display}) — paste Access Token to connect",
-                host.name
+            i18n::t_fmt(
+                lang,
+                MsgKey::StateToastDiscoveryFilled,
+                &[("host", &host.name), ("addr", &addr_display)],
             ),
             "info",
             cx,
@@ -12371,6 +13824,7 @@ impl VersyxDeskWorkbench {
         self.host_modal_ssh_auth_method = SshAuthMethod::PrivateKey;
         self.host_modal_ssh_use_known_hosts = true;
         self.host_modal_ssh_has_saved_password = false;
+        self.host_modal_ssh_has_saved_key_passphrase = false;
         self.host_modal_ssh_orig_jump_host = None;
         self.host_modal_ssh_probe_status = None;
         self.cancel_ssh_host_key_probe();
@@ -12385,9 +13839,10 @@ impl VersyxDeskWorkbench {
         set(&self.host_modal_inputs.hostname, "", window, cx);
         set(&self.host_modal_inputs.port, "4685", window, cx);
         set(&self.host_modal_inputs.username, "", window, cx);
+        let lang = self.resolved_language;
         set(&self.host_modal_inputs.password, "", window, cx);
         self.host_modal_inputs.password.update(cx, |s, cx| {
-            s.set_placeholder(NATIVE_TOKEN_PLACEHOLDER, window, cx);
+            s.set_placeholder(native_token_placeholder(lang), window, cx);
         });
         set(&self.host_modal_inputs.domain, "", window, cx);
         set(&self.host_modal_inputs.width, "1280", window, cx);
@@ -12401,11 +13856,19 @@ impl VersyxDeskWorkbench {
         set(&self.host_modal_inputs.ssh_key_path, "", window, cx);
         set(&self.host_modal_inputs.ssh_key_passphrase, "", window, cx);
         self.host_modal_inputs.ssh_key_passphrase.update(cx, |s, cx| {
-            s.set_placeholder("Optional key passphrase", window, cx);
+            s.set_placeholder(
+                i18n::t(lang, MsgKey::StatePhSshKeyPassphrase).into_owned(),
+                window,
+                cx,
+            );
         });
         set(&self.host_modal_inputs.ssh_password, "", window, cx);
         self.host_modal_inputs.ssh_password.update(cx, |s, cx| {
-            s.set_placeholder("SSH password", window, cx);
+            s.set_placeholder(
+                i18n::t(lang, MsgKey::StatePhSshPassword).into_owned(),
+                window,
+                cx,
+            );
         });
         set(&self.host_modal_inputs.ssh_pinned_host_key, "", window, cx);
         set(&self.host_modal_inputs.rdp_shared_dir, "", window, cx);
@@ -12480,11 +13943,16 @@ impl VersyxDeskWorkbench {
             cx,
         );
         set(&self.host_modal_inputs.password, String::new(), window, cx);
-        let edit_pw_placeholder = if h.protocol == HostProtocol::Native {
-            "Leave blank to keep saved access token"
-        } else {
-            "Leave blank to keep saved password"
-        };
+        let lang = self.resolved_language;
+        let edit_pw_placeholder = i18n::t(
+            lang,
+            if h.protocol == HostProtocol::Native {
+                MsgKey::ModalHostPlaceholderKeepToken
+            } else {
+                MsgKey::ModalHostPlaceholderKeepPassword
+            },
+        )
+        .into_owned();
         self.host_modal_inputs.password.update(cx, |s, cx| {
             s.set_placeholder(edit_pw_placeholder, window, cx);
         });
@@ -12539,6 +14007,8 @@ impl VersyxDeskWorkbench {
             self.host_modal_ssh_use_known_hosts = ssh.use_known_hosts;
             self.host_modal_ssh_has_saved_password =
                 ssh.password.as_deref().is_some_and(|s| !s.is_empty());
+            self.host_modal_ssh_has_saved_key_passphrase =
+                ssh.key_passphrase.as_deref().is_some_and(|s| !s.is_empty());
             self.host_modal_ssh_orig_jump_host = Some(ssh.jump_host.clone());
             set(&self.host_modal_inputs.ssh_jump_host, ssh.jump_host, window, cx);
             set(
@@ -12559,20 +14029,28 @@ impl VersyxDeskWorkbench {
                 cx,
             );
             set(&self.host_modal_inputs.ssh_key_passphrase, String::new(), window, cx);
-            let kp_ph = if ssh.key_passphrase.as_deref().is_some_and(|s| !s.is_empty()) {
-                "Leave blank to keep saved passphrase"
-            } else {
-                "Optional key passphrase"
-            };
+            let kp_ph = i18n::t(
+                lang,
+                if ssh.key_passphrase.as_deref().is_some_and(|s| !s.is_empty()) {
+                    MsgKey::StatePhSshKeepPassphrase
+                } else {
+                    MsgKey::StatePhSshKeyPassphrase
+                },
+            )
+            .into_owned();
             self.host_modal_inputs.ssh_key_passphrase.update(cx, |s, cx| {
                 s.set_placeholder(kp_ph, window, cx);
             });
             set(&self.host_modal_inputs.ssh_password, String::new(), window, cx);
-            let pw_ph = if ssh.password.as_deref().is_some_and(|s| !s.is_empty()) {
-                "Leave blank to keep saved SSH password"
-            } else {
-                "SSH password"
-            };
+            let pw_ph = i18n::t(
+                lang,
+                if ssh.password.as_deref().is_some_and(|s| !s.is_empty()) {
+                    MsgKey::StatePhSshKeepPassword
+                } else {
+                    MsgKey::StatePhSshPassword
+                },
+            )
+            .into_owned();
             self.host_modal_inputs.ssh_password.update(cx, |s, cx| {
                 s.set_placeholder(pw_ph, window, cx);
             });
@@ -12588,6 +14066,7 @@ impl VersyxDeskWorkbench {
             self.host_modal_ssh_auth_method = SshAuthMethod::PrivateKey;
             self.host_modal_ssh_use_known_hosts = true;
             self.host_modal_ssh_has_saved_password = false;
+            self.host_modal_ssh_has_saved_key_passphrase = false;
             self.host_modal_ssh_orig_jump_host = None;
             set(&self.host_modal_inputs.ssh_jump_host, String::new(), window, cx);
             set(&self.host_modal_inputs.ssh_jump_port, "22".to_string(), window, cx);
@@ -12595,11 +14074,19 @@ impl VersyxDeskWorkbench {
             set(&self.host_modal_inputs.ssh_key_path, String::new(), window, cx);
             set(&self.host_modal_inputs.ssh_key_passphrase, String::new(), window, cx);
             self.host_modal_inputs.ssh_key_passphrase.update(cx, |s, cx| {
-                s.set_placeholder("Optional key passphrase", window, cx);
+                s.set_placeholder(
+                    i18n::t(lang, MsgKey::StatePhSshKeyPassphrase).into_owned(),
+                    window,
+                    cx,
+                );
             });
             set(&self.host_modal_inputs.ssh_password, String::new(), window, cx);
             self.host_modal_inputs.ssh_password.update(cx, |s, cx| {
-                s.set_placeholder("SSH password", window, cx);
+                s.set_placeholder(
+                    i18n::t(lang, MsgKey::StatePhSshPassword).into_owned(),
+                    window,
+                    cx,
+                );
             });
             set(&self.host_modal_inputs.ssh_pinned_host_key, String::new(), window, cx);
         }
@@ -12622,8 +14109,14 @@ impl VersyxDeskWorkbench {
             get(&self.host_modal_inputs.hostname, cx).trim().to_string()
         };
         if name.is_empty() || hostname.is_empty() {
-            self.host_modal_error = Some("Display Name and Hostname / IP are required.".into());
-            self.show_toast("Display Name and Hostname are required.", "warning", cx);
+            let lang = self.resolved_language;
+            self.host_modal_error =
+                Some(i18n::t(lang, MsgKey::StateErrHostNameAndIpRequired).into_owned());
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateErrHostNameAndIpToast).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         let port_raw = get(&self.host_modal_inputs.port, cx).trim().to_string();
@@ -12633,8 +14126,14 @@ impl VersyxDeskWorkbench {
             match port_raw.parse::<u16>() {
                 Ok(p) if p > 0 => Some(p),
                 _ => {
-                    self.host_modal_error = Some("Port must be a number between 1 and 65535.".into());
-                    self.show_toast("Invalid port number.", "warning", cx);
+                    let lang = self.resolved_language;
+                    self.host_modal_error =
+                        Some(i18n::t(lang, MsgKey::StateErrHostPortRange).into_owned());
+                    self.show_toast(
+                        i18n::t(lang, MsgKey::StateErrHostPortInvalidToast).into_owned(),
+                        "warning",
+                        cx,
+                    );
                     return;
                 }
             }
@@ -12788,38 +14287,57 @@ impl VersyxDeskWorkbench {
                     match jump_port_raw.parse::<u16>() {
                         Ok(p) if p > 0 => p,
                         _ => {
+                            let lang = self.resolved_language;
                             self.host_modal_error =
-                                Some("SSH jump port must be between 1 and 65535.".into());
-                            self.show_toast("Invalid SSH jump port.", "warning", cx);
+                                Some(i18n::t(lang, MsgKey::StateErrSshJumpPortRange).into_owned());
+                            self.show_toast(
+                                i18n::t(lang, MsgKey::StateErrSshJumpPortInvalidToast).into_owned(),
+                                "warning",
+                                cx,
+                            );
                             return;
                         }
                     }
                 };
                 if enabled {
+                    let lang = self.resolved_language;
                     if jump_host.is_empty()
                         || jump_host
                             .chars()
                             .any(|c| c.is_whitespace() || c.is_control())
                     {
-                        self.host_modal_error =
-                            Some("SSH Jump Host address is required when SSH tunnel is enabled.".into());
-                        self.show_toast("Enter an SSH Jump Host address.", "warning", cx);
+                        self.host_modal_error = Some(
+                            i18n::t(lang, MsgKey::StateErrSshJumpHostRequired).into_owned(),
+                        );
+                        self.show_toast(
+                            i18n::t(lang, MsgKey::StateErrSshJumpHostToast).into_owned(),
+                            "warning",
+                            cx,
+                        );
                         return;
                     }
                     if username.is_empty() || username.chars().any(char::is_control) {
-                        self.host_modal_error =
-                            Some("SSH Username is required when SSH tunnel is enabled.".into());
-                        self.show_toast("Enter an SSH Username.", "warning", cx);
+                        self.host_modal_error = Some(
+                            i18n::t(lang, MsgKey::StateErrSshUsernameRequired).into_owned(),
+                        );
+                        self.show_toast(
+                            i18n::t(lang, MsgKey::StateErrSshUsernameToast).into_owned(),
+                            "warning",
+                            cx,
+                        );
                         return;
                     }
                     if self.host_modal_ssh_auth_method == SshAuthMethod::PrivateKey
                         && key_path.is_empty()
                     {
                         self.host_modal_error = Some(
-                            "SSH Private Key path is required for Private Key authentication."
-                                .into(),
+                            i18n::t(lang, MsgKey::StateErrSshPrivateKeyRequired).into_owned(),
                         );
-                        self.show_toast("Select an SSH private key file.", "warning", cx);
+                        self.show_toast(
+                            i18n::t(lang, MsgKey::StateErrSshPrivateKeyToast).into_owned(),
+                            "warning",
+                            cx,
+                        );
                         return;
                     }
                 }
@@ -12860,10 +14378,15 @@ impl VersyxDeskWorkbench {
                     && ssh_pw_raw.is_empty()
                     && !has_usable_saved_ssh_pw
                 {
+                    let lang = self.resolved_language;
                     self.host_modal_error = Some(
-                        "SSH Password is required for Password authentication.".into(),
+                        i18n::t(lang, MsgKey::StateErrSshPasswordRequired).into_owned(),
                     );
-                    self.show_toast("Enter an SSH Password.", "warning", cx);
+                    self.show_toast(
+                        i18n::t(lang, MsgKey::StateErrSshPasswordToast).into_owned(),
+                        "warning",
+                        cx,
+                    );
                     return;
                 }
                 let ssh_password = if ssh_pw_raw.is_empty() && self.host_modal_edit_id.is_some() {
@@ -12901,8 +14424,8 @@ impl VersyxDeskWorkbench {
         let ssh_active = ssh_tunnel.as_ref().is_some_and(|s| s.enabled);
         let transport_mode = if self.host_modal_protocol == HostProtocol::Native {
             if self.host_modal_transport_mode == NativeTransportMode::Quic && ssh_active {
-                let err = "QUIC (UDP) transport cannot be used over an SSH jump host. Select Auto or TCP, or disable SSH tunneling.";
-                self.host_modal_error = Some(err.into());
+                let err = i18n::t(self.resolved_language, MsgKey::StateErrQuicOverSsh).into_owned();
+                self.host_modal_error = Some(err.clone());
                 self.show_toast(err, "warning", cx);
                 cx.notify();
                 return;
@@ -12927,8 +14450,12 @@ impl VersyxDeskWorkbench {
                     match sanitize_optional_rdp_shared_dir(&raw_dir) {
                         Some(clean) => Some(clean),
                         None if self.host_modal_rdp_drive_redirection => {
-                            let err = "Invalid RDP Shared Folder path (must be a non-root local folder without traversal, UNC prefix, or reserved names).";
-                            self.host_modal_error = Some(err.into());
+                            let err = i18n::t(
+                                self.resolved_language,
+                                MsgKey::StateErrRdpSharedDirInvalid,
+                            )
+                            .into_owned();
+                            self.host_modal_error = Some(err.clone());
                             self.show_toast(err, "warning", cx);
                             cx.notify();
                             return;
@@ -13055,16 +14582,18 @@ impl VersyxDeskWorkbench {
         self.reset_and_close_host_modal(window, cx);
         self.restore_viewport_focus_if_unblocked(window, cx);
         self.refresh_all_snapshots(cx);
-        let save_msg = if rdp_audio_reconnect_hint {
-            format!("Saved \"{}\" — reconnect to open RDP audio channel", saved.name)
-        } else if channel_reconnect_hint {
-            format!(
-                "Saved \"{}\" — reconnect to apply transport / RDP drive changes",
-                saved.name
-            )
-        } else {
-            format!("Saved target \"{}\"", saved.name)
-        };
+        let lang = self.resolved_language;
+        let save_msg = i18n::t_fmt(
+            lang,
+            if rdp_audio_reconnect_hint {
+                MsgKey::StateToastSavedTargetRdpAudio
+            } else if channel_reconnect_hint {
+                MsgKey::StateToastSavedTargetReconnect
+            } else {
+                MsgKey::StateToastSavedTarget
+            },
+            &[("name", &saved.name)],
+        );
         self.show_toast(save_msg, "info", cx);
     }
 
@@ -13101,9 +14630,10 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.resolved_language;
         let Some(mac) = self.live_host_mac_for_modal(cx) else {
             self.show_toast(
-                "Connect to this Native host first to read its LAN MAC address",
+                i18n::t(lang, MsgKey::StateToastConnectNativeMac).into_owned(),
                 "warning",
                 cx,
             );
@@ -13113,22 +14643,35 @@ impl VersyxDeskWorkbench {
             .mac_address
             .update(cx, |s, cx| s.set_value(mac.clone(), window, cx));
         self.host_modal_error = None;
-        self.show_toast(format!("Filled MAC {mac} from live host"), "info", cx);
+        self.show_toast(
+            i18n::t_fmt(lang, MsgKey::StateToastFilledMac, &[("mac", &mac)]),
+            "info",
+            cx,
+        );
     }
 
     /// Broadcasts a Wake-on-LAN Magic Packet off the UI thread for a saved host with a MAC address.
     pub fn wake_saved_host(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         let Some(host) = CONFIG_STORE.get_host(host_id) else {
-            self.show_toast("Saved target not found", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastTargetNotFound).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         if host.protocol == HostProtocol::Sandbox {
-            self.show_toast("Wake-on-LAN is not applicable to the local Sandbox", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastWolNotSandbox).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         let Some(mac) = host.mac_address.clone() else {
             self.show_toast(
-                format!("Configure a MAC address on \"{}\" first", host.name),
+                i18n::t_fmt(lang, MsgKey::StateToastWolConfigureMac, &[("host", &host.name)]),
                 "warning",
                 cx,
             );
@@ -13138,7 +14681,11 @@ impl VersyxDeskWorkbench {
         if let Some(prev) = self.wol_last_sent.get(host_id)
             && now.duration_since(*prev) < Duration::from_secs(2)
         {
-            self.show_toast("Wake packet just sent — please wait a moment", "info", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastWolRateLimited).into_owned(),
+                "info",
+                cx,
+            );
             return;
         }
         self.wol_last_sent.insert(host_id.to_string(), now);
@@ -13157,18 +14704,27 @@ impl VersyxDeskWorkbench {
             let _ = weak.update(cx, |this, cx| match res {
                 Ok(report) => {
                     this.show_toast(
-                        format!(
-                            "Sent Wake-on-LAN packet to {} ({}) ({} packet(s))",
-                            host_name,
-                            report.mac_address,
-                            report.packets_sent
+                        i18n::t_plural(
+                            this.resolved_language,
+                            MsgKey::StateToastWolSent,
+                            report.packets_sent as u64,
+                            &[("host", &host_name), ("mac", &report.mac_address)],
                         ),
                         "info",
                         cx,
                     );
                 }
                 Err(err) => {
-                    this.show_toast(format!("Wake-on-LAN failed: {err}"), "warning", cx);
+                    let err_s = err.to_string();
+                    this.show_toast(
+                        i18n::t_fmt(
+                            this.resolved_language,
+                            MsgKey::StateToastWolFailed,
+                            &[("error", &err_s)],
+                        ),
+                        "warning",
+                        cx,
+                    );
                 }
             });
         })
@@ -13264,13 +14820,21 @@ impl VersyxDeskWorkbench {
 
         let mon_idx = info.active_monitor_index;
         let expected_sid = sess.id.clone();
+        let lang = self.resolved_language;
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let res = rt
                 .spawn(async move { sess.query_display_modes(mon_idx).await })
                 .await
-                .unwrap_or_else(|e| Err(format!("Display query task failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrDisplayQueryTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
             let _ = weak.update(cx, |this, cx| {
                 this.display_modes_loading.remove(&(expected_sid.clone(), mon_idx));
                 if let Ok(resp) = res {
@@ -13289,8 +14853,13 @@ impl VersyxDeskWorkbench {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.resolved_language;
         let Some(sess) = self.active_session.clone() else {
-            self.show_toast("Connect to a Native Windows host first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastConnectNativeWindowsFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         if self.display_mode_in_flight.contains_key(&sess.id) {
@@ -13298,12 +14867,16 @@ impl VersyxDeskWorkbench {
         }
         let info = sess.get_info();
         if info.protocol != HostProtocol::Native || !info.connected {
-            self.show_toast("Display matching requires a live Native session", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastDisplayMatchRequiresNative).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         if !info.display_resize_supported {
             self.show_toast(
-                "Upgrade VersyxDesk Host to v0.1.17+ for dynamic display matching",
+                i18n::t(lang, MsgKey::StateToastDisplayMatchUpgradeHost).into_owned(),
                 "warning",
                 cx,
             );
@@ -13311,7 +14884,7 @@ impl VersyxDeskWorkbench {
         }
         if !info.display_resize_allowed {
             self.show_toast(
-                "Enable \"Dynamic display resize\" in Host Card Settings on the remote PC",
+                i18n::t(lang, MsgKey::StateToastDisplayMatchEnableHost).into_owned(),
                 "warning",
                 cx,
             );
@@ -13352,14 +14925,14 @@ impl VersyxDeskWorkbench {
                     } else {
                         let q = sess.query_display_modes(mon_idx).await?;
                         if !q.ok {
-                            return Err(q
-                                .error
-                                .unwrap_or_else(|| "Failed querying remote display modes.".into()));
+                            return Err(q.error.unwrap_or_else(|| {
+                                i18n::t(lang, MsgKey::StateErrDisplayQueryModesFailed).into_owned()
+                            }));
                         }
                         q.supported_modes
                     };
                     let Some(best) = pick_closest_display_mode(&modes, target_w, target_h) else {
-                        return Err("Remote host reported no compatible display modes.".into());
+                        return Err(i18n::t(lang, MsgKey::StateErrDisplayNoModes).into_owned());
                     };
                     sess.apply_display_mode(
                         mon_idx,
@@ -13372,7 +14945,14 @@ impl VersyxDeskWorkbench {
                     .await
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("Display match task failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrDisplayMatchTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
             let _ = weak.update(cx, |this, cx| {
                 if this.display_mode_in_flight.get(&expected_sid).copied() == Some(req_gen) {
                     this.display_mode_in_flight.remove(&expected_sid);
@@ -13382,8 +14962,13 @@ impl VersyxDeskWorkbench {
                         this.apply_display_mode_response_to_ui(&expected_sid, &resp);
                         if !resp.ok {
                             this.show_toast(
-                                resp.error
-                                    .unwrap_or_else(|| "Host rejected display resize.".into()),
+                                resp.error.unwrap_or_else(|| {
+                                    i18n::t(
+                                        this.resolved_language,
+                                        MsgKey::StateToastDisplayRejectedResize,
+                                    )
+                                    .into_owned()
+                                }),
                                 "warning",
                                 cx,
                             );
@@ -13435,6 +15020,7 @@ impl VersyxDeskWorkbench {
             .insert(expected_sid.clone(), req_gen);
         cx.notify();
 
+        let lang = self.resolved_language;
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -13444,7 +15030,14 @@ impl VersyxDeskWorkbench {
                         .await
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("Display resize task failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrDisplayResizeTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
             let _ = weak.update(cx, |this, cx| {
                 if this.display_mode_in_flight.get(&expected_sid).copied() == Some(req_gen) {
                     this.display_mode_in_flight.remove(&expected_sid);
@@ -13454,8 +15047,13 @@ impl VersyxDeskWorkbench {
                         this.apply_display_mode_response_to_ui(&expected_sid, &resp);
                         if !resp.ok {
                             this.show_toast(
-                                resp.error
-                                    .unwrap_or_else(|| "Host rejected display mode change.".into()),
+                                resp.error.unwrap_or_else(|| {
+                                    i18n::t(
+                                        this.resolved_language,
+                                        MsgKey::StateToastDisplayRejectedMode,
+                                    )
+                                    .into_owned()
+                                }),
                                 "warning",
                                 cx,
                             );
@@ -13511,13 +15109,21 @@ impl VersyxDeskWorkbench {
             .insert(expected_sid.clone(), req_gen);
         cx.notify();
 
+        let lang = self.resolved_language;
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let res = rt
                 .spawn(async move { sess.confirm_display_mode(mon_idx).await })
                 .await
-                .unwrap_or_else(|e| Err(format!("Confirm display mode task failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrDisplayConfirmTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
             let _ = weak.update(cx, |this, cx| {
                 if this.display_mode_in_flight.get(&expected_sid).copied() == Some(req_gen) {
                     this.display_mode_in_flight.remove(&expected_sid);
@@ -13528,7 +15134,8 @@ impl VersyxDeskWorkbench {
                         if resp.ok {
                             this.show_toast(
                                 resp.message.unwrap_or_else(|| {
-                                    "Display settings kept (auto-restores on disconnect)".into()
+                                    i18n::t(this.resolved_language, MsgKey::StateToastDisplayKept)
+                                        .into_owned()
                                 }),
                                 "info",
                                 cx,
@@ -13568,13 +15175,21 @@ impl VersyxDeskWorkbench {
             .insert(expected_sid.clone(), req_gen);
         cx.notify();
 
+        let lang = self.resolved_language;
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let res = rt
                 .spawn(async move { sess.revert_pending_display_mode(mon_idx).await })
                 .await
-                .unwrap_or_else(|e| Err(format!("Revert display mode task failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrDisplayRevertTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
             let _ = weak.update(cx, |this, cx| {
                 if this.display_mode_in_flight.get(&expected_sid).copied() == Some(req_gen) {
                     this.display_mode_in_flight.remove(&expected_sid);
@@ -13585,7 +15200,11 @@ impl VersyxDeskWorkbench {
                         if resp.ok {
                             this.show_toast(
                                 resp.message.unwrap_or_else(|| {
-                                    "Reverted to previous display settings".into()
+                                    i18n::t(
+                                        this.resolved_language,
+                                        MsgKey::StateToastDisplayReverted,
+                                    )
+                                    .into_owned()
                                 }),
                                 "info",
                                 cx,
@@ -13624,13 +15243,21 @@ impl VersyxDeskWorkbench {
             .insert(expected_sid.clone(), req_gen);
         cx.notify();
 
+        let lang = self.resolved_language;
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let res = rt
                 .spawn(async move { sess.restore_display_mode(mon_idx).await })
                 .await
-                .unwrap_or_else(|e| Err(format!("Restore display mode task failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrDisplayRestoreTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
             let _ = weak.update(cx, |this, cx| {
                 if this.display_mode_in_flight.get(&expected_sid).copied() == Some(req_gen) {
                     this.display_mode_in_flight.remove(&expected_sid);
@@ -13641,7 +15268,11 @@ impl VersyxDeskWorkbench {
                         if resp.ok {
                             this.show_toast(
                                 resp.message.unwrap_or_else(|| {
-                                    "Restored original host display settings".into()
+                                    i18n::t(
+                                        this.resolved_language,
+                                        MsgKey::StateToastDisplayRestored,
+                                    )
+                                    .into_owned()
                                 }),
                                 "info",
                                 cx,
@@ -13660,8 +15291,13 @@ impl VersyxDeskWorkbench {
 
     /// Step 1 of the two-step inline confirmation for remote Lock / Sleep / Restart.
     pub fn arm_remote_power_action(&mut self, action: PowerActionKind, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         let Some(ref sess) = self.active_session else {
-            self.show_toast("Connect to a Native Windows host first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastConnectNativeWindowsFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         if self.power_actions_in_flight.contains_key(&sess.id) {
@@ -13669,12 +15305,16 @@ impl VersyxDeskWorkbench {
         }
         let info = sess.get_info();
         if info.protocol != HostProtocol::Native || !info.connected {
-            self.show_toast("Remote power actions require a live Native session", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastPowerRequiresNative).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         if !info.power_actions_supported {
             self.show_toast(
-                "Upgrade VersyxDesk Host to v0.1.16+ for remote power actions",
+                i18n::t(lang, MsgKey::StateToastPowerUpgradeHost).into_owned(),
                 "warning",
                 cx,
             );
@@ -13682,7 +15322,7 @@ impl VersyxDeskWorkbench {
         }
         if !info.power_actions_allowed {
             self.show_toast(
-                "Enable \"Remote power actions\" in Host Card Settings on the remote PC",
+                i18n::t(lang, MsgKey::StateToastPowerEnableHost).into_owned(),
                 "warning",
                 cx,
             );
@@ -13728,6 +15368,7 @@ impl VersyxDeskWorkbench {
             .insert(expected_sid.clone(), req_gen);
         cx.notify();
 
+        let lang = self.resolved_language;
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -13735,9 +15376,14 @@ impl VersyxDeskWorkbench {
                 .spawn(async move { sess.trigger_remote_power_action(action).await })
                 .await
                 .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
                     Err(
                         versyxdesk_core::desktop::session_manager::TriggerPowerActionError::Transport(
-                            format!("Power action task failed: {e}"),
+                            i18n::t_fmt(
+                                lang,
+                                MsgKey::StateErrPowerActionTaskFailed,
+                                &[("error", &e_s)],
+                            ),
                         ),
                     )
                 });
@@ -13748,7 +15394,15 @@ impl VersyxDeskWorkbench {
                 match res {
                     Ok(payload) => {
                         let msg = if payload.message.is_empty() {
-                            format!("{} sent to {}", action.label(), host_name)
+                            let action_lbl = crate::sidebar::controls_tab::power_action_label_localized(
+                                action,
+                                this.resolved_language,
+                            );
+                            i18n::t_fmt(
+                                this.resolved_language,
+                                MsgKey::StateToastPowerSent,
+                                &[("action", &action_lbl), ("host", &host_name)],
+                            )
                         } else {
                             payload.message
                         };
@@ -13989,6 +15643,7 @@ impl VersyxDeskWorkbench {
         let req_gen = self.session_windows_req_gen;
         self.session_windows_loading = true;
         self.session_windows_error = None;
+        let lang = self.resolved_language;
         let rt = self.tokio_rt.clone();
         cx.notify();
 
@@ -13996,7 +15651,14 @@ impl VersyxDeskWorkbench {
             let res = rt
                 .spawn(async move { sess.list_remote_windows().await })
                 .await
-                .unwrap_or_else(|e| Err(format!("Window list task failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrWindowListTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
             let _ = this.update(cx, |this, cx| {
                 if this.session_windows_req_gen != req_gen
                     || this.active_session_id.as_deref() != Some(sid.as_str())
@@ -14022,16 +15684,25 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn open_co_agent_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         let Some(ref sess) = self.active_session else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         let live_count = self.active_session_live_runs().len();
         let max_agents = self.max_agents_per_session() as usize;
         if live_count >= max_agents {
+            let live_s = i18n::format_integer(lang.locale, live_count as u64);
+            let max_s = i18n::format_integer(lang.locale, max_agents as u64);
             self.show_toast(
-                format!(
-                    "Active session already at max concurrent agents ({live_count}/{max_agents}). Increase limit in Providers."
+                i18n::t_fmt(
+                    lang,
+                    MsgKey::StateToastMaxConcurrentAgentsIncrease,
+                    &[("live", &live_s), ("max", &max_s)],
                 ),
                 "warning",
                 cx,
@@ -14056,8 +15727,13 @@ impl VersyxDeskWorkbench {
 
     pub fn submit_co_agent_spawn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _tokio_guard = self.tokio_rt.enter();
+        let lang = self.resolved_language;
         let Some(sess_id) = self.active_session_id.clone() else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         let goal = self
@@ -14068,7 +15744,11 @@ impl VersyxDeskWorkbench {
             .trim()
             .to_string();
         if goal.is_empty() {
-            self.show_toast("Enter a subtask goal for the co-agent", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastEnterCoAgentGoal).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         let raw_label = self
@@ -14095,7 +15775,7 @@ impl VersyxDeskWorkbench {
                 } else {
                     self.co_agent_scope = CoAgentScopeDraft::FullDesktop;
                     self.show_toast(
-                        "Selected saved region no longer exists on this host.",
+                        i18n::t(lang, MsgKey::StateToastSavedRegionMissing).into_owned(),
                         "warning",
                         cx,
                     );
@@ -14137,10 +15817,9 @@ impl VersyxDeskWorkbench {
             ..Default::default()
         }) {
             Ok(run) => {
-                let lbl = run
-                    .agent_label
-                    .clone()
-                    .unwrap_or_else(|| "Co-Agent".to_string());
+                let lbl = run.agent_label.clone().unwrap_or_else(|| {
+                    i18n::t(lang, MsgKey::StateToastCoAgentFallbackLabel).into_owned()
+                });
                 if let Some(ref tid) = run.thread_id
                     && let Some(hid) = self.active_thread_host_id()
                 {
@@ -14156,7 +15835,11 @@ impl VersyxDeskWorkbench {
                 self.agent_coop_inputs
                     .co_agent_goal
                     .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                self.show_toast(format!("Spawned {lbl}"), "info", cx);
+                self.show_toast(
+                    i18n::t_fmt(lang, MsgKey::StateToastSpawnedCoAgent, &[("label", &lbl)]),
+                    "info",
+                    cx,
+                );
                 self.refresh_all_snapshots(cx);
             }
             Err(err) => self.show_toast(err, "warning", cx),
@@ -14227,20 +15910,24 @@ impl VersyxDeskWorkbench {
     ) {
         let stopped = AGENT_RUNNER.stop_run_for_session(session_id);
         if !stopped.is_empty() && show_takeover_toast {
-            self.show_toast(
-                if stopped.len() > 1 {
-                    format!("Stopped {} agents — human takeover", stopped.len())
-                } else {
-                    "Agent stopped — human takeover".to_string()
-                },
-                "warning",
-                cx,
-            );
+            let lang = self.resolved_language;
+            let msg = if stopped.len() > 1 {
+                i18n::t_plural(
+                    lang,
+                    MsgKey::StateToastStoppedAgentsTakeover,
+                    stopped.len() as u64,
+                    &[],
+                )
+            } else {
+                i18n::t(lang, MsgKey::StateToastStoppedOneTakeover).into_owned()
+            };
+            self.show_toast(msg, "warning", cx);
         }
         self.refresh_all_snapshots(cx);
     }
 
     pub fn stop_agent_run_by_id(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         let has_live_children = self
             .active_runs
             .iter()
@@ -14250,13 +15937,22 @@ impl VersyxDeskWorkbench {
             if !stopped.is_empty() {
                 let kids = stopped.len().saturating_sub(1);
                 self.show_toast(
-                    format!("Stopped lead agent and {kids} co-agent(s)"),
+                    i18n::t_plural(
+                        lang,
+                        MsgKey::StateToastStoppedLeadAndCoAgents,
+                        kids as u64,
+                        &[],
+                    ),
                     "warning",
                     cx,
                 );
             }
         } else if AGENT_RUNNER.stop_run_by_id(run_id).is_some() {
-            self.show_toast("Agent run stopped", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastAgentRunStopped).into_owned(),
+                "warning",
+                cx,
+            );
         }
         self.refresh_all_snapshots(cx);
     }
@@ -14273,7 +15969,10 @@ impl VersyxDeskWorkbench {
             if let Some(sess) = SESSION_MANAGER.get_session(session_id) {
                 self.attach_session(sess, window, cx);
             } else {
-                self.show_toast("That session is no longer open", "warning", cx);
+                let msg =
+                    i18n::t(self.resolved_language, MsgKey::StateToastSessionNoLongerOpen)
+                        .into_owned();
+                self.show_toast(msg, "warning", cx);
                 return;
             }
         }
@@ -14302,9 +16001,16 @@ impl VersyxDeskWorkbench {
                 .is_some_and(|s| s.resolve_mcp_approval(&item.item_id, approved)),
         };
         if resolved {
-            let verb = if approved { "Approved" } else { "Denied" };
             self.show_toast(
-                format!("{verb} on {}: {}", item.host_name, item.action_summary),
+                i18n::t_fmt(
+                    self.resolved_language,
+                    if approved {
+                        MsgKey::StateToastApprovalApproved
+                    } else {
+                        MsgKey::StateToastApprovalDenied
+                    },
+                    &[("host", &item.host_name), ("summary", &item.action_summary)],
+                ),
                 if approved { "info" } else { "warning" },
                 cx,
             );
@@ -14325,29 +16031,41 @@ impl VersyxDeskWorkbench {
 
     fn build_fleet_param_fields(
         pb: &Playbook,
+        lang: ResolvedLanguage,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Vec<(PlaybookParam, Entity<InputState>)>, Vec<gpui::Subscription>) {
         let mut subscriptions = Vec::new();
+        let localized_pb = localize_builtin_playbook_display(pb, lang);
         let fields = pb
             .params
             .iter()
-            .map(|p| {
+            .enumerate()
+            .map(|(ix, p)| {
                 let initial = if p.secret {
                     String::new()
                 } else {
                     p.default_value.clone().unwrap_or_default()
                 };
-                let ph = p
-                    .description
-                    .clone()
-                    .unwrap_or_else(|| format!("Enter {}", p.label.as_deref().unwrap_or(&p.name)));
+                let loc_param = localized_pb.params.get(ix);
+                let ph = loc_param
+                    .and_then(|lp| lp.description.clone())
+                    .or_else(|| p.description.clone())
+                    .unwrap_or_else(|| {
+                        let lbl = loc_param
+                            .and_then(|lp| lp.label.as_deref())
+                            .or(p.label.as_deref())
+                            .unwrap_or(&p.name);
+                        i18n::t_fmt(lang, MsgKey::StatePhEnterParam, &[("label", lbl)])
+                    });
                 let input = single_input(&ph, &initial, p.secret, window, cx);
                 subscriptions.push(cx.subscribe_in(
                     &input,
                     window,
-                    |this, _, evt: &InputEvent, _, cx| {
-                        if matches!(evt, InputEvent::PressEnter { .. }) {
+                    |this, ent, evt: &InputEvent, _, cx| {
+                        if matches!(evt, InputEvent::PressEnter { .. })
+                            && !ent.read(cx).is_composing()
+                        {
                             this.submit_fleet_dispatch(cx);
                         }
                     },
@@ -14364,13 +16082,14 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.resolved_language;
         if self
             .playbook_recording
             .as_ref()
             .is_some_and(|r| r.mode == RecorderUiMode::Review)
         {
             self.show_toast(
-                "Save or discard your recorded workflow before opening Fleet Dispatch",
+                i18n::t(lang, MsgKey::StateToastSaveRecBeforeFleet).into_owned(),
                 "warning",
                 cx,
             );
@@ -14383,13 +16102,21 @@ impl VersyxDeskWorkbench {
             .or_else(|| self.playbooks.first())
             .cloned();
         let Some(pb) = target_pb else {
-            self.show_toast("Create a Playbook first before starting a Fleet dispatch", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastCreatePlaybookBeforeFleet).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
 
         let eligible = self.fleet_eligible_hosts();
         if eligible.is_empty() {
-            self.show_toast("Add at least one Windows PC before starting a Fleet dispatch", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastAddPcBeforeFleet).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
 
@@ -14419,7 +16146,7 @@ impl VersyxDeskWorkbench {
             }
         }
 
-        let (fields, subscriptions) = Self::build_fleet_param_fields(&pb, window, cx);
+        let (fields, subscriptions) = Self::build_fleet_param_fields(&pb, lang, window, cx);
         if let Some((_, first)) = fields.first() {
             first.update(cx, |s, cx| s.focus(window, cx));
         }
@@ -14452,7 +16179,8 @@ impl VersyxDeskWorkbench {
         let Some(pb) = self.playbooks.iter().find(|p| p.id == playbook_id).cloned() else {
             return;
         };
-        let (fields, subscriptions) = Self::build_fleet_param_fields(&pb, window, cx);
+        let (fields, subscriptions) =
+            Self::build_fleet_param_fields(&pb, self.resolved_language, window, cx);
         if let Some((_, first)) = fields.first() {
             first.update(cx, |s, cx| s.focus(window, cx));
         }
@@ -14466,11 +16194,15 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn toggle_fleet_host(&mut self, host_id: String, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         if let Some(ref mut drawer) = self.fleet_drawer {
             if !drawer.selected_host_ids.remove(&host_id) {
                 if drawer.selected_host_ids.len() >= MAX_FLEET_TARGETS {
-                    drawer.error = Some(format!(
-                        "Fleet dispatch supports at most {MAX_FLEET_TARGETS} targets at once."
+                    let max_s = i18n::format_integer(lang.locale, MAX_FLEET_TARGETS as u64);
+                    drawer.error = Some(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrFleetMaxTargets,
+                        &[("max", &max_s)],
                     ));
                 } else {
                     drawer.selected_host_ids.insert(host_id);
@@ -14523,8 +16255,10 @@ impl VersyxDeskWorkbench {
             .map(|h| h.id)
             .collect();
         if eligible_order.is_empty() {
+            let err_msg =
+                i18n::t(self.resolved_language, MsgKey::StateErrFleetSelectTarget).into_owned();
             if let Some(ref mut d) = self.fleet_drawer {
-                d.error = Some("Select at least one Windows PC target.".into());
+                d.error = Some(err_msg);
             }
             cx.notify();
             return;
@@ -14562,14 +16296,22 @@ impl VersyxDeskWorkbench {
             allow_cross_host: true,
         }) {
             Ok(dispatch) => {
+                let lang = self.resolved_language;
                 let target_count = dispatch.targets.len();
-                let pb_name = dispatch.playbook_name.clone();
+                let pb_name = self
+                    .playbooks
+                    .iter()
+                    .find(|p| p.id == dispatch.playbook_id)
+                    .map(|p| localize_builtin_playbook_display(p, lang).name)
+                    .unwrap_or_else(|| dispatch.playbook_name.clone());
                 self.fleet_drawer = None;
                 self.fleet_runs = FLEET_DISPATCHER.list_dispatches();
                 self.show_toast(
-                    format!(
-                        "Fleet dispatch \"{pb_name}\" started across {target_count} host{}",
-                        if target_count == 1 { "" } else { "s" }
+                    i18n::t_plural(
+                        lang,
+                        MsgKey::StateToastFleetStarted,
+                        target_count as u64,
+                        &[("name", &pb_name)],
                     ),
                     "info",
                     cx,
@@ -14587,7 +16329,9 @@ impl VersyxDeskWorkbench {
 
     pub fn cancel_fleet_dispatch(&mut self, dispatch_id: String, cx: &mut Context<Self>) {
         if FLEET_DISPATCHER.cancel_dispatch(&dispatch_id).is_some() {
-            self.show_toast("Fleet dispatch cancelled", "warning", cx);
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::StateToastFleetCancelled).into_owned();
+            self.show_toast(msg, "warning", cx);
         }
         self.refresh_all_snapshots(cx);
     }
@@ -14661,7 +16405,11 @@ impl VersyxDeskWorkbench {
                 next.push(prev);
             } else {
                 let default_input = single_input(
-                    &format!("Default for {name} (optional)"),
+                    &i18n::t_fmt(
+                        self.resolved_language,
+                        MsgKey::StatePhParamDefaultFor,
+                        &[("name", &name)],
+                    ),
                     "",
                     false,
                     window,
@@ -14701,7 +16449,8 @@ impl VersyxDeskWorkbench {
             .is_some_and(|r| r.mode == RecorderUiMode::Review)
         {
             self.show_toast(
-                "Save or discard your recorded workflow before opening the Playbook editor",
+                i18n::t(self.resolved_language, MsgKey::StateToastSaveRecBeforePbEditor)
+                    .into_owned(),
                 "warning",
                 cx,
             );
@@ -14751,13 +16500,14 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.resolved_language;
         if self
             .playbook_recording
             .as_ref()
             .is_some_and(|r| r.mode == RecorderUiMode::Review)
         {
             self.show_toast(
-                "Save or discard your recorded workflow before editing a Playbook",
+                i18n::t(lang, MsgKey::StateToastSaveRecBeforePbEdit).into_owned(),
                 "warning",
                 cx,
             );
@@ -14777,12 +16527,17 @@ impl VersyxDeskWorkbench {
         self.playbook_editor_tags = pb.tags.clone();
         self.playbook_editor_param_stash.clear();
 
+        let loc_pb = localize_builtin_playbook_display(pb, lang);
+        let base_name = loc_pb.name.as_str();
         let name_val = if duplicate || pb.builtin {
-            format!("{} (Copy)", pb.name)
+            i18n::t_fmt(lang, MsgKey::StatePlaybookCopyName, &[("name", base_name)])
         } else {
             pb.name.clone()
         };
-        let desc_val = pb.description.clone().unwrap_or_default();
+        let desc_val = loc_pb
+            .description
+            .or_else(|| pb.description.clone())
+            .unwrap_or_default();
         let body_val = match &pb.kind {
             PlaybookKind::Prompt {
                 prompt,
@@ -14830,7 +16585,7 @@ impl VersyxDeskWorkbench {
                     p.default_value.clone().unwrap_or_default()
                 };
                 let default_input = single_input(
-                    &format!("Default for {} (optional)", p.name),
+                    &i18n::t_fmt(lang, MsgKey::StatePhParamDefaultFor, &[("name", &p.name)]),
                     &default_str,
                     false,
                     window,
@@ -14922,8 +16677,13 @@ impl VersyxDeskWorkbench {
                         settle_ms: self.playbook_editor_settle_ms.or(Some(250)),
                     },
                     Err(err) => {
+                        let err_s = err.to_string();
                         self.show_toast(
-                            format!("Invalid Action Sequence JSON: {err}"),
+                            i18n::t_fmt(
+                                self.resolved_language,
+                                MsgKey::StateToastInvalidActionSeqJson,
+                                &[("error", &err_s)],
+                            ),
                             "warning",
                             cx,
                         );
@@ -14968,7 +16728,15 @@ impl VersyxDeskWorkbench {
             Ok(saved) => {
                 self.playbooks = CONFIG_STORE.list_playbooks(None);
                 self.close_playbook_editor(cx);
-                self.show_toast(format!("Saved playbook \"{}\"", saved.name), "info", cx);
+                self.show_toast(
+                    i18n::t_fmt(
+                        self.resolved_language,
+                        MsgKey::StateToastSavedPlaybook,
+                        &[("name", &saved.name)],
+                    ),
+                    "info",
+                    cx,
+                );
             }
             Err(err) => {
                 self.show_toast(err, "warning", cx);
@@ -14996,7 +16764,10 @@ impl VersyxDeskWorkbench {
                     if self.playbook_editor_id.as_deref() == Some(id.as_str()) {
                         self.close_playbook_editor(cx);
                     }
-                    self.show_toast("Playbook deleted", "info", cx);
+                    let msg =
+                        i18n::t(self.resolved_language, MsgKey::StateToastDeletedPlaybook)
+                            .into_owned();
+                    self.show_toast(msg, "info", cx);
                 }
                 Ok(false) => {}
                 Err(e) => self.show_toast(e, "warning", cx),
@@ -15014,13 +16785,14 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.resolved_language;
         if self
             .playbook_recording
             .as_ref()
             .is_some_and(|r| r.mode == RecorderUiMode::Review)
         {
             self.show_toast(
-                "Save or discard your recorded workflow before running another Playbook",
+                i18n::t(lang, MsgKey::StateToastSaveRecBeforeRunPb).into_owned(),
                 "warning",
                 cx,
             );
@@ -15040,17 +16812,23 @@ impl VersyxDeskWorkbench {
                 }
             }
             self.show_toast(
-                if self.is_sandbox_enabled() {
-                    "Launch Sandbox or connect a PC first"
-                } else {
-                    "Connect to a Windows target first"
-                },
+                i18n::t(
+                    lang,
+                    if self.is_sandbox_enabled() {
+                        MsgKey::StateToastLaunchSandboxOrConnect
+                    } else {
+                        MsgKey::SidebarChatToastConnectFirst
+                    },
+                )
+                .into_owned(),
                 "warning",
                 cx,
             );
             return;
         }
 
+        let localized_pb = localize_builtin_playbook_display(pb, lang);
+        let display_pb_name = localized_pb.name.as_str();
         if let Some(ref scoped_hid) = pb.host_id
             && let Some(ref sess) = self.active_session
             && scoped_hid != &sess.host.id
@@ -15062,9 +16840,10 @@ impl VersyxDeskWorkbench {
                 .map(|h| h.name.as_str())
                 .unwrap_or(scoped_hid.as_str());
             self.show_toast(
-                format!(
-                    "\"{}\" is scoped to \"{}\". Switch to that host or duplicate it to re-scope.",
-                    pb.name, target_name
+                i18n::t_fmt(
+                    lang,
+                    MsgKey::StateToastPlaybookScopedToHost,
+                    &[("name", display_pb_name), ("host", target_name)],
                 ),
                 "warning",
                 cx,
@@ -15077,10 +16856,12 @@ impl VersyxDeskWorkbench {
             let fields = pb
                 .params
                 .iter()
-                .map(|p| {
-                    let placeholder = p
-                        .description
-                        .as_deref()
+                .enumerate()
+                .map(|(ix, p)| {
+                    let loc_param = localized_pb.params.get(ix);
+                    let placeholder = loc_param
+                        .and_then(|lp| lp.description.as_deref().or(lp.label.as_deref()))
+                        .or(p.description.as_deref())
                         .or(p.label.as_deref())
                         .unwrap_or(&p.name);
                     let init_val = if p.secret {
@@ -15092,8 +16873,10 @@ impl VersyxDeskWorkbench {
                     subscriptions.push(cx.subscribe_in(
                         &input,
                         window,
-                        |this, _, evt: &InputEvent, _window, cx| {
-                            if matches!(evt, InputEvent::PressEnter { .. }) {
+                        |this, ent, evt: &InputEvent, _window, cx| {
+                            if matches!(evt, InputEvent::PressEnter { .. })
+                                && !ent.read(cx).is_composing()
+                            {
                                 this.suppress_enter_keyup();
                                 this.submit_playbook_runner(cx);
                             }
@@ -15147,11 +16930,17 @@ impl VersyxDeskWorkbench {
         supplied: HashMap<String, String>,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.resolved_language;
         let Some(session) = self.active_session.clone() else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
 
+        let pb_display_name = localize_builtin_playbook_display(pb, lang).name;
         if let Some(ref scoped_hid) = pb.host_id
             && scoped_hid != &session.host.id
         {
@@ -15163,9 +16952,10 @@ impl VersyxDeskWorkbench {
                 .unwrap_or(scoped_hid.as_str());
             self.playbook_runner = None;
             self.show_toast(
-                format!(
-                    "\"{}\" is scoped to \"{}\". Switch to that host or duplicate it to re-scope.",
-                    pb.name, target_name
+                i18n::t_fmt(
+                    lang,
+                    MsgKey::StateToastPlaybookScopedToHost,
+                    &[("name", &pb_display_name), ("host", target_name)],
                 ),
                 "warning",
                 cx,
@@ -15194,11 +16984,14 @@ impl VersyxDeskWorkbench {
                 if live_count >= max_agents {
                     self.show_toast(
                         if max_agents == 1 {
-                            "Stop the active agent run before launching another playbook."
-                                .to_string()
+                            i18n::t(lang, MsgKey::StateToastStopAgentBeforePb).into_owned()
                         } else {
-                            format!(
-                                "Session already at max concurrent agents ({live_count}/{max_agents}). Stop an agent before launching another playbook."
+                            let live_s = i18n::format_integer(lang.locale, live_count as u64);
+                            let max_s = i18n::format_integer(lang.locale, max_agents as u64);
+                            i18n::t_fmt(
+                                lang,
+                                MsgKey::StateToastMaxAgentsBeforePb,
+                                &[("live", &live_s), ("max", &max_s)],
                             )
                         },
                         "warning",
@@ -15229,12 +17022,16 @@ impl VersyxDeskWorkbench {
                 redact_text_telemetry,
             } => {
                 if self.playbook_sequence_running {
-                    self.show_toast("An action sequence playbook is already running.", "warning", cx);
+                    self.show_toast(
+                        i18n::t(lang, MsgKey::StateToastSeqAlreadyRunning).into_owned(),
+                        "warning",
+                        cx,
+                    );
                     return;
                 }
                 self.playbook_runner = None;
                 self.playbook_sequence_running = true;
-                let pb_name = pb.name.clone();
+                let pb_name = pb_display_name;
                 let rt = self.tokio_rt.clone();
                 cx.notify();
                 cx.spawn(async move |this, cx| {
@@ -15254,35 +17051,52 @@ impl VersyxDeskWorkbench {
                         .await;
                     let _ = this.update(cx, |this, cx| {
                         this.playbook_sequence_running = false;
+                        let lang = this.resolved_language;
                         match result {
                             Ok(Ok(seq)) if seq.paused_before_submit => {
+                                let done_s =
+                                    i18n::format_integer(lang.locale, seq.completed_steps as u64);
                                 this.show_toast(
-                                    format!(
-                                        "\"{pb_name}\" paused before submit ({}/{} steps)",
-                                        seq.completed_steps, seq.total_steps
+                                    i18n::t_plural(
+                                        lang,
+                                        MsgKey::StateToastPlaybookPaused,
+                                        seq.total_steps as u64,
+                                        &[("name", &pb_name), ("done", &done_s)],
                                     ),
                                     "warning",
                                     cx,
                                 );
                             }
                             Ok(Ok(seq)) if seq.ok => {
+                                let done_s =
+                                    i18n::format_integer(lang.locale, seq.completed_steps as u64);
                                 this.show_toast(
-                                    format!(
-                                        "\"{pb_name}\" completed ({}/{} steps)",
-                                        seq.completed_steps, seq.total_steps
+                                    i18n::t_plural(
+                                        lang,
+                                        MsgKey::StateToastPlaybookCompleted,
+                                        seq.total_steps as u64,
+                                        &[("name", &pb_name), ("done", &done_s)],
                                     ),
                                     "info",
                                     cx,
                                 );
                             }
                             Ok(Ok(seq)) => {
+                                let fallback = i18n::t(
+                                    lang,
+                                    MsgKey::StateToastPlaybookSeqFailedFallback,
+                                );
                                 let err_detail = seq
                                     .steps
                                     .iter()
                                     .find_map(|s| s.error.as_deref())
-                                    .unwrap_or("Sequence failed");
+                                    .unwrap_or(fallback.as_ref());
                                 this.show_toast(
-                                    format!("\"{pb_name}\" stopped: {err_detail}"),
+                                    i18n::t_fmt(
+                                        lang,
+                                        MsgKey::StateToastPlaybookStopped,
+                                        &[("name", &pb_name), ("error", err_detail)],
+                                    ),
                                     "warning",
                                     cx,
                                 );
@@ -15291,8 +17105,13 @@ impl VersyxDeskWorkbench {
                                 this.show_toast(format!("\"{pb_name}\": {err}"), "warning", cx);
                             }
                             Err(join_err) => {
+                                let e_s = join_err.to_string();
                                 this.show_toast(
-                                    format!("Playbook task failed: {join_err}"),
+                                    i18n::t_fmt(
+                                        lang,
+                                        MsgKey::StateErrPlaybookTaskFailed,
+                                        &[("error", &e_s)],
+                                    ),
                                     "warning",
                                     cx,
                                 );
@@ -15337,8 +17156,13 @@ impl VersyxDeskWorkbench {
         {
             return;
         }
+        let lang = self.resolved_language;
         if self.active_session.is_none() {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         let raw_goal = self.agent_goal_input.read(cx).value().to_string();
@@ -15352,9 +17176,13 @@ impl VersyxDeskWorkbench {
         let live_count = self.active_session_live_runs().len();
         let max_agents = self.max_agents_per_session() as usize;
         if live_count >= max_agents {
+            let live_s = i18n::format_integer(lang.locale, live_count as u64);
+            let max_s = i18n::format_integer(lang.locale, max_agents as u64);
             self.show_toast(
-                format!(
-                    "Session already at max concurrent agents ({live_count}/{max_agents})."
+                i18n::t_fmt(
+                    lang,
+                    MsgKey::StateToastMaxConcurrentAgents,
+                    &[("live", &live_s), ("max", &max_s)],
                 ),
                 "warning",
                 cx,
@@ -15873,12 +17701,21 @@ impl VersyxDeskWorkbench {
         if self.vault_status.locked {
             return;
         }
+        let lang = self.resolved_language;
         if !self.threads_loaded {
-            self.show_toast("Loading conversation threads…", "info", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastLoadingThreads).into_owned(),
+                "info",
+                cx,
+            );
             return;
         }
         let Some(hid) = self.active_thread_host_id() else {
-            self.show_toast("Connect to a Windows target to start a thread", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastConnectToStartThread).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         if self.viewing_other_host_thread_id.is_some() {
@@ -16060,7 +17897,15 @@ impl VersyxDeskWorkbench {
                     let focus = self.agent_goal_input.focus_handle(cx);
                     window.focus(&focus, cx);
                 }
-                self.show_toast(format!("Branched thread: {title}"), "info", cx);
+                self.show_toast(
+                    i18n::t_fmt(
+                        self.resolved_language,
+                        MsgKey::StateToastBranchedThread,
+                        &[("title", &title)],
+                    ),
+                    "info",
+                    cx,
+                );
             }
             Err(err) => self.show_toast(err, "warning", cx),
         }
@@ -16075,19 +17920,21 @@ impl VersyxDeskWorkbench {
         if self.is_viewing_readonly_other_host_thread() {
             return;
         }
+        let lang = self.resolved_language;
         let found = self.active_thread().and_then(|t| {
             t.messages.iter().find(|m| m.id == message_id).map(|m| {
                 let author = match m.role {
-                    ThreadMessageRole::User => "You".to_string(),
-                    ThreadMessageRole::Assistant => m
-                        .agent_label
-                        .clone()
-                        .unwrap_or_else(|| "Agent".to_string()),
-                    ThreadMessageRole::System => "System".to_string(),
+                    ThreadMessageRole::User => i18n::t(lang, MsgKey::StateReplyAuthorYou).into_owned(),
+                    ThreadMessageRole::Assistant => m.agent_label.clone().unwrap_or_else(|| {
+                        i18n::t(lang, MsgKey::StateReplyAuthorAgent).into_owned()
+                    }),
+                    ThreadMessageRole::System => {
+                        i18n::t(lang, MsgKey::StateReplyAuthorSystem).into_owned()
+                    }
                 };
                 let mut preview = sanitize_single_line_text(&m.content.replace('`', ""), 100);
                 if preview.is_empty() {
-                    preview = "(empty message)".to_string();
+                    preview = i18n::t(lang, MsgKey::StateReplyEmptyPreview).into_owned();
                 }
                 ComposerReplyTarget {
                     message_id: m.id.clone(),
@@ -16158,11 +18005,20 @@ impl VersyxDeskWorkbench {
                         })
                 })
             });
+        let lang = self.resolved_language;
         if let Some(txt) = content {
             self.copy_to_local(&format!("msg:{message_id}"), &txt, cx);
-            self.show_toast("Copied message to clipboard", "success", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastCopiedMessage).into_owned(),
+                "success",
+                cx,
+            );
         } else {
-            self.show_toast("Nothing to copy yet", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastNothingToCopy).into_owned(),
+                "warning",
+                cx,
+            );
         }
     }
 
@@ -16255,7 +18111,8 @@ impl VersyxDeskWorkbench {
         let Some(ref q) = self.composer_slash_query else {
             return Vec::new();
         };
-        let q_lower = q.trim().to_ascii_lowercase();
+        let q_lower = q.trim().to_lowercase();
+        let lang = self.resolved_language;
         let active_hid = self.active_session.as_ref().map(|s| s.host.id.as_str());
         self.playbooks
             .iter()
@@ -16268,15 +18125,21 @@ impl VersyxDeskWorkbench {
                 if q_lower.is_empty() {
                     return true;
                 }
-                pb.name.to_ascii_lowercase().contains(&q_lower)
+                let loc = localize_builtin_playbook_display(pb, lang);
+                pb.name.to_lowercase().contains(&q_lower)
+                    || loc.name.to_lowercase().contains(&q_lower)
                     || pb
                         .description
                         .as_deref()
-                        .is_some_and(|d| d.to_ascii_lowercase().contains(&q_lower))
+                        .is_some_and(|d| d.to_lowercase().contains(&q_lower))
+                    || loc
+                        .description
+                        .as_deref()
+                        .is_some_and(|d| d.to_lowercase().contains(&q_lower))
                     || pb
                         .tags
                         .iter()
-                        .any(|t| t.to_ascii_lowercase().contains(&q_lower))
+                        .any(|t| t.to_lowercase().contains(&q_lower))
             })
             .take(8)
             .collect()
@@ -16286,7 +18149,8 @@ impl VersyxDeskWorkbench {
         let Some((_, ref q)) = self.composer_mention_range else {
             return Vec::new();
         };
-        let q_lower = q.trim().to_ascii_lowercase();
+        let q_lower = q.trim().to_lowercase();
+        let lang = self.resolved_language;
         let mut out: Vec<ComposerMentionOption> = Vec::new();
         let live_runs = self.active_session_live_runs();
         for run in &live_runs {
@@ -16296,7 +18160,7 @@ impl VersyxDeskWorkbench {
                 .map(|s| sanitize_single_line_text(s, 32))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Agent".to_string());
-            if q_lower.is_empty() || label.to_ascii_lowercase().contains(&q_lower) {
+            if q_lower.is_empty() || label.to_lowercase().contains(&q_lower) {
                 out.push(ComposerMentionOption::LiveAgent {
                     run_id: run.run_id.clone(),
                     label,
@@ -16308,12 +18172,15 @@ impl VersyxDeskWorkbench {
             }
         }
         let max_agents = self.max_agents_per_session() as usize;
+        let localized_spawn =
+            i18n::t(lang, MsgKey::SidebarChatSpawnNewCoAgent).to_lowercase();
         if self.active_session.is_some()
             && max_agents > 1
             && live_runs.len() < max_agents
             && (q_lower.is_empty()
                 || "new co-agent".contains(&q_lower)
-                || "coagent".contains(&q_lower))
+                || "coagent".contains(&q_lower)
+                || localized_spawn.contains(&q_lower))
         {
             out.push(ComposerMentionOption::NewCoAgent);
         }
@@ -16491,7 +18358,11 @@ impl VersyxDeskWorkbench {
             } else {
                 self.composer_target_agent = None;
                 self.show_toast(
-                    format!("@{chip_lbl} is no longer running — send again to start a new run"),
+                    i18n::t_fmt(
+                        self.resolved_language,
+                        MsgKey::StateToastAgentNoLongerRunning,
+                        &[("agent", &chip_lbl)],
+                    ),
                     "warning",
                     cx,
                 );
@@ -16510,7 +18381,15 @@ impl VersyxDeskWorkbench {
             return false;
         };
         if body.trim().is_empty() {
-            self.show_toast(format!("Enter a message for @{target_label}"), "warning", cx);
+            self.show_toast(
+                i18n::t_fmt(
+                    self.resolved_language,
+                    MsgKey::StateToastEnterMessageForAgent,
+                    &[("agent", &target_label)],
+                ),
+                "warning",
+                cx,
+            );
             return true;
         }
 
@@ -16563,20 +18442,33 @@ impl VersyxDeskWorkbench {
         self.pending_chat_restore_offset = None;
         self.pending_chat_scroll_item = None;
         self.pending_chat_scroll_bottom = true;
-        self.show_toast(format!("Steered @{target_label}"), "info", cx);
+        self.show_toast(
+            i18n::t_fmt(
+                self.resolved_language,
+                MsgKey::StateToastSteeredAgent,
+                &[("agent", &target_label)],
+            ),
+            "info",
+            cx,
+        );
         cx.notify();
         true
     }
 
     pub fn inject_text(&mut self, as_paste: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         let Some(sess) = self.active_session.clone() else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         let info = sess.get_info();
         if !info.input_allowed {
             self.show_toast(
-                "View-only access token: remote input is disabled by the host",
+                i18n::t(lang, MsgKey::StateToastViewOnlyHostDisabled).into_owned(),
                 "warning",
                 cx,
             );
@@ -16584,7 +18476,7 @@ impl VersyxDeskWorkbench {
         }
         if as_paste && !info.clipboard_allowed {
             self.show_toast(
-                "Clipboard access is disabled for this access token",
+                i18n::t(lang, MsgKey::StateToastClipboardTokenDisabled).into_owned(),
                 "warning",
                 cx,
             );
@@ -16592,7 +18484,11 @@ impl VersyxDeskWorkbench {
         }
         let text = self.control_inputs.type_text.read(cx).value().to_string();
         if text.is_empty() {
-            self.show_toast("Enter text to inject first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastEnterTextToInject).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         let submit = self.control_submit_enter;
@@ -16659,12 +18555,20 @@ impl VersyxDeskWorkbench {
         param_name: &str,
         default_value: &str,
         secret: bool,
+        lang: ResolvedLanguage,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ((Entity<InputState>, Entity<InputState>), gpui::Subscription) {
         let safe_def = if secret { "" } else { default_value };
+        // Intentionally canonical identifier token matching `{{param_name}}` syntax (not UI prose).
         let name_in = single_input("param_name", param_name, false, window, cx);
-        let def_in = single_input("Default value (optional)", safe_def, false, window, cx);
+        let def_in = single_input(
+            &i18n::t(lang, MsgKey::StatePhDefaultValueOptional),
+            safe_def,
+            false,
+            window,
+            cx,
+        );
         let sub = cx.subscribe_in(
             &name_in,
             window,
@@ -16689,10 +18593,10 @@ impl VersyxDeskWorkbench {
                 .as_ref()
                 .is_some_and(|r| r.recorder.limit_reached)
         {
+            let lang = self.resolved_language;
+            let max_s = i18n::format_integer(lang.locale, MAX_PLAYBOOK_STEPS as u64);
             self.show_toast(
-                format!(
-                    "Recording limit reached ({MAX_PLAYBOOK_STEPS} steps) — click Stop & Review"
-                ),
+                i18n::t_fmt(lang, MsgKey::StateToastRecLimitReached, &[("max", &max_s)]),
                 "warning",
                 cx,
             );
@@ -16700,18 +18604,27 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn start_playbook_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         let Some(ref sess) = self.active_session else {
-            self.show_toast("Connect to a Windows target before recording", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastConnectBeforeRec).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         let info = sess.get_info();
         if !info.connected {
-            self.show_toast("Session is not connected", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastSessionNotConnected).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         if !info.input_allowed {
             self.show_toast(
-                "View-only access token: input must be enabled to record a playbook",
+                i18n::t(lang, MsgKey::StateToastViewOnlyRecDisabled).into_owned(),
                 "warning",
                 cx,
             );
@@ -16719,7 +18632,7 @@ impl VersyxDeskWorkbench {
         }
         if !Self::is_human_input_mode(info.control_mode) {
             self.show_toast(
-                "Switch to Human or Co-Pilot mode before recording",
+                i18n::t(lang, MsgKey::StateToastSwitchModeRec).into_owned(),
                 "warning",
                 cx,
             );
@@ -16728,7 +18641,7 @@ impl VersyxDeskWorkbench {
         if let Some(ref existing) = self.playbook_recording {
             if existing.mode == RecorderUiMode::Review {
                 self.show_toast(
-                    "Save or discard your recorded workflow before starting a new recording",
+                    i18n::t(lang, MsgKey::StateToastSaveRecBeforeNewRec).into_owned(),
                     "warning",
                     cx,
                 );
@@ -16736,7 +18649,7 @@ impl VersyxDeskWorkbench {
             }
             if existing.session_id != info.id && !existing.recorder.steps.is_empty() {
                 self.show_toast(
-                    "Stop or discard the active recording on the other session first",
+                    i18n::t(lang, MsgKey::StateToastStopOtherSessionRec).into_owned(),
                     "warning",
                     cx,
                 );
@@ -16745,9 +18658,25 @@ impl VersyxDeskWorkbench {
         }
         let session_id = info.id.clone();
         let host_id = info.host_id.clone();
-        let default_name = format!("{} Workflow", info.host_name);
-        let name_input = single_input("Playbook name (e.g. Deploy & Verify)", &default_name, false, window, cx);
-        let desc_input = single_input("Optional description", "", false, window, cx);
+        let default_name = i18n::t_fmt(
+            lang,
+            MsgKey::StateRecDefaultWorkflowName,
+            &[("host", &info.host_name)],
+        );
+        let name_input = single_input(
+            &i18n::t(lang, MsgKey::StatePhPlaybookName),
+            &default_name,
+            false,
+            window,
+            cx,
+        );
+        let desc_input = single_input(
+            &i18n::t(lang, MsgKey::StatePhOptionalDesc),
+            "",
+            false,
+            window,
+            cx,
+        );
 
         let recording_id = self.next_recording_id;
         self.next_recording_id = self.next_recording_id.wrapping_add(1).max(1);
@@ -16776,7 +18705,7 @@ impl VersyxDeskWorkbench {
         });
         self.focus_viewport(window, cx);
         self.show_toast(
-            "Recording started — interact normally, then click Stop & Review",
+            i18n::t(lang, MsgKey::StateToastRecStarted).into_owned(),
             "info",
             cx,
         );
@@ -16788,13 +18717,18 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.resolved_language;
         let steps_snapshot: Vec<(u64, String, String, bool)> = {
             let Some(ref mut rec) = self.playbook_recording else {
                 return;
             };
             if rec.recorder.steps.is_empty() {
                 self.playbook_recording = None;
-                self.show_toast("Recording cancelled (no steps captured)", "info", cx);
+                self.show_toast(
+                    i18n::t(lang, MsgKey::StateToastRecCancelledEmpty).into_owned(),
+                    "info",
+                    cx,
+                );
                 cx.notify();
                 return;
             }
@@ -16816,7 +18750,9 @@ impl VersyxDeskWorkbench {
         for (step_id, pname, pdef, secret) in steps_snapshot {
             created.push((
                 step_id,
-                Self::make_recorded_step_param_inputs(step_id, &pname, &pdef, secret, window, cx),
+                Self::make_recorded_step_param_inputs(
+                    step_id, &pname, &pdef, secret, lang, window, cx,
+                ),
             ));
         }
         if let Some(ref mut rec) = self.playbook_recording {
@@ -16835,7 +18771,9 @@ impl VersyxDeskWorkbench {
 
     pub fn cancel_playbook_recording(&mut self, cx: &mut Context<Self>) {
         if self.playbook_recording.take().is_some() {
-            self.show_toast("Recording discarded", "info", cx);
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::StateToastRecDiscarded).into_owned();
+            self.show_toast(msg, "info", cx);
             cx.notify();
         }
     }
@@ -16853,6 +18791,7 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.resolved_language;
         let need_inputs = if let Some(ref mut rec) = self.playbook_recording {
             rec.recorder
                 .toggle_step_param(step_id)
@@ -16862,8 +18801,9 @@ impl VersyxDeskWorkbench {
             return;
         };
         if let Some((pname, pdef, secret)) = need_inputs {
-            let (pair, sub) =
-                Self::make_recorded_step_param_inputs(step_id, &pname, &pdef, secret, window, cx);
+            let (pair, sub) = Self::make_recorded_step_param_inputs(
+                step_id, &pname, &pdef, secret, lang, window, cx,
+            );
             if let Some(ref mut rec) = self.playbook_recording {
                 rec.inputs.step_param_inputs.insert(step_id, pair);
                 rec.inputs._subscriptions.push(sub);
@@ -16948,11 +18888,8 @@ impl VersyxDeskWorkbench {
             return;
         };
         if rec.pending_uia_snaps > 0 {
-            self.show_toast(
-                "Waiting for UI snap verification to complete — try saving again in a moment",
-                "warning",
-                cx,
-            );
+            let msg = i18n::t(self.resolved_language, MsgKey::StateToastRecWaitUiaSnap).into_owned();
+            self.show_toast(msg, "warning", cx);
             return;
         }
         let name = rec.inputs.name.read(cx).value().to_string();
@@ -17014,7 +18951,11 @@ impl VersyxDeskWorkbench {
                 self.playbooks = CONFIG_STORE.list_playbooks(None);
                 self.playbook_recording = None;
                 self.show_toast(
-                    format!("Saved recorded playbook \"{}\"", saved.name),
+                    i18n::t_fmt(
+                        self.resolved_language,
+                        MsgKey::StateToastSavedRecordedPb,
+                        &[("name", &saved.name)],
+                    ),
                     "info",
                     cx,
                 );
@@ -17171,12 +19112,13 @@ impl VersyxDeskWorkbench {
                         for def_in in redacted_defs_to_wipe {
                             def_in.update(cx, |st, cx| st.set_value(String::new(), window, cx));
                         }
+                        let lang = this.resolved_language;
                         let mut created = Vec::with_capacity(missing_inputs.len());
                         for (sid_step, pname, pdef, secret) in missing_inputs {
                             created.push((
                                 sid_step,
                                 Self::make_recorded_step_param_inputs(
-                                    sid_step, &pname, &pdef, secret, window, cx,
+                                    sid_step, &pname, &pdef, secret, lang, window, cx,
                                 ),
                             ));
                         }
@@ -17381,8 +19323,13 @@ impl VersyxDeskWorkbench {
         if self.replaying_actions {
             return;
         }
+        let lang = self.resolved_language;
         let Some(sess) = self.active_session.clone() else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         let actions: Vec<DesktopAction> = self
@@ -17391,14 +19338,23 @@ impl VersyxDeskWorkbench {
             .map(|r| r.action.clone())
             .collect();
         if actions.is_empty() {
-            self.show_toast("No recorded actions to replay", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastNoRecordedActions).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         self.replaying_actions = true;
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
         self.show_toast(
-            format!("Replaying {} recorded actions…", actions.len()),
+            i18n::t_plural(
+                lang,
+                MsgKey::StateToastReplayingActions,
+                actions.len() as u64,
+                &[],
+            ),
             "info",
             cx,
         );
@@ -17414,7 +19370,17 @@ impl VersyxDeskWorkbench {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.replaying_actions = false;
-                this.show_toast(format!("Replayed {count} actions"), "info", cx);
+                let lang = this.resolved_language;
+                this.show_toast(
+                    i18n::t_plural(
+                        lang,
+                        MsgKey::StateToastReplayedActions,
+                        count as u64,
+                        &[],
+                    ),
+                    "info",
+                    cx,
+                );
                 this.refresh_all_snapshots(cx);
             });
         })
@@ -17427,11 +19393,15 @@ impl VersyxDeskWorkbench {
         self.sanitized_config.ui = CONFIG_STORE.set_clipboard_auto_sync(next);
         self.clipboard_watcher.set_auto_sync(next);
         self.show_toast(
-            if next {
-                "Bidirectional clipboard auto-sync enabled"
-            } else {
-                "Clipboard auto-sync paused (manual push/pull still active)"
-            },
+            i18n::t(
+                self.resolved_language,
+                if next {
+                    MsgKey::StateToastClipAutoSyncEnabled
+                } else {
+                    MsgKey::StateToastClipAutoSyncPaused
+                },
+            )
+            .into_owned(),
             "info",
             cx,
         );
@@ -17440,15 +19410,24 @@ impl VersyxDeskWorkbench {
 
     pub fn sync_clipboard_to_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.clipboard_input.read(cx).value().to_string();
+        let lang = self.resolved_language;
         if let Some(ref s) = self.active_session {
             if !s.get_info().connected {
-                self.show_toast("Session is not connected", "warning", cx);
+                self.show_toast(
+                    i18n::t(lang, MsgKey::StateToastSessionNotConnected).into_owned(),
+                    "warning",
+                    cx,
+                );
                 return;
             }
             s.set_clipboard(&text);
             self.close_topbar_popovers();
             self.restore_viewport_focus_if_unblocked(window, cx);
-            self.show_toast("Clipboard pushed to remote machine", "info", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastClipPushed).into_owned(),
+                "info",
+                cx,
+            );
         }
     }
 
@@ -17456,16 +19435,25 @@ impl VersyxDeskWorkbench {
         let Some(ref s) = self.active_session else {
             return;
         };
+        let lang = self.resolved_language;
         let clip = s.clipboard_text();
         self.clipboard_input
             .update(cx, |st, cx| st.set_value(clip.clone(), window, cx));
         if clip.is_empty() {
-            self.show_toast("Remote clipboard is currently empty", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastClipRemoteEmpty).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(clip.clone()));
         self.clipboard_watcher.mark_synced_local_text(&clip);
-        self.show_toast("Copied remote text to local clipboard", "info", cx);
+        self.show_toast(
+            i18n::t(lang, MsgKey::StateToastClipCopiedRemoteText).into_owned(),
+            "info",
+            cx,
+        );
     }
 
     pub fn copy_remote_image_to_local(&mut self, cx: &mut Context<Self>) {
@@ -17473,7 +19461,9 @@ impl VersyxDeskWorkbench {
             return;
         };
         let Some(img) = s.clipboard_image() else {
-            self.show_toast("No remote clipboard image available", "warning", cx);
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::StateToastClipNoRemoteImage).into_owned();
+            self.show_toast(msg, "warning", cx);
             return;
         };
         let (w, h) = (img.width, img.height);
@@ -17486,8 +19476,14 @@ impl VersyxDeskWorkbench {
             };
             let _ = weak.update(cx, |this, cx| match res {
                 Ok(()) => {
+                    let w_s = w.to_string();
+                    let h_s = h.to_string();
                     this.show_toast(
-                        format!("Copied remote image ({w}×{h}) to local clipboard"),
+                        i18n::t_fmt(
+                            this.resolved_language,
+                            MsgKey::StateToastClipCopiedRemoteImage,
+                            &[("width", &w_s), ("height", &h_s)],
+                        ),
                         "info",
                         cx,
                     );
@@ -17506,7 +19502,9 @@ impl VersyxDeskWorkbench {
         };
         let info = s.get_info();
         if !info.connected {
-            self.show_toast("Session is not connected", "warning", cx);
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::StateToastSessionNotConnected).into_owned();
+            self.show_toast(msg, "warning", cx);
             return;
         }
         let expected_sid = s.id.clone();
@@ -17526,6 +19524,7 @@ impl VersyxDeskWorkbench {
                     if active.id != expected_sid || !active.get_info().connected {
                         return;
                     }
+                    let lang = this.resolved_language;
                     match result {
                         ManualLocalClipboardRead::Text { text, seq_before } => {
                             this.clipboard_input
@@ -17533,7 +19532,11 @@ impl VersyxDeskWorkbench {
                             this.clipboard_watcher
                                 .mark_manual_pushed_text(&text, seq_before);
                             active.set_clipboard(&text);
-                            this.show_toast("Local text → remote PC synced", "info", cx);
+                            this.show_toast(
+                                i18n::t(lang, MsgKey::StateToastClipLocalTextSynced).into_owned(),
+                                "info",
+                                cx,
+                            );
                         }
                         ManualLocalClipboardRead::Image {
                             image,
@@ -17549,8 +19552,14 @@ impl VersyxDeskWorkbench {
                             );
                             match active.set_clipboard_image(image) {
                                 Ok(_) => {
+                                    let w_s = w.to_string();
+                                    let h_s = h.to_string();
                                     this.show_toast(
-                                        format!("Local image ({w}×{h}) → remote PC synced"),
+                                        i18n::t_fmt(
+                                            lang,
+                                            MsgKey::StateToastClipLocalImageSynced,
+                                            &[("width", &w_s), ("height", &h_s)],
+                                        ),
                                         "info",
                                         cx,
                                     );
@@ -17562,7 +19571,7 @@ impl VersyxDeskWorkbench {
                         }
                         ManualLocalClipboardRead::ImageUnsupportedOnHost => {
                             this.show_toast(
-                                "Image clipboard sync requires VersyxDesk-Host v0.1.8+",
+                                i18n::t(lang, MsgKey::StateToastClipImageUpgradeHost).into_owned(),
                                 "warning",
                                 cx,
                             );
@@ -17571,7 +19580,11 @@ impl VersyxDeskWorkbench {
                             this.show_toast(err, "warning", cx);
                         }
                         ManualLocalClipboardRead::Empty => {
-                            this.show_toast("Local clipboard is empty or unavailable", "warning", cx);
+                            this.show_toast(
+                                i18n::t(lang, MsgKey::StateToastClipLocalEmpty).into_owned(),
+                                "warning",
+                                cx,
+                            );
                         }
                     }
                 });
@@ -17628,12 +19641,17 @@ impl VersyxDeskWorkbench {
                     this.dvr_export_format = DvrExportFormat::Webp;
                 }
                 if pending_select {
+                    let lang = this.resolved_language;
                     if available {
                         this.dvr_export_format = DvrExportFormat::Mp4;
-                        this.show_toast("Local ffmpeg detected — MP4 export enabled", "info", cx);
+                        this.show_toast(
+                            i18n::t(lang, MsgKey::StateToastFfmpegDetected).into_owned(),
+                            "info",
+                            cx,
+                        );
                     } else {
                         this.show_toast(
-                            "MP4 export requires local ffmpeg on PATH (e.g. winget install Gyan.FFmpeg)",
+                            i18n::t(lang, MsgKey::StateToastFfmpegRequiredHint).into_owned(),
                             "warning",
                             cx,
                         );
@@ -17689,12 +19707,21 @@ impl VersyxDeskWorkbench {
         if self.dvr_capturing_snapshot {
             return;
         }
+        let lang = self.resolved_language;
         let Some(sess) = self.active_session.clone() else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         if !sess.get_info().connected {
-            self.show_toast("Session is not connected", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastSessionNotConnected).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         self.dvr_capturing_snapshot = true;
@@ -17732,14 +19759,18 @@ impl VersyxDeskWorkbench {
                             .iter()
                             .position(|f| f.id == frame.id)
                             .or_else(|| this.timeline_frames.len().checked_sub(1));
-                        this.show_toast("Captured DVR snapshot", "info", cx);
+                        let msg =
+                            i18n::t(this.resolved_language, MsgKey::StateToastDvrCaptured)
+                                .into_owned();
+                        this.show_toast(msg, "info", cx);
                     }
                 } else if same_session {
-                    this.show_toast(
-                        "Could not capture DVR snapshot (awaiting desktop frame)",
-                        "warning",
-                        cx,
-                    );
+                    let msg = i18n::t(
+                        this.resolved_language,
+                        MsgKey::StateToastDvrCaptureAwaitingFrame,
+                    )
+                    .into_owned();
+                    this.show_toast(msg, "warning", cx);
                 }
                 cx.notify();
             });
@@ -17751,8 +19782,13 @@ impl VersyxDeskWorkbench {
         if self.dvr_exporting {
             return;
         }
+        let export_lang = self.resolved_language;
         let Some(sess) = self.active_session.clone() else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(export_lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         // Refresh host regions before building options so REST/MCP region edits/deletions
@@ -17764,8 +19800,10 @@ impl VersyxDeskWorkbench {
             && self.dvr_export_region_name.is_none()
         {
             self.show_toast(
-                format!(
-                    "Crop region \"{removed_name}\" was removed — switched to Full screen; click Export again to confirm"
+                i18n::t_fmt(
+                    export_lang,
+                    MsgKey::StateToastDvrCropRemoved,
+                    &[("name", &removed_name)],
                 ),
                 "warning",
                 cx,
@@ -17774,13 +19812,17 @@ impl VersyxDeskWorkbench {
         }
         let snapshot = sess.dvr_export_snapshot();
         if snapshot.frames.is_empty() {
-            self.show_toast("Capture at least 1 DVR frame before exporting", "warning", cx);
+            self.show_toast(
+                i18n::t(export_lang, MsgKey::StateToastDvrNeedOneFrame).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         let opts = self.build_dvr_export_options();
         if opts.format == DvrExportFormat::Mp4 && !self.dvr_ffmpeg_available {
             self.show_toast(
-                "MP4 export requires local ffmpeg on PATH — select WebP or GIF",
+                i18n::t(export_lang, MsgKey::StateToastDvrMp4NeedsFfmpeg).into_owned(),
                 "warning",
                 cx,
             );
@@ -17836,8 +19878,13 @@ impl VersyxDeskWorkbench {
                         .detach();
                     let _ = weak.update(cx, |this, cx| {
                         this.dvr_exporting = false;
+                        let err_s = err.to_string();
                         this.show_toast(
-                            format!("Could not open Save dialog: {err}"),
+                            i18n::t_fmt(
+                                this.resolved_language,
+                                MsgKey::StateToastSaveDialogOpenFailed,
+                                &[("error", &err_s)],
+                            ),
                             "warning",
                             cx,
                         );
@@ -17864,26 +19911,39 @@ impl VersyxDeskWorkbench {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let artifact = match export_dvr_replay(&snapshot, opts.clone(), None) {
-                        Ok(a) => a,
-                        Err(err) => {
-                            let ffmpeg_missing = matches!(err, DvrExportError::FfmpegUnavailable(_));
-                            return ExportOutcome::Failed {
-                                message: err.to_string(),
-                                ffmpeg_missing,
-                            };
-                        }
-                    };
+                    let artifact =
+                        match export_dvr_replay_localized(&snapshot, opts.clone(), None, export_lang)
+                        {
+                            Ok(a) => a,
+                            Err(err) => {
+                                let ffmpeg_missing =
+                                    matches!(err, DvrExportError::FfmpegUnavailable(_));
+                                return ExportOutcome::Failed {
+                                    message: err.to_string(),
+                                    ffmpeg_missing,
+                                };
+                            }
+                        };
                     if let Err(io_err) = write_export_bytes_atomic(&dest_path, &artifact.bytes) {
+                        let io_s = io_err.to_string();
                         return ExportOutcome::Failed {
-                            message: format!("Failed writing export file: {io_err}"),
+                            message: i18n::t_fmt(
+                                export_lang,
+                                MsgKey::StateErrDvrWriteExportFailed,
+                                &[("error", &io_s)],
+                            ),
                             ffmpeg_missing: false,
                         };
                     }
                     let (sidecar_path, sidecar_err) = if include_sidecar_md {
                         let md_path = paired_markdown_path(&dest_path);
                         let embed_name = dest_path.file_name().and_then(|n| n.to_str());
-                        let md = render_dvr_markdown_audit(&snapshot, &opts, embed_name);
+                        let md = render_dvr_markdown_audit_localized(
+                            &snapshot,
+                            &opts,
+                            embed_name,
+                            export_lang,
+                        );
                         match write_export_bytes_atomic(&md_path, md.as_bytes()) {
                             Ok(()) => (Some(md_path), None),
                             Err(e) => (None, Some(e.to_string())),
@@ -17903,6 +19963,7 @@ impl VersyxDeskWorkbench {
 
             let _ = weak.update(cx, |this, cx| {
                 this.dvr_exporting = false;
+                let lang = this.resolved_language;
                 match outcome {
                     ExportOutcome::Saved {
                         primary_path,
@@ -17912,7 +19973,6 @@ impl VersyxDeskWorkbench {
                         format,
                     } => {
                         let ext_upper = format.extension().to_ascii_uppercase();
-                        let frames_word = if frame_count == 1 { "frame" } else { "frames" };
                         let display_name = primary_path
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -17920,24 +19980,33 @@ impl VersyxDeskWorkbench {
                             .unwrap_or_else(|| primary_path.display().to_string());
                         if let Some(err) = sidecar_err {
                             this.hud_toast = Some(HudToast {
-                                text: format!(
-                                    "Saved {display_name} ({frame_count} {frames_word}), but paired .md audit failed: {err}"
+                                text: i18n::t_plural(
+                                    lang,
+                                    MsgKey::StateToastDvrSavedSidecarFailed,
+                                    frame_count as u64,
+                                    &[("name", &display_name), ("error", &err)],
                                 ),
                                 kind: "warning".into(),
                                 expires_at: Instant::now() + Duration::from_millis(5500),
                             });
                         } else if sidecar_path.is_some() {
                             this.hud_toast = Some(HudToast {
-                                text: format!(
-                                    "Exported {frame_count} {frames_word} ({ext_upper}) + paired .md audit -> {display_name}"
+                                text: i18n::t_plural(
+                                    lang,
+                                    MsgKey::StateToastDvrExportedWithMd,
+                                    frame_count as u64,
+                                    &[("format", &ext_upper), ("name", &display_name)],
                                 ),
                                 kind: "success".into(),
                                 expires_at: Instant::now() + Duration::from_millis(5000),
                             });
                         } else {
                             this.hud_toast = Some(HudToast {
-                                text: format!(
-                                    "Exported {frame_count} {frames_word} ({ext_upper}) -> {display_name}"
+                                text: i18n::t_plural(
+                                    lang,
+                                    MsgKey::StateToastDvrExported,
+                                    frame_count as u64,
+                                    &[("format", &ext_upper), ("name", &display_name)],
                                 ),
                                 kind: "success".into(),
                                 expires_at: Instant::now() + Duration::from_millis(4500),
@@ -17977,7 +20046,10 @@ impl VersyxDeskWorkbench {
                 .unwrap_or_else(|e| Err(e.to_string()));
             let Ok(shot) = shot_res else {
                 let _ = weak.update(cx, |this, cx| {
-                    this.show_toast("Failed capturing PNG snapshot", "warning", cx);
+                    let msg =
+                        i18n::t(this.resolved_language, MsgKey::StateToastPngCaptureFailed)
+                            .into_owned();
+                    this.show_toast(msg, "warning", cx);
                 });
                 return;
             };
@@ -18002,12 +20074,30 @@ impl VersyxDeskWorkbench {
                     .spawn(async move { std::fs::write(&write_path, &buf) })
                     .await;
                 let _ = weak.update(cx, |this, cx| match res {
-                    Ok(()) => this.show_toast(
-                        format!("Saved PNG snapshot to {}", path.display()),
-                        "info",
-                        cx,
-                    ),
-                    Err(e) => this.show_toast(format!("Save failed: {e}"), "warning", cx),
+                    Ok(()) => {
+                        let path_s = path.display().to_string();
+                        this.show_toast(
+                            i18n::t_fmt(
+                                this.resolved_language,
+                                MsgKey::StateToastPngSaved,
+                                &[("path", &path_s)],
+                            ),
+                            "info",
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let err_s = e.to_string();
+                        this.show_toast(
+                            i18n::t_fmt(
+                                this.resolved_language,
+                                MsgKey::StateToastSaveFailed,
+                                &[("error", &err_s)],
+                            ),
+                            "warning",
+                            cx,
+                        );
+                    }
                 });
             }
         })
@@ -18026,14 +20116,19 @@ impl VersyxDeskWorkbench {
         if self.vault_status.locked {
             return;
         }
+        let lang = self.resolved_language;
         let Some(sess) = self.active_session.clone() else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         let sess_info = sess.get_info();
         if !sess_info.files_allowed {
             self.show_toast(
-                "File transfers are disabled for this access token",
+                i18n::t(lang, MsgKey::StateToastFilesTokenDisabled).into_owned(),
                 "warning",
                 cx,
             );
@@ -18045,20 +20140,18 @@ impl VersyxDeskWorkbench {
             sess.host.protocol == HostProtocol::Rdp && sess_info.rdp_drive_enabled;
         // Use GPUI's built-in native Windows STA IFileOpenDialog (running rfd on MTA
         // background_executor silently failed with COM RPC_E_CHANGED_MODE on Windows!).
+        let prompt_key = if is_native {
+            MsgKey::StatePromptSendToPc
+        } else if is_rdp_drive {
+            MsgKey::StatePromptCopyRdpDrive
+        } else {
+            MsgKey::StatePromptUpload
+        };
         let prompt_rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some(
-                if is_native {
-                    "Send to PC"
-                } else if is_rdp_drive {
-                    "Copy to RDP Drive"
-                } else {
-                    "Upload"
-                }
-                .into(),
-            ),
+            prompt: Some(i18n::t(lang, prompt_key).into_owned().into()),
         });
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -18088,8 +20181,13 @@ impl VersyxDeskWorkbench {
         if self.vault_status.locked {
             return;
         }
+        let lang = self.resolved_language;
         let Some(sess) = self.active_session.clone() else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         let info = sess.get_info();
@@ -18099,7 +20197,7 @@ impl VersyxDeskWorkbench {
             || !info.file_browser_supported
         {
             self.show_toast(
-                "Recursive folder uploads require a connected Versyx Native v0.1.28+ host",
+                i18n::t(lang, MsgKey::StateToastFolderUploadRequiresNative).into_owned(),
                 "warning",
                 cx,
             );
@@ -18107,7 +20205,7 @@ impl VersyxDeskWorkbench {
         }
         if !info.files_allowed {
             self.show_toast(
-                "File transfers are disabled for this access token",
+                i18n::t(lang, MsgKey::StateToastFilesTokenDisabled).into_owned(),
                 "warning",
                 cx,
             );
@@ -18118,7 +20216,11 @@ impl VersyxDeskWorkbench {
             files: false,
             directories: true,
             multiple: true,
-            prompt: Some("Send Folder to PC".into()),
+            prompt: Some(
+                i18n::t(lang, MsgKey::StatePromptSendFolderToPc)
+                    .into_owned()
+                    .into(),
+            ),
         });
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -18156,8 +20258,13 @@ impl VersyxDeskWorkbench {
         if self.vault_status.locked {
             return;
         }
+        let lang = self.resolved_language;
         let Some(sess) = self.active_session.clone() else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         let expected_sid = sess.id.clone();
@@ -18165,7 +20272,7 @@ impl VersyxDeskWorkbench {
         let info = sess.get_info();
         if !info.files_allowed {
             self.show_toast(
-                "File transfers are disabled for this access token",
+                i18n::t(lang, MsgKey::StateToastFilesTokenDisabled).into_owned(),
                 "warning",
                 cx,
             );
@@ -18180,11 +20287,11 @@ impl VersyxDeskWorkbench {
             } else {
                 MAX_CHUNKED_FILE_BYTES
             };
-            format_transfer_byte_limit(max_bytes)
+            format_transfer_byte_limit(max_bytes, lang)
         } else if is_rdp_drive {
-            "2 GB".to_string()
+            format_transfer_byte_limit(2 * 1024 * 1024 * 1024, lang)
         } else {
-            "25 MB".to_string()
+            format_transfer_byte_limit(25 * 1024 * 1024, lang)
         };
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
@@ -18224,8 +20331,8 @@ impl VersyxDeskWorkbench {
                                 errs += 1;
                                 if first_error.is_none() {
                                     first_error = Some(
-                                        "Symlinks and NTFS junctions are skipped for safety."
-                                            .into(),
+                                        i18n::t(lang, MsgKey::StateErrUploadSymlinkSkipped)
+                                            .into_owned(),
                                     );
                                 }
                                 continue;
@@ -18234,14 +20341,24 @@ impl VersyxDeskWorkbench {
                             Ok(Err(err)) => {
                                 errs += 1;
                                 if first_error.is_none() {
-                                    first_error = Some(format!("Cannot inspect path: {err}"));
+                                    let err_s = err.to_string();
+                                    first_error = Some(i18n::t_fmt(
+                                        lang,
+                                        MsgKey::StateErrUploadInspectPath,
+                                        &[("error", &err_s)],
+                                    ));
                                 }
                                 continue;
                             }
                             Err(err) => {
                                 errs += 1;
                                 if first_error.is_none() {
-                                    first_error = Some(format!("Path check failed: {err}"));
+                                    let err_s = err.to_string();
+                                    first_error = Some(i18n::t_fmt(
+                                        lang,
+                                        MsgKey::StateErrUploadPathCheck,
+                                        &[("error", &err_s)],
+                                    ));
                                 }
                                 continue;
                             }
@@ -18252,8 +20369,8 @@ impl VersyxDeskWorkbench {
                                 errs += 1;
                                 if first_error.is_none() {
                                     first_error = Some(
-                                        "Upgrade VersyxDesk-Host to v0.1.28+ for recursive folder uploads."
-                                            .into(),
+                                        i18n::t(lang, MsgKey::StateErrUploadFolderUpgradeHost)
+                                            .into_owned(),
                                     );
                                 }
                                 continue;
@@ -18287,8 +20404,11 @@ impl VersyxDeskWorkbench {
                                         errs += remaining;
                                         if first_error.is_none() {
                                             first_error = Some(
-                                                "Session disconnected before remaining files could upload."
-                                                    .into(),
+                                                i18n::t(
+                                                    lang,
+                                                    MsgKey::StateErrUploadSessionDisconnected,
+                                                )
+                                                .into_owned(),
                                             );
                                         }
                                         break 'paths;
@@ -18308,8 +20428,8 @@ impl VersyxDeskWorkbench {
                                 errs += remaining;
                                 if first_error.is_none() {
                                     first_error = Some(
-                                        "Session disconnected before remaining files could upload."
-                                            .into(),
+                                        i18n::t(lang, MsgKey::StateErrUploadSessionDisconnected)
+                                            .into_owned(),
                                     );
                                 }
                                 break 'paths;
@@ -18364,41 +20484,68 @@ impl VersyxDeskWorkbench {
                 if legacy_uploaded > 0 {
                     this.refresh_transferred_files_async(cx);
                 }
+                let lang = this.resolved_language;
                 let total_ok = chunked_started + folders_started + legacy_uploaded;
                 if total_ok > 0 && failed == 0 {
                     if folders_started > 0 {
                         this.show_toast(
-                            format!("Started recursive upload for {folders_started} folder(s)"),
+                            i18n::t_plural(
+                                lang,
+                                MsgKey::StateToastUploadFoldersStarted,
+                                folders_started as u64,
+                                &[],
+                            ),
                             "info",
                             cx,
                         );
                     } else if is_rdp_drive && legacy_uploaded > 0 {
                         this.show_toast(
-                            format!(
-                                "Copied {legacy_uploaded} file(s) to RDP Shared Drive (\\\\tsclient\\VersyxDesk)"
+                            i18n::t_plural(
+                                lang,
+                                MsgKey::StateToastUploadRdpDrive,
+                                legacy_uploaded as u64,
+                                &[],
                             ),
                             "info",
                             cx,
                         );
                     } else if !is_native && legacy_uploaded > 0 {
                         this.show_toast(
-                            format!("Staged {legacy_uploaded} file(s) in local transfer folder"),
+                            i18n::t_plural(
+                                lang,
+                                MsgKey::StateToastUploadStagedLocal,
+                                legacy_uploaded as u64,
+                                &[],
+                            ),
                             "info",
                             cx,
                         );
                     }
                 } else if total_ok > 0 {
-                    let detail = first_err
-                        .map(|e| format!(": {e}"))
-                        .unwrap_or_else(|| format!(" (>{max_label})"));
-                    this.show_toast(
-                        format!("Started {total_ok} transfer(s); {failed} skipped{detail}"),
-                        "warning",
-                        cx,
-                    );
+                    let failed_s = i18n::format_integer(lang.locale, failed as u64);
+                    let msg = if let Some(err) = first_err {
+                        i18n::t_plural(
+                            lang,
+                            MsgKey::StateToastUploadPartialDetail,
+                            total_ok as u64,
+                            &[("failed", &failed_s), ("error", &err)],
+                        )
+                    } else {
+                        i18n::t_plural(
+                            lang,
+                            MsgKey::StateToastUploadPartialTooLarge,
+                            total_ok as u64,
+                            &[("failed", &failed_s), ("max", &max_label)],
+                        )
+                    };
+                    this.show_toast(msg, "warning", cx);
                 } else if failed > 0 {
                     let msg = first_err.unwrap_or_else(|| {
-                        format!("Transfer failed (files >{max_label} are not supported)")
+                        i18n::t_fmt(
+                            lang,
+                            MsgKey::StateToastUploadFailedTooLarge,
+                            &[("max", &max_label)],
+                        )
                     });
                     this.show_toast(msg, "warning", cx);
                 }
@@ -18433,13 +20580,21 @@ impl VersyxDeskWorkbench {
         self.remote_files_loading = true;
         self.remote_files_error = None;
         cx.notify();
+        let lang = self.resolved_language;
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let res = rt
                 .spawn(async move { sess.list_remote_files().await })
                 .await
-                .unwrap_or_else(|e| Err(format!("Remote file list failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrRemoteFileListTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
             let _ = weak.update(cx, |this, cx| {
                 if this.active_session_id.as_deref() != Some(expected_sid.as_str())
                     || this.remote_files_req_gen != req_gen
@@ -18455,10 +20610,10 @@ impl VersyxDeskWorkbench {
                             this.remote_transfers_dir = resp.transfers_dir;
                             this.remote_files_error = None;
                         } else {
-                            this.remote_files_error = Some(
-                                resp.error
-                                    .unwrap_or_else(|| "Failed listing remote files.".into()),
-                            );
+                            this.remote_files_error = Some(resp.error.unwrap_or_else(|| {
+                                i18n::t(this.resolved_language, MsgKey::StateErrRemoteFilesListFailed)
+                                    .into_owned()
+                            }));
                         }
                     }
                     Err(err) => {
@@ -18484,8 +20639,13 @@ impl VersyxDeskWorkbench {
         if self.vault_status.locked {
             return;
         }
+        let lang = self.resolved_language;
         let Some(sess) = self.active_session.clone() else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         let expected_sid = sess.id.clone();
@@ -18498,7 +20658,14 @@ impl VersyxDeskWorkbench {
                         .await
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("Failed starting file pull: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrFilePullTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
             let _ = weak.update(cx, |this, cx| {
                 if this.vault_status.locked
                     || this.active_session_id.as_deref() != Some(expected_sid.as_str())
@@ -18511,7 +20678,10 @@ impl VersyxDeskWorkbench {
                 if let Err(err) = res {
                     this.show_toast(err, "warning", cx);
                 } else {
-                    this.show_toast("Started file download to Downloads\\VersyxDesk", "info", cx);
+                    let msg =
+                        i18n::t(this.resolved_language, MsgKey::StateToastDownloadStarted)
+                            .into_owned();
+                    this.show_toast(msg, "info", cx);
                 }
                 cx.notify();
             });
@@ -18528,8 +20698,13 @@ impl VersyxDeskWorkbench {
         if self.vault_status.locked {
             return;
         }
+        let lang = self.resolved_language;
         let Some(sess) = self.active_session.clone() else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         let expected_sid = sess.id.clone();
@@ -18542,7 +20717,14 @@ impl VersyxDeskWorkbench {
                         .await
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("Failed starting folder pull: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrFolderPullTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
             let _ = weak.update(cx, |this, cx| {
                 if this.vault_status.locked
                     || this.active_session_id.as_deref() != Some(expected_sid.as_str())
@@ -18554,15 +20736,18 @@ impl VersyxDeskWorkbench {
                 }
                 match res {
                     Ok(batch) => {
-                        let trunc = if batch.truncated {
-                            " (truncated at host cap)"
+                        let lang = this.resolved_language;
+                        let key = if batch.truncated {
+                            MsgKey::StateToastPullingFolderTruncated
                         } else {
-                            ""
+                            MsgKey::StateToastPullingFolder
                         };
                         this.show_toast(
-                            format!(
-                                "Pulling folder \"{}\" ({} file(s)){trunc}",
-                                batch.label, batch.files_total
+                            i18n::t_plural(
+                                lang,
+                                key,
+                                batch.files_total as u64,
+                                &[("label", &batch.label)],
                             ),
                             "info",
                             cx,
@@ -18586,13 +20771,21 @@ impl VersyxDeskWorkbench {
             return;
         };
         let expected_sid = sess.id.clone();
+        let lang = self.resolved_language;
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let res = rt
                 .spawn(async move { sess.resume_file_transfer(transfer_id).await })
                 .await
-                .unwrap_or_else(|e| Err(format!("Failed resuming transfer: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrTransferResumeTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
             let _ = weak.update(cx, |this, cx| {
                 if this.vault_status.locked
                     || this.active_session_id.as_deref() != Some(expected_sid.as_str())
@@ -18627,7 +20820,10 @@ impl VersyxDeskWorkbench {
         let cancelled = sess.cancel_transfer_batch(&batch_id);
         self.active_transfers = sess.list_transfers();
         if cancelled {
-            self.show_toast("Cancelled folder transfer batch", "info", cx);
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::StateToastCancelledFolderBatch)
+                    .into_owned();
+            self.show_toast(msg, "info", cx);
         }
         cx.notify();
     }
@@ -18669,7 +20865,7 @@ impl VersyxDeskWorkbench {
         let info = sess.get_info();
         if info.protocol != HostProtocol::Native {
             self.show_toast(
-                "Integrated Remote Shell is only available on Versyx Native sessions",
+                i18n::t(self.resolved_language, MsgKey::StateToastShellNativeOnly).into_owned(),
                 "warning",
                 cx,
             );
@@ -18875,11 +21071,12 @@ impl VersyxDeskWorkbench {
                 is_active_sess
             }
             RemoteShellUpdate::PolicyChanged { allowed, message } => {
+                let lang = self.resolved_language;
                 let st = self.remote_shells.entry(sid.to_string()).or_default();
                 if !allowed {
                     let msg = message
                         .clone()
-                        .unwrap_or_else(|| "Remote shell disabled on host.".into());
+                        .unwrap_or_else(|| i18n::t(lang, MsgKey::StateShellPolicyDisabled).into_owned());
                     for tab in &mut st.tabs {
                         if tab.status.is_live() {
                             tab.status = crate::shell_drawer::ShellTabStatus::Exited {
@@ -18938,8 +21135,13 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.resolved_language;
         let Some(sess) = self.active_session.clone() else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         let sid = sess.id.clone();
@@ -18949,10 +21151,10 @@ impl VersyxDeskWorkbench {
             .map(|s| s.live_tab_count())
             .unwrap_or(0);
         if live_now >= MAX_CONCURRENT_SHELLS_PER_CLIENT {
+            let max_s =
+                i18n::format_integer(lang.locale, MAX_CONCURRENT_SHELLS_PER_CLIENT as u64);
             self.show_toast(
-                format!(
-                    "Maximum {MAX_CONCURRENT_SHELLS_PER_CLIENT} simultaneous shell tabs reached"
-                ),
+                i18n::t_fmt(lang, MsgKey::StateToastShellMaxTabs, &[("max", &max_s)]),
                 "warning",
                 cx,
             );
@@ -19049,9 +21251,14 @@ impl VersyxDeskWorkbench {
             .map(|s| s.live_tab_count())
             .unwrap_or(0);
         if live_now >= MAX_CONCURRENT_SHELLS_PER_CLIENT {
+            let lang = self.resolved_language;
+            let max_s =
+                i18n::format_integer(lang.locale, MAX_CONCURRENT_SHELLS_PER_CLIENT as u64);
             self.show_toast(
-                format!(
-                    "Close a live shell tab first (max {MAX_CONCURRENT_SHELLS_PER_CLIENT} simultaneous tabs)"
+                i18n::t_fmt(
+                    lang,
+                    MsgKey::StateToastShellCloseTabFirst,
+                    &[("max", &max_s)],
                 ),
                 "warning",
                 cx,
@@ -19245,12 +21452,21 @@ impl VersyxDeskWorkbench {
         else {
             return;
         };
+        let lang = self.resolved_language;
         if text.is_empty() {
-            self.show_toast("Shell screen is empty", "info", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastShellScreenEmpty).into_owned(),
+                "info",
+                cx,
+            );
             return;
         }
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-        self.show_toast("Copied shell output to clipboard", "info", cx);
+        self.show_toast(
+            i18n::t(lang, MsgKey::StateToastShellCopied).into_owned(),
+            "info",
+            cx,
+        );
         cx.notify();
     }
 
@@ -19288,6 +21504,7 @@ impl VersyxDeskWorkbench {
             return;
         }
         let expected_sid = sid.clone();
+        let lang = self.resolved_language;
         let rt = self.tokio_rt.clone();
         let paste_lock = self.shell_paste_lock.clone();
         let weak = cx.entity().downgrade();
@@ -19298,7 +21515,14 @@ impl VersyxDeskWorkbench {
                     sess.send_shell_input_async(shell_id, bytes).await
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("Shell paste failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrShellPasteTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
             if let Err(err) = res {
                 let _ = weak.update(cx, |this, cx| {
                     if this.vault_status.locked
@@ -19482,14 +21706,19 @@ impl VersyxDeskWorkbench {
         if self.vault_status.locked {
             return;
         }
+        let lang = self.resolved_language;
         let Some(sess) = self.active_session.clone() else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         let info = sess.get_info();
         if info.protocol != HostProtocol::Native {
             self.show_toast(
-                "Remote File Browser is only available on Versyx Native sessions",
+                i18n::t(lang, MsgKey::StateToastFbNativeOnly).into_owned(),
                 "warning",
                 cx,
             );
@@ -19563,6 +21792,7 @@ impl VersyxDeskWorkbench {
         self.file_browser_pending_delete = None;
         cx.notify();
 
+        let lang = self.resolved_language;
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -19587,7 +21817,14 @@ impl VersyxDeskWorkbench {
                     Ok::<_, String>((roots, listing))
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("Remote browse failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrRemoteBrowseTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
 
             let _ = weak.update(cx, |this, cx| {
                 if !this.file_browser_open
@@ -19647,13 +21884,21 @@ impl VersyxDeskWorkbench {
         self.file_browser_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
 
+        let lang = self.resolved_language;
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let res = rt
                 .spawn(async move { sess.browse_remote_dir(&path).await })
                 .await
-                .unwrap_or_else(|e| Err(format!("Remote directory listing failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrRemoteDirListTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
             let _ = weak.update(cx, |this, cx| {
                 if !this.file_browser_open
                     || this.vault_status.locked
@@ -19714,15 +21959,21 @@ impl VersyxDeskWorkbench {
             .value()
             .trim()
             .to_string();
+        let lang = self.resolved_language;
         if name.is_empty() {
-            self.file_browser_error = Some("Enter a folder name first.".into());
+            self.file_browser_error =
+                Some(i18n::t(lang, MsgKey::StateErrFbEnterFolderName).into_owned());
             cx.notify();
             return;
         }
         let expected_sid = sess.id.clone();
         self.file_browser_req_gen = self.file_browser_req_gen.wrapping_add(1);
         let req_gen = self.file_browser_req_gen;
-        self.file_browser_busy_op = Some(format!("Creating folder \"{name}\"…"));
+        self.file_browser_busy_op = Some(i18n::t_fmt(
+            lang,
+            MsgKey::StateFbBusyCreatingFolder,
+            &[("name", &name)],
+        ));
         self.file_browser_error = None;
         cx.notify();
 
@@ -19733,7 +21984,14 @@ impl VersyxDeskWorkbench {
             let res = rt
                 .spawn(async move { sess.create_remote_dir(&parent, &name).await })
                 .await
-                .unwrap_or_else(|e| Err(format!("Create folder failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrCreateFolderTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
             let _ = cx.update_window(win_handle, |_, window, cx| {
                 let _ = weak.update(cx, |this, cx| {
                     if !this.file_browser_open
@@ -19803,11 +22061,16 @@ impl VersyxDeskWorkbench {
             cx.notify();
             return;
         }
+        let lang = self.resolved_language;
         let full_path = crate::file_browser::join_windows_child_path(&parent, &old_name);
         let expected_sid = sess.id.clone();
         self.file_browser_req_gen = self.file_browser_req_gen.wrapping_add(1);
         let req_gen = self.file_browser_req_gen;
-        self.file_browser_busy_op = Some(format!("Renaming \"{old_name}\"…"));
+        self.file_browser_busy_op = Some(i18n::t_fmt(
+            lang,
+            MsgKey::StateFbBusyRenaming,
+            &[("name", &old_name)],
+        ));
         self.file_browser_error = None;
         cx.notify();
 
@@ -19818,7 +22081,14 @@ impl VersyxDeskWorkbench {
             let res = rt
                 .spawn(async move { sess.rename_remote_entry(&full_path, &new_name).await })
                 .await
-                .unwrap_or_else(|e| Err(format!("Rename failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrRenameTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
             let _ = cx.update_window(win_handle, |_, window, cx| {
                 let _ = weak.update(cx, |this, cx| {
                     if !this.file_browser_open
@@ -19871,11 +22141,16 @@ impl VersyxDeskWorkbench {
         ) else {
             return;
         };
+        let lang = self.resolved_language;
         let full_path = crate::file_browser::join_windows_child_path(&parent, &name);
         let expected_sid = sess.id.clone();
         self.file_browser_req_gen = self.file_browser_req_gen.wrapping_add(1);
         let req_gen = self.file_browser_req_gen;
-        self.file_browser_busy_op = Some(format!("Deleting \"{name}\"…"));
+        self.file_browser_busy_op = Some(i18n::t_fmt(
+            lang,
+            MsgKey::StateFbBusyDeleting,
+            &[("name", &name)],
+        ));
         self.file_browser_error = None;
         cx.notify();
 
@@ -19886,7 +22161,14 @@ impl VersyxDeskWorkbench {
             let res = rt
                 .spawn(async move { sess.delete_remote_entry(&full_path).await })
                 .await
-                .unwrap_or_else(|e| Err(format!("Delete failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrDeleteTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
             let _ = cx.update_window(win_handle, |_, window, cx| {
                 let _ = weak.update(cx, |this, cx| {
                     if !this.file_browser_open
@@ -19941,7 +22223,9 @@ impl VersyxDeskWorkbench {
 
     pub fn set_privacy_curtain_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let Some(ref s) = self.active_session else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::SidebarChatToastConnectFirst).into_owned();
+            self.show_toast(msg, "warning", cx);
             return;
         };
         let sid = s.id.clone();
@@ -19977,7 +22261,9 @@ impl VersyxDeskWorkbench {
     ) {
         if let Some(sid) = self.active_session_id.clone() {
             self.end_session(&sid, window, cx);
-            self.show_toast("Cancelled connection approval request", "info", cx);
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::StateToastKnockCancelled).into_owned();
+            self.show_toast(msg, "info", cx);
         }
     }
 
@@ -20049,11 +22335,12 @@ impl VersyxDeskWorkbench {
         select_file: bool,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.resolved_language;
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { open_path_in_explorer_sync(&path, select_file) })
+                .spawn(async move { open_path_in_explorer_sync(&path, select_file, lang) })
                 .await;
             if let Err(err) = res {
                 let _ = weak.update(cx, |this, cx| {
@@ -20206,7 +22493,10 @@ impl VersyxDeskWorkbench {
             _ => {}
         }
         self.sanitized_config = CONFIG_STORE.get_sanitized_config();
-        self.provider_banner = Some((BannerKind::Info, "Saved API key cleared.".into()));
+        self.provider_banner = Some((
+            BannerKind::Info,
+            i18n::t(self.resolved_language, MsgKey::StateBannerApiKeyCleared).into_owned(),
+        ));
         cx.notify();
     }
 
@@ -20262,7 +22552,10 @@ impl VersyxDeskWorkbench {
 
     pub fn refresh_openai_compat_models(&mut self, show_feedback: bool, cx: &mut Context<Self>) {
         if show_feedback {
-            self.provider_banner = Some((BannerKind::Info, "Fetching models from endpoint…".into()));
+            self.provider_banner = Some((
+                BannerKind::Info,
+                i18n::t(self.resolved_language, MsgKey::StateBannerFetchingModels).into_owned(),
+            ));
             cx.notify();
         }
         let rt = self.tokio_rt.clone();
@@ -20279,17 +22572,23 @@ impl VersyxDeskWorkbench {
                     this.openai_compat_custom_model_mode = false;
                 }
                 if show_feedback {
+                    let lang = this.resolved_language;
                     if let Some(err) = res.error {
                         this.provider_banner = Some((BannerKind::Error, err));
                     } else if count > 0 {
                         this.provider_banner = Some((
                             BannerKind::Success,
-                            format!("Discovered {count} model{} from endpoint.", if count == 1 { "" } else { "s" }),
+                            i18n::t_plural(
+                                lang,
+                                MsgKey::StateBannerDiscoveredModels,
+                                count as u64,
+                                &[],
+                            ),
                         ));
                     } else {
                         this.provider_banner = Some((
                             BannerKind::Info,
-                            "Endpoint reachable, but /models returned 0 entries — enter a custom model ID below.".into(),
+                            i18n::t(lang, MsgKey::StateBannerNoModelsReturned).into_owned(),
                         ));
                     }
                 }
@@ -20416,7 +22715,10 @@ impl VersyxDeskWorkbench {
             return;
         }
         self.provider_testing = true;
-        self.provider_banner = Some((BannerKind::Info, "Testing provider connection…".into()));
+        self.provider_banner = Some((
+            BannerKind::Info,
+            i18n::t(self.resolved_language, MsgKey::StateBannerTestingConnection).into_owned(),
+        ));
         cx.notify();
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
@@ -20465,7 +22767,9 @@ impl VersyxDeskWorkbench {
             }
             let _ = CONFIG_STORE.delete_host(host_id);
             self.refresh_all_snapshots(cx);
-            self.show_toast("Removed saved Windows target", "info", cx);
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::StateToastRemovedTarget).into_owned();
+            self.show_toast(msg, "info", cx);
         } else {
             self.pending_delete_host =
                 Some((host_id.to_string(), now + Duration::from_millis(3500)));
@@ -20503,8 +22807,13 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.resolved_language;
         let Some(ref _sess) = self.active_session else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         self.exit_side_by_side_monitors(window, cx);
@@ -20520,7 +22829,7 @@ impl VersyxDeskWorkbench {
             self.sanitized_config.ui = CONFIG_STORE.set_show_overlays(true);
         }
 
-        let (resolved_target, initial_name, preseeded_rect, placeholder) = match target {
+        let (resolved_target, initial_name, preseeded_rect, placeholder_key) = match target {
             ViewportDrawTarget::SavedRegion { editing_name } => {
                 if let Some(orig_name) = editing_name
                     && let Some(reg) = self
@@ -20540,7 +22849,7 @@ impl VersyxDeskWorkbench {
                         },
                         reg.name.clone(),
                         Some(rect),
-                        "Region name (e.g. chat_input)",
+                        MsgKey::StatePhDrawRegionName,
                     )
                 } else {
                     let existing: Vec<String> = self
@@ -20552,7 +22861,7 @@ impl VersyxDeskWorkbench {
                         ViewportDrawTarget::SavedRegion { editing_name: None },
                         suggest_unique_overlay_name("region", &existing),
                         None,
-                        "Region name (e.g. chat_input)",
+                        MsgKey::StatePhDrawRegionName,
                     )
                 }
             }
@@ -20568,7 +22877,7 @@ impl VersyxDeskWorkbench {
                         },
                         z.name,
                         rect,
-                        "Protected zone name (e.g. taskbar_power)",
+                        MsgKey::StatePhDrawZoneName,
                     )
                 } else {
                     let existing: Vec<String> = self
@@ -20581,7 +22890,7 @@ impl VersyxDeskWorkbench {
                         ViewportDrawTarget::new_protected_zone(),
                         suggest_unique_overlay_name("zone", &existing),
                         None,
-                        "Protected zone name (e.g. taskbar_power)",
+                        MsgKey::StatePhDrawZoneName,
                     )
                 }
             }
@@ -20608,11 +22917,12 @@ impl VersyxDeskWorkbench {
                     ViewportDrawTarget::RegionWatcher,
                     initial,
                     self.watcher_draft_region,
-                    "Watcher name (e.g. build_output)",
+                    MsgKey::StatePhWatcherName,
                 )
             }
         };
 
+        let placeholder = i18n::t(lang, placeholder_key).into_owned();
         self.draw_name_input.update(cx, |st, cx| {
             st.set_placeholder(placeholder, window, cx);
             st.set_value(initial_name.clone(), window, cx);
@@ -20763,8 +23073,13 @@ impl VersyxDeskWorkbench {
                 .update(cx, |st, cx| st.focus(window, cx));
             cx.notify();
         } else {
+            let min_s = MIN_DRAW_RECT_PX.to_string();
             self.show_toast(
-                format!("Drag at least {MIN_DRAW_RECT_PX}×{MIN_DRAW_RECT_PX} px to define a rectangle"),
+                i18n::t_fmt(
+                    self.resolved_language,
+                    MsgKey::StateToastDrawMinRect,
+                    &[("min", &min_s)],
+                ),
                 "warning",
                 cx,
             );
@@ -20808,8 +23123,13 @@ impl VersyxDeskWorkbench {
         let Some(draw) = self.viewport_draw.clone() else {
             return;
         };
+        let lang = self.resolved_language;
         let Some(rect) = draw.draft_rect else {
-            self.show_toast("Drag a rectangle on the desktop first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastDrawRectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         let name = self.draw_name_input.read(cx).value().trim().to_string();
@@ -20820,10 +23140,11 @@ impl VersyxDeskWorkbench {
                     .get_host(&host_id)
                     .and_then(|h| h.saved_regions)
                     .unwrap_or_default();
-                let delete_old = match validate_saved_region_commit(
+                let delete_old = match validate_saved_region_commit_localized(
                     &existing_regions,
                     editing_name.as_deref(),
                     &name,
+                    lang,
                 ) {
                     Ok(old) => old,
                     Err(msg) => {
@@ -20879,10 +23200,21 @@ impl VersyxDeskWorkbench {
                         if !self.has_active_overlay() {
                             window.focus(&self.viewport_focus, cx);
                         }
+                        let w_s = rect.width.to_string();
+                        let h_s = rect.height.to_string();
+                        let x_s = rect.x.to_string();
+                        let y_s = rect.y.to_string();
                         self.show_toast(
-                            format!(
-                                "Saved region \"{name}\" ({}×{} @ {},{})",
-                                rect.width, rect.height, rect.x, rect.y
+                            i18n::t_fmt(
+                                lang,
+                                MsgKey::StateToastSavedRegionCoords,
+                                &[
+                                    ("name", &name),
+                                    ("width", &w_s),
+                                    ("height", &h_s),
+                                    ("x", &x_s),
+                                    ("y", &y_s),
+                                ],
                             ),
                             "info",
                             cx,
@@ -20899,11 +23231,12 @@ impl VersyxDeskWorkbench {
                     .get_host(&host_id)
                     .and_then(|h| h.guardrails)
                     .unwrap_or_default();
-                let resolved_idx = match validate_protected_zone_commit(
+                let resolved_idx = match validate_protected_zone_commit_localized(
                     &current.protected_zones,
                     editing_index,
                     editing_original.as_ref(),
                     &name,
+                    lang,
                 ) {
                     Ok(ix) => ix,
                     Err(msg) => {
@@ -20940,10 +23273,21 @@ impl VersyxDeskWorkbench {
                         if !self.has_active_overlay() {
                             window.focus(&self.viewport_focus, cx);
                         }
+                        let w_s = rect.width.to_string();
+                        let h_s = rect.height.to_string();
+                        let x_s = rect.x.to_string();
+                        let y_s = rect.y.to_string();
                         self.show_toast(
-                            format!(
-                                "Protected zone \"{name}\" saved ({}×{} @ {},{})",
-                                rect.width, rect.height, rect.x, rect.y
+                            i18n::t_fmt(
+                                lang,
+                                MsgKey::StateToastSavedZoneCoords,
+                                &[
+                                    ("name", &name),
+                                    ("width", &w_s),
+                                    ("height", &h_s),
+                                    ("x", &x_s),
+                                    ("y", &y_s),
+                                ],
                             ),
                             "info",
                             cx,
@@ -20971,10 +23315,20 @@ impl VersyxDeskWorkbench {
                 self.sidebar_tab = SidebarTab::Controls;
                 self.viewport_draw = None;
                 self.hovered_overlay = None;
+                let w_s = rect.width.to_string();
+                let h_s = rect.height.to_string();
+                let x_s = rect.x.to_string();
+                let y_s = rect.y.to_string();
                 self.show_toast(
-                    format!(
-                        "Watch region captured ({}×{} @ {},{}) — configure trigger & click Arm Watcher",
-                        rect.width, rect.height, rect.x, rect.y
+                    i18n::t_fmt(
+                        lang,
+                        MsgKey::StateToastWatchRegionCaptured,
+                        &[
+                            ("width", &w_s),
+                            ("height", &h_s),
+                            ("x", &x_s),
+                            ("y", &y_s),
+                        ],
                     ),
                     "info",
                     cx,
@@ -21006,15 +23360,33 @@ impl VersyxDeskWorkbench {
             if !self.vault_status.locked {
                 // `next_alerts` is ordered newest-first; iterate `.rev()` so toasts fire oldest -> newest
                 // and `DesktopNotifier::last_session_id` points to the newest alert in the batch!
+                let lang = self.resolved_language;
                 for alert in next_alerts.iter().rev() {
                     if alert.notify_toast && self.seen_toast_alert_ids.insert(alert.alert_id.clone())
                     {
-                        let title = format!("VersyxDesk · {}", alert.host_name);
+                        let title = i18n::t_fmt(
+                            lang,
+                            MsgKey::StateNotifyWatcherTitle,
+                            &[("host", &alert.host_name)],
+                        );
                         let body = match alert.ocr_snippet.as_deref().filter(|s| !s.is_empty()) {
-                            Some(snip) => {
-                                format!("{}: {} ({snip})", alert.watcher_name, alert.summary)
-                            }
-                            None => format!("{}: {}", alert.watcher_name, alert.summary),
+                            Some(snip) => i18n::t_fmt(
+                                lang,
+                                MsgKey::StateNotifyWatcherBodySnip,
+                                &[
+                                    ("watcher", &alert.watcher_name),
+                                    ("summary", &alert.summary),
+                                    ("snippet", snip),
+                                ],
+                            ),
+                            None => i18n::t_fmt(
+                                lang,
+                                MsgKey::StateNotifyWatcherBody,
+                                &[
+                                    ("watcher", &alert.watcher_name),
+                                    ("summary", &alert.summary),
+                                ],
+                            ),
                         };
                         self.desktop_notifier
                             .notify(title, body, alert.session_id.clone());
@@ -21044,7 +23416,11 @@ impl VersyxDeskWorkbench {
             width: reg.width.max(1),
             height: reg.height.max(1),
         };
-        let suggested = format!("Watch {}", reg.name);
+        let suggested = i18n::t_fmt(
+            self.resolved_language,
+            MsgKey::StateWatcherSuggestedName,
+            &[("name", &reg.name)],
+        );
         self.watcher_draft_region = Some(rect);
         self.watcher_draft_region_name = Some(reg.name.clone());
         self.watcher_form_error = None;
@@ -21059,14 +23435,16 @@ impl VersyxDeskWorkbench {
 
     pub fn submit_create_region_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _tokio_guard = self.tokio_rt.enter();
+        let lang = self.resolved_language;
         let Some(sid) = self.active_session_id.clone() else {
-            self.watcher_form_error = Some("Connect to a Windows target first.".into());
+            self.watcher_form_error =
+                Some(i18n::t(lang, MsgKey::StateErrWatcherConnectFirst).into_owned());
             cx.notify();
             return;
         };
         let Some(rect) = self.watcher_draft_region else {
             self.watcher_form_error =
-                Some("Click \"Draw on Canvas\" or \"Watch\" on a Saved Region first.".into());
+                Some(i18n::t(lang, MsgKey::StateErrWatcherDrawRegionFirst).into_owned());
             cx.notify();
             return;
         };
@@ -21131,7 +23509,11 @@ impl VersyxDeskWorkbench {
                 self.control_inputs
                     .watcher_ocr_pattern
                     .update(cx, |st, cx| st.set_value(String::new(), window, cx));
-                self.show_toast(format!("Armed Region Watcher \"{}\"", w.name), "info", cx);
+                self.show_toast(
+                    i18n::t_fmt(lang, MsgKey::StateToastWatcherArmed, &[("name", &w.name)]),
+                    "info",
+                    cx,
+                );
                 self.refresh_all_snapshots(cx);
             }
             Err(err) => {
@@ -21150,8 +23532,20 @@ impl VersyxDeskWorkbench {
     ) {
         if let Some(updated) = REGION_WATCHER_MANAGER.toggle_watcher(session_id, watcher_id, action)
         {
+            let lang = self.resolved_language;
+            let status_key = match updated.status {
+                RegionWatcherStatus::Armed => MsgKey::SidebarCtrlRwStatusArmed,
+                RegionWatcherStatus::Paused => MsgKey::SidebarAgentStatusPaused,
+                RegionWatcherStatus::Triggered => MsgKey::SidebarCtrlRwStatusTriggered,
+                RegionWatcherStatus::Error => MsgKey::SidebarCtrlRwStatusError,
+            };
+            let status_lbl = i18n::t(lang, status_key);
             self.show_toast(
-                format!("Watcher \"{}\" → {:?}", updated.name, updated.status),
+                i18n::t_fmt(
+                    lang,
+                    MsgKey::StateToastWatcherStatusChanged,
+                    &[("name", &updated.name), ("status", status_lbl.as_ref())],
+                ),
                 "info",
                 cx,
             );
@@ -21208,15 +23602,24 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn add_saved_region(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         let Some(ref s) = self.active_session else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         let host_id = s.host.id.clone();
         let get = |ent: &Entity<InputState>| ent.read(cx).value().to_string();
         let name = get(&self.control_inputs.region_name).trim().to_string();
         if name.is_empty() {
-            self.show_toast("Enter a region name first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastEnterRegionName).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         let x = get(&self.control_inputs.region_x).trim().parse::<u32>().unwrap_or(0);
@@ -21240,7 +23643,12 @@ impl VersyxDeskWorkbench {
             _ => None,
         };
         let delete_old = if let Some(ref orig) = editing_name {
-            match validate_saved_region_commit(&existing_regions, Some(orig.as_str()), &name) {
+            match validate_saved_region_commit_localized(
+                &existing_regions,
+                Some(orig.as_str()),
+                &name,
+                lang,
+            ) {
                 Ok(old) => old,
                 Err(msg) => {
                     self.show_toast(msg, "warning", cx);
@@ -21292,7 +23700,11 @@ impl VersyxDeskWorkbench {
                 }
                 self.hovered_overlay = None;
                 self.refresh_all_snapshots(cx);
-                self.show_toast(format!("Saved region \"{name}\""), "info", cx);
+                self.show_toast(
+                    i18n::t_fmt(lang, MsgKey::StateToastSavedRegion, &[("name", &name)]),
+                    "info",
+                    cx,
+                );
             }
             Err(e) => self.show_toast(e, "warning", cx),
         }
@@ -21300,7 +23712,9 @@ impl VersyxDeskWorkbench {
 
     pub fn toggle_blocked_hotkey(&mut self, sig: &str, cx: &mut Context<Self>) {
         let Some(ref s) = self.active_session else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::SidebarChatToastConnectFirst).into_owned();
+            self.show_toast(msg, "warning", cx);
             return;
         };
         let normalized = normalize_hotkey_signature(sig);
@@ -21327,15 +23741,24 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn add_protected_zone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         let Some(ref s) = self.active_session else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         let host_id = s.host.id.clone();
         let get = |ent: &Entity<InputState>| ent.read(cx).value().to_string();
         let name = get(&self.control_inputs.zone_name).trim().to_string();
         if name.is_empty() {
-            self.show_toast("Enter a protected zone name first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastEnterZoneName).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         let x = get(&self.control_inputs.zone_x).trim().parse::<i32>().unwrap_or(0);
@@ -21361,11 +23784,12 @@ impl VersyxDeskWorkbench {
             }) => (*editing_index, editing_original.clone()),
             _ => (None, None),
         };
-        let resolved_idx = match validate_protected_zone_commit(
+        let resolved_idx = match validate_protected_zone_commit_localized(
             &current.protected_zones,
             editing_index,
             editing_original.as_ref(),
             &name,
+            lang,
         ) {
             Ok(ix) => ix,
             Err(msg) => {
@@ -21397,7 +23821,11 @@ impl VersyxDeskWorkbench {
         }
         self.hovered_overlay = None;
         self.refresh_all_snapshots(cx);
-        self.show_toast(format!("Protected zone \"{name}\" saved"), "info", cx);
+        self.show_toast(
+            i18n::t_fmt(lang, MsgKey::StateToastSavedZone, &[("name", &name)]),
+            "info",
+            cx,
+        );
     }
 
     pub fn remove_protected_zone(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -21434,8 +23862,13 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn add_blocked_hotkey(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         let Some(ref s) = self.active_session else {
-            self.show_toast("Connect to a Windows target first", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::SidebarChatToastConnectFirst).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         };
         let hk = self
@@ -21447,7 +23880,11 @@ impl VersyxDeskWorkbench {
             .to_string();
         let norm = normalize_hotkey_signature(hk.as_str());
         if norm.is_empty() {
-            self.show_toast("Enter a hotkey combo (e.g. win+x)", "warning", cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::StateToastEnterBlockedHotkey).into_owned(),
+                "warning",
+                cx,
+            );
             return;
         }
         let mut current = CONFIG_STORE
@@ -21466,7 +23903,11 @@ impl VersyxDeskWorkbench {
             .blocked_hotkey
             .update(cx, |st, cx| st.set_value(String::new(), window, cx));
         self.refresh_all_snapshots(cx);
-        self.show_toast(format!("Blocked hotkey \"{norm}\""), "info", cx);
+        self.show_toast(
+            i18n::t_fmt(lang, MsgKey::StateToastBlockedHotkey, &[("hotkey", &norm)]),
+            "info",
+            cx,
+        );
     }
 
     /// Persists the current draft inputs for `provider` into `CONFIG_STORE` without switching
@@ -21611,31 +24052,20 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn save_provider_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (provider, msg) = match self.providers_subtab {
-            ProvidersSubTab::Anthropic => (
-                ProviderId::Anthropic,
-                "Anthropic settings saved and set active.",
-            ),
-            ProvidersSubTab::OpenAISub => (
-                ProviderId::OpenAISub,
-                "OpenAI Sub settings saved and set active.",
-            ),
-            ProvidersSubTab::Gemini => (
-                ProviderId::Gemini,
-                "Google Gemini settings saved and set active.",
-            ),
+        let lang = self.resolved_language;
+        let (provider, prov_key) = match self.providers_subtab {
+            ProvidersSubTab::Anthropic => (ProviderId::Anthropic, MsgKey::SidebarProvCardAnthropicTitle),
+            ProvidersSubTab::OpenAISub => (ProviderId::OpenAISub, MsgKey::SidebarProvCardOpenAiSubTitle),
+            ProvidersSubTab::Gemini => (ProviderId::Gemini, MsgKey::SidebarProvCardGeminiTitle),
             ProvidersSubTab::OpenAICompat => (
                 ProviderId::OpenAICompat,
-                "OpenAI-Compatible settings saved and set active.",
+                MsgKey::SidebarProvCompatTitle,
             ),
             ProvidersSubTab::LocalHarness => (
                 ProviderId::LocalHarness,
-                "Local Harness settings saved and set active.",
+                MsgKey::SidebarProvCardHarnessTitle,
             ),
-            ProvidersSubTab::Ollama => (
-                ProviderId::Ollama,
-                "Local Ollama settings saved and set active.",
-            ),
+            ProvidersSubTab::Ollama => (ProviderId::Ollama, MsgKey::SidebarProvCardOllamaTitle),
         };
         if let Err(err) = self.persist_provider_draft(provider, window, cx) {
             self.provider_banner = Some((BannerKind::Error, err));
@@ -21644,7 +24074,13 @@ impl VersyxDeskWorkbench {
         }
         let _ = CONFIG_STORE.update_agent_defaults(json!({ "activeProvider": provider }));
 
-        self.provider_banner = Some((BannerKind::Success, msg.to_string()));
+        let prov_name = i18n::t(lang, prov_key);
+        let msg = i18n::t_fmt(
+            lang,
+            MsgKey::StateBannerProviderSavedActive,
+            &[("provider", prov_name.as_ref())],
+        );
+        self.provider_banner = Some((BannerKind::Success, msg));
         self.refresh_all_snapshots(cx);
         self.trigger_discovery(cx);
         if provider == ProviderId::OpenAICompat {
@@ -21699,36 +24135,12 @@ impl VersyxDeskWorkbench {
             .iter()
             .filter(|f| f.status == FleetDispatchStatus::Running)
             .count();
-
-        let mut parts = Vec::new();
-        if session_count > 0 {
-            parts.push(format!(
-                "{session_count} active remote session{}",
-                if session_count == 1 { "" } else { "s" }
-            ));
-        }
-        if active_agent_count > 0 {
-            parts.push(format!(
-                "{active_agent_count} active AI agent run{}",
-                if active_agent_count == 1 { "" } else { "s" }
-            ));
-        }
-        if active_fleet_count > 0 {
-            parts.push(format!(
-                "{active_fleet_count} Fleet Playbook dispatch{}",
-                if active_fleet_count == 1 { "" } else { "es" }
-            ));
-        }
-        if parts.is_empty() {
-            None
-        } else {
-            let joined = match parts.len() {
-                1 => parts.remove(0),
-                2 => format!("{} and {}", parts[0], parts[1]),
-                _ => format!("{}, {}, and {}", parts[0], parts[1], parts[2]),
-            };
-            Some(format!("{joined} in progress."))
-        }
+        format_active_work_warning_summary(
+            self.resolved_language,
+            session_count,
+            active_agent_count,
+            active_fleet_count,
+        )
     }
 
     pub fn refresh_install_eligibility_async(&self, cx: &mut Context<Self>) {
@@ -21814,6 +24226,7 @@ impl VersyxDeskWorkbench {
         self.update_state = UpdateUiState::Checking;
         cx.notify();
 
+        let lang = self.resolved_language;
         let rt = self.tokio_rt.clone();
         let current_ver = versyxdesk_core::core_version().to_string();
         let cached_etag = self.update_etag.clone();
@@ -21832,7 +24245,14 @@ impl VersyxDeskWorkbench {
                     .await
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("Update check task failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrUpdateCheckTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
 
             let _ = weak.update(cx, |this, cx| {
                 if this.update_check_generation != check_gen {
@@ -21980,8 +24400,13 @@ impl VersyxDeskWorkbench {
                         // Cancelled explicitly by `cancel_update_download`.
                     }
                     Err(join_err) => {
+                        let e_s = join_err.to_string();
                         this.update_state = UpdateUiState::Error {
-                            message: format!("Update download task failed: {join_err}"),
+                            message: i18n::t_fmt(
+                                this.resolved_language,
+                                MsgKey::StateErrUpdateDownloadTaskFailed,
+                                &[("error", &e_s)],
+                            ),
                             release: Some(release_for_done),
                         };
                         cx.notify();
@@ -22058,11 +24483,18 @@ impl VersyxDeskWorkbench {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| match res {
-                Ok(()) => this.show_toast(
-                    format!("Saved verified EXE to {}", dest_path.display()),
-                    "success",
-                    cx,
-                ),
+                Ok(()) => {
+                    let path_s = dest_path.display().to_string();
+                    this.show_toast(
+                        i18n::t_fmt(
+                            this.resolved_language,
+                            MsgKey::StateToastSavedVerifiedExe,
+                            &[("path", &path_s)],
+                        ),
+                        "success",
+                        cx,
+                    );
+                }
                 Err(err) => this.show_toast(err, "error", cx),
             });
         })
@@ -22082,7 +24514,11 @@ impl VersyxDeskWorkbench {
             window.focus(&self.viewport_focus, cx);
         }
         self.show_toast(
-            format!("Skipped v{version} — open Help menu anytime to check again"),
+            i18n::t_fmt(
+                self.resolved_language,
+                MsgKey::StateToastSkippedUpdate,
+                &[("version", &version)],
+            ),
             "info",
             cx,
         );
@@ -22440,12 +24876,15 @@ impl VersyxDeskWorkbench {
         self.hosts = CONFIG_STORE.list_public_hosts();
         self.sync_provider_inputs_from_config(window, cx);
         self.playbooks = CONFIG_STORE.list_playbooks(None);
+        let unlocked_ui = CONFIG_STORE.get_ui_preferences();
+        self.apply_language_state(unlocked_ui.language, window, cx);
         self.refresh_all_snapshots(cx);
         if self.probe_host_reachability && self.active_session.is_none() {
             self.refresh_host_reachability_async(false, cx);
         }
         self.trigger_discovery(cx);
-        self.show_toast("Security vault unlocked", "success", cx);
+        let msg = i18n::t(self.resolved_language, MsgKey::StateToastVaultUnlocked).into_owned();
+        self.show_toast(msg, "success", cx);
         cx.notify();
     }
 
@@ -22453,6 +24892,8 @@ impl VersyxDeskWorkbench {
         if self.vault_unlock_busy {
             return;
         }
+        let lang = self.resolved_language;
+        let hello_prompt = i18n::t(lang, MsgKey::StateHelloPromptUnlock).into_owned();
         self.vault_unlock_busy = true;
         self.vault_unlock_error = None;
         self.vault_action_gen = self.vault_action_gen.wrapping_add(1);
@@ -22466,11 +24907,18 @@ impl VersyxDeskWorkbench {
         cx.spawn(async move |_, cx| {
             let outcome = rt
                 .spawn_blocking(move || {
-                    verify_windows_hello(hwnd, "Unlock VersyxDesk Security Vault")?;
+                    verify_windows_hello(hwnd, &hello_prompt)?;
                     CONFIG_STORE.unlock_vault_after_windows_hello()
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("Unlock task failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrUnlockTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
 
             let _ = cx.update_window(win_handle, |_, window, cx| {
                 let _ = weak.update(cx, |this, cx| {
@@ -22499,6 +24947,7 @@ impl VersyxDeskWorkbench {
         if self.vault_unlock_busy {
             return;
         }
+        let lang = self.resolved_language;
         let pass = zeroize::Zeroizing::new(
             self.vault_unlock_passphrase_input
                 .read(cx)
@@ -22506,7 +24955,8 @@ impl VersyxDeskWorkbench {
                 .to_string(),
         );
         if pass.is_empty() {
-            self.vault_unlock_error = Some("Enter your Master Passphrase to unlock.".into());
+            self.vault_unlock_error =
+                Some(i18n::t(lang, MsgKey::StateErrVaultEnterPassphrase).into_owned());
             cx.notify();
             return;
         }
@@ -22525,7 +24975,14 @@ impl VersyxDeskWorkbench {
             let outcome = rt
                 .spawn_blocking(move || CONFIG_STORE.unlock_vault_with_passphrase(&pass))
                 .await
-                .unwrap_or_else(|e| Err(format!("Unlock task failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrUnlockTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
 
             let _ = cx.update_window(win_handle, |_, window, cx| {
                 let _ = weak.update(cx, |this, cx| {
@@ -22550,6 +25007,7 @@ impl VersyxDeskWorkbench {
         if self.vault_save_busy {
             return;
         }
+        let lang = self.resolved_language;
         let target_mode = self.vault_draft_mode;
         let auto_lock = self.vault_draft_auto_lock_minutes;
         let disconnect_on_lock = self.vault_draft_disconnect_on_lock;
@@ -22578,7 +25036,8 @@ impl VersyxDeskWorkbench {
                     return;
                 }
                 if *new_pass != *confirm_pass {
-                    self.vault_config_error = Some("Passphrases do not match.".into());
+                    self.vault_config_error =
+                        Some(i18n::t(lang, MsgKey::StateErrVaultPassphraseMismatch).into_owned());
                     cx.notify();
                     return;
                 }
@@ -22599,6 +25058,8 @@ impl VersyxDeskWorkbench {
         let already_hello = self.vault_status.mode == VaultLockMode::WindowsHello;
         let already_hello_quick = self.vault_status.allow_windows_hello_unlock;
         let already_pass = self.vault_status.mode == VaultLockMode::Passphrase;
+        let hello_enable_prompt = i18n::t(lang, MsgKey::StateHelloPromptEnableLock).into_owned();
+        let hello_quick_prompt = i18n::t(lang, MsgKey::StateHelloPromptQuickUnlock).into_owned();
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
         cx.notify();
@@ -22609,19 +25070,13 @@ impl VersyxDeskWorkbench {
                     VaultLockMode::DpapiOnly => CONFIG_STORE.configure_vault_dpapi_only(),
                     VaultLockMode::WindowsHello => {
                         if !already_hello {
-                            verify_windows_hello(
-                                hwnd,
-                                "Confirm Windows Hello to enable VersyxDesk Vault Lock",
-                            )?;
+                            verify_windows_hello(hwnd, &hello_enable_prompt)?;
                         }
                         CONFIG_STORE.configure_vault_windows_hello(auto_lock, disconnect_on_lock)
                     }
                     VaultLockMode::Passphrase => {
                         if hello_quick && !already_hello_quick {
-                            verify_windows_hello(
-                                hwnd,
-                                "Confirm Windows Hello quick-unlock for VersyxDesk Vault",
-                            )?;
+                            verify_windows_hello(hwnd, &hello_quick_prompt)?;
                         }
                         if already_pass && new_pass.is_empty() {
                             CONFIG_STORE.update_vault_preferences(
@@ -22640,7 +25095,14 @@ impl VersyxDeskWorkbench {
                     }
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("Vault configuration failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrVaultConfigTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
 
             let _ = weak.update(cx, |this, cx| {
                 if this.vault_action_gen != my_gen {
@@ -22657,7 +25119,12 @@ impl VersyxDeskWorkbench {
                         this.vault_draft_disconnect_on_lock =
                             this.vault_status.disconnect_sessions_on_lock;
                         this.last_user_activity = Instant::now();
-                        this.show_toast("Security Vault settings saved", "success", cx);
+                        let msg = i18n::t(
+                            this.resolved_language,
+                            MsgKey::StateToastVaultSettingsSaved,
+                        )
+                        .into_owned();
+                        this.show_toast(msg, "success", cx);
                     }
                     Err(err) => {
                         this.vault_config_error = Some(err);
@@ -22675,6 +25142,7 @@ impl VersyxDeskWorkbench {
         if self.backup_export_busy {
             return;
         }
+        let lang = self.resolved_language;
         let pass = zeroize::Zeroizing::new(
             self.backup_export_passphrase_input
                 .read(cx)
@@ -22693,7 +25161,8 @@ impl VersyxDeskWorkbench {
             return;
         }
         if *pass != *confirm {
-            self.backup_export_error = Some("Backup passphrases do not match.".into());
+            self.backup_export_error =
+                Some(i18n::t(lang, MsgKey::StateErrBackupPassphraseMismatch).into_owned());
             cx.notify();
             return;
         }
@@ -22755,7 +25224,14 @@ impl VersyxDeskWorkbench {
                     Ok::<usize, String>(bytes.len())
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("Backup export worker failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrBackupExportTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
 
             let _ = cx.update_window(win_handle, |_, window, cx| {
                 let _ = weak.update(cx, |this, cx| {
@@ -22773,11 +25249,16 @@ impl VersyxDeskWorkbench {
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| dest_path.display().to_string());
+                            let kb_s = i18n::format_decimal(
+                                this.resolved_language.locale,
+                                (size_bytes as f64) / 1024.0,
+                                1,
+                            );
                             this.show_toast(
-                                format!(
-                                    "Exported encrypted backup {} ({:.1} KB)",
-                                    fname,
-                                    (size_bytes as f64) / 1024.0
+                                i18n::t_fmt(
+                                    this.resolved_language,
+                                    MsgKey::StateToastBackupExported,
+                                    &[("name", &fname), ("kb", &kb_s)],
                                 ),
                                 "success",
                                 cx,
@@ -22802,7 +25283,11 @@ impl VersyxDeskWorkbench {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select .vxdbackup Archive".into()),
+            prompt: Some(
+                i18n::t(self.resolved_language, MsgKey::StatePromptSelectBackup)
+                    .into_owned()
+                    .into(),
+            ),
         });
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -22826,8 +25311,10 @@ impl VersyxDeskWorkbench {
         if self.backup_import_busy {
             return;
         }
+        let lang = self.resolved_language;
         let Some(path) = self.backup_import_path.clone() else {
-            self.backup_import_error = Some("Choose a .vxdbackup file first.".into());
+            self.backup_import_error =
+                Some(i18n::t(lang, MsgKey::StateErrBackupChooseFileFirst).into_owned());
             cx.notify();
             return;
         };
@@ -22838,7 +25325,8 @@ impl VersyxDeskWorkbench {
                 .to_string(),
         );
         if pass.is_empty() {
-            self.backup_import_error = Some("Enter the backup passphrase.".into());
+            self.backup_import_error =
+                Some(i18n::t(lang, MsgKey::StateErrBackupEnterPassphrase).into_owned());
             cx.notify();
             return;
         }
@@ -22860,7 +25348,14 @@ impl VersyxDeskWorkbench {
                     Ok::<BackupPreviewSummary, String>(dec.summary)
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("Backup preview worker failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrBackupPreviewTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
 
             let _ = weak.update(cx, |this, cx| {
                 if this.backup_action_gen != my_gen {
@@ -22885,8 +25380,10 @@ impl VersyxDeskWorkbench {
         if self.backup_import_busy {
             return;
         }
+        let lang = self.resolved_language;
         let Some(path) = self.backup_import_path.clone() else {
-            self.backup_import_error = Some("Choose a .vxdbackup file first.".into());
+            self.backup_import_error =
+                Some(i18n::t(lang, MsgKey::StateErrBackupChooseFileFirst).into_owned());
             cx.notify();
             return;
         };
@@ -22897,7 +25394,8 @@ impl VersyxDeskWorkbench {
                 .to_string(),
         );
         if pass.is_empty() {
-            self.backup_import_error = Some("Enter the backup passphrase.".into());
+            self.backup_import_error =
+                Some(i18n::t(lang, MsgKey::StateErrBackupEnterPassphrase).into_owned());
             cx.notify();
             return;
         }
@@ -22920,7 +25418,14 @@ impl VersyxDeskWorkbench {
                     CONFIG_STORE.apply_backup(dec.payload, mode)
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("Backup restore worker failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrBackupRestoreTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
 
             let _ = cx.update_window(win_handle, |_, window, cx| {
                 let _ = weak.update(cx, |this, cx| {
@@ -22952,6 +25457,7 @@ impl VersyxDeskWorkbench {
                                 this.audio_player
                                     .set_volume_percent(ui_prefs.audio_volume_percent);
                                 this.audio_player.set_muted(ui_prefs.audio_muted);
+                                this.apply_language_state(ui_prefs.language, window, cx);
                             }
                             this.refresh_all_snapshots(cx);
                             if !this.probe_host_reachability {
@@ -22965,13 +25471,24 @@ impl VersyxDeskWorkbench {
                             } else if this.active_session.is_none() {
                                 this.refresh_host_reachability_async(false, cx);
                             }
+                            let cur_lang = this.resolved_language;
+                            let hosts_part = i18n::t_plural(
+                                cur_lang,
+                                MsgKey::StateCountHosts,
+                                applied.hosts_imported as u64,
+                                &[],
+                            );
+                            let playbooks_part = i18n::t_plural(
+                                cur_lang,
+                                MsgKey::StateCountPlaybooks,
+                                applied.playbooks_imported as u64,
+                                &[],
+                            );
                             this.show_toast(
-                                format!(
-                                    "Restored {} host{} & {} playbook{} (re-sealed to Vault)",
-                                    applied.hosts_imported,
-                                    if applied.hosts_imported == 1 { "" } else { "s" },
-                                    applied.playbooks_imported,
-                                    if applied.playbooks_imported == 1 { "" } else { "s" },
+                                i18n::t_fmt(
+                                    cur_lang,
+                                    MsgKey::StateToastBackupRestored,
+                                    &[("hosts", &hosts_part), ("playbooks", &playbooks_part)],
                                 ),
                                 "success",
                                 cx,
@@ -22991,6 +25508,7 @@ impl VersyxDeskWorkbench {
     /// Probes the local embedded HTTP/MCP server (`/api/health` + `/mcp`) off the UI thread
     /// without ever exposing or logging `VERSYXDESK_API_TOKEN`.
     pub fn verify_mcp_engine(&mut self, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         self.mcp_verify_gen = self.mcp_verify_gen.wrapping_add(1);
         let my_gen = self.mcp_verify_gen;
         self.mcp_verify_state = McpVerifyState::Checking;
@@ -23004,7 +25522,14 @@ impl VersyxDeskWorkbench {
             let outcome = rt
                 .spawn(async move { probe_local_mcp_engine(&bind_host, port).await })
                 .await
-                .unwrap_or_else(|e| Err(format!("Verify task failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let e_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::StateErrVerifyTaskFailed,
+                        &[("error", &e_s)],
+                    ))
+                });
 
             let _ = weak.update(cx, |this, cx| {
                 if this.mcp_verify_gen != my_gen {
@@ -23041,7 +25566,9 @@ impl VersyxDeskWorkbench {
             },
         );
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(bundle.markdown));
-        self.show_toast("Copied sanitized diagnostics bundle", "info", cx);
+        let msg =
+            i18n::t(self.resolved_language, MsgKey::StateToastCopiedDiagnostics).into_owned();
+        self.show_toast(msg, "info", cx);
     }
 
     pub fn export_diagnostics_bundle(&mut self, cx: &mut Context<Self>) {
@@ -23073,7 +25600,15 @@ impl VersyxDeskWorkbench {
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| "diagnostics.md".into());
                     this.last_diagnostics_export = Some(path);
-                    this.show_toast(format!("Exported {fname}"), "success", cx);
+                    this.show_toast(
+                        i18n::t_fmt(
+                            this.resolved_language,
+                            MsgKey::StateToastExportedFile,
+                            &[("name", &fname)],
+                        ),
+                        "success",
+                        cx,
+                    );
                     cx.notify();
                 }
                 Err(err) => {
@@ -23087,7 +25622,8 @@ impl VersyxDeskWorkbench {
     pub fn copy_license_notices(&mut self, cx: &mut Context<Self>) {
         let bundle = versyxdesk_core::licenses::combined_license_bundle();
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(bundle));
-        self.show_toast("Copied complete license & third-party notices", "info", cx);
+        let msg = i18n::t(self.resolved_language, MsgKey::StateToastCopiedLicenses).into_owned();
+        self.show_toast(msg, "info", cx);
     }
 
     pub fn export_license_notices(&mut self, cx: &mut Context<Self>) {
@@ -23110,7 +25646,15 @@ impl VersyxDeskWorkbench {
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_else(|| "VersyxDesk-Licenses.txt".into());
                         this.last_licenses_export = Some(path);
-                        this.show_toast(format!("Exported {fname}"), "success", cx);
+                        this.show_toast(
+                            i18n::t_fmt(
+                                this.resolved_language,
+                                MsgKey::StateToastExportedFile,
+                                &[("name", &fname)],
+                            ),
+                            "success",
+                            cx,
+                        );
                         cx.notify();
                     }
                     Err(err) => {
@@ -23223,23 +25767,32 @@ impl VersyxDeskWorkbench {
 }
 
 /// Formats a file transfer byte limit consistently across controls copy and toasts (`2 GB`, `25 MB`).
-pub fn format_transfer_byte_limit(bytes: u64) -> String {
+pub fn format_transfer_byte_limit(bytes: u64, lang: ResolvedLanguage) -> String {
     const GIB: u64 = 1024 * 1024 * 1024;
     const MIB: u64 = 1024 * 1024;
     if bytes >= GIB {
         if bytes.is_multiple_of(GIB) {
-            format!("{} GB", bytes / GIB)
+            format!("{} GB", i18n::format_integer(lang.locale, bytes / GIB))
         } else {
-            format!("{:.1} GB", bytes as f64 / GIB as f64)
+            format!(
+                "{} GB",
+                i18n::format_decimal(lang.locale, bytes as f64 / GIB as f64, 1)
+            )
         }
     } else if bytes >= MIB {
         if bytes.is_multiple_of(MIB) {
-            format!("{} MB", bytes / MIB)
+            format!("{} MB", i18n::format_integer(lang.locale, bytes / MIB))
         } else {
-            format!("{:.1} MB", bytes as f64 / MIB as f64)
+            format!(
+                "{} MB",
+                i18n::format_decimal(lang.locale, bytes as f64 / MIB as f64, 1)
+            )
         }
     } else {
-        format!("{} KB", bytes.div_ceil(1024))
+        format!(
+            "{} KB",
+            i18n::format_integer(lang.locale, bytes.div_ceil(1024))
+        )
     }
 }
 
@@ -23334,7 +25887,11 @@ fn explorer_select_raw_arg(path: &std::path::Path) -> String {
 
 /// Opens a directory or reveals a specific file in Windows Explorer (blocking helper — always call
 /// from a background executor, never synchronously inside a GPUI `cx.update` borrow).
-fn open_path_in_explorer_sync(path: &std::path::Path, select_file: bool) -> Result<(), String> {
+fn open_path_in_explorer_sync(
+    path: &std::path::Path,
+    select_file: bool,
+    lang: ResolvedLanguage,
+) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -23348,7 +25905,10 @@ fn open_path_in_explorer_sync(path: &std::path::Path, select_file: bool) -> Resu
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map(|_| ())
-                .map_err(|e| format!("Could not open Explorer: {e}"))
+                .map_err(|e| {
+                    let err_s = e.to_string();
+                    i18n::t_fmt(lang, MsgKey::StateErrOpenExplorer, &[("error", &err_s)])
+                })
         } else {
             let target_dir = if select_file {
                 path.parent().unwrap_or(path)
@@ -23364,12 +25924,15 @@ fn open_path_in_explorer_sync(path: &std::path::Path, select_file: bool) -> Resu
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map(|_| ())
-                .map_err(|e| format!("Could not open folder: {e}"))
+                .map_err(|e| {
+                    let err_s = e.to_string();
+                    i18n::t_fmt(lang, MsgKey::StateErrOpenFolder, &[("error", &err_s)])
+                })
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (path, select_file);
+        let _ = (path, select_file, lang);
         Ok(())
     }
 }
@@ -23500,6 +26063,49 @@ pub(crate) fn apply_transfers_cleared(
     let before = transfers.len();
     transfers.retain(|t| !t.status.is_terminal() || !transfer_ids.contains(&t.transfer_id));
     transfers.len() != before
+}
+
+pub(crate) fn format_active_work_warning_summary(
+    lang: versyxdesk_core::i18n::ResolvedLanguage,
+    session_count: usize,
+    active_agent_count: usize,
+    active_fleet_count: usize,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if session_count > 0 {
+        parts.push(versyxdesk_core::i18n::t_plural(
+            lang,
+            versyxdesk_core::i18n::MsgKey::ModalUpdateActiveWorkSessions,
+            session_count as u64,
+            &[],
+        ));
+    }
+    if active_agent_count > 0 {
+        parts.push(versyxdesk_core::i18n::t_plural(
+            lang,
+            versyxdesk_core::i18n::MsgKey::ModalUpdateActiveWorkAgents,
+            active_agent_count as u64,
+            &[],
+        ));
+    }
+    if active_fleet_count > 0 {
+        parts.push(versyxdesk_core::i18n::t_plural(
+            lang,
+            versyxdesk_core::i18n::MsgKey::ModalUpdateActiveWorkFleets,
+            active_fleet_count as u64,
+            &[],
+        ));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        let joined = parts.join(" · ");
+        Some(versyxdesk_core::i18n::t_fmt(
+            lang,
+            versyxdesk_core::i18n::MsgKey::ModalUpdateActiveWorkInProgress,
+            &[("items", joined.as_str())],
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -24300,5 +26906,229 @@ mod cursor_tests {
             list.iter().find(|t| t.transfer_id == 1).unwrap().batch_files_done,
             1
         );
+    }
+
+    #[test]
+    fn active_work_warning_summary_formats_singular_plural_and_pseudo_locale() {
+        use versyxdesk_core::i18n::ResolvedLanguage;
+        let en = ResolvedLanguage::ENGLISH;
+        let pseudo = ResolvedLanguage::pseudo();
+
+        assert_eq!(super::format_active_work_warning_summary(en, 0, 0, 0), None);
+        assert_eq!(
+            super::format_active_work_warning_summary(en, 1, 0, 0).as_deref(),
+            Some("1 active remote session in progress.")
+        );
+        assert_eq!(
+            super::format_active_work_warning_summary(en, 2, 1, 0).as_deref(),
+            Some("2 active remote sessions · 1 active AI agent run in progress.")
+        );
+        assert_eq!(
+            super::format_active_work_warning_summary(en, 1, 2, 3).as_deref(),
+            Some(
+                "1 active remote session · 2 active AI agent runs · 3 Fleet Playbook dispatches in progress."
+            )
+        );
+
+        let pseudo_msg = super::format_active_work_warning_summary(pseudo, 2, 1, 3)
+            .expect("pseudo summary");
+        assert!(pseudo_msg.contains('2'));
+        assert!(pseudo_msg.contains('1'));
+        assert!(pseudo_msg.contains('3'));
+        assert!(pseudo_msg.contains(" · "));
+        assert!(pseudo_msg.starts_with('[') && pseudo_msg.ends_with(']'));
+    }
+
+    #[test]
+    fn localized_region_zone_validators_and_token_placeholder_pseudolocalize() {
+        use versyxdesk_core::i18n::ResolvedLanguage;
+        use versyxdesk_core::types::{ProtectedZone, SavedRegion};
+
+        let en = ResolvedLanguage::ENGLISH;
+        let pseudo = ResolvedLanguage::pseudo();
+
+        let region = SavedRegion {
+            name: "Toolbar".into(),
+            description: None,
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 40,
+        };
+        let en_empty = super::validate_saved_region_commit_localized(
+            std::slice::from_ref(&region),
+            None,
+            " ",
+            en,
+        )
+        .expect_err("empty region name");
+        let ps_empty = super::validate_saved_region_commit_localized(
+            std::slice::from_ref(&region),
+            None,
+            " ",
+            pseudo,
+        )
+        .expect_err("empty region name pseudo");
+        assert!(ps_empty.starts_with('[') && ps_empty.ends_with(']'));
+        assert_ne!(en_empty, ps_empty);
+
+        let ps_dup = super::validate_saved_region_commit_localized(
+            &[region],
+            None,
+            "toolbar",
+            pseudo,
+        )
+        .expect_err("duplicate region");
+        assert!(ps_dup.contains("Toolbar"));
+        assert!(ps_dup.starts_with('[') && ps_dup.ends_with(']'));
+
+        let zone = ProtectedZone {
+            name: "Admin Panel".into(),
+            x: 10,
+            y: 10,
+            width: 100,
+            height: 80,
+        };
+        let ps_zone_dup = super::validate_protected_zone_commit_localized(
+            &[zone],
+            None,
+            None,
+            "admin panel",
+            pseudo,
+        )
+        .expect_err("duplicate zone");
+        assert!(ps_zone_dup.contains("Admin Panel"));
+        assert!(ps_zone_dup.starts_with('[') && ps_zone_dup.ends_with(']'));
+
+        let en_tok = super::native_token_placeholder(en);
+        let ps_tok = super::native_token_placeholder(pseudo);
+        assert!(en_tok.contains("VXD-"));
+        assert!(en_tok.contains("VersyxDesk-Host.exe"));
+        assert!(ps_tok.contains("VersyxDesk-Host.exe"));
+        assert!(ps_tok.starts_with('[') && ps_tok.ends_with(']'));
+        assert_ne!(en_tok, ps_tok);
+
+        assert_eq!(super::format_transfer_byte_limit(2 * 1024 * 1024 * 1024, en), "2 GB");
+        assert_eq!(super::format_transfer_byte_limit(25 * 1024 * 1024, en), "25 MB");
+        let de = ResolvedLanguage::new(versyxdesk_core::i18n::Locale::De);
+        assert_eq!(
+            super::format_transfer_byte_limit(1536 * 1024 * 1024, de),
+            "1,5 GB"
+        );
+    }
+
+    #[test]
+    fn windows_ime_composition_defers_workbench_keystroke_interception() {
+        use super::{
+            CommandPaletteNavAction, ComposerPopoverNavAction, KeyModsSnapshot,
+            resolve_command_palette_key, resolve_composer_popover_key,
+            should_intercept_chrome_f6, should_intercept_composer_submit_chord,
+            should_intercept_global_escape, should_intercept_picker_enter,
+        };
+
+        let plain = KeyModsSnapshot::default();
+        let ctrl = KeyModsSnapshot {
+            control: true,
+            secondary: true,
+            ..Default::default()
+        };
+        let shift = KeyModsSnapshot {
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl_alt = KeyModsSnapshot {
+            control: true,
+            alt: true,
+            secondary: true,
+            ..Default::default()
+        };
+
+        // 1. Global Escape: cancels IME pre-edit when composing, intercepts when idle; ignores non-Esc.
+        assert!(should_intercept_global_escape("escape", false));
+        assert!(should_intercept_global_escape("Escape", false));
+        assert!(!should_intercept_global_escape("escape", true));
+        assert!(!should_intercept_global_escape("enter", false));
+
+        // 2. Chrome F6: Japanese MS-IME uses F6 for Hiragana conversion — defer while composing.
+        assert!(should_intercept_chrome_f6("f6", plain, false, false));
+        assert!(should_intercept_chrome_f6("F6", shift, false, false));
+        assert!(!should_intercept_chrome_f6("f6", plain, false, true));
+        assert!(!should_intercept_chrome_f6("f6", plain, true, false));
+        assert!(!should_intercept_chrome_f6("f6", ctrl, false, false));
+        assert!(!should_intercept_chrome_f6("f7", plain, false, false));
+
+        // 3. SessionOverflowPicker / NewSessionPicker Enter: defer candidate confirmation to IME.
+        assert!(should_intercept_picker_enter("enter", plain, true, false));
+        assert!(should_intercept_picker_enter("Return", plain, true, false));
+        assert!(!should_intercept_picker_enter("enter", plain, true, true));
+        assert!(!should_intercept_picker_enter("enter", plain, false, false));
+        assert!(!should_intercept_picker_enter("enter", ctrl, true, false));
+        assert!(!should_intercept_picker_enter("escape", plain, true, false));
+
+        // 4. Command Palette navigation (`Up`/`Down`/`Ctrl+P`/`Ctrl+N`/`Enter`): defer all while composing.
+        assert_eq!(
+            resolve_command_palette_key("up", plain, true, false),
+            Some(CommandPaletteNavAction::Up)
+        );
+        assert_eq!(
+            resolve_command_palette_key("p", ctrl, true, false),
+            Some(CommandPaletteNavAction::Up)
+        );
+        assert_eq!(
+            resolve_command_palette_key("arrowdown", plain, true, false),
+            Some(CommandPaletteNavAction::Down)
+        );
+        assert_eq!(
+            resolve_command_palette_key("n", ctrl, true, false),
+            Some(CommandPaletteNavAction::Down)
+        );
+        assert_eq!(
+            resolve_command_palette_key("enter", plain, true, false),
+            Some(CommandPaletteNavAction::Execute)
+        );
+        assert_eq!(resolve_command_palette_key("enter", ctrl, true, false), None);
+        assert_eq!(resolve_command_palette_key("up", plain, false, false), None);
+        for (k, m) in [("up", plain), ("down", plain), ("enter", plain), ("p", ctrl), ("n", ctrl)] {
+            assert_eq!(
+                resolve_command_palette_key(k, m, true, true),
+                None,
+                "Command Palette key {k:?} must defer while IME is composing"
+            );
+        }
+
+        // 5. Agent Chat `/` & `@` popover (`Up`/`Down`/`Tab`/`Enter`): defer while composing or modified.
+        assert_eq!(
+            resolve_composer_popover_key("arrowup", plain, true, false),
+            Some(ComposerPopoverNavAction::Up)
+        );
+        assert_eq!(
+            resolve_composer_popover_key("down", plain, true, false),
+            Some(ComposerPopoverNavAction::Down)
+        );
+        assert_eq!(
+            resolve_composer_popover_key("tab", plain, true, false),
+            Some(ComposerPopoverNavAction::Accept)
+        );
+        assert_eq!(
+            resolve_composer_popover_key("enter", plain, true, false),
+            Some(ComposerPopoverNavAction::Accept)
+        );
+        assert_eq!(resolve_composer_popover_key("tab", shift, true, false), None);
+        assert_eq!(resolve_composer_popover_key("enter", plain, false, false), None);
+        for k in ["up", "down", "tab", "enter", "return"] {
+            assert_eq!(
+                resolve_composer_popover_key(k, plain, true, true),
+                None,
+                "Composer popover key {k:?} must defer while IME is composing"
+            );
+        }
+
+        // 6. Composer `Ctrl+Enter` submit chord: fires when focused & idle, defers while composing.
+        assert!(should_intercept_composer_submit_chord("enter", ctrl, true, false));
+        assert!(should_intercept_composer_submit_chord("Return", ctrl, true, false));
+        assert!(!should_intercept_composer_submit_chord("enter", ctrl, true, true));
+        assert!(!should_intercept_composer_submit_chord("enter", plain, true, false));
+        assert!(!should_intercept_composer_submit_chord("enter", ctrl_alt, true, false));
+        assert!(!should_intercept_composer_submit_chord("enter", ctrl, false, false));
     }
 }

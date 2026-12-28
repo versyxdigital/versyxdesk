@@ -23,8 +23,10 @@ pub use titlebar::render_titlebar;
 
 use crate::state::{RecordingUiPhase, TakeoverUiState, VersyxDeskWorkbench};
 use crate::theme::ScaleMode;
+use std::borrow::Cow;
+use versyxdesk_core::i18n::{self, MsgKey, ResolvedLanguage};
 use versyxdesk_core::types::{
-    ActiveTransportKind, ControlMode, HostProtocol, RdpMonitorLayoutPreset, SessionInfo,
+    ActiveTransportKind, ControlMode, HostProtocol, RdpMonitorLayoutPreset, SessionInfo, TokenRole,
     VaultLockMode,
 };
 
@@ -41,9 +43,26 @@ pub enum AudioUiTone {
     Muted,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioUiState {
+    Idle,
+    Connecting,
+    NotApplicable,
+    Unavailable,
+    LegacyHost,
+    Disabled,
+    BlockedOnHost,
+    VolumeZero,
+    Muted,
+    Standby,
+    Starting,
+    Live,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioUiSummary {
-    pub badge: &'static str,
+    pub state: AudioUiState,
+    pub badge: String,
     pub tone: AudioUiTone,
     pub is_audible: bool,
     pub legacy_host: bool,
@@ -55,10 +74,12 @@ pub fn audio_ui_status(
     info: Option<&SessionInfo>,
     muted: bool,
     volume_percent: u8,
+    lang: ResolvedLanguage,
 ) -> AudioUiSummary {
     let Some(info) = info else {
         return AudioUiSummary {
-            badge: "Idle",
+            state: AudioUiState::Idle,
+            badge: i18n::t(lang, MsgKey::CommonIdle).into_owned(),
             tone: AudioUiTone::Muted,
             is_audible: false,
             legacy_host: false,
@@ -67,7 +88,8 @@ pub fn audio_ui_status(
     };
     if !info.connected {
         return AudioUiSummary {
-            badge: "Connecting…",
+            state: AudioUiState::Connecting,
+            badge: i18n::t(lang, MsgKey::CommonConnecting).into_owned(),
             tone: AudioUiTone::Muted,
             is_audible: false,
             legacy_host: false,
@@ -76,20 +98,20 @@ pub fn audio_ui_status(
     }
     if matches!(info.protocol, HostProtocol::Sandbox | HostProtocol::Vnc) {
         return AudioUiSummary {
-            badge: "N/A",
+            state: AudioUiState::NotApplicable,
+            badge: i18n::t(lang, MsgKey::CommonNotApplicable).into_owned(),
             tone: AudioUiTone::Muted,
             is_audible: false,
             legacy_host: false,
-            detail: Some(
-                "Remote system audio is supported on Versyx Native and Direct RDP.".to_string(),
-            ),
+            detail: Some(i18n::t(lang, MsgKey::ChromeAudioDetailSupported).into_owned()),
         };
     }
     let is_rdp = info.protocol == HostProtocol::Rdp;
     if !info.audio_supported {
         if is_rdp {
             return AudioUiSummary {
-                badge: "Unavailable",
+                state: AudioUiState::Unavailable,
+                badge: i18n::t(lang, MsgKey::CommonUnavailable).into_owned(),
                 tone: AudioUiTone::Warn,
                 is_audible: false,
                 legacy_host: false,
@@ -97,70 +119,97 @@ pub fn audio_ui_status(
                     info.audio_status_message
                         .clone()
                         .unwrap_or_else(|| {
-                            "Remote RDP server did not enable audio redirection.".into()
+                            i18n::t(lang, MsgKey::ChromeAudioDetailRdpNoRedir).into_owned()
                         }),
                 ),
             };
         }
         return AudioUiSummary {
-            badge: "Host < v0.1.7",
+            state: AudioUiState::LegacyHost,
+            badge: i18n::t(lang, MsgKey::ChromeAudioBadgeHostLegacy).into_owned(),
             tone: AudioUiTone::Warn,
             is_audible: false,
             legacy_host: true,
-            detail: Some(
-                "Update VersyxDesk-Host to v0.1.7+ on the remote PC to enable system audio."
-                    .to_string(),
-            ),
+            detail: Some(i18n::t(lang, MsgKey::ChromeAudioDetailUpdateHost).into_owned()),
         };
     }
     if !info.audio_allowed {
         return AudioUiSummary {
-            badge: if is_rdp { "Disabled" } else { "Blocked on host" },
+            state: if is_rdp {
+                AudioUiState::Disabled
+            } else {
+                AudioUiState::BlockedOnHost
+            },
+            badge: i18n::t(
+                lang,
+                if is_rdp {
+                    MsgKey::CommonDisabled
+                } else {
+                    MsgKey::ChromeAudioBadgeBlocked
+                },
+            )
+            .into_owned(),
             tone: AudioUiTone::Warn,
             is_audible: false,
             legacy_host: false,
             detail: Some(info.audio_status_message.clone().unwrap_or_else(|| {
-                if is_rdp {
-                    "Enable Audio in Edit Host and reconnect to open RDP audio playback."
-                        .to_string()
-                } else {
-                    "Re-enable System audio in the remote VersyxDesk Host card.".to_string()
-                }
+                i18n::t(
+                    lang,
+                    if is_rdp {
+                        MsgKey::ChromeAudioDetailRdpEnable
+                    } else {
+                        MsgKey::ChromeAudioDetailHostEnable
+                    },
+                )
+                .into_owned()
             })),
         };
     }
     if !muted && volume_percent == 0 {
         return AudioUiSummary {
-            badge: "Volume 0%",
+            state: AudioUiState::VolumeZero,
+            badge: i18n::t(lang, MsgKey::ChromeAudioBadgeVolumeZero).into_owned(),
             tone: AudioUiTone::Muted,
             is_audible: false,
             legacy_host: false,
             detail: (!info.audio_streaming).then(|| {
-                if is_rdp {
-                    "RDP audio playback silenced at 0% volume.".into()
-                } else {
-                    "Audio stream paused — zero audio bandwidth used at 0% volume.".into()
-                }
+                i18n::t(
+                    lang,
+                    if is_rdp {
+                        MsgKey::ChromeAudioDetailRdpZero
+                    } else {
+                        MsgKey::ChromeAudioDetailNativeZero
+                    },
+                )
+                .into_owned()
             }),
         };
     }
     if muted || !info.audio_streaming {
         return AudioUiSummary {
-            badge: "Muted",
+            state: AudioUiState::Muted,
+            badge: i18n::t(lang, MsgKey::CommonMuted).into_owned(),
             tone: AudioUiTone::Muted,
             is_audible: false,
             legacy_host: false,
-            detail: Some(if is_rdp {
-                "RDP audio playback muted locally.".into()
-            } else {
-                "Audio stream paused — zero audio bandwidth used while muted.".into()
-            }),
+            detail: Some(
+                i18n::t(
+                    lang,
+                    if is_rdp {
+                        MsgKey::ChromeAudioDetailRdpMuted
+                    } else {
+                        MsgKey::ChromeAudioDetailNativeMuted
+                    },
+                )
+                .into_owned(),
+            ),
         };
     }
     if !info.audio_active {
         if let Some(ref msg) = info.audio_status_message {
             return AudioUiSummary {
-                badge: "Unavailable",
+                state: AudioUiState::Unavailable,
+                badge: i18n::t(lang, MsgKey::CommonUnavailable).into_owned(),
                 tone: AudioUiTone::Warn,
                 is_audible: false,
                 legacy_host: false,
@@ -168,19 +217,47 @@ pub fn audio_ui_status(
             };
         }
         return AudioUiSummary {
-            badge: if is_rdp { "Standby" } else { "Starting…" },
+            state: if is_rdp {
+                AudioUiState::Standby
+            } else {
+                AudioUiState::Starting
+            },
+            badge: i18n::t(
+                lang,
+                if is_rdp {
+                    MsgKey::CommonStandby
+                } else {
+                    MsgKey::CommonStarting
+                },
+            )
+            .into_owned(),
             tone: AudioUiTone::Muted,
             is_audible: false,
             legacy_host: false,
-            detail: Some(if is_rdp {
-                "RDPSND channel ready — waiting for remote Windows RDP audio…".into()
-            } else {
-                "Waiting for remote Windows audio capture to start…".into()
-            }),
+            detail: Some(
+                i18n::t(
+                    lang,
+                    if is_rdp {
+                        MsgKey::ChromeAudioDetailRdpStandby
+                    } else {
+                        MsgKey::ChromeAudioDetailNativeStarting
+                    },
+                )
+                .into_owned(),
+            ),
         };
     }
     AudioUiSummary {
-        badge: if is_rdp { "RDP Audio" } else { "48 kHz Opus" },
+        state: AudioUiState::Live,
+        badge: i18n::t(
+            lang,
+            if is_rdp {
+                MsgKey::ChromeAudioBadgeRdp
+            } else {
+                MsgKey::ChromeAudioBadgeOpus
+            },
+        )
+        .into_owned(),
         tone: AudioUiTone::Live,
         is_audible: true,
         legacy_host: false,
@@ -205,24 +282,41 @@ pub fn audio_popover_controls_enabled(
 pub fn audio_topbar_button_presentation(
     audio_ui: &AudioUiSummary,
     volume_percent: u8,
+    lang: ResolvedLanguage,
 ) -> (bool, String) {
     let show_speaker_icon = audio_ui.is_audible
-        || matches!(audio_ui.badge, "Connecting…" | "Starting…" | "Standby");
+        || matches!(
+            audio_ui.state,
+            AudioUiState::Connecting | AudioUiState::Starting | AudioUiState::Standby
+        );
     let tip_text = if audio_ui.legacy_host {
-        "Remote host update needed for audio (v0.1.7+)".to_string()
+        i18n::t(lang, MsgKey::ChromeAudioTipLegacy).into_owned()
     } else if audio_ui.tone == AudioUiTone::Warn {
-        format!(
-            "Remote audio {} — click for details",
-            audio_ui.badge.to_ascii_lowercase()
+        i18n::t_fmt(
+            lang,
+            MsgKey::ChromeAudioTipWarn,
+            &[("status", audio_ui.badge.as_str())],
         )
     } else if audio_ui.is_audible {
-        format!("Mute remote audio ({volume_percent}%) · Right-click for volume")
-    } else if audio_ui.badge == "Standby" {
-        "Remote audio: Standby — click to mute · Right-click for volume".to_string()
-    } else if matches!(audio_ui.badge, "Connecting…" | "Starting…") {
-        format!("Remote audio: {}", audio_ui.badge)
+        let vol = volume_percent.to_string();
+        i18n::t_fmt(lang, MsgKey::ChromeAudioTipMute, &[("volume", vol.as_str())])
+    } else if audio_ui.state == AudioUiState::Standby {
+        i18n::t(lang, MsgKey::ChromeAudioTipStandby).into_owned()
+    } else if matches!(
+        audio_ui.state,
+        AudioUiState::Connecting | AudioUiState::Starting
+    ) {
+        i18n::t_fmt(
+            lang,
+            MsgKey::ChromeAudioTipStatus,
+            &[("status", audio_ui.badge.as_str())],
+        )
     } else {
-        format!("Unmute remote audio ({}) · Right-click for volume", audio_ui.badge)
+        i18n::t_fmt(
+            lang,
+            MsgKey::ChromeAudioTipUnmute,
+            &[("status", audio_ui.badge.as_str())],
+        )
     };
     (show_speaker_icon, tip_text)
 }
@@ -245,10 +339,28 @@ pub fn rtt_tone(rtt_ms: Option<u32>) -> RttTone {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DegradedReason {
+    HighLatency,
+    PacketLoss,
+    VideoDegraded,
+}
+
+impl DegradedReason {
+    pub fn localized_label(self, lang: ResolvedLanguage) -> Cow<'static, str> {
+        let key = match self {
+            Self::HighLatency => MsgKey::ChromeHealthHighLatency,
+            Self::PacketLoss => MsgKey::ChromeHealthPacketLoss,
+            Self::VideoDegraded => MsgKey::ChromeHealthVideoDegraded,
+        };
+        i18n::t(lang, key)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionHealthState {
     Connected,
-    Degraded { reason: &'static str },
+    Degraded { reason: DegradedReason },
     Reconnecting { attempt: u32, max_attempts: u32 },
     Connecting,
     Offline,
@@ -257,7 +369,7 @@ pub enum ConnectionHealthState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionHealthSummary {
     pub state: ConnectionHealthState,
-    pub status_badge: &'static str,
+    pub status_badge: String,
     pub full_label: String,
     pub compact_label: String,
     pub is_alert: bool,
@@ -270,34 +382,44 @@ pub fn evaluate_connection_health(
     info: &SessionInfo,
     is_connecting: bool,
     quic_loss_delta: u64,
+    lang: ResolvedLanguage,
 ) -> ConnectionHealthSummary {
     if !info.connected {
         if let Some(ref rec) = info.reconnect {
+            let att = rec.attempt.to_string();
+            let max = rec.max_attempts.to_string();
+            let badge = i18n::t(lang, MsgKey::CommonReconnecting).into_owned();
             return ConnectionHealthSummary {
                 state: ConnectionHealthState::Reconnecting {
                     attempt: rec.attempt,
                     max_attempts: rec.max_attempts,
                 },
-                status_badge: "Reconnecting",
-                full_label: format!("Reconnecting {}/{}", rec.attempt, rec.max_attempts),
-                compact_label: "Reconnecting".to_string(),
+                status_badge: badge.clone(),
+                full_label: i18n::t_fmt(
+                    lang,
+                    MsgKey::ChromeHealthReconnectingProgress,
+                    &[("attempt", att.as_str()), ("max", max.as_str())],
+                ),
+                compact_label: badge,
                 is_alert: true,
             };
         }
         if is_connecting {
+            let lbl = i18n::t(lang, MsgKey::CommonConnecting).into_owned();
             return ConnectionHealthSummary {
                 state: ConnectionHealthState::Connecting,
-                status_badge: "Connecting",
-                full_label: "Connecting…".to_string(),
-                compact_label: "Connecting…".to_string(),
+                status_badge: lbl.clone(),
+                full_label: lbl.clone(),
+                compact_label: lbl,
                 is_alert: true,
             };
         }
+        let off = i18n::t(lang, MsgKey::CommonOffline).into_owned();
         return ConnectionHealthSummary {
             state: ConnectionHealthState::Offline,
-            status_badge: "Offline",
-            full_label: "Offline".to_string(),
-            compact_label: "Offline".to_string(),
+            status_badge: off.clone(),
+            full_label: off.clone(),
+            compact_label: off,
             is_alert: true,
         };
     }
@@ -306,24 +428,26 @@ pub fn evaluate_connection_health(
     if info.protocol == HostProtocol::Native {
         if let Some(tel) = info.telemetry {
             if tel.rtt_ms.is_some_and(|ms| ms >= 120) {
+                let lbl = DegradedReason::HighLatency.localized_label(lang).into_owned();
                 return ConnectionHealthSummary {
                     state: ConnectionHealthState::Degraded {
-                        reason: "High latency",
+                        reason: DegradedReason::HighLatency,
                     },
-                    status_badge: "Degraded",
-                    full_label: "High latency".to_string(),
-                    compact_label: "High latency".to_string(),
+                    status_badge: i18n::t(lang, MsgKey::CommonDegraded).into_owned(),
+                    full_label: lbl.clone(),
+                    compact_label: lbl,
                     is_alert: true,
                 };
             }
             if quic_loss_delta >= 5 {
+                let lbl = DegradedReason::PacketLoss.localized_label(lang).into_owned();
                 return ConnectionHealthSummary {
                     state: ConnectionHealthState::Degraded {
-                        reason: "Packet loss",
+                        reason: DegradedReason::PacketLoss,
                     },
-                    status_badge: "Degraded",
-                    full_label: "Packet loss".to_string(),
-                    compact_label: "Packet loss".to_string(),
+                    status_badge: i18n::t(lang, MsgKey::CommonDegraded).into_owned(),
+                    full_label: lbl.clone(),
+                    compact_label: lbl,
                     is_alert: true,
                 };
             }
@@ -333,28 +457,29 @@ pub fn evaluate_connection_health(
             .as_deref()
             .is_some_and(|d| d.to_ascii_lowercase().contains("error") || d.to_ascii_lowercase().contains("fallback"))
         {
+            let deg = i18n::t(lang, MsgKey::CommonDegraded).into_owned();
             return ConnectionHealthSummary {
                 state: ConnectionHealthState::Degraded {
-                    reason: "Video degraded",
+                    reason: DegradedReason::VideoDegraded,
                 },
-                status_badge: "Degraded",
-                full_label: "Video degraded".to_string(),
-                compact_label: "Degraded".to_string(),
+                status_badge: deg.clone(),
+                full_label: DegradedReason::VideoDegraded.localized_label(lang).into_owned(),
+                compact_label: deg,
                 is_alert: true,
             };
         }
     }
 
-    let transport_short = match (info.protocol, info.active_transport, info.ssh_jump_via.is_some()) {
-        (HostProtocol::Sandbox, _, _) => "Sandbox",
-        (HostProtocol::Rdp, _, true) => "RDP · SSH",
-        (HostProtocol::Rdp, _, false) => "RDP",
-        (HostProtocol::Vnc, _, true) => "VNC · SSH",
-        (HostProtocol::Vnc, _, false) => "VNC",
-        (HostProtocol::Native, _, true) | (HostProtocol::Native, Some(ActiveTransportKind::SshTcp), _) => "SSH",
-        (HostProtocol::Native, Some(ActiveTransportKind::Quic), false) => "QUIC",
-        (HostProtocol::Native, Some(ActiveTransportKind::Tcp), false) => "TCP",
-        (HostProtocol::Native, None, false) => "Native",
+    let transport_short: Cow<'static, str> = match (info.protocol, info.active_transport, info.ssh_jump_via.is_some()) {
+        (HostProtocol::Sandbox, _, _) => i18n::t(lang, MsgKey::CommonProtoSandbox),
+        (HostProtocol::Rdp, _, true) => Cow::Borrowed("RDP · SSH"),
+        (HostProtocol::Rdp, _, false) => Cow::Borrowed("RDP"),
+        (HostProtocol::Vnc, _, true) => Cow::Borrowed("VNC · SSH"),
+        (HostProtocol::Vnc, _, false) => Cow::Borrowed("VNC"),
+        (HostProtocol::Native, _, true) | (HostProtocol::Native, Some(ActiveTransportKind::SshTcp), _) => Cow::Borrowed("SSH"),
+        (HostProtocol::Native, Some(ActiveTransportKind::Quic), false) => Cow::Borrowed("QUIC"),
+        (HostProtocol::Native, Some(ActiveTransportKind::Tcp), false) => Cow::Borrowed("TCP"),
+        (HostProtocol::Native, None, false) => i18n::t(lang, MsgKey::CommonProtoNative),
     };
 
     let (full_label, compact_label) = match info.protocol {
@@ -362,25 +487,29 @@ pub fn evaluate_connection_health(
             if let Some(ms) = info.telemetry.and_then(|t| t.rtt_ms) {
                 (format!("{transport_short} {ms} ms"), format!("{ms} ms"))
             } else {
-                (transport_short.to_string(), "— ms".to_string())
+                (transport_short.into_owned(), "— ms".to_string())
             }
         }
         HostProtocol::Rdp | HostProtocol::Vnc => {
             if let Some(fps) = info.telemetry.map(|t| t.fps).filter(|f| *f > 0.0) {
                 (
-                    format!("{transport_short} {}", format_fps(fps)),
-                    transport_short.to_string(),
+                    format!("{transport_short} {}", format_fps_for_locale(fps, lang.locale)),
+                    transport_short.into_owned(),
                 )
             } else {
-                (transport_short.to_string(), transport_short.to_string())
+                let s = transport_short.into_owned();
+                (s.clone(), s)
             }
         }
-        HostProtocol::Sandbox => ("Sandbox".to_string(), "Sandbox".to_string()),
+        HostProtocol::Sandbox => {
+            let s = transport_short.into_owned();
+            (s.clone(), s)
+        }
     };
 
     ConnectionHealthSummary {
         state: ConnectionHealthState::Connected,
-        status_badge: "Connected",
+        status_badge: i18n::t(lang, MsgKey::CommonConnected).into_owned(),
         full_label,
         compact_label,
         is_alert: false,
@@ -388,24 +517,39 @@ pub fn evaluate_connection_health(
 }
 
 /// Formats stream throughput cleanly (`B/s`, `KB/s`, `MB/s`).
+#[allow(dead_code)]
 pub fn format_bandwidth(bytes_per_sec: u64) -> String {
+    format_bandwidth_for_locale(bytes_per_sec, i18n::Locale::En)
+}
+
+/// Locale-aware throughput formatter (`B/s`, `KB/s`, `MB/s`).
+pub fn format_bandwidth_for_locale(bytes_per_sec: u64, locale: i18n::Locale) -> String {
     if bytes_per_sec < 1024 {
         format!("{bytes_per_sec} B/s")
     } else if bytes_per_sec < 1024 * 1024 {
         format!("{} KB/s", (bytes_per_sec + 512) / 1024)
     } else {
-        format!("{:.1} MB/s", bytes_per_sec as f64 / (1024.0 * 1024.0))
+        format!(
+            "{} MB/s",
+            i18n::format_decimal(locale, bytes_per_sec as f64 / (1024.0 * 1024.0), 1)
+        )
     }
 }
 
 /// Formats live FPS cleanly (`0 fps`, `8.5 fps`, `60 fps`).
+#[allow(dead_code)]
 pub fn format_fps(fps: f32) -> String {
+    format_fps_for_locale(fps, i18n::Locale::En)
+}
+
+/// Locale-aware FPS formatter (`0 fps`, `8,5 fps`, `60 fps`).
+pub fn format_fps_for_locale(fps: f32, locale: i18n::Locale) -> String {
     if !fps.is_finite() || fps <= 0.0 {
         "0 fps".to_string()
     } else if fps >= 10.0 {
         format!("{} fps", fps.round() as u32)
     } else {
-        format!("{fps:.1} fps")
+        format!("{} fps", i18n::format_decimal(locale, f64::from(fps), 1))
     }
 }
 
@@ -419,64 +563,94 @@ pub fn format_recording_hms(duration_ms: u64) -> String {
 }
 
 /// Formats host physical RAM (`used_mb`, `total_mb`) in gigabytes (`8.0 / 16.0 GB`).
+#[allow(dead_code)]
 pub fn format_ram_gb(used_mb: u64, total_mb: u64) -> String {
+    format_ram_gb_for_locale(used_mb, total_mb, i18n::Locale::En)
+}
+
+/// Locale-aware host physical RAM formatter (`8,0 / 16,0 GB`).
+pub fn format_ram_gb_for_locale(used_mb: u64, total_mb: u64, locale: i18n::Locale) -> String {
     format!(
-        "{:.1} / {:.1} GB",
-        used_mb as f64 / 1024.0,
-        total_mb as f64 / 1024.0
+        "{} / {} GB",
+        i18n::format_decimal(locale, used_mb as f64 / 1024.0, 1),
+        i18n::format_decimal(locale, total_mb as f64 / 1024.0, 1)
     )
 }
 
 /// Formats clipboard PNG byte length (`312 KB PNG`, `1.8 MB PNG`).
+#[allow(dead_code)]
 pub fn format_clipboard_bytes(bytes_len: usize) -> String {
+    format_clipboard_bytes_for_locale(bytes_len, i18n::Locale::En)
+}
+
+/// Locale-aware clipboard PNG byte length formatter (`312 KB PNG`, `1,8 MB PNG`).
+pub fn format_clipboard_bytes_for_locale(bytes_len: usize, locale: i18n::Locale) -> String {
     if bytes_len < 1024 {
         format!("{bytes_len} B PNG")
     } else if bytes_len < 1024 * 1024 {
         format!("{} KB PNG", (bytes_len + 512) / 1024)
     } else {
-        format!("{:.1} MB PNG", bytes_len as f64 / (1024.0 * 1024.0))
+        format!(
+            "{} MB PNG",
+            i18n::format_decimal(locale, bytes_len as f64 / (1024.0 * 1024.0), 1)
+        )
     }
 }
 
-pub fn control_mode_label(mode: ControlMode) -> &'static str {
-    match mode {
-        ControlMode::Human => "Human",
-        ControlMode::Copilot => "Co-Pilot",
-        ControlMode::Autonomous => "Auto",
-        ControlMode::Watch => "Watch",
-    }
+pub fn control_mode_label(mode: ControlMode, lang: ResolvedLanguage) -> Cow<'static, str> {
+    let key = match mode {
+        ControlMode::Human => MsgKey::ChromeModeHuman,
+        ControlMode::Copilot => MsgKey::ChromeModeCopilot,
+        ControlMode::Autonomous => MsgKey::ChromeModeAuto,
+        ControlMode::Watch => MsgKey::ChromeModeWatch,
+    };
+    i18n::t(lang, key)
 }
 
-pub fn scale_mode_label(mode: ScaleMode) -> &'static str {
-    match mode {
-        ScaleMode::Fit => "Fit",
-        ScaleMode::Fill => "Fill",
-        ScaleMode::Native => "1:1",
-    }
+pub fn scale_mode_label(mode: ScaleMode, lang: ResolvedLanguage) -> Cow<'static, str> {
+    let key = match mode {
+        ScaleMode::Fit => MsgKey::ChromeScaleFit,
+        ScaleMode::Fill => MsgKey::ChromeScaleFill,
+        ScaleMode::Native => MsgKey::ChromeScaleNative,
+    };
+    i18n::t(lang, key)
+}
+
+pub fn localized_token_role(role: TokenRole, lang: ResolvedLanguage) -> Cow<'static, str> {
+    let key = match role {
+        TokenRole::Owner => MsgKey::CommonTokenRoleOwner,
+        TokenRole::SupportGuest => MsgKey::CommonTokenRoleSupportGuest,
+        TokenRole::AiAgent => MsgKey::CommonTokenRoleAiAgent,
+        TokenRole::ViewOnly => MsgKey::CommonTokenRoleViewOnly,
+        TokenRole::Custom => MsgKey::CommonTokenRoleCustom,
+    };
+    i18n::t(lang, key)
 }
 
 pub fn telemetry_protocol_badge(
     protocol: HostProtocol,
     active_transport: Option<ActiveTransportKind>,
-) -> &'static str {
-    match (protocol, active_transport) {
-        (HostProtocol::Native, Some(ActiveTransportKind::Quic)) => "Native / QUIC",
-        (HostProtocol::Native, Some(ActiveTransportKind::SshTcp)) => "Native / SSH",
-        (HostProtocol::Native, Some(ActiveTransportKind::Tcp)) => "Native / TCP",
-        (HostProtocol::Native, None) => "Native / TLS 1.3",
-        (HostProtocol::Rdp, Some(ActiveTransportKind::SshTcp)) => "Direct RDP / SSH",
-        (HostProtocol::Rdp, _) => "Direct RDP",
-        (HostProtocol::Vnc, Some(ActiveTransportKind::SshTcp)) => "Direct VNC / SSH",
-        (HostProtocol::Vnc, _) => "Direct VNC",
-        (HostProtocol::Sandbox, _) => "Sandbox / Local",
-    }
+    lang: ResolvedLanguage,
+) -> Cow<'static, str> {
+    let key = match (protocol, active_transport) {
+        (HostProtocol::Native, Some(ActiveTransportKind::Quic)) => MsgKey::ChromeProtoBadgeNativeQuic,
+        (HostProtocol::Native, Some(ActiveTransportKind::SshTcp)) => MsgKey::ChromeProtoBadgeNativeSsh,
+        (HostProtocol::Native, Some(ActiveTransportKind::Tcp)) => MsgKey::ChromeProtoBadgeNativeTcp,
+        (HostProtocol::Native, None) => MsgKey::ChromeProtoBadgeNativeTls,
+        (HostProtocol::Rdp, Some(ActiveTransportKind::SshTcp)) => MsgKey::ChromeProtoBadgeRdpSsh,
+        (HostProtocol::Rdp, _) => MsgKey::ChromeProtoBadgeRdp,
+        (HostProtocol::Vnc, Some(ActiveTransportKind::SshTcp)) => MsgKey::ChromeProtoBadgeVncSsh,
+        (HostProtocol::Vnc, _) => MsgKey::ChromeProtoBadgeVnc,
+        (HostProtocol::Sandbox, _) => MsgKey::ChromeProtoBadgeSandbox,
+    };
+    i18n::t(lang, key)
 }
 
-pub fn format_remaining_token_ttl(expires_iso: &str) -> Option<String> {
+pub fn format_remaining_token_ttl(expires_iso: &str, lang: ResolvedLanguage) -> Option<String> {
     let exp = chrono::DateTime::parse_from_rfc3339(expires_iso).ok()?;
     let secs = (exp.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds();
     if secs <= 0 {
-        return Some("expiring".to_string());
+        return Some(i18n::t(lang, MsgKey::CommonExpiring).into_owned());
     }
     if secs < 60 {
         return Some(format!("{secs}s"));
@@ -549,9 +723,17 @@ pub fn infer_active_rdp_layout_preset(
     )
 }
 
+#[allow(dead_code)]
 pub fn format_cwnd_bytes(bytes: u64) -> String {
+    format_cwnd_bytes_for_locale(bytes, i18n::Locale::En)
+}
+
+pub fn format_cwnd_bytes_for_locale(bytes: u64, locale: i18n::Locale) -> String {
     if bytes >= 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+        format!(
+            "{} MB",
+            i18n::format_decimal(locale, bytes as f64 / (1024.0 * 1024.0), 1)
+        )
     } else if bytes >= 1024 {
         format!("{} KB", bytes / 1024)
     } else {
@@ -582,10 +764,17 @@ pub fn active_owner_label_for_session(
                 .agent_label
                 .clone()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "Agent 1".to_string()),
+                .unwrap_or_else(|| {
+                    i18n::t(wb.resolved_language, MsgKey::ChromeOwnerDefaultAgent).into_owned()
+                }),
         );
     }
-    Some(format!("{} Agents", live_runs.len()))
+    Some(i18n::t_plural(
+        wb.resolved_language,
+        MsgKey::ChromeOwnerAgentsCount,
+        live_runs.len() as u64,
+        &[],
+    ))
 }
 
 /// Identifies the highest-priority background alert to surface in the Title Bar when viewing Home
@@ -636,7 +825,12 @@ pub fn highest_priority_background_alert(
         return Some(BackgroundSessionAlert {
             session_id: pending.session_id.clone(),
             host_name: pending.host_name.clone(),
-            summary: format!("{} · {count} Pending", pending.host_name),
+            summary: i18n::t_plural(
+                wb.resolved_language,
+                MsgKey::ChromeHomeBgPending,
+                count as u64,
+                &[("host", pending.host_name.as_str())],
+            ),
             is_agent_takeover: false,
             is_recording: false,
             is_approval: true,
@@ -649,13 +843,19 @@ pub fn highest_priority_background_alert(
             continue;
         }
         if let Some(rec) = sess.video_recording.as_ref().filter(|r| r.recording) {
+            let rec_short = i18n::t(wb.resolved_language, MsgKey::ChromeRecShort);
+            let dur = format_recording_hms(rec.duration_ms);
             return Some(BackgroundSessionAlert {
                 session_id: sess.id.clone(),
                 host_name: sess.host_name.clone(),
-                summary: format!(
-                    "{} · REC {}",
-                    sess.host_name,
-                    format_recording_hms(rec.duration_ms)
+                summary: i18n::t_fmt(
+                    wb.resolved_language,
+                    MsgKey::ChromeHomeBgRecording,
+                    &[
+                        ("host", sess.host_name.as_str()),
+                        ("rec", rec_short.as_ref()),
+                        ("duration", dur.as_str()),
+                    ],
                 ),
                 is_agent_takeover: false,
                 is_recording: true,
@@ -675,26 +875,39 @@ pub fn build_chrome_layout_input(
     client_width: f32,
     is_fullscreen: bool,
 ) -> ChromeLayoutInput {
+    let lang = wb.resolved_language;
     let active_sid = wb.active_session_id.as_deref();
     let health = active_info.map(|info| {
         let delta = wb.active_session_quic_loss_delta(&info.id);
-        evaluate_connection_health(info, is_connecting, delta)
+        evaluate_connection_health(info, is_connecting, delta, lang)
     });
 
     let live_owner_label = active_sid.and_then(|sid| active_owner_label_for_session(wb, sid));
     let takeover_state = active_sid.and_then(|sid| wb.taking_over_sessions.get(sid));
     let takeover_label = match takeover_state {
-        Some(TakeoverUiState::Pending { .. }) => Some("Stopping…".to_string()),
-        Some(TakeoverUiState::Failed { .. }) => Some("Retry takeover".to_string()),
-        None if live_owner_label.is_some() => Some("Take over · Esc".to_string()),
+        Some(TakeoverUiState::Pending { .. }) => {
+            Some(i18n::t(lang, MsgKey::ChromeTakeoverStopping).into_owned())
+        }
+        Some(TakeoverUiState::Failed { .. }) => {
+            Some(i18n::t(lang, MsgKey::ChromeTakeoverRetry).into_owned())
+        }
+        None if live_owner_label.is_some() => {
+            Some(i18n::t(lang, MsgKey::ChromeTakeoverEsc).into_owned())
+        }
         None => None,
     };
 
     let (has_recording_pill, recording_full_text) = if let Some(info) = active_info {
         match wb.recording_ui_phase.get(&info.id) {
-            Some(RecordingUiPhase::Starting) => (true, "Starting…".to_string()),
-            Some(RecordingUiPhase::Finishing) => (true, "Finishing…".to_string()),
-            Some(RecordingUiPhase::Failed { .. }) => (true, "Rec failed".to_string()),
+            Some(RecordingUiPhase::Starting) => {
+                (true, i18n::t(lang, MsgKey::CommonStarting).into_owned())
+            }
+            Some(RecordingUiPhase::Finishing) => {
+                (true, i18n::t(lang, MsgKey::CommonFinishing).into_owned())
+            }
+            Some(RecordingUiPhase::Failed { .. }) => {
+                (true, i18n::t(lang, MsgKey::ChromeRecFailed).into_owned())
+            }
             None => {
                 if let Some(rec) = info.video_recording.as_ref().filter(|r| r.recording) {
                     let txt = if rec.awaiting_keyframe {
@@ -788,12 +1001,13 @@ pub fn build_chrome_layout_input(
         .unwrap_or(0);
 
     ChromeLayoutInput {
+        lang,
         client_width,
         caption_width: if is_fullscreen { 0.0 } else { WINDOW_CAPTION_WIDTH },
         on_session: active_info.is_some(),
-        active_mode_label: control_mode_label(active_mode).to_string(),
+        active_mode_label: control_mode_label(active_mode, lang).into_owned(),
         active_mode_is_watch: active_mode == ControlMode::Watch,
-        active_scale_label: scale_mode_label(wb.scale_mode).to_string(),
+        active_scale_label: scale_mode_label(wb.scale_mode, lang).into_owned(),
         status_full_text: health
             .as_ref()
             .map(|h| h.full_label.clone())
@@ -916,35 +1130,42 @@ mod tests {
 
     #[test]
     fn audio_ui_status_maps_all_connection_permission_and_mute_states() {
+        let en = ResolvedLanguage::ENGLISH;
         let mut info = make_native_session_info();
-        let live = audio_ui_status(Some(&info), false, 80);
+        let live = audio_ui_status(Some(&info), false, 80, en);
         assert_eq!(live.tone, AudioUiTone::Live);
         assert!(live.is_audible);
 
-        let muted = audio_ui_status(Some(&info), true, 80);
+        let muted = audio_ui_status(Some(&info), true, 80, en);
         assert_eq!(muted.tone, AudioUiTone::Muted);
         assert!(!muted.is_audible);
 
         info.audio_allowed = false;
         info.audio_active = false;
-        let blocked = audio_ui_status(Some(&info), false, 80);
+        let blocked = audio_ui_status(Some(&info), false, 80, en);
         assert_eq!(blocked.tone, AudioUiTone::Warn);
 
         info.audio_supported = false;
-        let legacy = audio_ui_status(Some(&info), false, 80);
+        let legacy = audio_ui_status(Some(&info), false, 80, en);
         assert!(legacy.legacy_host);
         assert!(!audio_popover_controls_enabled(Some(&info), &legacy));
 
         let mut rdp = make_native_session_info();
         rdp.protocol = HostProtocol::Rdp;
         rdp.audio_active = false;
-        let standby = audio_ui_status(Some(&rdp), false, 80);
+        let standby = audio_ui_status(Some(&rdp), false, 80, en);
+        assert_eq!(standby.state, AudioUiState::Standby);
         assert_eq!(standby.badge, "Standby");
-        assert!(audio_topbar_button_presentation(&standby, 80).0);
+        assert!(audio_topbar_button_presentation(&standby, 80, en).0);
+        // Verify speaker-icon logic remains locale-independent under pseudo-locale!
+        let standby_pseudo = audio_ui_status(Some(&rdp), false, 80, ResolvedLanguage::pseudo());
+        assert_eq!(standby_pseudo.state, AudioUiState::Standby);
+        assert!(audio_topbar_button_presentation(&standby_pseudo, 80, ResolvedLanguage::pseudo()).0);
     }
 
     #[test]
     fn connection_health_and_formatting_helpers_cover_all_states() {
+        let en = ResolvedLanguage::ENGLISH;
         assert_eq!(format_recording_hms(0), "00:00:00");
         assert_eq!(format_recording_hms(758_000), "00:12:38");
         assert_eq!(format_recording_hms(3_661_000), "01:01:01");
@@ -961,7 +1182,7 @@ mod tests {
             rx_bytes_per_sec: 114 * 1024,
             ..Default::default()
         });
-        let ok = evaluate_connection_health(&info, false, 0);
+        let ok = evaluate_connection_health(&info, false, 0, en);
         assert_eq!(ok.state, ConnectionHealthState::Connected);
         assert_eq!(ok.full_label, "QUIC 3 ms");
         assert_eq!(ok.compact_label, "3 ms");
@@ -969,22 +1190,22 @@ mod tests {
 
         // High latency (>= 120 ms) -> Degraded
         info.telemetry.as_mut().unwrap().rtt_ms = Some(165);
-        let hi = evaluate_connection_health(&info, false, 0);
+        let hi = evaluate_connection_health(&info, false, 0, en);
         assert_eq!(
             hi.state,
             ConnectionHealthState::Degraded {
-                reason: "High latency"
+                reason: DegradedReason::HighLatency
             }
         );
         assert!(hi.is_alert);
 
         // Packet loss delta -> Degraded
         info.telemetry.as_mut().unwrap().rtt_ms = Some(12);
-        let loss = evaluate_connection_health(&info, false, 6);
+        let loss = evaluate_connection_health(&info, false, 6, en);
         assert_eq!(
             loss.state,
             ConnectionHealthState::Degraded {
-                reason: "Packet loss"
+                reason: DegradedReason::PacketLoss
             }
         );
 
@@ -996,7 +1217,7 @@ mod tests {
             next_retry_at_ms: 0,
             last_error: None,
         });
-        let rec = evaluate_connection_health(&info, false, 0);
+        let rec = evaluate_connection_health(&info, false, 0, en);
         assert_eq!(
             rec.state,
             ConnectionHealthState::Reconnecting {
@@ -1008,7 +1229,7 @@ mod tests {
 
         // Offline
         info.reconnect = None;
-        let off = evaluate_connection_health(&info, false, 0);
+        let off = evaluate_connection_health(&info, false, 0, en);
         assert_eq!(off.state, ConnectionHealthState::Offline);
         assert!(off.is_alert);
 
@@ -1028,7 +1249,7 @@ mod tests {
             Some(RdpMonitorLayoutPreset::Dual1080p)
         );
         assert_eq!(
-            telemetry_protocol_badge(HostProtocol::Native, Some(ActiveTransportKind::Quic)),
+            telemetry_protocol_badge(HostProtocol::Native, Some(ActiveTransportKind::Quic), en),
             "Native / QUIC"
         );
     }

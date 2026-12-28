@@ -15,6 +15,8 @@ use versyxdesk_core::desktop::native_proto::{
 use versyxdesk_core::desktop::watchers::{
     MAX_WATCHERS_PER_SESSION, WatcherToggleAction, playbook_eligible_for_watcher,
 };
+use versyxdesk_core::i18n::{self, MsgKey, ResolvedLanguage};
+use versyxdesk_core::playbooks::localize_builtin_playbook_display;
 use versyxdesk_core::types::{
     FileTransferProgressInfo, FileTransferState, HostProtocol, OcrMatchMode, PinchGestureMode,
     RegionWatcherStatus, RegionWatcherTrigger, SessionInfo, SessionRecordingFormat,
@@ -30,22 +32,11 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable as _, Icon, IconName, Sizable as _};
 
-const GUARDRAIL_HOTKEY_PRESETS: [(&str, &str); 3] = [
-    ("win+l", "Win+L (Lock)"),
-    ("ctrl+alt+delete", "Ctrl+Alt+Del"),
-    ("alt+f4", "Alt+F4 (Close)"),
+const GUARDRAIL_HOTKEY_PRESETS: [(&str, MsgKey); 3] = [
+    ("win+l", MsgKey::SidebarCtrlHotkeyWinL),
+    ("ctrl+alt+delete", MsgKey::SidebarCtrlHotkeyCad),
+    ("alt+f4", MsgKey::SidebarCtrlHotkeyAltF4),
 ];
-
-const REMOTE_HOST_UPDATE_GUIDANCE: &str =
-    "Open VersyxDesk Host on the remote PC to update, or run VersyxDesk-Host.exe --update-service";
-const REMOTE_HOST_UPDATE_OPT_IN_GUIDANCE: &str =
-    "Enable \"Allow remote updates\" in the remote Host Card Settings (⚙) menu for 1-click remote updates.";
-const REMOTE_POWER_OPT_IN_GUIDANCE: &str =
-    "Disabled on host. Enable \"Remote power actions\" in the remote Host Card Settings (⚙) menu to allow Lock, Sleep, or Restart.";
-const REMOTE_DISPLAY_OPT_IN_GUIDANCE: &str =
-    "Disabled on host. Enable \"Dynamic display resize\" in the remote Host Card Settings (⚙) menu to match resolution or DPI.";
-const REMOTE_PRIVACY_CURTAIN_OPT_IN_GUIDANCE: &str =
-    "Disabled on host. Enable \"Privacy Curtain\" in the remote Host Card Settings (⚙) menu to blank physical host displays during remote sessions.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoCodecUiState {
@@ -194,18 +185,26 @@ pub fn remote_power_ui_state(info: Option<&SessionInfo>) -> Option<RemotePowerUi
     Some(RemotePowerUiState::Ready)
 }
 
-fn remote_power_confirm_copy(host_name: &str, action: PowerActionKind) -> String {
-    match action {
-        PowerActionKind::Lock => {
-            format!("Lock {host_name}? Active session will switch to the Windows Lock Screen.")
-        }
-        PowerActionKind::Sleep => {
-            format!("Sleep {host_name}? Auto-reconnect pauses while the PC is asleep.")
-        }
-        PowerActionKind::Restart => {
-            format!("Restart {host_name}? Windows will reboot in ~3s and auto-reconnect when back.")
-        }
-    }
+fn remote_power_confirm_copy(
+    host_name: &str,
+    action: PowerActionKind,
+    lang: ResolvedLanguage,
+) -> String {
+    let key = match action {
+        PowerActionKind::Lock => MsgKey::SidebarCtrlPowerConfirmLock,
+        PowerActionKind::Sleep => MsgKey::SidebarCtrlPowerConfirmSleep,
+        PowerActionKind::Restart => MsgKey::SidebarCtrlPowerConfirmRestart,
+    };
+    i18n::t_fmt(lang, key, &[("host", host_name)])
+}
+
+pub(crate) fn power_action_label_localized(action: PowerActionKind, lang: ResolvedLanguage) -> String {
+    let key = match action {
+        PowerActionKind::Lock => MsgKey::SidebarCtrlPowerLock,
+        PowerActionKind::Sleep => MsgKey::SidebarCtrlPowerSleep,
+        PowerActionKind::Restart => MsgKey::CommonRestart,
+    };
+    i18n::t(lang, key).into_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,14 +219,14 @@ pub struct RemoteHostUpdateNotice {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RemoteHostUpdateCardModel {
     InProgress {
-        title: &'static str,
-        phase_badge: &'static str,
+        title: String,
+        phase_badge: String,
         target_badge: Option<String>,
-        install_mode_label: Option<&'static str>,
+        install_mode_label: Option<String>,
         message: String,
         progress_fraction: Option<f32>,
         bytes_label: Option<String>,
-        subline: &'static str,
+        subline: String,
     },
     Failed {
         target_badge: Option<String>,
@@ -243,31 +242,32 @@ pub enum RemoteHostUpdateCardModel {
         notice: RemoteHostUpdateNotice,
         can_trigger: bool,
         opt_in_blocked: bool,
-        install_mode_label: Option<&'static str>,
+        install_mode_label: Option<String>,
         target_semver: Option<String>,
     },
 }
 
-fn format_update_bytes(bytes: u64) -> String {
+fn format_update_bytes_localized(bytes: u64, lang: ResolvedLanguage) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     if bytes as f64 >= GB {
-        format!("{:.2} GB", bytes as f64 / GB)
+        format!("{} GB", i18n::format_decimal(lang.locale, bytes as f64 / GB, 2))
     } else if bytes as f64 >= MB {
-        format!("{:.1} MB", bytes as f64 / MB)
+        format!("{} MB", i18n::format_decimal(lang.locale, bytes as f64 / MB, 1))
     } else if bytes as f64 >= KB {
-        format!("{:.0} KB", bytes as f64 / KB)
+        let kb = (bytes as f64 / KB).round() as u64;
+        format!("{} KB", i18n::format_integer(lang.locale, kb))
     } else {
-        format!("{bytes} B")
+        format!("{} B", i18n::format_integer(lang.locale, bytes))
     }
 }
 
-fn format_transfer_speed(bps: u64) -> String {
+fn format_transfer_speed_localized(bps: u64, lang: ResolvedLanguage) -> String {
     if bps == 0 {
         return String::new();
     }
-    format!("{}/s", format_update_bytes(bps))
+    format!("{}/s", format_update_bytes_localized(bps, lang))
 }
 
 const MAX_VISIBLE_TRANSFER_CARDS: usize = 6;
@@ -283,31 +283,62 @@ pub(crate) struct TransferCardsSummary<'a> {
 }
 
 impl<'a> TransferCardsSummary<'a> {
-    pub fn summary_label(&self) -> Option<String> {
+    pub fn summary_label_localized(&self, lang: ResolvedLanguage) -> Option<String> {
         if self.finished_count == 0 {
             return None;
         }
-        let finished_part = if self.finished_count == 1 {
-            "1 finished".to_string()
-        } else {
-            format!("{} finished", self.finished_count)
-        };
+        let finished_part = i18n::t_plural(
+            lang,
+            MsgKey::SidebarCtrlXferFinishedCount,
+            self.finished_count as u64,
+            &[],
+        );
         if self.active_count > 0 {
-            let in_flight = self.active_count + self.paused_count;
-            Some(format!("{in_flight} active · {finished_part}"))
+            let active_part = i18n::t_plural(
+                lang,
+                MsgKey::SidebarCtrlXferActiveCount,
+                (self.active_count + self.paused_count) as u64,
+                &[],
+            );
+            Some(i18n::t_fmt(
+                lang,
+                MsgKey::SidebarCtrlXferActiveSummary,
+                &[("active", &active_part), ("finished", &finished_part)],
+            ))
         } else if self.paused_count > 0 {
-            Some(format!("{} paused · {finished_part}", self.paused_count))
+            let paused_part = i18n::t_plural(
+                lang,
+                MsgKey::SidebarCtrlXferPausedCount,
+                self.paused_count as u64,
+                &[],
+            );
+            Some(i18n::t_fmt(
+                lang,
+                MsgKey::SidebarCtrlXferPausedSummary,
+                &[("paused", &paused_part), ("finished", &finished_part)],
+            ))
         } else {
             Some(finished_part)
         }
     }
 
-    pub fn clear_button_label(&self) -> &'static str {
-        if self.active_count + self.paused_count > 0 {
-            "Clear finished"
+    #[cfg(test)]
+    pub fn summary_label(&self) -> Option<String> {
+        self.summary_label_localized(ResolvedLanguage::ENGLISH)
+    }
+
+    pub fn clear_button_label_localized(&self, lang: ResolvedLanguage) -> String {
+        let key = if self.active_count + self.paused_count > 0 {
+            MsgKey::SidebarCtrlXferClearFinished
         } else {
-            "Clear"
-        }
+            MsgKey::CommonClear
+        };
+        i18n::t(lang, key).into_owned()
+    }
+
+    #[cfg(test)]
+    pub fn clear_button_label(&self) -> String {
+        self.clear_button_label_localized(ResolvedLanguage::ENGLISH)
     }
 }
 
@@ -347,12 +378,16 @@ pub(crate) fn transfer_open_local_path(t: &FileTransferProgressInfo) -> Option<S
         .filter(|p| !p.trim().is_empty())
 }
 
-fn host_install_mode_label(mode: Option<HostInstallMode>) -> Option<&'static str> {
-    match mode {
-        Some(HostInstallMode::Service) => Some("SYSTEM service"),
-        Some(HostInstallMode::Standalone) => Some("Standalone EXE"),
-        None => None,
-    }
+fn host_install_mode_label(
+    mode: Option<HostInstallMode>,
+    lang: ResolvedLanguage,
+) -> Option<String> {
+    let key = match mode {
+        Some(HostInstallMode::Service) => MsgKey::SidebarCtrlInstallModeService,
+        Some(HostInstallMode::Standalone) => MsgKey::SidebarCtrlInstallModeStandalone,
+        None => return None,
+    };
+    Some(i18n::t(lang, key).into_owned())
 }
 
 fn normalize_version_badge(ver: Option<&str>) -> Option<String> {
@@ -379,24 +414,26 @@ fn validate_stable_target_semver(raw: &str) -> Option<String> {
 /// auto-reconnects), failure retry + dismiss, up-to-date confirmation + dismiss (falling through
 /// to `Available` if a newer release is discovered later), opt-in policy guidance, and legacy
 /// `< v0.1.10` manual update guidance.
-pub fn remote_host_update_card_model(
+pub fn remote_host_update_card_model_localized(
     session: Option<&SessionInfo>,
     client_version: &str,
     known_latest_version: Option<&str>,
     dismissed_status: Option<&HostUpdateStatusPayload>,
+    lang: ResolvedLanguage,
 ) -> Option<RemoteHostUpdateCardModel> {
     let info = session?;
     if info.protocol != HostProtocol::Native {
         return None;
     }
 
-    let install_mode_label = host_install_mode_label(info.host_install_mode);
-    let notice = remote_host_update_notice(
+    let install_mode_label = host_install_mode_label(info.host_install_mode, lang);
+    let notice = remote_host_update_notice_localized(
         info.protocol,
         info.connected,
         info.host_version.as_deref(),
         client_version,
         known_latest_version,
+        lang,
     );
 
     if let Some(ref status) = info.remote_update {
@@ -416,36 +453,36 @@ pub fn remote_host_update_card_model(
                 if !info.connected && !restarting {
                     return None;
                 }
-                let (title, phase_badge, default_msg, subline) = match status.phase {
+                let (title_key, phase_key, default_msg_key, subline_key) = match status.phase {
                     HostUpdatePhase::Checking => (
-                        "Updating remote host…",
-                        "CHECKING",
-                        "Checking official GitHub Releases…",
-                        "Verifying release metadata over pinned GitHub HTTPS",
+                        MsgKey::SidebarCtrlUpdTitleUpdating,
+                        MsgKey::SidebarCtrlUpdBadgeChecking,
+                        MsgKey::SidebarCtrlUpdMsgChecking,
+                        MsgKey::SidebarCtrlUpdSubChecking,
                     ),
                     HostUpdatePhase::Downloading => (
-                        "Updating remote host…",
-                        "DOWNLOADING",
-                        "Downloading VersyxDesk-Host binary…",
-                        "Downloading directly on the remote PC from GitHub Releases",
+                        MsgKey::SidebarCtrlUpdTitleUpdating,
+                        MsgKey::SidebarCtrlUpdBadgeDownloading,
+                        MsgKey::SidebarCtrlUpdMsgDownloading,
+                        MsgKey::SidebarCtrlUpdSubDownloading,
                     ),
                     HostUpdatePhase::Verifying => (
-                        "Updating remote host…",
-                        "VERIFYING",
-                        "Verifying SHA-256 checksum & PE signature…",
-                        "Checking SHA256SUMS.txt before touching the installed executable",
+                        MsgKey::SidebarCtrlUpdTitleUpdating,
+                        MsgKey::SidebarCtrlUpdBadgeVerifying,
+                        MsgKey::SidebarCtrlUpdMsgVerifying,
+                        MsgKey::SidebarCtrlUpdSubVerifying,
                     ),
                     HostUpdatePhase::Installing => (
-                        "Installing remote update…",
-                        "INSTALLING",
-                        "Applying verified update on remote PC…",
-                        "Swapping verified binary with automatic rollback protection",
+                        MsgKey::SidebarCtrlUpdTitleInstalling,
+                        MsgKey::SidebarCtrlUpdBadgeInstalling,
+                        MsgKey::SidebarCtrlUpdMsgInstalling,
+                        MsgKey::SidebarCtrlUpdSubInstalling,
                     ),
                     HostUpdatePhase::Restarting => (
-                        "Restarting remote host…",
-                        "RESTARTING",
-                        "Waiting for VersyxDesk Host to restart…",
-                        "VersyxDesk will auto-reconnect as soon as the host comes back online",
+                        MsgKey::SidebarCtrlUpdTitleRestarting,
+                        MsgKey::SidebarCtrlUpdBadgeRestarting,
+                        MsgKey::SidebarCtrlUpdMsgRestarting,
+                        MsgKey::SidebarCtrlUpdSubRestarting,
                     ),
                     HostUpdatePhase::Idle | HostUpdatePhase::UpToDate | HostUpdatePhase::Failed => {
                         unreachable!()
@@ -461,26 +498,26 @@ pub fn remote_host_update_card_model(
                             Some(frac as f32),
                             Some(format!(
                                 "{} / {} ({pct}%)",
-                                format_update_bytes(status.downloaded_bytes),
-                                format_update_bytes(total)
+                                format_update_bytes_localized(status.downloaded_bytes, lang),
+                                format_update_bytes_localized(total, lang)
                             )),
                         )
                     } else {
                         (None, None)
                     };
                 return Some(RemoteHostUpdateCardModel::InProgress {
-                    title,
-                    phase_badge,
+                    title: i18n::t(lang, title_key).into_owned(),
+                    phase_badge: i18n::t(lang, phase_key).into_owned(),
                     target_badge,
                     install_mode_label,
                     message: status
                         .message
                         .clone()
                         .filter(|m| !m.trim().is_empty())
-                        .unwrap_or_else(|| default_msg.to_string()),
+                        .unwrap_or_else(|| i18n::t(lang, default_msg_key).into_owned()),
                     progress_fraction,
                     bytes_label,
-                    subline,
+                    subline: i18n::t(lang, subline_key).into_owned(),
                 });
             }
             HostUpdatePhase::Failed => {
@@ -507,7 +544,9 @@ pub fn remote_host_update_card_model(
                             .clone()
                             .or_else(|| status.message.clone())
                             .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| "Remote host update failed.".to_string()),
+                            .unwrap_or_else(|| {
+                                i18n::t(lang, MsgKey::SidebarCtrlUpdDefaultFailed).into_owned()
+                            }),
                         can_retry: info.connected
                             && info.remote_update_supported
                             && info.remote_update_allowed,
@@ -533,7 +572,9 @@ pub fn remote_host_update_card_model(
                             .message
                             .clone()
                             .filter(|m| !m.trim().is_empty())
-                            .unwrap_or_else(|| "VersyxDesk-Host is already up to date.".to_string()),
+                            .unwrap_or_else(|| {
+                                i18n::t(lang, MsgKey::SidebarCtrlUpdDefaultUpToDate).into_owned()
+                            }),
                     });
                 }
             }
@@ -554,15 +595,32 @@ pub fn remote_host_update_card_model(
     })
 }
 
+#[cfg(test)]
+pub fn remote_host_update_card_model(
+    session: Option<&SessionInfo>,
+    client_version: &str,
+    known_latest_version: Option<&str>,
+    dismissed_status: Option<&HostUpdateStatusPayload>,
+) -> Option<RemoteHostUpdateCardModel> {
+    remote_host_update_card_model_localized(
+        session,
+        client_version,
+        known_latest_version,
+        dismissed_status,
+        ResolvedLanguage::ENGLISH,
+    )
+}
+
 /// Evaluates whether the active remote Native host is behind the current client or latest known
 /// stable GitHub release. Returns `None` for non-Native sessions, disconnected sessions, up-to-date
 /// or newer hosts, or unparseable non-empty host version strings.
-pub fn remote_host_update_notice(
+pub fn remote_host_update_notice_localized(
     protocol: HostProtocol,
     connected: bool,
     host_version: Option<&str>,
     client_version: &str,
     known_latest_version: Option<&str>,
+    lang: ResolvedLanguage,
 ) -> Option<RemoteHostUpdateNotice> {
     if protocol != HostProtocol::Native || !connected {
         return None;
@@ -593,10 +651,14 @@ pub fn remote_host_update_notice(
                 return None;
             }
             Some(RemoteHostUpdateNotice {
-                title: "Remote host update available".to_string(),
+                title: i18n::t(lang, MsgKey::SidebarCtrlUpdNoticeTitle).into_owned(),
                 host_badge: "< v0.1.5".to_string(),
                 target_version: target_label.clone(),
-                summary: format!("Host < v0.1.5 -> {target_label}"),
+                summary: i18n::t_fmt(
+                    lang,
+                    MsgKey::SidebarCtrlUpdNoticeSummary,
+                    &[("host", "< v0.1.5"), ("target", &target_label)],
+                ),
                 legacy_host: true,
             })
         }
@@ -605,10 +667,14 @@ pub fn remote_host_update_notice(
             if host_ver < target_ver {
                 let host_label = format!("v{host_ver}");
                 Some(RemoteHostUpdateNotice {
-                    title: "Remote host update available".to_string(),
+                    title: i18n::t(lang, MsgKey::SidebarCtrlUpdNoticeTitle).into_owned(),
                     host_badge: host_label.clone(),
                     target_version: target_label.clone(),
-                    summary: format!("Host {host_label} -> {target_label}"),
+                    summary: i18n::t_fmt(
+                        lang,
+                        MsgKey::SidebarCtrlUpdNoticeSummary,
+                        &[("host", &host_label), ("target", &target_label)],
+                    ),
                     legacy_host: false,
                 })
             } else {
@@ -616,6 +682,24 @@ pub fn remote_host_update_notice(
             }
         }
     }
+}
+
+#[cfg(test)]
+pub fn remote_host_update_notice(
+    protocol: HostProtocol,
+    connected: bool,
+    host_version: Option<&str>,
+    client_version: &str,
+    known_latest_version: Option<&str>,
+) -> Option<RemoteHostUpdateNotice> {
+    remote_host_update_notice_localized(
+        protocol,
+        connected,
+        host_version,
+        client_version,
+        known_latest_version,
+        ResolvedLanguage::ENGLISH,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -629,70 +713,85 @@ pub enum UiAutomationUiTone {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiAutomationStatus {
     pub tone: UiAutomationUiTone,
-    pub badge: &'static str,
-    pub detail: &'static str,
+    pub badge: String,
+    pub detail: String,
 }
 
 /// Summarizes live Windows UI Automation + local offline Windows OCR capability for the active
 /// session so operators can immediately see whether native UIA, host-blocked OCR fallback, or
 /// protocol-level OCR fallback is active.
-pub fn ui_automation_status(session: Option<&SessionInfo>) -> UiAutomationStatus {
+pub fn ui_automation_status_localized(
+    session: Option<&SessionInfo>,
+    lang: ResolvedLanguage,
+) -> UiAutomationStatus {
+    let make = |tone: UiAutomationUiTone, badge_key: MsgKey, detail_key: MsgKey| {
+        UiAutomationStatus {
+            tone,
+            badge: i18n::t(lang, badge_key).into_owned(),
+            detail: i18n::t(lang, detail_key).into_owned(),
+        }
+    };
     let Some(info) = session else {
-        return UiAutomationStatus {
-            tone: UiAutomationUiTone::Muted,
-            badge: "Idle",
-            detail: "Connect to a Windows host or Sandbox to inspect UI controls.",
-        };
+        return make(
+            UiAutomationUiTone::Muted,
+            MsgKey::CommonIdle,
+            MsgKey::SidebarCtrlUiaDetailIdle,
+        );
     };
     match info.protocol {
-        HostProtocol::Sandbox => UiAutomationStatus {
-            tone: UiAutomationUiTone::Live,
-            badge: "Sandbox UIA",
-            detail: "Windows 11 Sandbox widget tree + local Windows OCR active.",
-        },
+        HostProtocol::Sandbox => make(
+            UiAutomationUiTone::Live,
+            MsgKey::SidebarCtrlUiaBadgeSandbox,
+            MsgKey::SidebarCtrlUiaDetailSandbox,
+        ),
         HostProtocol::Native => {
             if !info.connected {
-                UiAutomationStatus {
-                    tone: UiAutomationUiTone::Muted,
-                    badge: "Disconnected",
-                    detail: "Reconnect to inspect live Windows UI Automation controls.",
-                }
+                make(
+                    UiAutomationUiTone::Muted,
+                    MsgKey::CommonDisconnected,
+                    MsgKey::SidebarCtrlUiaDetailDiscNative,
+                )
             } else if info.ui_automation_supported && info.ui_automation_allowed {
-                UiAutomationStatus {
-                    tone: UiAutomationUiTone::Live,
-                    badge: "Native UIA",
-                    detail: "Win32 UI Automation active (+ automatic local Windows OCR fallback).",
-                }
+                make(
+                    UiAutomationUiTone::Live,
+                    MsgKey::SidebarCtrlUiaBadgeNative,
+                    MsgKey::SidebarCtrlUiaDetailNative,
+                )
             } else if info.ui_automation_supported {
-                UiAutomationStatus {
-                    tone: UiAutomationUiTone::Amber,
-                    badge: "Blocked on Host",
-                    detail: "Enable \"UI inspection\" in VersyxDesk Host; local Windows OCR fallback stays active.",
-                }
+                make(
+                    UiAutomationUiTone::Amber,
+                    MsgKey::SidebarCtrlUiaBadgeBlocked,
+                    MsgKey::SidebarCtrlUiaDetailBlocked,
+                )
             } else {
-                UiAutomationStatus {
-                    tone: UiAutomationUiTone::Amber,
-                    badge: "OCR Fallback",
-                    detail: "Upgrade VersyxDesk Host to v0.1.9+ for native Win32 UIA (local OCR active).",
-                }
+                make(
+                    UiAutomationUiTone::Amber,
+                    MsgKey::SidebarCtrlUiaBadgeOcrFallback,
+                    MsgKey::SidebarCtrlUiaDetailOcrFallback,
+                )
             }
         }
         HostProtocol::Rdp | HostProtocol::Vnc => {
             if !info.connected {
-                UiAutomationStatus {
-                    tone: UiAutomationUiTone::Muted,
-                    badge: "Disconnected",
-                    detail: "Reconnect to run local offline Windows OCR on this desktop.",
-                }
+                make(
+                    UiAutomationUiTone::Muted,
+                    MsgKey::CommonDisconnected,
+                    MsgKey::SidebarCtrlUiaDetailDiscOcr,
+                )
             } else {
-                UiAutomationStatus {
-                    tone: UiAutomationUiTone::Neutral,
-                    badge: "Local OCR",
-                    detail: "Native UIA requires Versyx Native Host; local offline Windows OCR active.",
-                }
+                make(
+                    UiAutomationUiTone::Neutral,
+                    MsgKey::SidebarCtrlUiaBadgeLocalOcr,
+                    MsgKey::SidebarCtrlUiaDetailLocalOcr,
+                )
             }
         }
     }
+}
+
+#[cfg(test)]
+pub fn ui_automation_status(session: Option<&SessionInfo>) -> UiAutomationStatus {
+    ui_automation_status_localized(session, ResolvedLanguage::ENGLISH)
 }
 
 pub fn render_controls_tab(
@@ -701,6 +800,7 @@ pub fn render_controls_tab(
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let saved_regions = &wb.active_host_regions;
     let guardrails = &wb.active_host_guardrails;
     let has_session = wb.active_session.is_some();
@@ -723,14 +823,15 @@ pub fn render_controls_tab(
     } else {
         &[]
     };
-    let uia_status = ui_automation_status(active_info);
+    let uia_status = ui_automation_status_localized(active_info, lang);
     let dismissed_remote_update = active_info
         .and_then(|info| wb.dismissed_remote_update_status.get(&info.id));
-    let host_update_card = remote_host_update_card_model(
+    let host_update_card = remote_host_update_card_model_localized(
         active_info,
         versyxdesk_core::core_version(),
         wb.update_state.known_latest_version(),
         dismissed_remote_update,
+        lang,
     );
     let has_recorded = !wb.recorded_actions.is_empty();
 
@@ -768,14 +869,14 @@ pub fn render_controls_tab(
                 .gap(px(14.))
                 // ---------------- 0. REMOTE HOST SELF-UPDATE CARD ----------------
                 .when_some(host_update_card, |col, model| {
-                    col.child(render_remote_host_update_card(model, cx))
+                    col.child(render_remote_host_update_card(model, lang, cx))
                 })
                 // ---------------- 1. WINDOWS KEY DECK ----------------
                 .child(render_key_deck_card(wb, has_session, window, cx))
                 // ---------------- 2. TEXT & INSTANT PASTE INJECTOR ----------------
                 .child(
                     section_card(
-                        "Text & Instant Paste Injector",
+                        i18n::t(lang, MsgKey::SidebarCtrlTextTitle),
                         None,
                         div()
                             .flex()
@@ -797,7 +898,10 @@ pub fn render_controls_tab(
                                             .child(
                                                 Checkbox::new("ctrl-enter")
                                                     .checked(wb.control_submit_enter)
-                                                    .label("Enter")
+                                                    .label(
+                                                        i18n::t(lang, MsgKey::SidebarCtrlTextEnter)
+                                                            .into_owned(),
+                                                    )
                                                     .on_click(cx.listener(|this, v: &bool, _, cx| {
                                                         this.control_submit_enter = *v;
                                                         cx.notify();
@@ -806,7 +910,13 @@ pub fn render_controls_tab(
                                             .child(
                                                 Checkbox::new("ctrl-restore-cb")
                                                     .checked(wb.control_restore_clipboard)
-                                                    .label("Restore CB")
+                                                    .label(
+                                                        i18n::t(
+                                                            lang,
+                                                            MsgKey::SidebarCtrlTextRestoreCb,
+                                                        )
+                                                        .into_owned(),
+                                                    )
                                                     .on_click(cx.listener(|this, v: &bool, _, cx| {
                                                         this.control_restore_clipboard = *v;
                                                         cx.notify();
@@ -825,6 +935,7 @@ pub fn render_controls_tab(
                                                     });
                                                 div()
                                                     .id("ctrl-paste-btn")
+                                                    .whitespace_nowrap()
                                                     .h(px(26.))
                                                     .px(px(9.))
                                                     .rounded(px(theme::RADIUS_SM))
@@ -847,13 +958,14 @@ pub fn render_controls_tab(
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.inject_text(true, window, cx);
                                                     }))
-                                                    .child("Paste")
+                                                    .child(i18n::t(lang, MsgKey::CommonPaste))
                                             })
                                             .child({
                                                 let type_ok = has_session
                                                     && active_info.is_none_or(|i| i.input_allowed);
                                                 div()
                                                     .id("ctrl-type-btn")
+                                                    .whitespace_nowrap()
                                                     .h(px(26.))
                                                     .px(px(10.))
                                                     .rounded(px(theme::RADIUS_SM))
@@ -880,7 +992,10 @@ pub fn render_controls_tab(
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.inject_text(false, window, cx);
                                                     }))
-                                                    .child("Type Keys")
+                                                    .child(i18n::t(
+                                                        lang,
+                                                        MsgKey::SidebarCtrlTextTypeKeys,
+                                                    ))
                                             }),
                                     ),
                             ),
@@ -907,11 +1022,11 @@ pub fn render_controls_tab(
                             .map(|i| i.max_chunked_file_bytes)
                             .filter(|&b| b > 0)
                             .unwrap_or(2 * 1024 * 1024 * 1024);
-                        crate::state::format_transfer_byte_limit(limit)
+                        crate::state::format_transfer_byte_limit(limit, lang)
                     } else if rdp_drive_active {
-                        "2 GB".to_string()
+                        crate::state::format_transfer_byte_limit(2 * 1024 * 1024 * 1024, lang)
                     } else {
-                        "25 MB".to_string()
+                        crate::state::format_transfer_byte_limit(25 * 1024 * 1024, lang)
                     };
                     // Resolve the best known destination folder on the remote PC
                     let confirmed_remote_dir: Option<String> = wb
@@ -945,20 +1060,27 @@ pub fn render_controls_tab(
                                 .border_color(theme::signal_live())
                         })
                         .child(section_card(
-                            if is_native_session {
-                                "File Transfer (Direct to PC)"
-                            } else if rdp_drive_active {
-                                "RDP Shared Drive"
-                            } else {
-                                "File Transfer (Local Staging)"
-                            },
+                            i18n::t(
+                                lang,
+                                if is_native_session {
+                                    MsgKey::SidebarCtrlFtTitleDirect
+                                } else if rdp_drive_active {
+                                    MsgKey::SidebarCtrlFtTitleRdp
+                                } else {
+                                    MsgKey::SidebarCtrlFtTitleLocal
+                                },
+                            ),
                             Some(
                                 div()
                                     .flex_none()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(px(4.))
                                     .when(rdp_drive_active, |row| {
+                                        let rdp_tip =
+                                            i18n::t(lang, MsgKey::SidebarCtrlFtOpenRdpTip)
+                                                .into_owned();
                                         row.child(
                                             div()
                                                 .id("ctrl-open-rdp-share")
@@ -975,22 +1097,27 @@ pub fn render_controls_tab(
                                                     s.bg(theme::bg_hover())
                                                         .text_color(theme::text_white())
                                                 })
-                                                .tooltip(|window, cx| {
-                                                    Tooltip::new(
-                                                        "Open RDP Shared Folder in File Explorer",
-                                                    )
-                                                    .build(window, cx)
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(rdp_tip.clone()).build(window, cx)
                                                 })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.open_active_rdp_shared_folder(cx);
                                                 }))
-                                                .child("Open Folder"),
+                                                .child(i18n::t(
+                                                    lang,
+                                                    MsgKey::SidebarCtrlFtOpenFolder,
+                                                )),
                                         )
                                     })
                                     .when(v2_supported, |row| {
+                                        let dl_tip =
+                                            i18n::t(lang, MsgKey::SidebarCtrlFtDownloadsTip)
+                                                .into_owned();
                                         row.child(
                                             div()
                                                 .id("ctrl-open-downloads")
+                                                .flex_none()
+                                                .whitespace_nowrap()
                                                 .px(px(6.))
                                                 .py(px(3.))
                                                 .rounded(px(theme::RADIUS_SM))
@@ -1002,16 +1129,16 @@ pub fn render_controls_tab(
                                                     s.bg(theme::bg_hover())
                                                         .text_color(theme::text_white())
                                                 })
-                                                .tooltip(|window, cx| {
-                                                    Tooltip::new(
-                                                        "Open Downloads\\VersyxDesk folder",
-                                                    )
-                                                    .build(window, cx)
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(dl_tip.clone()).build(window, cx)
                                                 })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.open_downloads_folder(cx);
                                                 }))
-                                                .child("Downloads"),
+                                                .child(i18n::t(
+                                                    lang,
+                                                    MsgKey::SidebarCtrlFtDownloads,
+                                                )),
                                         )
                                     })
                                     .when(
@@ -1021,10 +1148,14 @@ pub fn render_controls_tab(
                                             && folder_sync_supported
                                             && active_info.is_none_or(|i| i.files_allowed),
                                         |row| {
+                                            let folder_tip =
+                                                i18n::t(lang, MsgKey::SidebarCtrlFtAddFolderTip)
+                                                    .into_owned();
                                             row.child(
                                                 div()
                                                     .id("ctrl-upload-folder")
                                                     .flex_none()
+                                                    .whitespace_nowrap()
                                                     .px(px(7.))
                                                     .py(px(3.))
                                                     .rounded(px(theme::RADIUS_SM))
@@ -1036,18 +1167,19 @@ pub fn render_controls_tab(
                                                         s.bg(theme::bg_hover())
                                                             .text_color(theme::text_white())
                                                     })
-                                                    .tooltip(|window, cx| {
-                                                        Tooltip::new(
-                                                            "Recursively send a local folder to the remote PC",
-                                                        )
-                                                        .build(window, cx)
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(folder_tip.clone())
+                                                            .build(window, cx)
                                                     })
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.pick_and_upload_folder_to_dir(
                                                             None, cx,
                                                         );
                                                     }))
-                                                    .child("+ Folder"),
+                                                    .child(i18n::t(
+                                                        lang,
+                                                        MsgKey::SidebarCtrlFtAddFolder,
+                                                    )),
                                             )
                                         },
                                     )
@@ -1077,11 +1209,14 @@ pub fn render_controls_tab(
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.pick_and_upload_file(cx);
                                             }))
-                                            .child(if rdp_drive_active {
-                                                "+ Copy File"
-                                            } else {
-                                                "+ Upload"
-                                            })
+                                            .child(i18n::t(
+                                                lang,
+                                                if rdp_drive_active {
+                                                    MsgKey::SidebarCtrlFtCopyFile
+                                                } else {
+                                                    MsgKey::SidebarCtrlFtUpload
+                                                },
+                                            ))
                                     })
                                     .into_any_element(),
                             ),
@@ -1120,13 +1255,16 @@ pub fn render_controls_tab(
                                                                 div()
                                                                     .text_size(px(theme::TEXT_2XS))
                                                                     .text_color(theme::text_dim())
-                                                                    .child(if is_native_session {
-                                                                        "Saves directly on remote PC:"
-                                                                    } else if rdp_drive_active {
-                                                                        "Mounted in RDP session:"
-                                                                    } else {
-                                                                        "Staged locally for AI / MCP tools:"
-                                                                    }),
+                                                                    .child(i18n::t(
+                                                                        lang,
+                                                                        if is_native_session {
+                                                                            MsgKey::SidebarCtrlFtDestDirect
+                                                                        } else if rdp_drive_active {
+                                                                            MsgKey::SidebarCtrlFtDestRdp
+                                                                        } else {
+                                                                            MsgKey::SidebarCtrlFtDestLocal
+                                                                        },
+                                                                    )),
                                                             )
                                                             .when(rdp_drive_active, |r| {
                                                                 r.child(
@@ -1162,11 +1300,14 @@ pub fn render_controls_tab(
                                                                                 theme::signal_live_text()
                                                                             },
                                                                         )
-                                                                        .child(if rdp_drive_ro {
-                                                                            "READ-ONLY"
-                                                                        } else {
-                                                                            "READ / WRITE"
-                                                                        }),
+                                                                        .child(i18n::t(
+                                                                            lang,
+                                                                            if rdp_drive_ro {
+                                                                                MsgKey::SidebarCtrlFtRdpRo
+                                                                            } else {
+                                                                                MsgKey::SidebarCtrlFtRdpRw
+                                                                            },
+                                                                        )),
                                                                 )
                                                             }),
                                                     )
@@ -1206,8 +1347,10 @@ pub fn render_controls_tab(
                                                                     .font_family(theme::MONO_FONT)
                                                                     .text_size(px(9.5))
                                                                     .text_color(theme::text_dim())
-                                                                    .child(format!(
-                                                                        "Local: {local_dir}"
+                                                                    .child(i18n::t_fmt(
+                                                                        lang,
+                                                                        MsgKey::SidebarCtrlFtLocalPath,
+                                                                        &[("path", &local_dir)],
                                                                     )),
                                                             )
                                                         },
@@ -1234,7 +1377,11 @@ pub fn render_controls_tab(
                                                                 ),
                                                             );
                                                             this.show_toast(
-                                                                format!("Copied path: {clip_val}"),
+                                                                i18n::t_fmt(
+                                                                    this.resolved_language,
+                                                                    MsgKey::SidebarCtrlFtCopiedPathToast,
+                                                                    &[("path", &clip_val)],
+                                                                ),
                                                                 "info",
                                                                 cx,
                                                             );
@@ -1258,7 +1405,10 @@ pub fn render_controls_tab(
                                                 .border_color(theme::border_subtle())
                                                 .text_size(px(theme::TEXT_2XS))
                                                 .text_color(theme::text_dim())
-                                                .child("RDP Drive Redirection (\\\\tsclient\\VersyxDesk) is off. Enable it in Edit Host and reconnect to share a local folder."),
+                                                .child(i18n::t(
+                                                    lang,
+                                                    MsgKey::SidebarCtrlFtRdpOffHint,
+                                                )),
                                         )
                                     })
                                     .when(!rdp_drive_activity.is_empty(), |col| {
@@ -1279,7 +1429,10 @@ pub fn render_controls_tab(
                                                         .font_family(theme::MONO_FONT)
                                                         .text_size(px(9.5))
                                                         .text_color(theme::text_muted())
-                                                        .child("RECENT SHARED DRIVE ACTIVITY"),
+                                                        .child(i18n::t(
+                                                            lang,
+                                                            MsgKey::SidebarCtrlFtRdpActivityHdr,
+                                                        )),
                                                 )
                                                 .children(
                                                     rdp_drive_activity
@@ -1287,11 +1440,16 @@ pub fn render_controls_tab(
                                                         .rev()
                                                         .take(6)
                                                         .map(|entry| {
-                                                            let badge = format_rdp_drive_action_badge(
-                                                                &entry.action,
-                                                            );
+                                                            let badge =
+                                                                format_rdp_drive_action_badge_localized(
+                                                                    &entry.action,
+                                                                    lang,
+                                                                );
                                                             let size_str = if entry.bytes > 0 {
-                                                                format_update_bytes(entry.bytes)
+                                                                format_update_bytes_localized(
+                                                                    entry.bytes,
+                                                                    lang,
+                                                                )
                                                             } else {
                                                                 String::new()
                                                             };
@@ -1306,6 +1464,7 @@ pub fn render_controls_tab(
                                                                 .child(
                                                                     div()
                                                                         .flex_none()
+                                                                        .whitespace_nowrap()
                                                                         .px(px(4.))
                                                                         .py(px(0.5))
                                                                         .rounded(px(
@@ -1381,6 +1540,7 @@ pub fn render_controls_tab(
                                                         .child(
                                                             Icon::new(VersyxIcon::Folder)
                                                                 .size(px(13.))
+                                                                .flex_none()
                                                                 .text_color(if file_browser_allowed {
                                                                     theme::text_white()
                                                                 } else {
@@ -1395,12 +1555,16 @@ pub fn render_controls_tab(
                                                                 .text_size(px(theme::TEXT_XS))
                                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                                 .text_color(theme::text_primary())
-                                                                .child("Browse Remote PC Folders"),
+                                                                .child(i18n::t(
+                                                                    lang,
+                                                                    MsgKey::SidebarCtrlFtBrowseBtn,
+                                                                )),
                                                         ),
                                                 )
                                                 .child(
                                                     div()
                                                         .flex_none()
+                                                        .whitespace_nowrap()
                                                         .px(px(5.))
                                                         .py(px(1.5))
                                                         .rounded(px(theme::RADIUS_XS))
@@ -1422,11 +1586,14 @@ pub fn render_controls_tab(
                                                         } else {
                                                             theme::text_dim()
                                                         })
-                                                        .child(if file_browser_allowed {
-                                                            "OPEN"
-                                                        } else {
-                                                            "OPT-IN"
-                                                        }),
+                                                        .child(i18n::t(
+                                                            lang,
+                                                            if file_browser_allowed {
+                                                                MsgKey::SidebarCtrlFtBadgeOpen
+                                                            } else {
+                                                                MsgKey::SidebarCtrlFtBadgeOptIn
+                                                            },
+                                                        )),
                                                 ),
                                         )
                                     },
@@ -1448,10 +1615,13 @@ pub fn render_controls_tab(
                                         if active_batches.iter().any(|(id, ..)| id == bid) {
                                             continue;
                                         }
-                                        let label = t
-                                            .batch_label
-                                            .clone()
-                                            .unwrap_or_else(|| "Folder transfer".into());
+                                        let label = t.batch_label.clone().unwrap_or_else(|| {
+                                            i18n::t(
+                                                lang,
+                                                MsgKey::SidebarCtrlFtFolderTransferFallback,
+                                            )
+                                            .into_owned()
+                                        });
                                         let done = wb
                                             .active_transfers
                                             .iter()
@@ -1473,8 +1643,13 @@ pub fn render_controls_tab(
                                         &wb.active_transfers,
                                         MAX_VISIBLE_TRANSFER_CARDS,
                                     );
-                                    let transfer_summary_label = transfer_summary.summary_label();
-                                    let clear_label = transfer_summary.clear_button_label();
+                                    let transfer_summary_label =
+                                        transfer_summary.summary_label_localized(lang);
+                                    let clear_label =
+                                        transfer_summary.clear_button_label_localized(lang);
+                                    let clear_tip =
+                                        i18n::t(lang, MsgKey::SidebarCtrlFtClearFinishedTip)
+                                            .into_owned();
                                     let prioritized_transfers = transfer_summary.visible;
                                     col.child(
                                         div()
@@ -1515,11 +1690,9 @@ pub fn render_controls_tab(
                                                                     s.bg(theme::bg_hover())
                                                                         .text_color(theme::text_white())
                                                                 })
-                                                                .tooltip(|window, cx| {
-                                                                    Tooltip::new(
-                                                                        "Dismiss all completed, cancelled, and failed transfers",
-                                                                    )
-                                                                    .build(window, cx)
+                                                                .tooltip(move |window, cx| {
+                                                                    Tooltip::new(clear_tip.clone())
+                                                                        .build(window, cx)
                                                                 })
                                                                 .on_click(cx.listener(
                                                                     |this, _, _, cx| {
@@ -1541,6 +1714,10 @@ pub fn render_controls_tab(
                                                             "↓"
                                                         };
                                                     let cancel_bid = bid.clone();
+                                                    let done_s = i18n::format_integer(
+                                                        lang.locale,
+                                                        done as u64,
+                                                    );
                                                     div()
                                                         .px(px(8.))
                                                         .py(px(5.))
@@ -1562,6 +1739,7 @@ pub fn render_controls_tab(
                                                                 .child(
                                                                     Icon::new(VersyxIcon::Folder)
                                                                         .size(px(12.))
+                                                                        .flex_none()
                                                                         .text_color(theme::sky_300()),
                                                                 )
                                                                 .child(
@@ -1572,8 +1750,15 @@ pub fn render_controls_tab(
                                                                         .font_family(theme::MONO_FONT)
                                                                         .text_size(px(theme::TEXT_2XS))
                                                                         .text_color(theme::sky_200())
-                                                                        .child(format!(
-                                                                            "{dir_glyph} {label} · {done}/{total} files"
+                                                                        .child(i18n::t_plural(
+                                                                            lang,
+                                                                            MsgKey::SidebarCtrlFtBatchProgress,
+                                                                            total as u64,
+                                                                            &[
+                                                                                ("glyph", dir_glyph),
+                                                                                ("label", &label),
+                                                                                ("done", &done_s),
+                                                                            ],
                                                                         )),
                                                                 ),
                                                         )
@@ -1581,6 +1766,7 @@ pub fn render_controls_tab(
                                                             div()
                                                                 .id(("xfer-cancel-batch", bix))
                                                                 .flex_none()
+                                                                .whitespace_nowrap()
                                                                 .px(px(6.))
                                                                 .py(px(2.))
                                                                 .rounded(px(theme::RADIUS_XS))
@@ -1600,7 +1786,10 @@ pub fn render_controls_tab(
                                                                         );
                                                                     },
                                                                 ))
-                                                                .child("Cancel Batch"),
+                                                                .child(i18n::t(
+                                                                    lang,
+                                                                    MsgKey::SidebarCtrlFtCancelBatch,
+                                                                )),
                                                         )
                                                 },
                                             ))
@@ -1627,65 +1816,124 @@ pub fn render_controls_tab(
                                                     0.0
                                                 };
                                                 let pct = (frac * 100.0).round() as u32;
-                                                let speed_str = format_transfer_speed(t.speed_bytes_per_sec);
+                                                let speed_str = format_transfer_speed_localized(
+                                                    t.speed_bytes_per_sec,
+                                                    lang,
+                                                );
                                                 let status_line = match t.status {
-                                                    FileTransferState::Pending => "Starting transfer…".to_string(),
+                                                    FileTransferState::Pending => i18n::t(
+                                                        lang,
+                                                        MsgKey::SidebarCtrlFtStatusStarting,
+                                                    )
+                                                    .into_owned(),
                                                     FileTransferState::InProgress => {
                                                         if is_upload
                                                             && t.total_bytes > 0
                                                             && t.bytes_transferred >= t.total_bytes
                                                         {
-                                                            "Verifying SHA-256 on remote PC…".to_string()
+                                                            i18n::t(
+                                                                lang,
+                                                                MsgKey::SidebarCtrlFtStatusVerifying,
+                                                            )
+                                                            .into_owned()
                                                         } else if speed_str.is_empty() {
                                                             format!(
                                                                 "{} / {} ({pct}%)",
-                                                                format_update_bytes(t.bytes_transferred),
-                                                                format_update_bytes(t.total_bytes),
+                                                                format_update_bytes_localized(
+                                                                    t.bytes_transferred,
+                                                                    lang
+                                                                ),
+                                                                format_update_bytes_localized(
+                                                                    t.total_bytes,
+                                                                    lang
+                                                                ),
                                                             )
                                                         } else {
                                                             format!(
                                                                 "{} / {} · {speed_str} · {pct}%",
-                                                                format_update_bytes(t.bytes_transferred),
-                                                                format_update_bytes(t.total_bytes),
+                                                                format_update_bytes_localized(
+                                                                    t.bytes_transferred,
+                                                                    lang
+                                                                ),
+                                                                format_update_bytes_localized(
+                                                                    t.total_bytes,
+                                                                    lang
+                                                                ),
                                                             )
                                                         }
                                                     }
                                                     FileTransferState::Paused => {
                                                         let detail = t.error.clone().unwrap_or_else(|| {
-                                                            if is_connected {
-                                                                "Paused · ready to resume".into()
-                                                            } else {
-                                                                "Paused · will auto-resume on reconnect".into()
-                                                            }
+                                                            i18n::t(
+                                                                lang,
+                                                                if is_connected {
+                                                                    MsgKey::SidebarCtrlFtStatusPausedReady
+                                                                } else {
+                                                                    MsgKey::SidebarCtrlFtStatusPausedReconnect
+                                                                },
+                                                            )
+                                                            .into_owned()
                                                         });
                                                         format!(
                                                             "{} / {} ({pct}%) · {detail}",
-                                                            format_update_bytes(t.bytes_transferred),
-                                                            format_update_bytes(t.total_bytes),
+                                                            format_update_bytes_localized(
+                                                                t.bytes_transferred,
+                                                                lang
+                                                            ),
+                                                            format_update_bytes_localized(
+                                                                t.total_bytes,
+                                                                lang
+                                                            ),
                                                         )
                                                     }
                                                     FileTransferState::Completed => {
-                                                        if is_upload {
-                                                            format!(
-                                                                "Uploaded {} · SHA-256 verified",
-                                                                format_update_bytes(t.total_bytes)
-                                                            )
-                                                        } else {
-                                                            format!(
-                                                                "Saved {} · SHA-256 verified",
-                                                                format_update_bytes(t.total_bytes)
-                                                            )
-                                                        }
+                                                        let sz = format_update_bytes_localized(
+                                                            t.total_bytes,
+                                                            lang,
+                                                        );
+                                                        i18n::t_fmt(
+                                                            lang,
+                                                            if is_upload {
+                                                                MsgKey::SidebarCtrlFtStatusUploaded
+                                                            } else {
+                                                                MsgKey::SidebarCtrlFtStatusSaved
+                                                            },
+                                                            &[("size", &sz)],
+                                                        )
                                                     }
                                                     FileTransferState::Cancelled => {
-                                                        t.error.clone().unwrap_or_else(|| "Cancelled".into())
+                                                        t.error.clone().unwrap_or_else(|| {
+                                                            i18n::t(
+                                                                lang,
+                                                                MsgKey::SidebarCtrlFtStatusCancelled,
+                                                            )
+                                                            .into_owned()
+                                                        })
                                                     }
                                                     FileTransferState::Failed => {
-                                                        t.error.clone().unwrap_or_else(|| "Transfer failed".into())
+                                                        t.error.clone().unwrap_or_else(|| {
+                                                            i18n::t(
+                                                                lang,
+                                                                MsgKey::SidebarCtrlFtStatusFailed,
+                                                            )
+                                                            .into_owned()
+                                                        })
                                                     }
                                                 };
                                                 let open_local = transfer_open_local_path(t);
                                                 let can_dismiss = is_transfer_dismissible(t.status);
+                                                let cancel_tip = i18n::t(
+                                                    lang,
+                                                    if is_paused {
+                                                        MsgKey::SidebarCtrlFtCancelPausedTip
+                                                    } else {
+                                                        MsgKey::SidebarCtrlFtCancelTip
+                                                    },
+                                                )
+                                                .into_owned();
+                                                let dismiss_tip =
+                                                    i18n::t(lang, MsgKey::SidebarCtrlFtDismissTip)
+                                                        .into_owned();
                                                 let bar_color = match t.status {
                                                     FileTransferState::Completed => theme::signal_live(),
                                                     FileTransferState::Paused => theme::amber_400(),
@@ -1701,9 +1949,14 @@ pub fn render_controls_tab(
                                                     _ => theme::text_secondary(),
                                                 };
                                                 let resumed_badge = (t.resumed_from_bytes > 0).then(|| {
-                                                    format!(
-                                                        "Resumed from {}",
-                                                        format_update_bytes(t.resumed_from_bytes)
+                                                    let sz = format_update_bytes_localized(
+                                                        t.resumed_from_bytes,
+                                                        lang,
+                                                    );
+                                                    i18n::t_fmt(
+                                                        lang,
+                                                        MsgKey::SidebarCtrlFtResumedFrom,
+                                                        &[("size", &sz)],
                                                     )
                                                 });
                                                 div()
@@ -1758,6 +2011,7 @@ pub fn render_controls_tab(
                                                                         row.child(
                                                                             div()
                                                                                 .id(("xfer-resume", tid as usize))
+                                                                                .whitespace_nowrap()
                                                                                 .px(px(6.))
                                                                                 .py(px(2.))
                                                                                 .rounded_sm()
@@ -1772,7 +2026,10 @@ pub fn render_controls_tab(
                                                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                                                     this.resume_file_transfer(tid, cx);
                                                                                 }))
-                                                                                .child("Resume"),
+                                                                                .child(i18n::t(
+                                                                                    lang,
+                                                                                    MsgKey::SidebarCtrlFtResume,
+                                                                                )),
                                                                         )
                                                                     })
                                                                     .when(is_active || is_paused, |row| {
@@ -1784,12 +2041,8 @@ pub fn render_controls_tab(
                                                                                 .cursor_pointer()
                                                                                 .hover(|s| s.bg(theme::rose_bg()))
                                                                                 .tooltip(move |window, cx| {
-                                                                                    Tooltip::new(if is_paused {
-                                                                                        "Cancel paused transfer & remove partial file"
-                                                                                    } else {
-                                                                                        "Cancel transfer"
-                                                                                    })
-                                                                                    .build(window, cx)
+                                                                                    Tooltip::new(cancel_tip.clone())
+                                                                                        .build(window, cx)
                                                                                 })
                                                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                                                     this.cancel_file_transfer(tid, cx);
@@ -1823,7 +2076,10 @@ pub fn render_controls_tab(
                                                                                         cx,
                                                                                     );
                                                                                 }))
-                                                                                .child("Open Folder"),
+                                                                                .child(i18n::t(
+                                                                                    lang,
+                                                                                    MsgKey::SidebarCtrlFtOpenFolder,
+                                                                                )),
                                                                         )
                                                                     })
                                                                     .when(can_dismiss, |row| {
@@ -1834,11 +2090,9 @@ pub fn render_controls_tab(
                                                                                 .rounded_sm()
                                                                                 .cursor_pointer()
                                                                                 .hover(|s| s.bg(theme::bg_hover()))
-                                                                                .tooltip(|window, cx| {
-                                                                                    Tooltip::new(
-                                                                                        "Dismiss transfer",
-                                                                                    )
-                                                                                    .build(window, cx)
+                                                                                .tooltip(move |window, cx| {
+                                                                                    Tooltip::new(dismiss_tip.clone())
+                                                                                        .build(window, cx)
                                                                                 })
                                                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                                                     this.dismiss_file_transfer(tid, cx);
@@ -1899,6 +2153,10 @@ pub fn render_controls_tab(
                                 })
                                 // Remote Transfers Browser (Host -> Client Pull, Native v2)
                                 .when(is_native_session && is_connected && v2_supported, |col| {
+                                    let rf_count_str = i18n::format_integer(
+                                        lang.locale,
+                                        wb.remote_files.len() as u64,
+                                    );
                                     col.child(
                                         div()
                                             .pt(px(4.))
@@ -1916,21 +2174,31 @@ pub fn render_controls_tab(
                                                     .gap(px(6.))
                                                     .child(
                                                         div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
                                                             .text_size(px(theme::TEXT_2XS))
                                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                                             .text_color(theme::text_muted())
                                                             .child(if wb.remote_files.is_empty() {
-                                                                "REMOTE TRANSFERS (PULL TO PC)".to_string()
+                                                                i18n::t(
+                                                                    lang,
+                                                                    MsgKey::SidebarCtrlFtRemoteHdrEmpty,
+                                                                )
+                                                                .into_owned()
                                                             } else {
-                                                                format!(
-                                                                    "REMOTE TRANSFERS ({})",
-                                                                    wb.remote_files.len()
+                                                                i18n::t_fmt(
+                                                                    lang,
+                                                                    MsgKey::SidebarCtrlFtRemoteHdrCount,
+                                                                    &[("count", &rf_count_str)],
                                                                 )
                                                             }),
                                                     )
                                                     .child(
                                                         div()
                                                             .id("ctrl-refresh-remote-files")
+                                                            .flex_none()
+                                                            .whitespace_nowrap()
                                                             .px(px(6.))
                                                             .py(px(2.))
                                                             .rounded(px(theme::RADIUS_SM))
@@ -1945,11 +2213,14 @@ pub fn render_controls_tab(
                                                             .on_click(cx.listener(|this, _, _, cx| {
                                                                 this.refresh_remote_files_async(cx);
                                                             }))
-                                                            .child(if wb.remote_files_loading {
-                                                                "Refreshing…"
-                                                            } else {
-                                                                "Refresh"
-                                                            }),
+                                                            .child(i18n::t(
+                                                                lang,
+                                                                if wb.remote_files_loading {
+                                                                    MsgKey::SidebarCtrlFtRefreshing
+                                                                } else {
+                                                                    MsgKey::CommonRefresh
+                                                                },
+                                                            )),
                                                     ),
                                             )
                                             .when_some(wb.remote_files_error.clone(), |inner, err| {
@@ -1970,11 +2241,14 @@ pub fn render_controls_tab(
                                                             .w_full()
                                                             .text_size(px(theme::TEXT_2XS))
                                                             .text_color(theme::text_dim())
-                                                            .child(if wb.remote_files_loading {
-                                                                "Loading remote transfers folder…"
-                                                            } else {
-                                                                "Drop files into VersyxDesk Transfers on the remote PC, then click Refresh to pull them here."
-                                                            }),
+                                                            .child(i18n::t(
+                                                                lang,
+                                                                if wb.remote_files_loading {
+                                                                    MsgKey::SidebarCtrlFtRemoteLoading
+                                                                } else {
+                                                                    MsgKey::SidebarCtrlFtRemoteEmptyHint
+                                                                },
+                                                            )),
                                                     )
                                                 },
                                             )
@@ -2017,13 +2291,19 @@ pub fn render_controls_tab(
                                                                         .font_family(theme::MONO_FONT)
                                                                         .text_size(px(theme::TEXT_2XS))
                                                                         .text_color(theme::text_dim())
-                                                                        .child(format_update_bytes(rf.size)),
+                                                                        .child(
+                                                                            format_update_bytes_localized(
+                                                                                rf.size,
+                                                                                lang,
+                                                                            ),
+                                                                        ),
                                                                 ),
                                                         )
                                                         .child(
                                                             div()
                                                                 .id(("remote-pull", ix))
                                                                 .flex_none()
+                                                                .whitespace_nowrap()
                                                                 .px(px(7.))
                                                                 .py(px(3.))
                                                                 .rounded(px(theme::RADIUS_SM))
@@ -2043,7 +2323,10 @@ pub fn render_controls_tab(
                                                                         );
                                                                     },
                                                                 ))
-                                                                .child("Pull"),
+                                                                .child(i18n::t(
+                                                                    lang,
+                                                                    MsgKey::FilesPull,
+                                                                )),
                                                         )
                                                 },
                                             ))
@@ -2051,6 +2334,39 @@ pub fn render_controls_tab(
                                                 let expanded = wb.remote_files_expanded;
                                                 let extra = wb.remote_files.len() - 12;
                                                 let shown_cap = wb.remote_files.len().min(50);
+                                                let more_lbl = if expanded {
+                                                    if wb.remote_files.len() > 50 {
+                                                        let shown_s = i18n::format_integer(
+                                                            lang.locale,
+                                                            shown_cap as u64,
+                                                        );
+                                                        let tot_s = i18n::format_integer(
+                                                            lang.locale,
+                                                            wb.remote_files.len() as u64,
+                                                        );
+                                                        i18n::t_fmt(
+                                                            lang,
+                                                            MsgKey::SidebarCtrlFtShowingCap,
+                                                            &[
+                                                                ("shown", &shown_s),
+                                                                ("total", &tot_s),
+                                                            ],
+                                                        )
+                                                    } else {
+                                                        i18n::t(
+                                                            lang,
+                                                            MsgKey::SidebarCtrlFtShowFewer,
+                                                        )
+                                                        .into_owned()
+                                                    }
+                                                } else {
+                                                    i18n::t_plural(
+                                                        lang,
+                                                        MsgKey::SidebarCtrlFtShowMore,
+                                                        extra as u64,
+                                                        &[],
+                                                    )
+                                                };
                                                 inner.child(
                                                     div()
                                                         .id("ctrl-toggle-remote-files-more")
@@ -2066,18 +2382,7 @@ pub fn render_controls_tab(
                                                                 !this.remote_files_expanded;
                                                             cx.notify();
                                                         }))
-                                                        .child(if expanded {
-                                                            if wb.remote_files.len() > 50 {
-                                                                format!(
-                                                                    "Showing {shown_cap} of {} files · Show fewer",
-                                                                    wb.remote_files.len()
-                                                                )
-                                                            } else {
-                                                                "Show fewer".to_string()
-                                                            }
-                                                        } else {
-                                                            format!("+{extra} more file(s) · Show all")
-                                                        }),
+                                                        .child(more_lbl),
                                                 )
                                             }),
                                     )
@@ -2088,7 +2393,10 @@ pub fn render_controls_tab(
                                             .w_full()
                                             .text_size(px(theme::TEXT_2XS))
                                             .text_color(theme::text_dim())
-                                            .child("Upgrade VersyxDesk Host to v0.1.16+ for >25 MB chunked uploads & Host -> Client file pull."),
+                                            .child(i18n::t(
+                                                lang,
+                                                MsgKey::SidebarCtrlFtUpgradeV2Hint,
+                                            )),
                                     )
                                 })
                                 .when(
@@ -2101,21 +2409,25 @@ pub fn render_controls_tab(
                                                 .text_size(px(theme::TEXT_XS))
                                                 .text_color(theme::text_dim())
                                                 .child(if has_session {
-                                                    if rdp_drive_active {
-                                                        format!(
-                                                            "Drop files here or on the desktop, or click + Copy File ({max_file_label} max) to copy into \\\\tsclient\\VersyxDesk."
-                                                        )
-                                                    } else if v2_supported && folder_sync_supported {
-                                                        format!(
-                                                            "Drop files or folders here or on the desktop, or click + Upload / + Folder ({max_file_label} max)."
-                                                        )
+                                                    let key = if rdp_drive_active {
+                                                        MsgKey::SidebarCtrlFtDropRdp
+                                                    } else if v2_supported && folder_sync_supported
+                                                    {
+                                                        MsgKey::SidebarCtrlFtDropFolder
                                                     } else {
-                                                        format!(
-                                                            "Drop files here or on the desktop, or click + Upload ({max_file_label} max)."
-                                                        )
-                                                    }
+                                                        MsgKey::SidebarCtrlFtDropFile
+                                                    };
+                                                    i18n::t_fmt(
+                                                        lang,
+                                                        key,
+                                                        &[("max", &max_file_label)],
+                                                    )
                                                 } else {
-                                                    "Connect to a session to transfer or stage files.".to_string()
+                                                    i18n::t(
+                                                        lang,
+                                                        MsgKey::SidebarCtrlFtDropDisconnected,
+                                                    )
+                                                    .into_owned()
                                                 }),
                                         )
                                     },
@@ -2182,8 +2494,16 @@ pub fn render_controls_tab(
                                                                         theme::text_dim()
                                                                     })
                                                                     .child(match remote_path_opt.as_deref() {
-                                                                        Some(rp) => format!("Delivered -> {rp}"),
-                                                                        None => "In Desktop\\VersyxDesk Transfers".to_string(),
+                                                                        Some(rp) => i18n::t_fmt(
+                                                                            lang,
+                                                                            MsgKey::SidebarCtrlFtDelivered,
+                                                                            &[("path", rp)],
+                                                                        ),
+                                                                        None => i18n::t(
+                                                                            lang,
+                                                                            MsgKey::SidebarCtrlFtInTransfersDir,
+                                                                        )
+                                                                        .into_owned(),
                                                                     }),
                                                             )
                                                         }),
@@ -2200,7 +2520,13 @@ pub fn render_controls_tab(
                                                         .font_family(theme::MONO_FONT)
                                                         .text_size(px(theme::TEXT_2XS))
                                                         .text_color(theme::text_dim())
-                                                        .child(format!("{} KB", f.size.div_ceil(1024))),
+                                                        .child(format!(
+                                                            "{} KB",
+                                                            i18n::format_integer(
+                                                                lang.locale,
+                                                                f.size.div_ceil(1024),
+                                                            )
+                                                        )),
                                                 )
                                                 .when(is_native_session, |row| {
                                                     row.child(
@@ -2217,7 +2543,11 @@ pub fn render_controls_tab(
                                                                     ),
                                                                 );
                                                                 this.show_toast(
-                                                                    "Copied remote file path",
+                                                                    i18n::t(
+                                                                        this.resolved_language,
+                                                                        MsgKey::SidebarCtrlFtCopiedRemotePathToast,
+                                                                    )
+                                                                    .into_owned(),
                                                                     "info",
                                                                     cx,
                                                                 );
@@ -2270,7 +2600,9 @@ pub fn render_controls_tab(
                     let vdd_name = headless
                         .as_ref()
                         .and_then(|h| h.vdd_name.clone())
-                        .unwrap_or_else(|| "Virtual Display".to_string());
+                        .unwrap_or_else(|| {
+                            i18n::t(lang, MsgKey::SidebarCtrlDispVddFallback).into_owned()
+                        });
                     let cached = active_sid
                         .as_ref()
                         .and_then(|sid| wb.display_modes_cache.get(&(sid.clone(), active_mon_idx)));
@@ -2288,19 +2620,27 @@ pub fn render_controls_tab(
                         .map(|c| c.supported_modes.clone())
                         .unwrap_or_default();
 
-                    let (badge_label, badge_bg, badge_fg) = match disp_state {
-                        DisplayResizeUiState::Ready => {
-                            ("Enabled", theme::signal_live_bg(), theme::signal_live_text())
-                        }
-                        DisplayResizeUiState::DisabledOnHost => {
-                            ("Disabled on Host", theme::amber_bg(), theme::amber_300())
-                        }
-                        DisplayResizeUiState::LegacyHost => {
-                            ("Legacy Host", theme::bg_pill(), theme::text_muted())
-                        }
-                        DisplayResizeUiState::Disconnected => {
-                            ("Disconnected", theme::bg_pill(), theme::text_dim())
-                        }
+                    let (badge_key, badge_bg, badge_fg) = match disp_state {
+                        DisplayResizeUiState::Ready => (
+                            MsgKey::SidebarCtrlBadgeEnabled,
+                            theme::signal_live_bg(),
+                            theme::signal_live_text(),
+                        ),
+                        DisplayResizeUiState::DisabledOnHost => (
+                            MsgKey::SidebarCtrlBadgeDisabledHost,
+                            theme::amber_bg(),
+                            theme::amber_300(),
+                        ),
+                        DisplayResizeUiState::LegacyHost => (
+                            MsgKey::SidebarCtrlBadgeLegacyHost,
+                            theme::bg_pill(),
+                            theme::text_muted(),
+                        ),
+                        DisplayResizeUiState::Disconnected => (
+                            MsgKey::CommonDisconnected,
+                            theme::bg_pill(),
+                            theme::text_dim(),
+                        ),
                     };
 
                     let header_badges = div()
@@ -2309,10 +2649,15 @@ pub fn render_controls_tab(
                         .items_center()
                         .gap(px(4.))
                         .when(vdd_active, |row| {
-                            let tip_name = vdd_name.clone();
+                            let tip_text = i18n::t_fmt(
+                                lang,
+                                MsgKey::SidebarCtrlDispVddTip,
+                                &[("name", &vdd_name)],
+                            );
                             row.child(
                                 div()
                                     .id("ctrl-vdd-badge")
+                                    .whitespace_nowrap()
                                     .px(px(5.))
                                     .py(px(2.))
                                     .rounded(px(theme::RADIUS_XS))
@@ -2321,14 +2666,14 @@ pub fn render_controls_tab(
                                     .text_size(px(theme::TEXT_2XS))
                                     .text_color(theme::sky_300())
                                     .tooltip(move |window, cx| {
-                                        Tooltip::new(format!("Virtual display active: {tip_name}"))
-                                            .build(window, cx)
+                                        Tooltip::new(tip_text.clone()).build(window, cx)
                                     })
                                     .child("VDD"),
                             )
                         })
                         .child(
                             div()
+                                .whitespace_nowrap()
                                 .px(px(6.))
                                 .py(px(2.))
                                 .rounded(px(theme::RADIUS_XS))
@@ -2336,12 +2681,12 @@ pub fn render_controls_tab(
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_2XS))
                                 .text_color(badge_fg)
-                                .child(badge_label),
+                                .child(i18n::t(lang, badge_key)),
                         )
                         .into_any_element();
 
                     col.child(section_card(
-                        "Display & Resolution",
+                        i18n::t(lang, MsgKey::SidebarCtrlDispTitle),
                         Some(header_badges),
                         div()
                             .flex()
@@ -2353,7 +2698,7 @@ pub fn render_controls_tab(
                                         .w_full()
                                         .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::text_dim())
-                                        .child("Connect to match remote display resolution & DPI."),
+                                        .child(i18n::t(lang, MsgKey::SidebarCtrlDispDiscHint)),
                                 )
                             })
                             .when(disp_state == DisplayResizeUiState::LegacyHost, |inner| {
@@ -2362,7 +2707,7 @@ pub fn render_controls_tab(
                                         .w_full()
                                         .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::text_dim())
-                                        .child("Upgrade VersyxDesk Host to v0.1.17+ for dynamic resolution & DPI matching."),
+                                        .child(i18n::t(lang, MsgKey::SidebarCtrlDispLegacyHint)),
                                 )
                             })
                             .when(disp_state == DisplayResizeUiState::DisabledOnHost, |inner| {
@@ -2378,7 +2723,10 @@ pub fn render_controls_tab(
                                             .border_color(theme::amber_border())
                                             .text_size(px(theme::TEXT_XS))
                                             .text_color(theme::amber_300())
-                                            .child(REMOTE_DISPLAY_OPT_IN_GUIDANCE),
+                                            .child(i18n::t(
+                                                lang,
+                                                MsgKey::SidebarCtrlDisplayOptInGuidance,
+                                            )),
                                     )
                                     .when(vdd_active, |box_col| {
                                         box_col.child(
@@ -2386,7 +2734,11 @@ pub fn render_controls_tab(
                                                 .w_full()
                                                 .text_size(px(theme::TEXT_2XS))
                                                 .text_color(theme::sky_300())
-                                                .child(format!("Virtual Display detected: {vdd_name}")),
+                                                .child(i18n::t_fmt(
+                                                    lang,
+                                                    MsgKey::SidebarCtrlDispVddDetected,
+                                                    &[("name", &vdd_name)],
+                                                )),
                                         )
                                     })
                             })
@@ -2404,7 +2756,8 @@ pub fn render_controls_tab(
                                     (None, None) if active_w > 0 && active_h > 0 => {
                                         format!("{active_w}×{active_h}")
                                     }
-                                    _ => "Active display".to_string(),
+                                    _ => i18n::t(lang, MsgKey::SidebarCtrlDispActiveFallback)
+                                        .into_owned(),
                                 };
                                 let preset_modes =
                                     select_display_mode_presets(&supported_modes, cur_mode, 8);
@@ -2431,6 +2784,7 @@ pub fn render_controls_tab(
                                                 div()
                                                     .id("ctrl-disp-refresh")
                                                     .flex_none()
+                                                    .whitespace_nowrap()
                                                     .h(px(22.))
                                                     .px(px(6.))
                                                     .rounded(px(theme::RADIUS_XS))
@@ -2454,7 +2808,12 @@ pub fn render_controls_tab(
                                                                 this.refresh_remote_display_modes(cx);
                                                             }))
                                                     })
-                                                    .child(if loading_modes { "…" } else { "Refresh" }),
+                                                    .child(if loading_modes {
+                                                        "…".to_string()
+                                                    } else {
+                                                        i18n::t(lang, MsgKey::CommonRefresh)
+                                                            .into_owned()
+                                                    }),
                                             ),
                                     )
                                     // Match Window + Restore Original buttons
@@ -2494,17 +2853,26 @@ pub fn render_controls_tab(
                                                                 );
                                                             }))
                                                     })
-                                                    .child(if in_flight {
-                                                        "Applying…"
-                                                    } else {
-                                                        "Match Window"
-                                                    }),
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .child(i18n::t(
+                                                                lang,
+                                                                if in_flight {
+                                                                    MsgKey::SidebarCtrlDispApplying
+                                                                } else {
+                                                                    MsgKey::SidebarCtrlDispMatchWindow
+                                                                },
+                                                            )),
+                                                    ),
                                             )
                                             .when(modified, |row| {
                                                 row.child(
                                                     div()
                                                         .id("ctrl-disp-restore")
                                                         .flex_none()
+                                                        .whitespace_nowrap()
                                                         .h(px(28.))
                                                         .px(px(9.))
                                                         .rounded(px(theme::RADIUS_SM))
@@ -2531,7 +2899,10 @@ pub fn render_controls_tab(
                                                                     this.restore_remote_display_mode(cx);
                                                                 }))
                                                         })
-                                                        .child("Restore"),
+                                                        .child(i18n::t(
+                                                            lang,
+                                                            MsgKey::SidebarCtrlDispRestore,
+                                                        )),
                                                 )
                                             }),
                                     )
@@ -2682,7 +3053,7 @@ pub fn render_controls_tab(
                                             .w_full()
                                             .text_size(px(theme::TEXT_2XS))
                                             .text_color(theme::text_dim())
-                                            .child("Dynamic non-registry apply · 15s Keep/Revert · Auto-restores on disconnect."),
+                                            .child(i18n::t(lang, MsgKey::SidebarCtrlDispFoot)),
                                     )
                             }),
                     ))
@@ -2697,28 +3068,39 @@ pub fn render_controls_tab(
                     } else {
                         wb.active_privacy_curtain_lock_local_input()
                     };
-                    let (badge_label, badge_bg, badge_fg) = match curtain_state {
-                        PrivacyCurtainUiState::Ready if is_active => {
-                            ("Active", theme::amber_bg(), theme::amber_300())
-                        }
-                        PrivacyCurtainUiState::Ready => {
-                            ("Enabled", theme::signal_live_bg(), theme::signal_live_text())
-                        }
-                        PrivacyCurtainUiState::DisabledOnHost => {
-                            ("Disabled on Host", theme::amber_bg(), theme::amber_300())
-                        }
-                        PrivacyCurtainUiState::LegacyHost => {
-                            ("Legacy Host", theme::bg_pill(), theme::text_muted())
-                        }
-                        PrivacyCurtainUiState::Disconnected => {
-                            ("Disconnected", theme::bg_pill(), theme::text_dim())
-                        }
+                    let (badge_key, badge_bg, badge_fg) = match curtain_state {
+                        PrivacyCurtainUiState::Ready if is_active => (
+                            MsgKey::SidebarCtrlCurtainBadgeActive,
+                            theme::amber_bg(),
+                            theme::amber_300(),
+                        ),
+                        PrivacyCurtainUiState::Ready => (
+                            MsgKey::SidebarCtrlBadgeEnabled,
+                            theme::signal_live_bg(),
+                            theme::signal_live_text(),
+                        ),
+                        PrivacyCurtainUiState::DisabledOnHost => (
+                            MsgKey::SidebarCtrlBadgeDisabledHost,
+                            theme::amber_bg(),
+                            theme::amber_300(),
+                        ),
+                        PrivacyCurtainUiState::LegacyHost => (
+                            MsgKey::SidebarCtrlBadgeLegacyHost,
+                            theme::bg_pill(),
+                            theme::text_muted(),
+                        ),
+                        PrivacyCurtainUiState::Disconnected => (
+                            MsgKey::CommonDisconnected,
+                            theme::bg_pill(),
+                            theme::text_dim(),
+                        ),
                     };
                     col.child(section_card(
-                        "Privacy Curtain",
+                        i18n::t(lang, MsgKey::SidebarCtrlCurtainTitle),
                         Some(
                             div()
                                 .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(6.))
                                 .py(px(2.))
                                 .rounded(px(theme::RADIUS_XS))
@@ -2726,7 +3108,7 @@ pub fn render_controls_tab(
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_2XS))
                                 .text_color(badge_fg)
-                                .child(badge_label)
+                                .child(i18n::t(lang, badge_key))
                                 .into_any_element(),
                         ),
                         div()
@@ -2739,7 +3121,7 @@ pub fn render_controls_tab(
                                         .w_full()
                                         .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::text_dim())
-                                        .child("Connect to blank remote physical monitor(s) during your session."),
+                                        .child(i18n::t(lang, MsgKey::SidebarCtrlCurtainDiscHint)),
                                 )
                             })
                             .when(curtain_state == PrivacyCurtainUiState::LegacyHost, |inner| {
@@ -2748,7 +3130,7 @@ pub fn render_controls_tab(
                                         .w_full()
                                         .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::text_dim())
-                                        .child("Upgrade VersyxDesk Host to v0.1.17+ for Privacy Curtain Mode."),
+                                        .child(i18n::t(lang, MsgKey::SidebarCtrlCurtainLegacyHint)),
                                 )
                             })
                             .when(curtain_state == PrivacyCurtainUiState::DisabledOnHost, |inner| {
@@ -2763,7 +3145,10 @@ pub fn render_controls_tab(
                                         .border_color(theme::amber_border())
                                         .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::amber_300())
-                                        .child(REMOTE_PRIVACY_CURTAIN_OPT_IN_GUIDANCE),
+                                        .child(i18n::t(
+                                            lang,
+                                            MsgKey::SidebarCtrlCurtainOptInGuidance,
+                                        )),
                                 )
                             })
                             .when(curtain_state == PrivacyCurtainUiState::Ready, |inner| {
@@ -2808,11 +3193,19 @@ pub fn render_controls_tab(
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.toggle_privacy_curtain(cx);
                                             }))
-                                            .child(if is_active {
-                                                "Disable Privacy Curtain"
-                                            } else {
-                                                "Enable Privacy Curtain"
-                                            }),
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(i18n::t(
+                                                        lang,
+                                                        if is_active {
+                                                            MsgKey::SidebarCtrlCurtainDisable
+                                                        } else {
+                                                            MsgKey::SidebarCtrlCurtainEnable
+                                                        },
+                                                    )),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -2821,7 +3214,13 @@ pub fn render_controls_tab(
                                             .items_center()
                                             .child(
                                                 Checkbox::new("ctrl-curtain-lock-input")
-                                                    .label("Also lock local keyboard & mouse")
+                                                    .label(
+                                                        i18n::t(
+                                                            lang,
+                                                            MsgKey::SidebarCtrlCurtainLockInput,
+                                                        )
+                                                        .into_owned(),
+                                                    )
                                                     .checked(lock_checked)
                                                     .on_click(cx.listener(
                                                         |this, checked: &bool, _, cx| {
@@ -2837,7 +3236,7 @@ pub fn render_controls_tab(
                                             .w_full()
                                             .text_size(px(theme::TEXT_2XS))
                                             .text_color(theme::text_dim())
-                                            .child("Blanks physical host monitor(s) while streaming at 60 FPS · Ctrl+Alt+Del or Ctrl+Alt+Esc unlocks locally · Human-only."),
+                                            .child(i18n::t(lang, MsgKey::SidebarCtrlCurtainFoot)),
                                     )
                             }),
                     ))
@@ -2880,23 +3279,27 @@ pub fn render_controls_tab(
 
                     let (badge_label, badge_bg, badge_fg) = match codec_state {
                         VideoCodecUiState::Ready => {
-                            let lbl = active_codec.badge_label(hw_accel);
+                            let lbl = active_codec.badge_label(hw_accel).to_string();
                             if hw_accel {
                                 (lbl, theme::signal_live_bg(), theme::signal_live_text())
                             } else {
                                 (lbl, theme::bg_pill(), theme::text_primary())
                             }
                         }
-                        VideoCodecUiState::LegacyHost => {
-                            ("LZ4 Tiles", theme::bg_pill(), theme::text_muted())
-                        }
-                        VideoCodecUiState::Disconnected => {
-                            ("Disconnected", theme::bg_pill(), theme::text_dim())
-                        }
+                        VideoCodecUiState::LegacyHost => (
+                            i18n::t(lang, MsgKey::SidebarCtrlCodecLegacyBadge).into_owned(),
+                            theme::bg_pill(),
+                            theme::text_muted(),
+                        ),
+                        VideoCodecUiState::Disconnected => (
+                            i18n::t(lang, MsgKey::CommonDisconnected).into_owned(),
+                            theme::bg_pill(),
+                            theme::text_dim(),
+                        ),
                     };
 
                     col.child(section_card(
-                        "Video Codec",
+                        i18n::t(lang, MsgKey::SidebarCtrlCodecTitle),
                         Some(
                             div()
                                 .flex_none()
@@ -2909,6 +3312,7 @@ pub fn render_controls_tab(
                                         row.child(
                                             div()
                                                 .flex_none()
+                                                .whitespace_nowrap()
                                                 .px(px(5.))
                                                 .py(px(2.))
                                                 .rounded(px(theme::RADIUS_XS))
@@ -2925,6 +3329,7 @@ pub fn render_controls_tab(
                                 .child(
                                     div()
                                         .flex_none()
+                                        .whitespace_nowrap()
                                         .px(px(6.))
                                         .py(px(2.))
                                         .rounded(px(theme::RADIUS_XS))
@@ -2946,7 +3351,7 @@ pub fn render_controls_tab(
                                         .w_full()
                                         .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::text_dim())
-                                        .child("Connect to configure adaptive H.264 / HEVC hardware streaming & lossless text polish."),
+                                        .child(i18n::t(lang, MsgKey::SidebarCtrlCodecDiscHint)),
                                 )
                             })
                             .when(codec_state == VideoCodecUiState::LegacyHost, |inner| {
@@ -2955,31 +3360,51 @@ pub fn render_controls_tab(
                                         .w_full()
                                         .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::text_dim())
-                                        .child("Streaming lossless LZ4/JPEG tiles. Upgrade VersyxDesk Host to v0.1.17+ for Media Foundation H.264 / HW HEVC."),
+                                        .child(i18n::t(lang, MsgKey::SidebarCtrlCodecLegacyHint)),
                                 )
                             })
                             .when(codec_state == VideoCodecUiState::Ready, |inner| {
-                                let mode_options: [(&str, VideoCodecMode, bool, &'static str); 4] = [
-                                    ("Auto", VideoCodecMode::Auto, true, ""),
-                                    ("Tiles", VideoCodecMode::Tiles, true, ""),
+                                let mode_options: [(String, VideoCodecMode, bool, Option<String>); 4] = [
                                     (
-                                        "H.264",
+                                        i18n::t(lang, MsgKey::SidebarCtrlCodecModeAuto).into_owned(),
+                                        VideoCodecMode::Auto,
+                                        true,
+                                        None,
+                                    ),
+                                    (
+                                        i18n::t(lang, MsgKey::SidebarCtrlCodecModeTiles)
+                                            .into_owned(),
+                                        VideoCodecMode::Tiles,
+                                        true,
+                                        None,
+                                    ),
+                                    (
+                                        "H.264".to_string(),
                                         VideoCodecMode::H264,
                                         h264_avail,
-                                        "Requires an H.264 Media Foundation encoder on host and decoder on client",
+                                        Some(
+                                            i18n::t(lang, MsgKey::SidebarCtrlCodecH264Tip)
+                                                .into_owned(),
+                                        ),
                                     ),
                                     (
-                                        "HEVC HW",
+                                        "HEVC HW".to_string(),
                                         VideoCodecMode::Hevc,
                                         hevc_avail,
-                                        "Requires hardware HEVC encoder on host and HEVC decoder on client",
+                                        Some(
+                                            i18n::t(lang, MsgKey::SidebarCtrlCodecHevcTip)
+                                                .into_owned(),
+                                        ),
                                     ),
                                 ];
-                                let bitrate_options: [(&str, u32); 4] = [
-                                    ("Auto", 0),
-                                    ("3M", 3_000),
-                                    ("10M", 10_000),
-                                    ("25M", 25_000),
+                                let bitrate_options: [(String, u32); 4] = [
+                                    (
+                                        i18n::t(lang, MsgKey::SidebarCtrlCodecModeAuto).into_owned(),
+                                        0,
+                                    ),
+                                    ("3M".to_string(), 3_000),
+                                    ("10M".to_string(), 10_000),
+                                    ("25M".to_string(), 25_000),
                                 ];
                                 inner
                                     .child(
@@ -2994,7 +3419,9 @@ pub fn render_controls_tab(
                                                     div()
                                                         .id(("ctrl-vcodec-mode", idx))
                                                         .flex_1()
+                                                        .min_w_0()
                                                         .h(px(26.))
+                                                        .px(px(4.))
                                                         .rounded(px(theme::RADIUS_SM))
                                                         .bg(if selected {
                                                             theme::bg_selected()
@@ -3038,12 +3465,16 @@ pub fn render_controls_tab(
                                                                 ))
                                                         })
                                                         .when(!enabled, |btn| {
-                                                            btn.tooltip(move |window, cx| {
-                                                                Tooltip::new(disabled_tip)
-                                                                    .build(window, cx)
+                                                            btn.when_some(disabled_tip, |b, tip| {
+                                                                b.tooltip(move |window, cx| {
+                                                                    Tooltip::new(tip.clone())
+                                                                        .build(window, cx)
+                                                                })
                                                             })
                                                         })
-                                                        .child(lbl)
+                                                        .child(
+                                                            div().min_w_0().truncate().child(lbl),
+                                                        )
                                                 },
                                             )),
                                     )
@@ -3061,7 +3492,10 @@ pub fn render_controls_tab(
                                                             .flex_none()
                                                             .text_size(px(theme::TEXT_2XS))
                                                             .text_color(theme::text_muted())
-                                                            .child("Max Bitrate"),
+                                                            .child(i18n::t(
+                                                                lang,
+                                                                MsgKey::SidebarCtrlCodecMaxBitrate,
+                                                            )),
                                                     )
                                                     .child(
                                                         div()
@@ -3075,6 +3509,7 @@ pub fn render_controls_tab(
                                                                     div()
                                                                         .id(("ctrl-vcodec-br", kbps as usize))
                                                                         .flex_1()
+                                                                        .min_w_0()
                                                                         .h(px(22.))
                                                                         .rounded(px(theme::RADIUS_XS))
                                                                         .bg(if selected {
@@ -3110,7 +3545,12 @@ pub fn render_controls_tab(
                                                                                 );
                                                                             },
                                                                         ))
-                                                                        .child(lbl)
+                                                                        .child(
+                                                                            div()
+                                                                                .min_w_0()
+                                                                                .truncate()
+                                                                                .child(lbl),
+                                                                        )
                                                                 },
                                                             )),
                                                     ),
@@ -3122,7 +3562,13 @@ pub fn render_controls_tab(
                                                     .items_center()
                                                     .child(
                                                         Checkbox::new("ctrl-vcodec-lossless-polish")
-                                                            .label("Lossless LZ4 text polish after motion")
+                                                            .label(
+                                                                i18n::t(
+                                                                    lang,
+                                                                    MsgKey::SidebarCtrlCodecLosslessPolish,
+                                                                )
+                                                                .into_owned(),
+                                                            )
                                                             .checked(polish_checked)
                                                             .on_click(cx.listener(
                                                                 |this, checked: &bool, _, cx| {
@@ -3151,7 +3597,10 @@ pub fn render_controls_tab(
                                                         .flex_none()
                                                         .text_size(px(theme::TEXT_2XS))
                                                         .text_color(theme::text_muted())
-                                                        .child("HDR Tone Map"),
+                                                        .child(i18n::t(
+                                                            lang,
+                                                            MsgKey::SidebarCtrlCodecHdrToneMap,
+                                                        )),
                                                 )
                                                 .child(
                                                     div()
@@ -3222,6 +3671,7 @@ pub fn render_controls_tab(
                                                         row.child(
                                                             div()
                                                                 .flex_none()
+                                                                .whitespace_nowrap()
                                                                 .px(px(5.))
                                                                 .py(px(1.))
                                                                 .rounded(px(theme::RADIUS_XS))
@@ -3231,13 +3681,17 @@ pub fn render_controls_tab(
                                                                 .font_family(theme::MONO_FONT)
                                                                 .text_size(px(theme::TEXT_2XS))
                                                                 .text_color(theme::signal_live_text())
-                                                                .child("Zero-Copy GPU"),
+                                                                .child(i18n::t(
+                                                                    lang,
+                                                                    MsgKey::SidebarCtrlCodecZeroCopy,
+                                                                )),
                                                         )
                                                     })
                                                     .when(active_video_monitors > 1, |row| {
                                                         row.child(
                                                             div()
                                                                 .flex_none()
+                                                                .whitespace_nowrap()
                                                                 .px(px(5.))
                                                                 .py(px(1.))
                                                                 .rounded(px(theme::RADIUS_XS))
@@ -3247,8 +3701,11 @@ pub fn render_controls_tab(
                                                                 .font_family(theme::MONO_FONT)
                                                                 .text_size(px(theme::TEXT_2XS))
                                                                 .text_color(theme::text_secondary())
-                                                                .child(format!(
-                                                                    "{active_video_monitors} displays"
+                                                                .child(i18n::t_plural(
+                                                                    lang,
+                                                                    MsgKey::SidebarCtrlCodecDisplays,
+                                                                    active_video_monitors as u64,
+                                                                    &[],
                                                                 )),
                                                         )
                                                     }),
@@ -3262,24 +3719,41 @@ pub fn render_controls_tab(
                                             .text_size(px(theme::TEXT_2XS))
                                             .text_color(theme::text_dim())
                                             .child(match (active_codec, encoder_name, target_kbps) {
-                                                (ActiveVideoCodec::Tiles, _, _) => {
-                                                    "Adaptive lossless LZ4 / JPEG dirty tiles active.".to_string()
-                                                }
+                                                (ActiveVideoCodec::Tiles, _, _) => i18n::t(
+                                                    lang,
+                                                    MsgKey::SidebarCtrlCodecTilesActive,
+                                                )
+                                                .into_owned(),
                                                 (_, Some(name), kbps) if kbps > 0 => {
-                                                    format!(
-                                                        "{name} · {:.1} Mbps target",
-                                                        kbps as f32 / 1000.0
+                                                    let mbps = i18n::format_decimal(
+                                                        lang.locale,
+                                                        kbps as f64 / 1000.0,
+                                                        1,
+                                                    );
+                                                    i18n::t_fmt(
+                                                        lang,
+                                                        MsgKey::SidebarCtrlCodecTargetMbps,
+                                                        &[("name", &name), ("mbps", &mbps)],
                                                     )
                                                 }
                                                 (_, Some(name), _) => name,
                                                 (_, None, kbps) if kbps > 0 => {
-                                                    format!(
-                                                        "Adaptive video · {:.1} Mbps target",
-                                                        kbps as f32 / 1000.0
+                                                    let mbps = i18n::format_decimal(
+                                                        lang.locale,
+                                                        kbps as f64 / 1000.0,
+                                                        1,
+                                                    );
+                                                    i18n::t_fmt(
+                                                        lang,
+                                                        MsgKey::SidebarCtrlCodecAdaptiveMbps,
+                                                        &[("mbps", &mbps)],
                                                     )
                                                 }
-                                                _ => "Windows Media Foundation adaptive video active."
-                                                    .to_string(),
+                                                _ => i18n::t(
+                                                    lang,
+                                                    MsgKey::SidebarCtrlCodecMfActive,
+                                                )
+                                                .into_owned(),
                                             }),
                                     )
                                     .when_some(
@@ -3314,7 +3788,10 @@ pub fn render_controls_tab(
                                                                 })
                                                                 .with_size(px(11.)),
                                                             )
-                                                            .child("Decoder details"),
+                                                            .child(i18n::t(
+                                                                lang,
+                                                                MsgKey::SidebarCtrlCodecDecDetails,
+                                                            )),
                                                     )
                                                     .when(dec_diag_open, |box_el| {
                                                         box_el.child(
@@ -3324,7 +3801,11 @@ pub fn render_controls_tab(
                                                                 .font_family(theme::MONO_FONT)
                                                                 .text_size(px(theme::TEXT_2XS))
                                                                 .text_color(theme::text_dim())
-                                                                .child(format!("Dec: {diag}")),
+                                                                .child(i18n::t_fmt(
+                                                                    lang,
+                                                                    MsgKey::SidebarCtrlCodecDecLine,
+                                                                    &[("diag", &diag)],
+                                                                )),
                                                         )
                                                     }),
                                             )
@@ -3351,16 +3832,32 @@ pub fn render_controls_tab(
                             .map(|r| r.include_audio)
                             .unwrap_or(wb.recording_include_audio);
 
-                        let (badge_lbl, badge_bg, badge_fg) = if is_rec && awaiting_idr {
-                            ("Awaiting IDR", theme::amber_bg(), theme::amber_200())
+                        let (badge_key, badge_bg, badge_fg) = if is_rec && awaiting_idr {
+                            (
+                                MsgKey::SidebarCtrlRecAwaitingIdr,
+                                theme::amber_bg(),
+                                theme::amber_200(),
+                            )
                         } else if is_rec {
-                            ("REC", theme::rose_bg(), theme::rose_200())
+                            (MsgKey::ChromeRecShort, theme::rose_bg(), theme::rose_200())
                         } else if !info.connected {
-                            ("Disconnected", theme::bg_pill(), theme::text_dim())
+                            (
+                                MsgKey::CommonDisconnected,
+                                theme::bg_pill(),
+                                theme::text_dim(),
+                            )
                         } else if !info.video_codec_supported {
-                            ("Host < v0.1.17", theme::bg_pill(), theme::text_muted())
+                            (
+                                MsgKey::SidebarCtrlRecHostLegacy,
+                                theme::bg_pill(),
+                                theme::text_muted(),
+                            )
                         } else {
-                            ("Ready", theme::bg_pill(), theme::text_secondary())
+                            (
+                                MsgKey::CommonReady,
+                                theme::bg_pill(),
+                                theme::text_secondary(),
+                            )
                         };
 
                         let last_saved_path = rec.and_then(|r| r.last_completed_path.clone());
@@ -3368,10 +3865,11 @@ pub fn render_controls_tab(
                         let rec_error = rec.and_then(|r| r.last_error.clone());
 
                         col.child(section_card(
-                            "Session Video Recording",
+                            i18n::t(lang, MsgKey::SidebarCtrlRecTitle),
                             Some(
                                 div()
                                     .flex_none()
+                                    .whitespace_nowrap()
                                     .px(px(6.))
                                     .py(px(2.))
                                     .rounded(px(theme::RADIUS_XS))
@@ -3379,7 +3877,7 @@ pub fn render_controls_tab(
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(theme::TEXT_2XS))
                                     .text_color(badge_fg)
-                                    .child(badge_lbl)
+                                    .child(i18n::t(lang, badge_key))
                                     .into_any_element(),
                             ),
                             div()
@@ -3392,13 +3890,14 @@ pub fn render_controls_tab(
                                         .w_full()
                                         .text_size(px(theme::TEXT_2XS))
                                         .text_color(theme::text_muted())
-                                        .child("Directly remuxes incoming H.264/HEVC video and Opus audio at near-zero CPU overhead into Videos\\VersyxDesk."),
+                                        .child(i18n::t(lang, MsgKey::SidebarCtrlRecDesc)),
                                 )
                                 // Format selector (MP4 / MKV) + Include Opus Audio
                                 .child(
                                     div()
                                         .w_full()
                                         .flex()
+                                        .flex_wrap()
                                         .items_center()
                                         .justify_between()
                                         .gap(px(8.))
@@ -3468,7 +3967,10 @@ pub fn render_controls_tab(
                                             Checkbox::new("ctrl-rec-audio")
                                                 .checked(active_audio)
                                                 .disabled(is_rec || busy)
-                                                .label("Opus audio")
+                                                .label(
+                                                    i18n::t(lang, MsgKey::SidebarCtrlRecOpusAudio)
+                                                        .into_owned(),
+                                                )
                                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
                                                     if !this.is_active_session_video_recording() {
                                                         this.recording_include_audio = *v;
@@ -3484,6 +3986,7 @@ pub fn render_controls_tab(
                                         .id("ctrl-rec-toggle-btn")
                                         .w_full()
                                         .h(px(28.))
+                                        .px(px(8.))
                                         .rounded(px(theme::RADIUS_SM))
                                         .bg(if is_rec {
                                             theme::rose_bg()
@@ -3526,6 +4029,7 @@ pub fn render_controls_tab(
                                         })
                                         .child(
                                             div()
+                                                .flex_none()
                                                 .size(px(7.))
                                                 .rounded(px(if is_rec { 1.5 } else { 99. }))
                                                 .bg(if is_rec {
@@ -3536,17 +4040,25 @@ pub fn render_controls_tab(
                                                     theme::text_dim()
                                                 }),
                                         )
-                                        .child(if busy {
-                                            if is_rec {
-                                                "Finalizing recording…"
-                                            } else {
-                                                "Starting recording…"
-                                            }
-                                        } else if is_rec {
-                                            "Stop Recording"
-                                        } else {
-                                            "Record Session"
-                                        })
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(i18n::t(
+                                                    lang,
+                                                    if busy {
+                                                        if is_rec {
+                                                            MsgKey::SidebarCtrlRecFinalizing
+                                                        } else {
+                                                            MsgKey::SidebarCtrlRecStarting
+                                                        }
+                                                    } else if is_rec {
+                                                        MsgKey::SidebarCtrlRecStop
+                                                    } else {
+                                                        MsgKey::SidebarCtrlRecStart
+                                                    },
+                                                )),
+                                        )
                                 })
                                 // Live telemetry strip while recording
                                 .when_some(rec.filter(|r| r.recording), |inner, r| {
@@ -3554,14 +4066,21 @@ pub fn render_controls_tab(
                                     let dur = format!("{:02}:{:02}", secs / 60, secs % 60);
                                     let codec_str = r
                                         .codec
-                                        .map(|c| c.badge_label(false))
-                                        .unwrap_or("Awaiting keyframe…");
+                                        .map(|c| c.badge_label(false).to_string())
+                                        .unwrap_or_else(|| {
+                                            i18n::t(lang, MsgKey::SidebarCtrlRecAwaitingKf)
+                                                .into_owned()
+                                        });
                                     let dims = if r.width > 0 && r.height > 0 {
                                         format!("{}×{}", r.width, r.height)
                                     } else {
                                         "—".into()
                                     };
-                                    let size_str = format_update_bytes(r.bytes_written);
+                                    let size_str =
+                                        format_update_bytes_localized(r.bytes_written, lang);
+                                    let vf_s = i18n::format_integer(lang.locale, r.video_frames);
+                                    let af_s = i18n::format_integer(lang.locale, r.audio_frames);
+                                    let dp_s = i18n::format_integer(lang.locale, r.dropped_packets);
                                     inner.child(
                                         div()
                                             .w_full()
@@ -3607,11 +4126,14 @@ pub fn render_controls_tab(
                                                     .font_family(theme::MONO_FONT)
                                                     .text_size(px(10.))
                                                     .text_color(theme::text_dim())
-                                                    .child(format!(
-                                                        "{} video · {} audio · {} dropped",
-                                                        r.video_frames,
-                                                        r.audio_frames,
-                                                        r.dropped_packets
+                                                    .child(i18n::t_fmt(
+                                                        lang,
+                                                        MsgKey::SidebarCtrlRecTelemetry,
+                                                        &[
+                                                            ("video", &vf_s),
+                                                            ("audio", &af_s),
+                                                            ("dropped", &dp_s),
+                                                        ],
                                                     )),
                                             ),
                                     )
@@ -3650,6 +4172,7 @@ pub fn render_controls_tab(
                                                 div()
                                                     .id("ctrl-rec-open-folder")
                                                     .flex_none()
+                                                    .whitespace_nowrap()
                                                     .px(px(6.))
                                                     .py(px(2.))
                                                     .rounded(px(theme::RADIUS_XS))
@@ -3668,7 +4191,10 @@ pub fn render_controls_tab(
                                                             cx,
                                                         );
                                                     }))
-                                                    .child("Open Folder"),
+                                                    .child(i18n::t(
+                                                        lang,
+                                                        MsgKey::SidebarCtrlFtOpenFolder,
+                                                    )),
                                             ),
                                     )
                                 })
@@ -3708,21 +4234,39 @@ pub fn render_controls_tab(
                         let is_connected_now = info.connected;
                         let esc_lbl = wb.keyboard_grab_escape_chord.label();
                         let cur_sens = wb.relative_mouse_sensitivity_pct;
-                        let (badge_label, badge_bg, badge_fg) = if rel_locked {
-                            ("Locked", theme::signal_live_bg(), theme::signal_live_text())
+                        let (badge_key, badge_bg, badge_fg) = if rel_locked {
+                            (
+                                MsgKey::CommonLocked,
+                                theme::signal_live_bg(),
+                                theme::signal_live_text(),
+                            )
                         } else if !is_connected_now {
-                            ("Disconnected", theme::bg_pill(), theme::text_dim())
+                            (
+                                MsgKey::CommonDisconnected,
+                                theme::bg_pill(),
+                                theme::text_dim(),
+                            )
                         } else if !rel_supported {
-                            ("Host < v0.1.26", theme::bg_pill(), theme::text_muted())
+                            (
+                                MsgKey::SidebarCtrlInputHostLegacy,
+                                theme::bg_pill(),
+                                theme::text_muted(),
+                            )
                         } else {
-                            ("Ready", theme::bg_pill(), theme::text_secondary())
+                            (
+                                MsgKey::CommonReady,
+                                theme::bg_pill(),
+                                theme::text_secondary(),
+                            )
                         };
+                        let cur_sens_str = i18n::format_integer(lang.locale, cur_sens as u64);
 
                         col.child(section_card(
-                            "Precision Input",
+                            i18n::t(lang, MsgKey::SidebarCtrlInputTitle),
                             Some(
                                 div()
                                     .flex_none()
+                                    .whitespace_nowrap()
                                     .px(px(6.))
                                     .py(px(2.))
                                     .rounded(px(theme::RADIUS_XS))
@@ -3730,7 +4274,7 @@ pub fn render_controls_tab(
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(theme::TEXT_2XS))
                                     .text_color(badge_fg)
-                                    .child(badge_label)
+                                    .child(i18n::t(lang, badge_key))
                                     .into_any_element(),
                             ),
                             div()
@@ -3756,7 +4300,10 @@ pub fn render_controls_tab(
                                                         .text_size(px(theme::TEXT_XS))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(theme::text_primary())
-                                                        .child("Relative Mouse Lock"),
+                                                        .child(i18n::t(
+                                                            lang,
+                                                            MsgKey::SidebarCtrlInputRelMouse,
+                                                        )),
                                                 )
                                                 .child(
                                                     div()
@@ -3764,8 +4311,10 @@ pub fn render_controls_tab(
                                                         .truncate()
                                                         .text_size(px(theme::TEXT_2XS))
                                                         .text_color(theme::text_dim())
-                                                        .child(format!(
-                                                            "Raw 3D / CAD orbit · Esc: {esc_lbl}"
+                                                        .child(i18n::t_fmt(
+                                                            lang,
+                                                            MsgKey::SidebarCtrlInputRelDesc,
+                                                            &[("chord", esc_lbl)],
                                                         )),
                                                 ),
                                         )
@@ -3773,6 +4322,7 @@ pub fn render_controls_tab(
                                             div()
                                                 .id("ctrl-rel-mouse-toggle")
                                                 .flex_none()
+                                                .whitespace_nowrap()
                                                 .h(px(24.))
                                                 .px(px(9.))
                                                 .rounded(px(theme::RADIUS_SM))
@@ -3810,7 +4360,14 @@ pub fn render_controls_tab(
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.toggle_relative_mouse_lock(window, cx);
                                                 }))
-                                                .child(if rel_locked { "Release" } else { "Lock" }),
+                                                .child(i18n::t(
+                                                    lang,
+                                                    if rel_locked {
+                                                        MsgKey::SidebarCtrlInputRelease
+                                                    } else {
+                                                        MsgKey::SidebarCtrlInputLock
+                                                    },
+                                                )),
                                         ),
                                 )
                                 .child(
@@ -3823,7 +4380,11 @@ pub fn render_controls_tab(
                                             div()
                                                 .text_size(px(theme::TEXT_2XS))
                                                 .text_color(theme::text_muted())
-                                                .child(format!("Relative Sensitivity ({cur_sens}%)")),
+                                                .child(i18n::t_fmt(
+                                                    lang,
+                                                    MsgKey::SidebarCtrlInputRelSens,
+                                                    &[("pct", &cur_sens_str)],
+                                                )),
                                         )
                                         .child(
                                             div()
@@ -3906,20 +4467,26 @@ pub fn render_controls_tab(
                                                     div()
                                                         .text_size(px(theme::TEXT_2XS))
                                                         .text_color(theme::text_muted())
-                                                        .child("Pinch-to-Zoom Mode"),
+                                                        .child(i18n::t(
+                                                            lang,
+                                                            MsgKey::SidebarCtrlInputPinchMode,
+                                                        )),
                                                 )
                                                 .child(
                                                     div()
                                                         .font_family(theme::MONO_FONT)
                                                         .text_size(px(theme::TEXT_2XS))
                                                         .text_color(theme::text_dim())
-                                                        .child(if !is_connected_now {
-                                                            "Offline"
-                                                        } else if gesture_supported {
-                                                            "Precision"
-                                                        } else {
-                                                            "Compat"
-                                                        }),
+                                                        .child(i18n::t(
+                                                            lang,
+                                                            if !is_connected_now {
+                                                                MsgKey::CommonOffline
+                                                            } else if gesture_supported {
+                                                                MsgKey::SidebarCtrlInputPrecision
+                                                            } else {
+                                                                MsgKey::SidebarCtrlInputCompat
+                                                            },
+                                                        )),
                                                 ),
                                         )
                                         .child(
@@ -3931,19 +4498,21 @@ pub fn render_controls_tab(
                                                     [
                                                         (
                                                             PinchGestureMode::CtrlWheel,
-                                                            "Ctrl + Wheel",
+                                                            MsgKey::SidebarCtrlInputCtrlWheel,
                                                         ),
                                                         (
                                                             PinchGestureMode::TouchPinch,
-                                                            "Touch Pinch",
+                                                            MsgKey::SidebarCtrlInputTouchPinch,
                                                         ),
                                                     ]
                                                     .into_iter()
                                                     .enumerate()
-                                                    .map(|(idx, (mode, lbl))| {
+                                                    .map(|(idx, (mode, lbl_key))| {
                                                         let selected = cur_pinch == mode;
                                                         div()
                                                             .id(("ctrl-pinch-mode", idx))
+                                                            .min_w_0()
+                                                            .px(px(4.))
                                                             .py(px(4.))
                                                             .rounded(px(theme::RADIUS_SM))
                                                             .bg(if selected {
@@ -3986,24 +4555,37 @@ pub fn render_controls_tab(
                                                                     );
                                                                 },
                                                             ))
-                                                            .child(lbl)
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .child(i18n::t(lang, lbl_key)),
+                                                            )
                                                     }),
                                                 ),
                                         ),
                                 )
                                 .child({
-                                    let (pen_lbl, pen_bg, pen_fg) = if !is_connected_now {
-                                        ("Offline", theme::bg_pill(), theme::text_dim())
+                                    let (pen_key, pen_bg, pen_fg) = if !is_connected_now {
+                                        (MsgKey::CommonOffline, theme::bg_pill(), theme::text_dim())
                                     } else if !pen_supported {
-                                        ("Host < v0.1.26", theme::bg_pill(), theme::text_muted())
+                                        (
+                                            MsgKey::SidebarCtrlInputHostLegacy,
+                                            theme::bg_pill(),
+                                            theme::text_muted(),
+                                        )
                                     } else if stylus_active {
                                         (
-                                            "Stylus Active",
+                                            MsgKey::SidebarCtrlInputStylusActive,
                                             theme::signal_live_bg(),
                                             theme::signal_live_text(),
                                         )
                                     } else {
-                                        ("Pen Ready", theme::bg_pill(), theme::text_secondary())
+                                        (
+                                            MsgKey::SidebarCtrlInputPenReady,
+                                            theme::bg_pill(),
+                                            theme::text_secondary(),
+                                        )
                                     };
                                     div()
                                         .w_full()
@@ -4026,7 +4608,10 @@ pub fn render_controls_tab(
                                                         .text_size(px(theme::TEXT_XS))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(theme::text_primary())
-                                                        .child("Windows Ink Stylus"),
+                                                        .child(i18n::t(
+                                                            lang,
+                                                            MsgKey::SidebarCtrlInputStylusTitle,
+                                                        )),
                                                 )
                                                 .child(
                                                     div()
@@ -4034,12 +4619,16 @@ pub fn render_controls_tab(
                                                         .truncate()
                                                         .text_size(px(theme::TEXT_2XS))
                                                         .text_color(theme::text_dim())
-                                                        .child("Pressure, tilt, barrel & eraser"),
+                                                        .child(i18n::t(
+                                                            lang,
+                                                            MsgKey::SidebarCtrlInputStylusDesc,
+                                                        )),
                                                 ),
                                         )
                                         .child(
                                             div()
                                                 .flex_none()
+                                                .whitespace_nowrap()
                                                 .px(px(6.))
                                                 .py(px(2.))
                                                 .rounded(px(theme::RADIUS_XS))
@@ -4047,7 +4636,7 @@ pub fn render_controls_tab(
                                                 .font_family(theme::MONO_FONT)
                                                 .text_size(px(theme::TEXT_2XS))
                                                 .text_color(pen_fg)
-                                                .child(pen_lbl),
+                                                .child(i18n::t(lang, pen_key)),
                                         )
                                 }),
                         ))
@@ -4058,7 +4647,9 @@ pub fn render_controls_tab(
                     let host_name = active_info
                         .as_ref()
                         .map(|i| i.host_name.clone())
-                        .unwrap_or_else(|| "remote PC".to_string());
+                        .unwrap_or_else(|| {
+                            i18n::t(lang, MsgKey::SidebarCtrlPowerHostFallback).into_owned()
+                        });
                     let active_sid = active_info.as_ref().map(|i| i.id.clone());
                     let armed_action = wb.pending_power_action.as_ref().and_then(|(sid, act, exp)| {
                         if active_sid.as_deref() == Some(sid.as_str())
@@ -4069,29 +4660,38 @@ pub fn render_controls_tab(
                             None
                         }
                     });
-                    let (badge_label, badge_bg, badge_fg) = match power_state {
-                        RemotePowerUiState::Ready => {
-                            ("Enabled", theme::signal_live_bg(), theme::signal_live_text())
-                        }
-                        RemotePowerUiState::DisabledOnHost => {
-                            ("Disabled on Host", theme::amber_bg(), theme::amber_300())
-                        }
-                        RemotePowerUiState::LegacyHost => {
-                            ("Legacy Host", theme::bg_pill(), theme::text_muted())
-                        }
-                        RemotePowerUiState::Disconnected => {
-                            ("Disconnected", theme::bg_pill(), theme::text_dim())
-                        }
+                    let (badge_key, badge_bg, badge_fg) = match power_state {
+                        RemotePowerUiState::Ready => (
+                            MsgKey::SidebarCtrlBadgeEnabled,
+                            theme::signal_live_bg(),
+                            theme::signal_live_text(),
+                        ),
+                        RemotePowerUiState::DisabledOnHost => (
+                            MsgKey::SidebarCtrlBadgeDisabledHost,
+                            theme::amber_bg(),
+                            theme::amber_300(),
+                        ),
+                        RemotePowerUiState::LegacyHost => (
+                            MsgKey::SidebarCtrlBadgeLegacyHost,
+                            theme::bg_pill(),
+                            theme::text_muted(),
+                        ),
+                        RemotePowerUiState::Disconnected => (
+                            MsgKey::CommonDisconnected,
+                            theme::bg_pill(),
+                            theme::text_dim(),
+                        ),
                     };
                     let in_flight = active_sid
                         .as_deref()
                         .is_some_and(|sid| wb.is_power_action_in_flight_for(sid));
 
                     col.child(section_card(
-                        "Remote Power",
+                        i18n::t(lang, MsgKey::SidebarCtrlPowerTitle),
                         Some(
                             div()
                                 .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(6.))
                                 .py(px(2.))
                                 .rounded(px(theme::RADIUS_XS))
@@ -4099,7 +4699,7 @@ pub fn render_controls_tab(
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_2XS))
                                 .text_color(badge_fg)
-                                .child(badge_label)
+                                .child(i18n::t(lang, badge_key))
                                 .into_any_element(),
                         ),
                         div()
@@ -4112,7 +4712,7 @@ pub fn render_controls_tab(
                                         .w_full()
                                         .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::text_dim())
-                                        .child("Connect to send Lock, Sleep, or Restart commands."),
+                                        .child(i18n::t(lang, MsgKey::SidebarCtrlPowerDiscHint)),
                                 )
                             })
                             .when(power_state == RemotePowerUiState::LegacyHost, |inner| {
@@ -4121,7 +4721,7 @@ pub fn render_controls_tab(
                                         .w_full()
                                         .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::text_dim())
-                                        .child("Upgrade VersyxDesk Host to v0.1.16+ for confirmed remote power actions."),
+                                        .child(i18n::t(lang, MsgKey::SidebarCtrlPowerLegacyHint)),
                                 )
                             })
                             .when(power_state == RemotePowerUiState::DisabledOnHost, |inner| {
@@ -4136,14 +4736,14 @@ pub fn render_controls_tab(
                                         .border_color(theme::amber_border())
                                         .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::amber_300())
-                                        .child(REMOTE_POWER_OPT_IN_GUIDANCE),
+                                        .child(i18n::t(lang, MsgKey::SidebarCtrlPowerOptInGuidance)),
                                 )
                             })
                             .when(power_state == RemotePowerUiState::Ready, |inner| {
-                                let buttons: [(&str, PowerActionKind, bool); 3] = [
-                                    ("Lock", PowerActionKind::Lock, false),
-                                    ("Sleep", PowerActionKind::Sleep, false),
-                                    ("Restart", PowerActionKind::Restart, true),
+                                let buttons: [(MsgKey, PowerActionKind, bool); 3] = [
+                                    (MsgKey::SidebarCtrlPowerLock, PowerActionKind::Lock, false),
+                                    (MsgKey::SidebarCtrlPowerSleep, PowerActionKind::Sleep, false),
+                                    (MsgKey::CommonRestart, PowerActionKind::Restart, true),
                                 ];
                                 inner
                                     .child(
@@ -4153,7 +4753,7 @@ pub fn render_controls_tab(
                                             .items_center()
                                             .gap(px(6.))
                                             .children(buttons.into_iter().enumerate().map(
-                                                |(ix, (label, kind, is_destructive))| {
+                                                |(ix, (lbl_key, kind, is_destructive))| {
                                                     let is_armed = armed_action == Some(kind);
                                                     div()
                                                         .id(("ctrl-power-btn", ix))
@@ -4228,12 +4828,18 @@ pub fn render_controls_tab(
                                                                     },
                                                                 ))
                                                         })
-                                                        .child(label)
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .child(i18n::t(lang, lbl_key)),
+                                                        )
                                                 },
                                             )),
                                     )
                                     .when_some(armed_action, |box_col, kind| {
                                         let is_restart = kind == PowerActionKind::Restart;
+                                        let act_lbl = power_action_label_localized(kind, lang);
                                         box_col.child(
                                             div()
                                                 .w_full()
@@ -4264,18 +4870,20 @@ pub fn render_controls_tab(
                                                             theme::amber_300()
                                                         })
                                                         .child(remote_power_confirm_copy(
-                                                            &host_name, kind,
+                                                            &host_name, kind, lang,
                                                         )),
                                                 )
                                                 .child(
                                                     div()
                                                         .flex()
+                                                        .flex_wrap()
                                                         .items_center()
                                                         .justify_end()
                                                         .gap(px(6.))
                                                         .child(
                                                             div()
                                                                 .id("ctrl-power-cancel")
+                                                                .whitespace_nowrap()
                                                                 .h(px(24.))
                                                                 .px(px(8.))
                                                                 .rounded(px(theme::RADIUS_SM))
@@ -4300,11 +4908,15 @@ pub fn render_controls_tab(
                                                                         this.cancel_pending_power_action(cx);
                                                                     },
                                                                 ))
-                                                                .child("Cancel"),
+                                                                .child(i18n::t(
+                                                                    lang,
+                                                                    MsgKey::CommonCancel,
+                                                                )),
                                                         )
                                                         .child(
                                                             div()
                                                                 .id("ctrl-power-confirm")
+                                                                .whitespace_nowrap()
                                                                 .h(px(24.))
                                                                 .px(px(10.))
                                                                 .rounded(px(theme::RADIUS_SM))
@@ -4334,9 +4946,10 @@ pub fn render_controls_tab(
                                                                         this.confirm_remote_power_action(cx);
                                                                     },
                                                                 ))
-                                                                .child(format!(
-                                                                    "Confirm {}",
-                                                                    kind.label()
+                                                                .child(i18n::t_fmt(
+                                                                    lang,
+                                                                    MsgKey::SidebarCtrlPowerConfirmBtn,
+                                                                    &[("action", &act_lbl)],
                                                                 )),
                                                         ),
                                                 ),
@@ -4349,7 +4962,10 @@ pub fn render_controls_tab(
                                                 .font_family(theme::MONO_FONT)
                                                 .text_size(px(theme::TEXT_2XS))
                                                 .text_color(theme::text_muted())
-                                                .child("Sending confirmed power request…"),
+                                                .child(i18n::t(
+                                                    lang,
+                                                    MsgKey::SidebarCtrlPowerSending,
+                                                )),
                                         )
                                     })
                                     .when(armed_action.is_none() && !in_flight, |box_col| {
@@ -4358,16 +4974,20 @@ pub fn render_controls_tab(
                                                 .w_full()
                                                 .text_size(px(theme::TEXT_2XS))
                                                 .text_color(theme::text_dim())
-                                                .child("Human-only · Two-step confirmation required · Never exposed to AI / MCP."),
+                                                .child(i18n::t(lang, MsgKey::SidebarCtrlPowerFoot)),
                                         )
                                     })
                             }),
                     ))
                 })
                 // ---------------- 4. NAMED REGIONS ----------------
-                .child(
+                .child({
+                    let overlays_tip =
+                        i18n::t(lang, MsgKey::SidebarCtrlRegionsOverlaysTip).into_owned();
+                    let draw_region_tip =
+                        i18n::t(lang, MsgKey::SidebarCtrlRegionsDrawTip).into_owned();
                     section_card(
-                        "Named Regions",
+                        i18n::t(lang, MsgKey::SidebarCtrlRegionsTitle),
                         Some(
                             div()
                                 .flex_none()
@@ -4377,6 +4997,7 @@ pub fn render_controls_tab(
                                 .child(
                                     div()
                                         .id("ctrl-toggle-overlays")
+                                        .whitespace_nowrap()
                                         .px(px(6.))
                                         .py(px(3.))
                                         .rounded(px(theme::RADIUS_SM))
@@ -4404,11 +5025,8 @@ pub fn render_controls_tab(
                                                     .text_color(theme::text_white())
                                             }
                                         })
-                                        .tooltip(|window, cx| {
-                                            Tooltip::new(
-                                                "Toggle saved region & protected zone overlays",
-                                            )
-                                            .build(window, cx)
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(overlays_tip.clone()).build(window, cx)
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_overlays(cx);
@@ -4426,11 +5044,12 @@ pub fn render_controls_tab(
                                                 theme::text_muted()
                                             }),
                                         )
-                                        .child("Overlays"),
+                                        .child(i18n::t(lang, MsgKey::SidebarCtrlRegionsOverlays)),
                                 )
                                 .child(
                                     div()
                                         .id("ctrl-draw-region")
+                                        .whitespace_nowrap()
                                         .px(px(7.))
                                         .py(px(3.))
                                         .rounded(px(theme::RADIUS_SM))
@@ -4457,9 +5076,8 @@ pub fn render_controls_tab(
                                                 s
                                             }
                                         })
-                                        .tooltip(|window, cx| {
-                                            Tooltip::new("Drag a Saved Region directly on desktop")
-                                                .build(window, cx)
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(draw_region_tip.clone()).build(window, cx)
                                         })
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.start_viewport_draw(
@@ -4479,7 +5097,7 @@ pub fn render_controls_tab(
                                                     theme::text_dim()
                                                 }),
                                         )
-                                        .child("Draw"),
+                                        .child(i18n::t(lang, MsgKey::SidebarCtrlRegionsDraw)),
                                 )
                                 .into_any_element(),
                         ),
@@ -4501,6 +5119,7 @@ pub fn render_controls_tab(
                                         div()
                                             .id("ctrl-add-region")
                                             .flex_none()
+                                            .whitespace_nowrap()
                                             .h(px(30.))
                                             .px(px(10.))
                                             .rounded(px(theme::RADIUS_SM))
@@ -4520,7 +5139,7 @@ pub fn render_controls_tab(
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.add_saved_region(window, cx);
                                             }))
-                                            .child("Save"),
+                                            .child(i18n::t(lang, MsgKey::CommonSave)),
                                     ),
                             )
                             .children(saved_regions.iter().enumerate().map(|(ix, reg)| {
@@ -4529,6 +5148,10 @@ pub fn render_controls_tab(
                                 let rname_hover = reg.name.clone();
                                 let rname_del = reg.name.clone();
                                 let reg_for_watch = reg.clone();
+                                let watch_tip =
+                                    i18n::t(lang, MsgKey::SidebarCtrlRegionsWatchTip).into_owned();
+                                let edit_tip =
+                                    i18n::t(lang, MsgKey::SidebarCtrlRegionsEditTip).into_owned();
                                 let copy_tag = format!("reg:{ix}");
                                 let is_copied = wb.is_copied(&copy_tag);
                                 let reg_lower = reg.name.to_lowercase();
@@ -4611,6 +5234,7 @@ pub fn render_controls_tab(
                                             .child(
                                                 div()
                                                     .id(("reg-watch", ix))
+                                                    .whitespace_nowrap()
                                                     .px(px(5.))
                                                     .py(px(2.))
                                                     .rounded_sm()
@@ -4621,11 +5245,9 @@ pub fn render_controls_tab(
                                                     .text_color(theme::signal_live_text())
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(rgba(0x22c55e33)))
-                                                    .tooltip(|window, cx| {
-                                                        Tooltip::new(
-                                                            "Watch this Saved Region for visual settle, change, or OCR alerts",
-                                                        )
-                                                        .build(window, cx)
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(watch_tip.clone())
+                                                            .build(window, cx)
                                                     })
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
@@ -4636,7 +5258,10 @@ pub fn render_controls_tab(
                                                             );
                                                         },
                                                     ))
-                                                    .child("Watch"),
+                                                    .child(i18n::t(
+                                                        lang,
+                                                        MsgKey::SidebarCtrlRegionsWatch,
+                                                    )),
                                             )
                                             .child(
                                                 div()
@@ -4645,11 +5270,9 @@ pub fn render_controls_tab(
                                                     .rounded_sm()
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(theme::sky_bg()))
-                                                    .tooltip(|window, cx| {
-                                                        Tooltip::new(
-                                                            "Redraw or rename on desktop",
-                                                        )
-                                                        .build(window, cx)
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(edit_tip.clone())
+                                                            .build(window, cx)
                                                     })
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
@@ -4712,12 +5335,16 @@ pub fn render_controls_tab(
                                             ),
                                     )
                             })),
-                    ),
-                )
+                    )
+                })
                 // ---------------- 4B. REGION WATCHERS & SMART ALERTS ----------------
                 .child(render_region_watchers_card(wb, active_info, has_session, cx))
                 // ---------------- 5. AGENT GUARDRAILS ----------------
-                .child(
+                .child({
+                    let draw_zone_tip =
+                        i18n::t(lang, MsgKey::SidebarCtrlGrDrawZoneTip).into_owned();
+                    let edit_zone_tip =
+                        i18n::t(lang, MsgKey::SidebarCtrlRegionsEditTip).into_owned();
                     div()
                         .rounded(px(theme::RADIUS_MD))
                         .bg(theme::bg_guardrail_card())
@@ -4735,6 +5362,7 @@ pub fn render_controls_tab(
                                 .child(
                                     Icon::new(IconName::TriangleAlert)
                                         .size(px(13.))
+                                        .flex_none()
                                         .text_color(theme::amber_400()),
                                 )
                                 .child(
@@ -4742,7 +5370,7 @@ pub fn render_controls_tab(
                                         .text_size(px(theme::TEXT_SM))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::amber_200())
-                                        .child("Agent Guardrails (Blocked for AI / MCP)"),
+                                        .child(i18n::t(lang, MsgKey::SidebarCtrlGrTitle)),
                                 ),
                         )
                         // Quick Toggle Blocked Hotkey Presets (normalized comparison!)
@@ -4752,7 +5380,7 @@ pub fn render_controls_tab(
                                 .flex_wrap()
                                 .gap(px(6.))
                                 .children(GUARDRAIL_HOTKEY_PRESETS.into_iter().enumerate().map(
-                                    |(ix, (sig, label))| {
+                                    |(ix, (sig, label_key))| {
                                         let norm_sig = normalize_hotkey_signature(sig);
                                         let active = guardrails
                                             .blocked_hotkeys
@@ -4760,8 +5388,10 @@ pub fn render_controls_tab(
                                             .any(|k| {
                                                 normalize_hotkey_signature(k.as_str()) == norm_sig
                                             });
+                                        let label = i18n::t(lang, label_key);
                                         div()
                                             .id(("gr-preset", ix))
+                                            .whitespace_nowrap()
                                             .px(px(8.))
                                             .py(px(4.))
                                             .rounded(px(theme::RADIUS_SM))
@@ -4792,7 +5422,7 @@ pub fn render_controls_tab(
                                             .child(if active {
                                                 format!("✓ {label}")
                                             } else {
-                                                label.to_string()
+                                                label.into_owned()
                                             })
                                     },
                                 ))
@@ -4843,6 +5473,7 @@ pub fn render_controls_tab(
                                     div()
                                         .id("gr-add-hk")
                                         .flex_none()
+                                        .whitespace_nowrap()
                                         .h(px(32.))
                                         .px(px(11.))
                                         .rounded(px(theme::RADIUS_SM))
@@ -4858,7 +5489,7 @@ pub fn render_controls_tab(
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.add_blocked_hotkey(window, cx);
                                         }))
-                                        .child("Block"),
+                                        .child(i18n::t(lang, MsgKey::SidebarCtrlGrBlock)),
                                 ),
                         )
                         // Protected No-Click Zones (deleted by exact index!)
@@ -4882,12 +5513,16 @@ pub fn render_controls_tab(
                                                 .text_size(px(theme::TEXT_2XS))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme::amber_300())
-                                                .child("PROTECTED NO-CLICK ZONES"),
+                                                .child(i18n::t(
+                                                    lang,
+                                                    MsgKey::SidebarCtrlGrZonesTitle,
+                                                )),
                                         )
                                         .child(
                                             div()
                                                 .id("ctrl-draw-zone")
                                                 .flex_none()
+                                                .whitespace_nowrap()
                                                 .px(px(7.))
                                                 .py(px(3.))
                                                 .rounded(px(theme::RADIUS_SM))
@@ -4914,11 +5549,9 @@ pub fn render_controls_tab(
                                                         s
                                                     }
                                                 })
-                                                .tooltip(|window, cx| {
-                                                    Tooltip::new(
-                                                        "Drag a Protected No-Click Zone directly on desktop",
-                                                    )
-                                                    .build(window, cx)
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(draw_zone_tip.clone())
+                                                        .build(window, cx)
                                                 })
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.start_viewport_draw(
@@ -4936,7 +5569,10 @@ pub fn render_controls_tab(
                                                             theme::text_dim()
                                                         }),
                                                 )
-                                                .child("Draw"),
+                                                .child(i18n::t(
+                                                    lang,
+                                                    MsgKey::SidebarCtrlRegionsDraw,
+                                                )),
                                         ),
                                 )
                                 .child(theme::styled_input(&wb.control_inputs.zone_name))
@@ -4953,6 +5589,7 @@ pub fn render_controls_tab(
                                             div()
                                                 .id("gr-add-zone")
                                                 .flex_none()
+                                                .whitespace_nowrap()
                                                 .h(px(30.))
                                                 .px(px(10.))
                                                 .rounded(px(theme::RADIUS_SM))
@@ -4968,11 +5605,12 @@ pub fn render_controls_tab(
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.add_protected_zone(window, cx);
                                                 }))
-                                                .child("Add"),
+                                                .child(i18n::t(lang, MsgKey::SidebarCtrlGrAdd)),
                                         ),
                                 )
                                 .children(guardrails.protected_zones.iter().enumerate().map(
                                     |(ix, z)| {
+                                        let edit_tip = edit_zone_tip.clone();
                                         let is_highlighted = wb.hovered_overlay
                                             == Some(OverlayHighlightTarget::ProtectedZone(ix))
                                             || wb.viewport_draw.as_ref().is_some_and(|d| {
@@ -5046,11 +5684,9 @@ pub fn render_controls_tab(
                                                             .rounded_sm()
                                                             .cursor_pointer()
                                                             .hover(|s| s.bg(theme::amber_bg()))
-                                                            .tooltip(|window, cx| {
-                                                                Tooltip::new(
-                                                                    "Redraw or rename on desktop",
-                                                                )
-                                                                .build(window, cx)
+                                                            .tooltip(move |window, cx| {
+                                                                Tooltip::new(edit_tip.clone())
+                                                                    .build(window, cx)
                                                             })
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
@@ -5090,12 +5726,12 @@ pub fn render_controls_tab(
                                             )
                                     },
                                 )),
-                        ),
-                )
+                        )
+                })
                 // ---------------- 6. MCP & REST SNIPPETS ----------------
                 .child(
                     section_card(
-                        "MCP & REST Endpoints",
+                        i18n::t(lang, MsgKey::SidebarCtrlEndpointsTitle),
                         None,
                         div()
                             .w_full()
@@ -5103,12 +5739,12 @@ pub fn render_controls_tab(
                             .flex()
                             .flex_col()
                             .gap(px(6.))
-                            .child(render_ui_automation_status_row(&uia_status))
+                            .child(render_ui_automation_status_row(&uia_status, lang))
                             .child(copy_snippet_row(
                                 wb,
                                 0,
                                 "mcp-url",
-                                "Streamable HTTP MCP",
+                                i18n::t(lang, MsgKey::SidebarCtrlEndpointsMcp).into_owned(),
                                 mcp_url,
                                 cx,
                             ))
@@ -5116,7 +5752,7 @@ pub fn render_controls_tab(
                                 wb,
                                 1,
                                 "rest-url",
-                                "REST Sessions API",
+                                i18n::t(lang, MsgKey::SidebarCtrlEndpointsRest).into_owned(),
                                 rest_cmd,
                                 cx,
                             )),
@@ -5125,7 +5761,7 @@ pub fn render_controls_tab(
                 // ---------------- 7. RECORDED ACTIONS ----------------
                 .child(
                     section_card(
-                        "Recorded Actions",
+                        i18n::t(lang, MsgKey::SidebarCtrlRecActTitle),
                         Some(
                             div()
                                 .flex_none()
@@ -5135,6 +5771,7 @@ pub fn render_controls_tab(
                                 .child(
                                     div()
                                         .id("ctrl-replay")
+                                        .whitespace_nowrap()
                                         .px(px(7.))
                                         .py(px(3.))
                                         .rounded(px(theme::RADIUS_SM))
@@ -5153,15 +5790,19 @@ pub fn render_controls_tab(
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.replay_recorded_actions(cx);
                                         }))
-                                        .child(if wb.replaying_actions {
-                                            "Replaying…"
-                                        } else {
-                                            "▶ Replay"
-                                        }),
+                                        .child(i18n::t(
+                                            lang,
+                                            if wb.replaying_actions {
+                                                MsgKey::SidebarCtrlRecActReplaying
+                                            } else {
+                                                MsgKey::SidebarCtrlRecActReplay
+                                            },
+                                        )),
                                 )
                                 .child(
                                     div()
                                         .id("ctrl-rec-clear")
+                                        .whitespace_nowrap()
                                         .px(px(7.))
                                         .py(px(3.))
                                         .rounded(px(theme::RADIUS_SM))
@@ -5183,7 +5824,7 @@ pub fn render_controls_tab(
                                                 this.refresh_all_snapshots(cx);
                                             }
                                         }))
-                                        .child("Clear"),
+                                        .child(i18n::t(lang, MsgKey::CommonClear)),
                                 )
                                 .into_any_element(),
                         ),
@@ -5196,7 +5837,7 @@ pub fn render_controls_tab(
                                     div()
                                         .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::text_dim())
-                                        .child("Actions executed on this session appear here for 1-click replay."),
+                                        .child(i18n::t(lang, MsgKey::SidebarCtrlRecActEmpty)),
                                 )
                             })
                             .children(wb.recorded_actions.iter().rev().take(12).map(|rec| {
@@ -5237,11 +5878,27 @@ fn coord_input(
         .child(theme::styled_compact_input(state))
 }
 
-const KEY_DECK_QUICK_SUGGESTIONS: [(&str, &str, &str); 4] = [
-    ("Clipboard History", "Win+V", "Open Windows clipboard history"),
-    ("Command Palette", "Ctrl+Shift+P", "Open app command palette"),
-    ("Snipping Tool", "Win+Shift+S", "Capture screen snip"),
-    ("Terminal", "Ctrl+Alt+T", "Open terminal shortcut"),
+const KEY_DECK_QUICK_SUGGESTIONS: [(MsgKey, &str, MsgKey); 4] = [
+    (
+        MsgKey::SidebarCtrlKdSugClipLabel,
+        "Win+V",
+        MsgKey::SidebarCtrlKdSugClipDesc,
+    ),
+    (
+        MsgKey::SidebarCtrlKdSugPaletteLabel,
+        "Ctrl+Shift+P",
+        MsgKey::SidebarCtrlKdSugPaletteDesc,
+    ),
+    (
+        MsgKey::SidebarCtrlKdSugSnipLabel,
+        "Win+Shift+S",
+        MsgKey::SidebarCtrlKdSugSnipDesc,
+    ),
+    (
+        MsgKey::SidebarCtrlKdSugTermLabel,
+        "Ctrl+Alt+T",
+        MsgKey::SidebarCtrlKdSugTermDesc,
+    ),
 ];
 
 fn render_key_deck_card(
@@ -5250,6 +5907,7 @@ fn render_key_deck_card(
     _window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let active_host_name = wb.active_host().map(|h| h.name.clone());
     let has_active_host = active_host_name.is_some();
     let effective_scope = if wb.key_deck_scope == KeyDeckScope::ThisHost && !has_active_host {
@@ -5266,6 +5924,7 @@ fn render_key_deck_card(
         .child(
             div()
                 .id("ctrl-kd-toggle-edit")
+                .whitespace_nowrap()
                 .h(px(22.))
                 .px(px(7.))
                 .rounded(px(theme::RADIUS_XS))
@@ -5300,7 +5959,14 @@ fn render_key_deck_card(
                         cx.notify();
                     }
                 }))
-                .child(if editing { "Done" } else { "Customize" }),
+                .child(i18n::t(
+                    lang,
+                    if editing {
+                        MsgKey::CommonDone
+                    } else {
+                        MsgKey::SidebarCtrlKdCustomize
+                    },
+                )),
         )
         .into_any_element();
 
@@ -5321,11 +5987,12 @@ fn render_key_deck_card(
                     div()
                         .text_size(px(theme::TEXT_XS))
                         .text_color(theme::text_muted())
-                        .child("No shortcuts in Key Deck."),
+                        .child(i18n::t(lang, MsgKey::SidebarCtrlKdEmpty)),
                 )
                 .child(
                     div()
                         .id("ctrl-kd-empty-add")
+                        .whitespace_nowrap()
                         .px(px(9.))
                         .py(px(4.))
                         .rounded(px(theme::RADIUS_XS))
@@ -5340,7 +6007,7 @@ fn render_key_deck_card(
                             this.key_deck_edit_open = true;
                             cx.notify();
                         }))
-                        .child("+ Add Shortcut"),
+                        .child(i18n::t(lang, MsgKey::SidebarCtrlKdAddBtn)),
                 )
                 .into_any_element()
         } else {
@@ -5379,7 +6046,11 @@ fn render_key_deck_card(
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.active_session.is_none() {
                                 this.show_toast(
-                                    "Connect to a Windows target first",
+                                    i18n::t(
+                                        this.resolved_language,
+                                        MsgKey::SidebarChatToastConnectFirst,
+                                    )
+                                    .into_owned(),
                                     "warning",
                                     cx,
                                 );
@@ -5413,6 +6084,7 @@ fn render_key_deck_card(
                                     row.child(
                                         div()
                                             .flex_none()
+                                            .whitespace_nowrap()
                                             .px(px(4.))
                                             .py(px(0.5))
                                             .rounded(px(theme::RADIUS_XS))
@@ -5420,7 +6092,7 @@ fn render_key_deck_card(
                                             .font_family(theme::MONO_FONT)
                                             .text_size(px(9.))
                                             .text_color(theme::text_secondary())
-                                            .child("HOST"),
+                                            .child(i18n::t(lang, MsgKey::SidebarPbScopeHostUpper)),
                                     )
                                 }),
                         )
@@ -5453,6 +6125,7 @@ fn render_key_deck_card(
             (!duplicate).then(|| err.clone())
         });
         let is_updating = wb.key_deck_editing_id.is_some();
+        let global_cnt_str = i18n::format_integer(lang.locale, wb.sanitized_config.key_deck.len() as u64);
 
         div()
             .w_full()
@@ -5464,6 +6137,7 @@ fn render_key_deck_card(
                 div()
                     .w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(6.))
@@ -5475,6 +6149,7 @@ fn render_key_deck_card(
                             .child(
                                 div()
                                     .id("ctrl-kd-scope-global")
+                                    .whitespace_nowrap()
                                     .h(px(22.))
                                     .px(px(8.))
                                     .rounded(px(theme::RADIUS_XS))
@@ -5502,13 +6177,21 @@ fn render_key_deck_card(
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.set_key_deck_scope(KeyDeckScope::Global, window, cx);
                                     }))
-                                    .child(format!("Global ({})", wb.sanitized_config.key_deck.len())),
+                                    .child(i18n::t_fmt(
+                                        lang,
+                                        MsgKey::SidebarCtrlKdScopeGlobal,
+                                        &[("count", &global_cnt_str)],
+                                    )),
                             )
                             .when(has_active_host, |row| {
-                                let host_count = wb.active_host_key_deck().len();
+                                let host_count_str = i18n::format_integer(
+                                    lang.locale,
+                                    wb.active_host_key_deck().len() as u64,
+                                );
                                 row.child(
                                     div()
                                         .id("ctrl-kd-scope-host")
+                                        .whitespace_nowrap()
                                         .h(px(22.))
                                         .px(px(8.))
                                         .rounded(px(theme::RADIUS_XS))
@@ -5540,7 +6223,11 @@ fn render_key_deck_card(
                                                 cx,
                                             );
                                         }))
-                                        .child(format!("This Host ({host_count})")),
+                                        .child(i18n::t_fmt(
+                                            lang,
+                                            MsgKey::SidebarCtrlKdScopeHost,
+                                            &[("count", &host_count_str)],
+                                        )),
                                 )
                             }),
                     )
@@ -5548,6 +6235,7 @@ fn render_key_deck_card(
                         row.child(
                             div()
                                 .id("ctrl-kd-reset-defaults")
+                                .whitespace_nowrap()
                                 .h(px(22.))
                                 .px(px(7.))
                                 .rounded(px(theme::RADIUS_XS))
@@ -5562,7 +6250,7 @@ fn render_key_deck_card(
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.reset_global_key_deck(window, cx);
                                 }))
-                                .child("Reset"),
+                                .child(i18n::t(lang, MsgKey::SidebarCtrlKdReset)),
                         )
                     }),
             )
@@ -5575,7 +6263,11 @@ fn render_key_deck_card(
                         .truncate()
                         .text_size(px(theme::TEXT_2XS))
                         .text_color(theme::text_dim())
-                        .child(format!("Pinned above Global shortcuts for {hname}")),
+                        .child(i18n::t_fmt(
+                            lang,
+                            MsgKey::SidebarCtrlKdPinnedHint,
+                            &[("host", &hname)],
+                        )),
                 )
             })
             // Inline Add / Edit form
@@ -5601,18 +6293,28 @@ fn render_key_deck_card(
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(theme::TEXT_2XS))
                                     .text_color(theme::text_secondary())
-                                    .child(if is_updating {
-                                        "EDIT SHORTCUT"
-                                    } else {
-                                        "ADD SHORTCUT"
-                                    }),
+                                    .child(i18n::t(
+                                        lang,
+                                        if is_updating {
+                                            MsgKey::SidebarCtrlKdEditHdr
+                                        } else {
+                                            MsgKey::SidebarCtrlKdAddHdr
+                                        },
+                                    )),
                             )
                             .child(
                                 div()
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(theme::TEXT_2XS))
                                     .text_color(theme::text_dim())
-                                    .child(format!("{entry_count}/{MAX_KEY_DECK_ENTRIES}")),
+                                    .child(format!(
+                                        "{}/{}",
+                                        i18n::format_integer(lang.locale, entry_count as u64),
+                                        i18n::format_integer(
+                                            lang.locale,
+                                            MAX_KEY_DECK_ENTRIES as u64
+                                        ),
+                                    )),
                             ),
                     )
                     .child(theme::styled_compact_input(&wb.control_inputs.key_deck_label))
@@ -5640,7 +6342,11 @@ fn render_key_deck_card(
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(theme::TEXT_2XS))
                                         .text_color(theme::signal_live_text())
-                                        .child(format!("Parsed: {pretty}")),
+                                        .child(i18n::t_fmt(
+                                            lang,
+                                            MsgKey::SidebarCtrlKdParsed,
+                                            &[("combo", &pretty)],
+                                        )),
                                 ),
                         ),
                         Err(err) => col.child(
@@ -5662,10 +6368,10 @@ fn render_key_deck_card(
                                 .flex_wrap()
                                 .gap(px(4.))
                                 .children(KEY_DECK_QUICK_SUGGESTIONS.iter().enumerate().map(
-                                    |(idx, (lbl, chord, desc))| {
-                                        let lbl = *lbl;
+                                    |(idx, (lbl_key, chord, desc_key))| {
+                                        let lbl = i18n::t(lang, *lbl_key).into_owned();
                                         let chord = *chord;
-                                        let desc = *desc;
+                                        let desc = i18n::t(lang, *desc_key).into_owned();
                                         div()
                                             .id(("ctrl-kd-preset", idx))
                                             .px(px(6.))
@@ -5684,7 +6390,7 @@ fn render_key_deck_card(
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.apply_key_deck_chord_preset(
-                                                    lbl, chord, desc, window, cx,
+                                                    &lbl, chord, &desc, window, cx,
                                                 );
                                             }))
                                             .child(format!("+ {chord}"))
@@ -5706,6 +6412,7 @@ fn render_key_deck_card(
                         div()
                             .w_full()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_end()
                             .gap(px(6.))
@@ -5713,6 +6420,7 @@ fn render_key_deck_card(
                                 row.child(
                                     div()
                                         .id("ctrl-kd-cancel-edit")
+                                        .whitespace_nowrap()
                                         .h(px(24.))
                                         .px(px(8.))
                                         .rounded(px(theme::RADIUS_XS))
@@ -5728,12 +6436,13 @@ fn render_key_deck_card(
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.cancel_edit_key_deck_entry(window, cx);
                                         }))
-                                        .child("Cancel"),
+                                        .child(i18n::t(lang, MsgKey::CommonCancel)),
                                 )
                             })
                             .child(
                                 div()
                                     .id("ctrl-kd-save")
+                                    .whitespace_nowrap()
                                     .h(px(24.))
                                     .px(px(10.))
                                     .rounded(px(theme::RADIUS_XS))
@@ -5748,11 +6457,14 @@ fn render_key_deck_card(
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.save_key_deck_entry(window, cx);
                                     }))
-                                    .child(if is_updating {
-                                        "Update"
-                                    } else {
-                                        "Add Shortcut"
-                                    }),
+                                    .child(i18n::t(
+                                        lang,
+                                        if is_updating {
+                                            MsgKey::SidebarCtrlKdUpdate
+                                        } else {
+                                            MsgKey::SidebarCtrlKdAddSubmit
+                                        },
+                                    )),
                             ),
                     ),
             )
@@ -5763,11 +6475,14 @@ fn render_key_deck_card(
                     .py(px(6.))
                     .text_size(px(theme::TEXT_XS))
                     .text_color(theme::text_dim())
-                    .child(if effective_scope == KeyDeckScope::ThisHost {
-                        "No host-specific shortcuts yet. Add one above."
-                    } else {
-                        "No global shortcuts. Add one above or click Reset."
-                    })
+                    .child(i18n::t(
+                        lang,
+                        if effective_scope == KeyDeckScope::ThisHost {
+                            MsgKey::SidebarCtrlKdEmptyHost
+                        } else {
+                            MsgKey::SidebarCtrlKdEmptyGlobal
+                        },
+                    ))
                     .into_any_element()
             } else {
                 let total = scoped_entries.len();
@@ -5907,6 +6622,7 @@ fn render_key_deck_card(
                                     .child(
                                         div()
                                             .id(("ctrl-kd-edit", ix))
+                                            .whitespace_nowrap()
                                             .px(px(5.))
                                             .h(px(20.))
                                             .rounded(px(theme::RADIUS_XS))
@@ -5927,7 +6643,7 @@ fn render_key_deck_card(
                                                     cx,
                                                 );
                                             }))
-                                            .child("Edit"),
+                                            .child(i18n::t(lang, MsgKey::SidebarCtrlKdEdit)),
                                     )
                                     .child(
                                         div()
@@ -5959,11 +6675,11 @@ fn render_key_deck_card(
             .into_any_element()
     };
 
-    section_card("Windows Key Deck", Some(header_right), body)
+    section_card(i18n::t(lang, MsgKey::SidebarCtrlKdTitle), Some(header_right), body)
 }
 
 fn section_card(
-    title: &'static str,
+    title: impl Into<gpui::SharedString>,
     header_right: Option<gpui::AnyElement>,
     body: impl IntoElement,
 ) -> impl IntoElement {
@@ -5981,6 +6697,7 @@ fn section_card(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_2()
@@ -5991,7 +6708,7 @@ fn section_card(
                         .text_size(px(theme::TEXT_SM))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_primary())
-                        .child(title),
+                        .child(title.into()),
                 )
                 .when_some(header_right, |h, r| h.child(r)),
         )
@@ -6002,10 +6719,11 @@ fn copy_snippet_row(
     wb: &VersyxDeskWorkbench,
     ix: usize,
     tag: &'static str,
-    label: &'static str,
+    label: String,
     value: String,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
+    let lang = wb.resolved_language;
     let copied = wb.is_copied(tag);
     let val_copy = value.clone();
     div()
@@ -6042,6 +6760,7 @@ fn copy_snippet_row(
             div()
                 .id(("copy-snip", ix))
                 .flex_none()
+                .whitespace_nowrap()
                 .px(px(7.))
                 .py(px(3.))
                 .rounded(px(theme::RADIUS_SM))
@@ -6057,11 +6776,21 @@ fn copy_snippet_row(
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.copy_to_local(tag, &val_copy, cx);
                 }))
-                .child(if copied { "Copied" } else { "Copy" }),
+                .child(i18n::t(
+                    lang,
+                    if copied {
+                        MsgKey::CommonCopied
+                    } else {
+                        MsgKey::CommonCopy
+                    },
+                )),
         )
 }
 
-fn render_ui_automation_status_row(status: &UiAutomationStatus) -> impl IntoElement {
+fn render_ui_automation_status_row(
+    status: &UiAutomationStatus,
+    lang: ResolvedLanguage,
+) -> impl IntoElement {
     let (badge_bg, badge_border, badge_text, icon_col) = match status.tone {
         UiAutomationUiTone::Live => (
             theme::signal_live_bg(),
@@ -6129,7 +6858,7 @@ fn render_ui_automation_status_row(status: &UiAutomationStatus) -> impl IntoElem
                                 .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_primary())
-                                .child("UI Inspection (UIA + OCR)"),
+                                .child(i18n::t(lang, MsgKey::SidebarCtrlUiaTitle)),
                         ),
                 )
                 .child(
@@ -6146,7 +6875,7 @@ fn render_ui_automation_status_row(status: &UiAutomationStatus) -> impl IntoElem
                         .text_size(px(theme::TEXT_2XS))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(badge_text)
-                        .child(status.badge),
+                        .child(status.badge.clone()),
                 ),
         )
         .child(
@@ -6159,12 +6888,13 @@ fn render_ui_automation_status_row(status: &UiAutomationStatus) -> impl IntoElem
                 } else {
                     theme::text_dim()
                 })
-                .child(status.detail),
+                .child(status.detail.clone()),
         )
 }
 
 fn render_remote_host_update_card(
     model: RemoteHostUpdateCardModel,
+    lang: ResolvedLanguage,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
     match model {
@@ -6282,9 +7012,9 @@ fn render_remote_host_update_card(
                             })
                             .text_size(px(theme::TEXT_2XS))
                             .text_color(theme::text_dim())
-                            .child(bytes_label.unwrap_or_else(|| subline.to_string())),
+                            .child(bytes_label.unwrap_or(subline)),
                     )
-                    .when_some(target_badge.or_else(|| install_mode_label.map(str::to_string)), |row, meta| {
+                    .when_some(target_badge.or(install_mode_label), |row, meta| {
                         row.child(
                             div()
                                 .flex_none()
@@ -6341,7 +7071,7 @@ fn render_remote_host_update_card(
                                     .text_size(px(theme::TEXT_SM))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::rose_200())
-                                    .child("Remote host update failed"),
+                                    .child(i18n::t(lang, MsgKey::SidebarCtrlUpdFailedTitle)),
                             ),
                     )
                     .child(
@@ -6429,7 +7159,7 @@ fn render_remote_host_update_card(
                                 .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_white())
-                                .child("Retry Remote Update"),
+                                .child(i18n::t(lang, MsgKey::SidebarCtrlUpdRetryBtn)),
                         ),
                 )
             }),
@@ -6476,7 +7206,7 @@ fn render_remote_host_update_card(
                                     .text_size(px(theme::TEXT_SM))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::signal_live_text())
-                                    .child("Remote host is up to date"),
+                                    .child(i18n::t(lang, MsgKey::SidebarCtrlUpdUpToDateTitle)),
                             ),
                     )
                     .child(
@@ -6628,13 +7358,18 @@ fn render_remote_host_update_card(
             )
             .when(can_trigger, |card| {
                 let target_arg = target_semver.clone();
-                let btn_label = format!("Update Host -> {}", notice.target_version);
+                let btn_label = i18n::t_fmt(
+                    lang,
+                    MsgKey::SidebarCtrlUpdUpdateBtn,
+                    &[("version", &notice.target_version)],
+                );
                 card.child(
                     div()
                         .id("ctrl-remote-host-update-btn")
                         .w_full()
                         .h(px(28.))
                         .mt(px(2.))
+                        .px(px(8.))
                         .rounded(px(theme::RADIUS_SM))
                         .bg(theme::btn_primary_bg())
                         .border_1()
@@ -6654,10 +7389,13 @@ fn render_remote_host_update_card(
                         .child(
                             Icon::new(VersyxIcon::Download)
                                 .size(px(12.))
+                                .flex_none()
                                 .text_color(theme::text_white()),
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_white())
@@ -6672,11 +7410,14 @@ fn render_remote_host_update_card(
                         .min_w_0()
                         .text_size(px(theme::TEXT_XS))
                         .text_color(theme::text_secondary())
-                        .child(if opt_in_blocked {
-                            REMOTE_HOST_UPDATE_OPT_IN_GUIDANCE
-                        } else {
-                            REMOTE_HOST_UPDATE_GUIDANCE
-                        }),
+                        .child(i18n::t(
+                            lang,
+                            if opt_in_blocked {
+                                MsgKey::SidebarCtrlHostUpdateOptInGuidance
+                            } else {
+                                MsgKey::SidebarCtrlHostUpdateManualGuidance
+                            },
+                        )),
                 )
             }),
     }
@@ -6688,6 +7429,7 @@ fn render_region_watchers_card(
     has_session: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
+    let lang = wb.resolved_language;
     let active_sid = active_info.map(|i| i.id.as_str());
     let active_host_id = active_info.map(|i| i.host_id.as_str()).unwrap_or("");
     let session_watchers: Vec<_> = wb
@@ -6705,6 +7447,7 @@ fn render_region_watchers_card(
         .collect();
     let draft_mode = wb.watcher_draft_mode;
     let draft_ocr_mode = wb.watcher_draft_ocr_mode;
+    let draw_tip = i18n::t(lang, MsgKey::SidebarCtrlRwDrawTip).into_owned();
 
     div()
         .rounded(px(theme::RADIUS_MD))
@@ -6720,6 +7463,7 @@ fn render_region_watchers_card(
             div()
                 .w_full()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(6.))
@@ -6736,10 +7480,11 @@ fn render_region_watchers_card(
                                 .text_size(px(theme::TEXT_2XS))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::text_secondary())
-                                .child("REGION WATCHERS"),
+                                .child(i18n::t(lang, MsgKey::SidebarCtrlRwTitle)),
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .px(px(5.))
                                 .py(px(0.5))
                                 .rounded(px(theme::RADIUS_XS))
@@ -6755,7 +7500,14 @@ fn render_region_watchers_card(
                                 } else {
                                     theme::text_muted()
                                 })
-                                .child(format!("{count}/{MAX_WATCHERS_PER_SESSION}")),
+                                .child(format!(
+                                    "{}/{}",
+                                    i18n::format_integer(lang.locale, count as u64),
+                                    i18n::format_integer(
+                                        lang.locale,
+                                        MAX_WATCHERS_PER_SESSION as u64
+                                    ),
+                                )),
                         ),
                 )
                 .child(
@@ -6767,6 +7519,7 @@ fn render_region_watchers_card(
                         .child(
                             div()
                                 .id("rw-draw-btn")
+                                .whitespace_nowrap()
                                 .px(px(7.))
                                 .py(px(2.5))
                                 .rounded(px(theme::RADIUS_XS))
@@ -6794,9 +7547,8 @@ fn render_region_watchers_card(
                                 .when(has_session, |b| {
                                     b.cursor_pointer().hover(|s| s.bg(rgba(0x22c55e33)))
                                 })
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Drag a screen region on the live desktop to watch for settle, change, or OCR alerts")
-                                        .build(window, cx)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(draw_tip.clone()).build(window, cx)
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.start_viewport_draw(
@@ -6806,7 +7558,7 @@ fn render_region_watchers_card(
                                     );
                                 }))
                                 .child(Icon::new(IconName::Frame).size(px(10.5)))
-                                .child("+ Watch Region"),
+                                .child(i18n::t(lang, MsgKey::SidebarCtrlRwDrawBtn)),
                         ),
                 ),
         )
@@ -6816,7 +7568,7 @@ fn render_region_watchers_card(
                 div()
                     .text_size(px(theme::TEXT_XS))
                     .text_color(theme::text_muted())
-                    .child("Watch any screen region for visual settle, pixel change, or offline Windows OCR text — firing a Windows toast or Playbook automatically."),
+                    .child(i18n::t(lang, MsgKey::SidebarCtrlRwEmptyHint)),
             )
         })
         // Inline Region Watcher Creator
@@ -6826,7 +7578,7 @@ fn render_region_watchers_card(
                     format!("{rn} · {}×{} @ ({}, {})", r.width, r.height, r.x, r.y)
                 }
                 (Some(r), None) => format!("{}×{} @ ({}, {})", r.width, r.height, r.x, r.y),
-                (None, _) => "No region selected yet — click Draw on Canvas".to_string(),
+                (None, _) => i18n::t(lang, MsgKey::SidebarCtrlRwNoRegion).into_owned(),
             };
             let has_region = wb.watcher_draft_region.is_some();
 
@@ -6875,6 +7627,7 @@ fn render_region_watchers_card(
                                 div()
                                     .id("rw-redraw-btn")
                                     .flex_none()
+                                    .whitespace_nowrap()
                                     .px(px(6.))
                                     .py(px(1.5))
                                     .rounded(px(theme::RADIUS_XS))
@@ -6892,7 +7645,7 @@ fn render_region_watchers_card(
                                             cx,
                                         );
                                     }))
-                                    .child("Draw"),
+                                    .child(i18n::t(lang, MsgKey::SidebarCtrlRegionsDraw)),
                             ),
                     )
                     // Trigger Mode segmented pills
@@ -6903,16 +7656,30 @@ fn render_region_watchers_card(
                             .items_center()
                             .gap(px(3.))
                             .children([
-                                (0usize, "Visual Settle", RegionWatcherTriggerMode::VisualSettle),
-                                (1usize, "Visual Change", RegionWatcherTriggerMode::VisualChange),
-                                (2usize, "OCR Text", RegionWatcherTriggerMode::OcrMatch),
+                                (
+                                    0usize,
+                                    MsgKey::SidebarCtrlRwModeSettle,
+                                    RegionWatcherTriggerMode::VisualSettle,
+                                ),
+                                (
+                                    1usize,
+                                    MsgKey::SidebarCtrlRwModeChange,
+                                    RegionWatcherTriggerMode::VisualChange,
+                                ),
+                                (
+                                    2usize,
+                                    MsgKey::SidebarCtrlRwModeOcr,
+                                    RegionWatcherTriggerMode::OcrMatch,
+                                ),
                             ]
                             .into_iter()
-                            .map(|(ix, lbl, mode)| {
+                            .map(|(ix, lbl_key, mode)| {
                                 let active = draft_mode == mode;
                                 div()
                                     .id(("rw-mode", ix))
                                     .flex_1()
+                                    .min_w_0()
+                                    .px(px(4.))
                                     .py(px(3.5))
                                     .rounded(px(theme::RADIUS_XS))
                                     .bg(if active {
@@ -6942,7 +7709,12 @@ fn render_region_watchers_card(
                                         this.watcher_form_error = None;
                                         cx.notify();
                                     }))
-                                    .child(lbl)
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(i18n::t(lang, lbl_key)),
+                                    )
                             })),
                     )
                     // VisualSettle quiet duration presets
@@ -6951,6 +7723,7 @@ fn render_region_watchers_card(
                             div()
                                 .w_full()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(6.))
@@ -6959,17 +7732,24 @@ fn render_region_watchers_card(
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(10.))
                                         .text_color(theme::text_muted())
-                                        .child("Quiet for"),
+                                        .child(i18n::t(lang, MsgKey::SidebarCtrlRwQuietFor)),
                                 )
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .gap(px(3.))
-                                        .children([(1_000u64, "1s"), (3_000, "3s"), (5_000, "5s"), (10_000, "10s")].into_iter().enumerate().map(|(ix, (ms, lbl))| {
+                                        .children([1_000u64, 3_000, 5_000, 10_000].into_iter().enumerate().map(|(ix, ms)| {
                                             let active = wb.watcher_draft_quiet_ms == ms;
+                                            let sec_str = i18n::format_integer(lang.locale, ms / 1000);
+                                            let lbl = i18n::t_fmt(
+                                                lang,
+                                                MsgKey::SidebarAgentDurSec,
+                                                &[("sec", &sec_str)],
+                                            );
                                             div()
                                                 .id(("rw-quiet", ix))
+                                                .whitespace_nowrap()
                                                 .px(px(6.))
                                                 .py(px(2.))
                                                 .rounded(px(theme::RADIUS_XS))
@@ -7018,15 +7798,28 @@ fn render_region_watchers_card(
                                                 .items_center()
                                                 .gap(px(3.))
                                                 .children([
-                                                    (0usize, "Contains", OcrMatchMode::Contains),
-                                                    (1usize, "Exact", OcrMatchMode::Exact),
-                                                    (2usize, "Wildcard", OcrMatchMode::Wildcard),
+                                                    (
+                                                        0usize,
+                                                        MsgKey::SidebarCtrlRwOcrContains,
+                                                        OcrMatchMode::Contains,
+                                                    ),
+                                                    (
+                                                        1usize,
+                                                        MsgKey::SidebarCtrlRwOcrExact,
+                                                        OcrMatchMode::Exact,
+                                                    ),
+                                                    (
+                                                        2usize,
+                                                        MsgKey::SidebarCtrlRwOcrWildcard,
+                                                        OcrMatchMode::Wildcard,
+                                                    ),
                                                 ]
                                                 .into_iter()
-                                                .map(|(ix, lbl, om)| {
+                                                .map(|(ix, lbl_key, om)| {
                                                     let active = draft_ocr_mode == om;
                                                     div()
                                                         .id(("rw-om", ix))
+                                                        .whitespace_nowrap()
                                                         .px(px(5.5))
                                                         .py(px(1.5))
                                                         .rounded(px(theme::RADIUS_XS))
@@ -7048,7 +7841,7 @@ fn render_region_watchers_card(
                                                                 cx.notify();
                                                             },
                                                         ))
-                                                        .child(lbl)
+                                                        .child(i18n::t(lang, lbl_key))
                                                 })),
                                         )
                                         .child(
@@ -7087,6 +7880,7 @@ fn render_region_watchers_card(
                                                 .child(
                                                     div()
                                                         .id("rw-ocr-inv")
+                                                        .whitespace_nowrap()
                                                         .px(px(5.))
                                                         .py(px(1.5))
                                                         .rounded(px(theme::RADIUS_XS))
@@ -7108,7 +7902,10 @@ fn render_region_watchers_card(
                                                                 !this.watcher_draft_invert;
                                                             cx.notify();
                                                         }))
-                                                        .child("Invert"),
+                                                        .child(i18n::t(
+                                                            lang,
+                                                            MsgKey::SidebarCtrlRwOcrInvert,
+                                                        )),
                                                 ),
                                         ),
                                 ),
@@ -7119,6 +7916,7 @@ fn render_region_watchers_card(
                         div()
                             .w_full()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap(px(6.))
@@ -7127,7 +7925,7 @@ fn render_region_watchers_card(
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(10.))
                                     .text_color(theme::text_muted())
-                                    .child("Poll every"),
+                                    .child(i18n::t(lang, MsgKey::SidebarCtrlRwPollEvery)),
                             )
                             .child(
                                 div()
@@ -7135,13 +7933,28 @@ fn render_region_watchers_card(
                                     .items_center()
                                     .gap(px(3.))
                                     .children(
-                                        [(500u64, "0.5s"), (1_500, "1.5s"), (3_000, "3s"), (5_000, "5s")]
+                                        [500u64, 1_500, 3_000, 5_000]
                                             .into_iter()
                                             .enumerate()
-                                            .map(|(ix, (ms, lbl))| {
+                                            .map(|(ix, ms)| {
                                                 let active = wb.watcher_draft_poll_ms == ms;
+                                                let sec_str = if ms.is_multiple_of(1000) {
+                                                    i18n::format_integer(lang.locale, ms / 1000)
+                                                } else {
+                                                    i18n::format_decimal(
+                                                        lang.locale,
+                                                        ms as f64 / 1000.0,
+                                                        1,
+                                                    )
+                                                };
+                                                let lbl = i18n::t_fmt(
+                                                    lang,
+                                                    MsgKey::SidebarAgentDurSec,
+                                                    &[("sec", &sec_str)],
+                                                );
                                                 div()
                                                     .id(("rw-poll", ix))
+                                                    .whitespace_nowrap()
                                                     .px(px(6.))
                                                     .py(px(2.))
                                                     .rounded(px(theme::RADIUS_XS))
@@ -7180,7 +7993,9 @@ fn render_region_watchers_card(
                                 Checkbox::new("rw-toast-chk")
                                     .xsmall()
                                     .checked(wb.watcher_draft_notify_toast)
-                                    .label("Windows Toast")
+                                    .label(
+                                        i18n::t(lang, MsgKey::SidebarCtrlRwWinToast).into_owned(),
+                                    )
                                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                         this.watcher_draft_notify_toast = *checked;
                                         cx.notify();
@@ -7190,7 +8005,9 @@ fn render_region_watchers_card(
                                 Checkbox::new("rw-repeat-chk")
                                     .xsmall()
                                     .checked(wb.watcher_draft_repeating)
-                                    .label("Repeating")
+                                    .label(
+                                        i18n::t(lang, MsgKey::SidebarCtrlRwRepeating).into_owned(),
+                                    )
                                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                         this.watcher_draft_repeating = *checked;
                                         cx.notify();
@@ -7210,7 +8027,7 @@ fn render_region_watchers_card(
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(9.5))
                                         .text_color(theme::text_dim())
-                                        .child("AUTO-RUN PLAYBOOK ON TRIGGER (OPTIONAL)"),
+                                        .child(i18n::t(lang, MsgKey::SidebarCtrlRwAutoPb)),
                                 )
                                 .child(
                                     div()
@@ -7221,6 +8038,7 @@ fn render_region_watchers_card(
                                         .child(
                                             div()
                                                 .id("rw-pb-none")
+                                                .whitespace_nowrap()
                                                 .px(px(6.))
                                                 .py(px(2.))
                                                 .rounded(px(theme::RADIUS_XS))
@@ -7242,7 +8060,7 @@ fn render_region_watchers_card(
                                                     this.watcher_draft_playbook_id = None;
                                                     cx.notify();
                                                 }))
-                                                .child("None"),
+                                                .child(i18n::t(lang, MsgKey::SidebarCtrlRwNone)),
                                         )
                                         .children(eligible_playbooks.iter().enumerate().map(
                                             |(ix, pb)| {
@@ -7251,6 +8069,8 @@ fn render_region_watchers_card(
                                                     .as_deref()
                                                     == Some(pb.id.as_str());
                                                 let pid = pb.id.clone();
+                                                let disp_pb =
+                                                    localize_builtin_playbook_display(pb, lang);
                                                 div()
                                                     .id(("rw-pb", ix))
                                                     .max_w(px(200.))
@@ -7275,7 +8095,7 @@ fn render_region_watchers_card(
                                                             Some(pid.clone());
                                                         cx.notify();
                                                     }))
-                                                    .child(pb.name.clone())
+                                                    .child(disp_pb.name)
                                             },
                                         )),
                                 ),
@@ -7300,12 +8120,14 @@ fn render_region_watchers_card(
                         div()
                             .w_full()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_end()
                             .gap(px(6.))
                             .child(
                                 div()
                                     .id("rw-cancel-btn")
+                                    .whitespace_nowrap()
                                     .px(px(8.))
                                     .py(px(3.5))
                                     .rounded(px(theme::RADIUS_SM))
@@ -7321,11 +8143,12 @@ fn render_region_watchers_card(
                                         this.watcher_form_error = None;
                                         cx.notify();
                                     }))
-                                    .child("Cancel"),
+                                    .child(i18n::t(lang, MsgKey::CommonCancel)),
                             )
                             .child(
                                 div()
                                     .id("rw-arm-btn")
+                                    .whitespace_nowrap()
                                     .px(px(10.))
                                     .py(px(3.5))
                                     .rounded(px(theme::RADIUS_SM))
@@ -7340,7 +8163,7 @@ fn render_region_watchers_card(
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.submit_create_region_watcher(window, cx);
                                     }))
-                                    .child("Arm Watcher"),
+                                    .child(i18n::t(lang, MsgKey::SidebarCtrlRwArmBtn)),
                             ),
                     ),
             )
@@ -7362,41 +8185,52 @@ fn render_region_watchers_card(
                         let is_highlighted = wb.hovered_overlay.as_ref().is_some_and(|h| {
                             matches!(h, OverlayHighlightTarget::RegionWatcher(id) if id == &w.id)
                         });
-                        let (st_txt, st_bg, st_col, toggle_lbl, toggle_act) = match w.status {
+                        let (st_key, st_bg, st_col, toggle_key, toggle_act) = match w.status {
                             RegionWatcherStatus::Armed => (
-                                "ARMED",
+                                MsgKey::SidebarCtrlRwStatusArmed,
                                 theme::signal_live_bg(),
                                 theme::signal_live_text(),
-                                "Pause",
+                                MsgKey::SidebarCtrlRwPause,
                                 WatcherToggleAction::Pause,
                             ),
                             RegionWatcherStatus::Paused => (
-                                "PAUSED",
+                                MsgKey::SidebarAgentStatusPaused,
                                 theme::bg_white_06(),
                                 theme::text_muted(),
-                                "Resume",
+                                MsgKey::SidebarCtrlFtResume,
                                 WatcherToggleAction::Resume,
                             ),
                             RegionWatcherStatus::Triggered => (
-                                "TRIGGERED",
+                                MsgKey::SidebarCtrlRwStatusTriggered,
                                 theme::amber_bg(),
                                 theme::amber_200(),
-                                "Re-arm",
+                                MsgKey::SidebarCtrlRwRearm,
                                 WatcherToggleAction::Rearm,
                             ),
                             RegionWatcherStatus::Error => (
-                                "ERROR",
+                                MsgKey::SidebarCtrlRwStatusError,
                                 theme::rose_bg(),
                                 theme::rose_300(),
-                                "Re-arm",
+                                MsgKey::SidebarCtrlRwRearm,
                                 WatcherToggleAction::Rearm,
                             ),
                         };
                         let trig_desc = match &w.trigger {
                             RegionWatcherTrigger::VisualSettle { quiet_ms, .. } => {
-                                format!("Settle {:.1}s", *quiet_ms as f64 / 1000.0)
+                                let sec = i18n::format_decimal(
+                                    lang.locale,
+                                    *quiet_ms as f64 / 1000.0,
+                                    1,
+                                );
+                                i18n::t_fmt(
+                                    lang,
+                                    MsgKey::SidebarCtrlRwTrigSettle,
+                                    &[("sec", &sec)],
+                                )
                             }
-                            RegionWatcherTrigger::VisualChange { .. } => "Visual Change".into(),
+                            RegionWatcherTrigger::VisualChange { .. } => {
+                                i18n::t(lang, MsgKey::SidebarCtrlRwModeChange).into_owned()
+                            }
                             RegionWatcherTrigger::OcrMatch {
                                 pattern, invert, ..
                             } => {
@@ -7472,6 +8306,7 @@ fn render_region_watchers_card(
                                             .gap(px(4.))
                                             .child(
                                                 div()
+                                                    .whitespace_nowrap()
                                                     .px(px(4.5))
                                                     .py(px(0.5))
                                                     .rounded(px(theme::RADIUS_XS))
@@ -7480,11 +8315,12 @@ fn render_region_watchers_card(
                                                     .text_size(px(9.))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(st_col)
-                                                    .child(st_txt),
+                                                    .child(i18n::t(lang, st_key)),
                                             )
                                             .child(
                                                 div()
                                                     .id(("rw-toggle", ix))
+                                                    .whitespace_nowrap()
                                                     .px(px(5.))
                                                     .py(px(1.))
                                                     .rounded(px(theme::RADIUS_XS))
@@ -7504,7 +8340,7 @@ fn render_region_watchers_card(
                                                             cx,
                                                         );
                                                     }))
-                                                    .child(toggle_lbl),
+                                                    .child(i18n::t(lang, toggle_key)),
                                             )
                                             .child(
                                                 div()
@@ -7555,17 +8391,23 @@ fn render_region_watchers_card(
         })
 }
 
-fn format_rdp_drive_action_badge(action: &str) -> &'static str {
-    match action {
-        "read" => "READ",
-        "write" => "WRITE",
-        "create" => "CREATE",
-        "mkdir" => "MKDIR",
-        "rename" => "RENAME",
-        "delete" => "DEL",
-        "local_copy" => "COPY",
-        _ => "IO",
-    }
+fn format_rdp_drive_action_badge_localized(action: &str, lang: ResolvedLanguage) -> String {
+    let key = match action {
+        "read" => MsgKey::SidebarCtrlRdpActRead,
+        "write" => MsgKey::SidebarCtrlRdpActWrite,
+        "create" => MsgKey::SidebarCtrlRdpActCreate,
+        "mkdir" => MsgKey::SidebarCtrlRdpActMkdir,
+        "rename" => MsgKey::SidebarCtrlRdpActRename,
+        "delete" => MsgKey::SidebarCtrlRdpActDel,
+        "local_copy" => MsgKey::SidebarCtrlRdpActCopy,
+        _ => MsgKey::SidebarCtrlRdpActIo,
+    };
+    i18n::t(lang, key).into_owned()
+}
+
+#[cfg(test)]
+fn format_rdp_drive_action_badge(action: &str) -> String {
+    format_rdp_drive_action_badge_localized(action, ResolvedLanguage::ENGLISH)
 }
 
 #[cfg(test)]
@@ -8105,7 +8947,7 @@ mod tests {
             }) => {
                 assert!(can_trigger);
                 assert!(!opt_in_blocked);
-                assert_eq!(install_mode_label, Some("SYSTEM service"));
+                assert_eq!(install_mode_label.as_deref(), Some("SYSTEM service"));
                 assert_eq!(target_semver.as_deref(), Some("0.1.11"));
             }
             other => panic!("expected 1-click Available card, got {other:?}"),
@@ -8124,7 +8966,7 @@ mod tests {
                     !can_trigger,
                     "prerelease client target must not offer unsendable 1-click trigger"
                 );
-                assert_eq!(install_mode_label, Some("Standalone EXE"));
+                assert_eq!(install_mode_label.as_deref(), Some("Standalone EXE"));
                 assert_eq!(target_semver, None);
             }
             other => panic!("expected non-triggerable prerelease Available card, got {other:?}"),
@@ -8856,5 +9698,193 @@ mod tests {
         assert_eq!(s_mixed.visible.len(), 6);
         assert_eq!(s_mixed.visible[0].transfer_id, 23);
         assert_eq!(s_mixed.visible[1].transfer_id, 24);
+
+        let pseudo = versyxdesk_core::i18n::ResolvedLanguage::pseudo();
+        let pseudo_summary = s_mixed
+            .summary_label_localized(pseudo)
+            .expect("pseudo transfer summary");
+        assert!(pseudo_summary.contains('2'));
+        assert!(pseudo_summary.contains('5'));
+        assert!(pseudo_summary.contains('[') && pseudo_summary.contains(']'));
+        assert_ne!(
+            pseudo_summary,
+            s_mixed.summary_label().expect("en transfer summary")
+        );
+
+        let batch_one = versyxdesk_core::i18n::t_plural(
+            versyxdesk_core::i18n::ResolvedLanguage::ENGLISH,
+            versyxdesk_core::i18n::MsgKey::SidebarCtrlFtBatchProgress,
+            1,
+            &[("glyph", "↑"), ("label", "Docs"), ("done", "1")],
+        );
+        assert_eq!(batch_one, "↑ Docs · 1/1 file");
+        let batch_many = versyxdesk_core::i18n::t_plural(
+            versyxdesk_core::i18n::ResolvedLanguage::ENGLISH,
+            versyxdesk_core::i18n::MsgKey::SidebarCtrlFtBatchProgress,
+            3,
+            &[("glyph", "↑"), ("label", "Docs"), ("done", "2")],
+        );
+        assert_eq!(batch_many, "↑ Docs · 2/3 files");
+        let batch_pseudo = versyxdesk_core::i18n::t_plural(
+            pseudo,
+            versyxdesk_core::i18n::MsgKey::SidebarCtrlFtBatchProgress,
+            3,
+            &[("glyph", "↑"), ("label", "Docs"), ("done", "2")],
+        );
+        assert!(batch_pseudo.contains("Docs") && !batch_pseudo.contains('{'));
+
+        let pseudo_clear = s_mixed.clear_button_label_localized(pseudo);
+        assert!(pseudo_clear.starts_with('[') && pseudo_clear.ends_with(']'));
+
+        for action in [
+            versyxdesk_core::desktop::native_proto::PowerActionKind::Lock,
+            versyxdesk_core::desktop::native_proto::PowerActionKind::Sleep,
+            versyxdesk_core::desktop::native_proto::PowerActionKind::Restart,
+        ] {
+            let en_lbl = super::power_action_label_localized(
+                action,
+                versyxdesk_core::i18n::ResolvedLanguage::ENGLISH,
+            );
+            let ps_lbl = super::power_action_label_localized(action, pseudo);
+            assert!(!en_lbl.is_empty());
+            assert!(ps_lbl.starts_with('[') && ps_lbl.ends_with(']'));
+            assert_ne!(en_lbl, ps_lbl);
+        }
+    }
+
+    #[test]
+    fn remote_host_update_card_model_localized_pseudolocalizes_copy_and_preserves_versions() {
+        let mut info = SessionInfo {
+            id: "sess-loc".into(),
+            host_id: "host-loc".into(),
+            host_name: "STUDIO-PC".into(),
+            host_version: Some("0.1.35".into()),
+            protocol: HostProtocol::Native,
+            width: 1920,
+            height: 1080,
+            connected: true,
+            browser_attached: false,
+            headless_ready: true,
+            control_mode: ControlMode::Human,
+            mcp_approval_mode: McpApprovalMode::Auto,
+            monitor_preset: MonitorPreset::Primary,
+            created_at: String::new(),
+            last_activity_at: String::new(),
+            clipboard_text: String::new(),
+            recorded_action_count: 0,
+            timeline_count: 0,
+            remote_monitors: Vec::new(),
+            active_monitor_index: 0,
+            audio_supported: true,
+            audio_allowed: true,
+            audio_active: false,
+            audio_streaming: false,
+            audio_status_message: None,
+            clipboard_image_supported: true,
+            clipboard_image: None,
+            telemetry_supported: true,
+            telemetry: None,
+            ui_automation_supported: true,
+            ui_automation_allowed: true,
+            window_control_supported: false,
+            relative_mouse_supported: false,
+            pen_input_supported: false,
+            precision_gesture_supported: false,
+            remote_update_supported: true,
+            remote_update_allowed: true,
+            host_install_mode: Some(HostInstallMode::Service),
+            cursor_shape_supported: true,
+            multi_monitor_supported: false,
+            subscribed_monitors: vec![0],
+            file_transfer_v2_supported: false,
+            max_chunked_file_bytes: 0,
+            power_actions_supported: false,
+            power_actions_allowed: false,
+            host_mac_address: None,
+            display_resize_supported: false,
+            display_resize_allowed: false,
+            headless_display: None,
+            display_mode_modified: false,
+            privacy_curtain_supported: false,
+            privacy_curtain_allowed: false,
+            privacy_curtain_active: false,
+            privacy_curtain_local_input_locked: false,
+            approval_pending: None,
+            video_codec_supported: false,
+            video_codec: None,
+            video_decoder_diag: None,
+            token_label: None,
+            token_role: None,
+            token_expires_at: None,
+            input_allowed: true,
+            clipboard_allowed: true,
+            files_allowed: true,
+            ssh_jump_via: None,
+            video_recording: None,
+            annotations_supported: false,
+            annotations_allowed: false,
+            annotations_active: false,
+            annotations_captured_in_video: false,
+            support_chat_supported: false,
+            support_chat_allowed: false,
+            support_chat_count: 0,
+            support_chat_last_id: 0,
+            remote_shell_supported: false,
+            remote_shell_allowed: false,
+            file_browser_supported: false,
+            file_browser_allowed: false,
+            active_transport: None,
+            rdp_drive_enabled: false,
+            rdp_drive_read_only: false,
+            rdp_shared_dir: None,
+            remote_update: None,
+            reconnect: None,
+        };
+        let pseudo = versyxdesk_core::i18n::ResolvedLanguage::pseudo();
+        match super::remote_host_update_card_model_localized(
+            Some(&info),
+            "0.1.37",
+            Some("0.1.37"),
+            None,
+            pseudo,
+        ) {
+            Some(RemoteHostUpdateCardModel::Available {
+                notice,
+                can_trigger,
+                opt_in_blocked,
+                install_mode_label,
+                target_semver,
+            }) => {
+                assert!(can_trigger);
+                assert!(!opt_in_blocked);
+                assert_eq!(target_semver.as_deref(), Some("0.1.37"));
+                assert!(notice.title.starts_with('[') && notice.title.ends_with(']'));
+                assert!(notice.summary.contains("0.1.35") && notice.summary.contains("0.1.37"));
+                let mode = install_mode_label.expect("install mode");
+                assert!(mode.starts_with('[') && mode.ends_with(']'));
+            }
+            other => panic!("expected Available model, got {other:?}"),
+        }
+
+        info.remote_update_allowed = false;
+        match super::remote_host_update_card_model_localized(
+            Some(&info),
+            "0.1.37",
+            Some("0.1.37"),
+            None,
+            pseudo,
+        ) {
+            Some(RemoteHostUpdateCardModel::Available {
+                notice,
+                can_trigger,
+                opt_in_blocked,
+                ..
+            }) => {
+                assert!(!can_trigger);
+                assert!(opt_in_blocked);
+                assert!(notice.title.starts_with('[') && notice.title.ends_with(']'));
+            }
+            other => panic!("expected opt-in blocked Available model, got {other:?}"),
+        }
     }
 }

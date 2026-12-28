@@ -16,6 +16,7 @@ use versyxdesk_core::diagnostics::{
     detect_runtime_environment_with_ffmpeg, format_local_http_base_url, is_api_token_configured,
     render_mcp_setup_snippet,
 };
+use versyxdesk_core::i18n::{MsgKey, ResolvedLanguage, format_integer, t, t_fmt, t_plural};
 use versyxdesk_core::updater::DEFAULT_RELEASES_PAGE_URL;
 
 const GITHUB_REPO_URL: &str = "https://github.com/versyxdigital/versyxdesk";
@@ -32,14 +33,24 @@ pub fn render_help_drawer(
         return None;
     }
 
+    let lang = wb.resolved_language;
     let current_ver = versyxdesk_core::core_version();
     let active_tab = wb.help_drawer_tab;
-    let tabs: [(HelpDrawerTab, &str); 5] = [
-        (HelpDrawerTab::About, "About"),
-        (HelpDrawerTab::Shortcuts, "Shortcuts"),
-        (HelpDrawerTab::McpSetup, "MCP Setup"),
-        (HelpDrawerTab::Diagnostics, "Diagnostics"),
-        (HelpDrawerTab::Licenses, "Licenses"),
+    let tabs: [(HelpDrawerTab, String); 5] = [
+        (HelpDrawerTab::About, t(lang, MsgKey::HelpTabAbout).into_owned()),
+        (
+            HelpDrawerTab::Shortcuts,
+            t(lang, MsgKey::HelpTabShortcuts).into_owned(),
+        ),
+        (HelpDrawerTab::McpSetup, t(lang, MsgKey::HelpTabMcp).into_owned()),
+        (
+            HelpDrawerTab::Diagnostics,
+            t(lang, MsgKey::HelpTabDiagnostics).into_owned(),
+        ),
+        (
+            HelpDrawerTab::Licenses,
+            t(lang, MsgKey::HelpTabLicenses).into_owned(),
+        ),
     ];
 
     let tab_body = match active_tab {
@@ -138,7 +149,7 @@ pub fn render_help_drawer(
                                                     .text_size(px(theme::TEXT_LG))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme::text_white())
-                                                    .child("Help & Diagnostics"),
+                                                    .child(t(lang, MsgKey::HelpTitle).into_owned()),
                                             )
                                             .child(
                                                 div()
@@ -237,7 +248,7 @@ pub fn render_help_drawer(
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.select_help_drawer_tab(tab, cx);
                                                 }))
-                                                .child(label)
+                                                .child(div().w_full().truncate().text_center().child(label))
                                         },
                                     )),
                             ),
@@ -281,14 +292,18 @@ pub fn render_help_drawer(
                             .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(theme::TEXT_2XS))
                                     .text_color(theme::text_dim())
-                                    .child("Press Esc to close"),
+                                    .child(t(lang, MsgKey::HelpEscClose).into_owned()),
                             )
                             .child(
                                 div()
                                     .id("help-drawer-done")
+                                    .flex_none()
                                     .h(px(28.))
                                     .px(px(12.))
                                     .rounded(px(theme::RADIUS_SM))
@@ -304,7 +319,7 @@ pub fn render_help_drawer(
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_help_drawer(window, cx);
                                     }))
-                                    .child("Done"),
+                                    .child(t(lang, MsgKey::CommonDone).into_owned()),
                             ),
                     ),
             )
@@ -312,7 +327,7 @@ pub fn render_help_drawer(
     )
 }
 
-fn drawer_card(title: &str, body: impl IntoElement) -> impl IntoElement {
+fn drawer_card(title: impl Into<gpui::SharedString>, body: impl IntoElement) -> impl IntoElement {
     div()
         .w_full()
         .rounded(px(theme::RADIUS_MD))
@@ -330,12 +345,12 @@ fn drawer_card(title: &str, body: impl IntoElement) -> impl IntoElement {
                 .text_size(px(theme::TEXT_XS))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text_secondary())
-                .child(title.to_string()),
+                .child(title.into()),
         )
         .child(body)
 }
 
-fn kv_row(label: &str, value: String) -> impl IntoElement {
+fn kv_row(label: impl Into<gpui::SharedString>, value: String) -> impl IntoElement {
     div()
         .w_full()
         .flex()
@@ -345,10 +360,12 @@ fn kv_row(label: &str, value: String) -> impl IntoElement {
         .py(px(3.))
         .child(
             div()
+                .max_w(px(230.))
+                .truncate()
                 .flex_none()
                 .text_size(px(theme::TEXT_XS))
                 .text_color(theme::text_muted())
-                .child(label.to_string()),
+                .child(label.into()),
         )
         .child(
             div()
@@ -366,9 +383,17 @@ fn render_about_tab(
     current_ver: &str,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let api_token_set = is_api_token_configured();
     let connected_count = wb.sessions.iter().filter(|s| s.connected).count();
     let endpoint = format_local_http_base_url(&wb.server_bind_host, wb.server_port);
+    let total_str = format_integer(lang.locale, wb.sessions.len() as u64);
+    let connected_str = format_integer(lang.locale, connected_count as u64);
+    let mcp_tool_count = versyxdesk_core::mcp::mcp_tool_definitions()
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(25);
+    let mcp_count_str = format_integer(lang.locale, mcp_tool_count as u64);
 
     div()
         .flex()
@@ -437,7 +462,7 @@ fn render_about_tab(
                                 .w_full()
                                 .text_size(px(theme::TEXT_XS))
                                 .text_color(theme::text_muted())
-                                .child("Native Rust Windows Remote Desktop & AI Co-Pilot Workbench"),
+                                .child(t(lang, MsgKey::HelpAboutTagline).into_owned()),
                         )
                         .child(
                             div()
@@ -445,49 +470,64 @@ fn render_about_tab(
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_2XS))
                                 .text_color(theme::text_dim())
-                                .child("Versyx Digital · Apache-2.0 License · Rust + GPUI + TLS 1.3"),
+                                .child(t(lang, MsgKey::HelpAboutStackLine).into_owned()),
                         ),
                 ),
         )
         // Live engine status
         .child(drawer_card(
-            "Local Control Plane & Engine Status",
+            t(lang, MsgKey::HelpAboutEngineCard).into_owned(),
             div()
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(kv_row("HTTP / MCP Endpoint", endpoint))
                 .child(kv_row(
-                    "Control Plane Auth",
-                    if api_token_set {
-                        "Loopback Guard + Bearer Token".into()
-                    } else {
-                        "Loopback Guard (DNS-rebind & Origin checks)".into()
-                    },
+                    t(lang, MsgKey::HelpAboutEndpoint).into_owned(),
+                    endpoint,
                 ))
                 .child(kv_row(
-                    "Active Sessions",
-                    format!("{} total ({connected_count} connected)", wb.sessions.len()),
+                    t(lang, MsgKey::HelpAboutAuth).into_owned(),
+                    t(
+                        lang,
+                        if api_token_set {
+                            MsgKey::HelpAboutAuthBearer
+                        } else {
+                            MsgKey::HelpAboutAuthLoopback
+                        },
+                    )
+                    .into_owned(),
                 ))
-                .child(kv_row("Saved Targets", wb.hosts.len().to_string()))
                 .child(kv_row(
-                    "Saved Playbooks",
-                    wb.playbooks.len().to_string(),
+                    t(lang, MsgKey::HelpAboutActiveSessions).into_owned(),
+                    t_fmt(
+                        lang,
+                        MsgKey::HelpAboutSessionsSummary,
+                        &[
+                            ("total", total_str.as_str()),
+                            ("connected", connected_str.as_str()),
+                        ],
+                    ),
                 ))
                 .child(kv_row(
-                    "MCP Capabilities",
-                    format!(
-                        "{} tools · Prompts · SSE Resources",
-                        versyxdesk_core::mcp::mcp_tool_definitions()
-                            .as_array()
-                            .map(Vec::len)
-                            .unwrap_or(25)
+                    t(lang, MsgKey::HelpAboutSavedTargets).into_owned(),
+                    format_integer(lang.locale, wb.hosts.len() as u64),
+                ))
+                .child(kv_row(
+                    t(lang, MsgKey::HelpAboutSavedPlaybooks).into_owned(),
+                    format_integer(lang.locale, wb.playbooks.len() as u64),
+                ))
+                .child(kv_row(
+                    t(lang, MsgKey::HelpAboutMcpCaps).into_owned(),
+                    t_fmt(
+                        lang,
+                        MsgKey::HelpAboutMcpCapsValue,
+                        &[("count", mcp_count_str.as_str())],
                     ),
                 )),
         ))
         // Quick Links & Updates
         .child(drawer_card(
-            "Resources & Updates",
+            t(lang, MsgKey::HelpAboutResourcesCard).into_owned(),
             div()
                 .flex()
                 .flex_wrap()
@@ -521,24 +561,29 @@ fn render_about_tab(
                                 .size(px(12.))
                                 .text_color(theme::text_white()),
                         )
-                        .child("Check for Updates…"),
+                        .child(t(lang, MsgKey::HelpAboutCheckUpdates).into_owned()),
                 )
                 .child(external_link_btn(
                     "help-link-guides",
-                    "Help Guides",
+                    t(lang, MsgKey::HelpAboutHelpGuides).into_owned(),
                     HELP_GUIDES_URL,
                     cx,
                 ))
-                .child(external_link_btn("help-link-repo", "GitHub Repo", GITHUB_REPO_URL, cx))
+                .child(external_link_btn(
+                    "help-link-repo",
+                    t(lang, MsgKey::HelpAboutGithubRepo).into_owned(),
+                    GITHUB_REPO_URL,
+                    cx,
+                ))
                 .child(external_link_btn(
                     "help-link-releases",
-                    "Releases",
+                    t(lang, MsgKey::HelpAboutReleases).into_owned(),
                     DEFAULT_RELEASES_PAGE_URL,
                     cx,
                 ))
                 .child(external_link_btn(
                     "help-link-docs",
-                    "Agent & MCP Docs",
+                    t(lang, MsgKey::HelpAboutAgentDocs).into_owned(),
                     AGENT_API_DOCS_URL,
                     cx,
                 ))
@@ -566,7 +611,7 @@ fn render_about_tab(
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.select_help_drawer_tab(HelpDrawerTab::Licenses, cx);
                         }))
-                        .child("Open Source Licenses"),
+                        .child(t(lang, MsgKey::HelpAboutOpenSourceLicenses).into_owned()),
                 ),
         ))
         .into_any_element()
@@ -574,7 +619,7 @@ fn render_about_tab(
 
 fn external_link_btn(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
     url: &'static str,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
@@ -602,7 +647,7 @@ fn external_link_btn(
         .on_click(cx.listener(move |this, _, _, cx| {
             this.open_system_url(url, cx);
         }))
-        .child(label)
+        .child(label.into())
         .child(
             div()
                 .flex_none()
@@ -616,7 +661,10 @@ fn external_link_btn(
         )
 }
 
-fn shortcut_row(keys: &str, desc: &str) -> impl IntoElement {
+fn shortcut_row(
+    keys: impl Into<gpui::SharedString>,
+    desc: impl Into<gpui::SharedString>,
+) -> impl IntoElement {
     div()
         .w_full()
         .py(px(6.))
@@ -632,7 +680,7 @@ fn shortcut_row(keys: &str, desc: &str) -> impl IntoElement {
                 .min_w_0()
                 .text_size(px(theme::TEXT_XS))
                 .text_color(theme::text_primary())
-                .child(desc.to_string()),
+                .child(desc.into()),
         )
         .child(
             div()
@@ -646,11 +694,12 @@ fn shortcut_row(keys: &str, desc: &str) -> impl IntoElement {
                 .font_family(theme::MONO_FONT)
                 .text_size(px(theme::TEXT_2XS))
                 .text_color(theme::text_secondary())
-                .child(keys.to_string()),
+                .child(keys.into()),
         )
 }
 
 fn render_shortcuts_tab(wb: &VersyxDeskWorkbench) -> AnyElement {
+    let lang = wb.resolved_language;
     let escape_chord = wb.keyboard_grab_escape_chord.label();
 
     div()
@@ -658,68 +707,105 @@ fn render_shortcuts_tab(wb: &VersyxDeskWorkbench) -> AnyElement {
         .flex_col()
         .gap(px(14.))
         .child(drawer_card(
-            "Sessions & Workspace",
+            t(lang, MsgKey::HelpShortcutsSessionsCard).into_owned(),
             div()
                 .flex()
                 .flex_col()
                 .child(shortcut_row(
                     "Ctrl+K",
-                    "Open Global Command Palette (sessions, targets, controls, Key Deck & Playbooks)",
+                    t(lang, MsgKey::HelpShortcutPalette).into_owned(),
                 ))
-                .child(shortcut_row("Ctrl+Tab", "Switch to next open session tab"))
+                .child(shortcut_row(
+                    "Ctrl+Tab",
+                    t(lang, MsgKey::HelpShortcutNextTab).into_owned(),
+                ))
                 .child(shortcut_row(
                     "Ctrl+Shift+Tab",
-                    "Switch to previous open session tab",
+                    t(lang, MsgKey::HelpShortcutPrevTab).into_owned(),
                 ))
                 .child(shortcut_row(
                     "Ctrl+1 … Ctrl+9",
-                    "Jump directly to session tab 1–9",
+                    t(lang, MsgKey::HelpShortcutTabRange).into_owned(),
                 ))
-                .child(shortcut_row("F11", "Toggle fullscreen remote viewport")),
+                .child(shortcut_row(
+                    "F11",
+                    t(lang, MsgKey::HelpShortcutFullscreen).into_owned(),
+                )),
         ))
         .child(drawer_card(
-            "Remote Input & Keyboard Grab",
+            t(lang, MsgKey::HelpShortcutsInputCard).into_owned(),
             div()
                 .flex()
                 .flex_col()
                 .child(shortcut_row(
                     escape_chord,
-                    "Release Grab-All-Keys local hook (configured escape chord)",
+                    t(lang, MsgKey::HelpShortcutReleaseGrab).into_owned(),
                 ))
                 .child(shortcut_row(
                     "Tab / Shift+Tab",
-                    "Forwarded directly to remote Windows when viewport is focused",
+                    t(lang, MsgKey::HelpShortcutForwardTab).into_owned(),
                 ))
                 .child(shortcut_row(
-                    "Drag & Drop",
-                    "Drop files onto the viewport or Controls tab to upload (up to 2 GiB)",
+                    t(lang, MsgKey::HelpShortcutKeyDragDrop).into_owned(),
+                    t(lang, MsgKey::HelpShortcutDragDrop).into_owned(),
                 )),
         ))
         .child(drawer_card(
-            "AI Co-Pilot, Draw Mode & Overlays",
+            t(lang, MsgKey::HelpShortcutsAiCard).into_owned(),
             div()
                 .flex()
                 .flex_col()
                 .child(shortcut_row(
                     "Ctrl+Enter",
-                    "Send AI Co-Pilot prompt from the Agent tab",
+                    t(lang, MsgKey::HelpShortcutSendPrompt).into_owned(),
                 ))
                 .child(shortcut_row(
                     "Esc",
-                    "Close palette/drawer/modal/popover/Support Chat, exit Laser/Annotation mode, or stop active AI Co-Pilot run",
+                    t(lang, MsgKey::HelpShortcutEsc).into_owned(),
                 ))
                 .child(shortcut_row(
-                    "Enter (Draw Mode)",
-                    "Commit a drawn Saved Region or Protected Zone on the live viewport",
+                    t(lang, MsgKey::HelpShortcutKeyEnterDraw).into_owned(),
+                    t(lang, MsgKey::HelpShortcutCommitRegion).into_owned(),
                 )),
         ))
         .into_any_element()
+}
+
+fn localized_mcp_client_hint(kind: McpClientKind, lang: ResolvedLanguage) -> String {
+    match kind {
+        McpClientKind::ClaudeCode => t(lang, MsgKey::HelpMcpHintClaude).into_owned(),
+        McpClientKind::OpenAiCodex => t_fmt(
+            lang,
+            MsgKey::HelpMcpHintCodex,
+            &[
+                ("path", "~/.codex/config.toml"),
+                ("cmd", "`codex exec -c ...`"),
+            ],
+        ),
+        McpClientKind::Cursor => t_fmt(
+            lang,
+            MsgKey::HelpMcpHintCursor,
+            &[
+                ("path", "~/.cursor/mcp.json"),
+                ("project_path", ".cursor/mcp.json"),
+            ],
+        ),
+        McpClientKind::Antigravity => t_fmt(
+            lang,
+            MsgKey::HelpMcpHintAntigravity,
+            &[
+                ("path", "~/.gemini/config/mcp_config.json"),
+                ("cmd", "`agy mcp add --type http versyxdesk <url>`"),
+            ],
+        ),
+    }
 }
 
 fn render_mcp_setup_tab(
     wb: &VersyxDeskWorkbench,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let api_token_set = is_api_token_configured();
     let endpoint = format!(
         "{}/mcp",
@@ -734,16 +820,21 @@ fn render_mcp_setup_tab(
         api_token_set,
     );
     let snippet_copy = snippet.clone();
+    let mcp_tool_count = versyxdesk_core::mcp::mcp_tool_definitions()
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(25);
+    let mcp_count_str = format_integer(lang.locale, mcp_tool_count as u64);
 
     let (verify_badge, verify_bg, verify_fg, verify_detail) = match &wb.mcp_verify_state {
         McpVerifyState::Idle => (
-            "Ready".to_string(),
+            t(lang, MsgKey::CommonReady).into_owned(),
             theme::bg_pill(),
             theme::text_muted(),
-            Some("Click Verify Engine to probe local /api/health and /mcp.".to_string()),
+            Some(t(lang, MsgKey::HelpMcpVerifyIdleHint).into_owned()),
         ),
         McpVerifyState::Checking => (
-            "Checking…".to_string(),
+            t(lang, MsgKey::HelpMcpVerifyChecking).into_owned(),
             theme::bg_pill(),
             theme::text_secondary(),
             None,
@@ -752,17 +843,33 @@ fn render_mcp_setup_tab(
             version,
             tools,
             sse,
-        } => (
-            "Healthy".to_string(),
-            theme::signal_live_bg(),
-            theme::signal_live_text(),
-            Some(format!(
-                "v{version} · {tools} MCP tools · SSE {}",
-                if *sse { "enabled" } else { "available" }
-            )),
-        ),
+        } => {
+            let tools_str = format_integer(lang.locale, *tools as u64);
+            let sse_str = t(
+                lang,
+                if *sse {
+                    MsgKey::HelpMcpSseEnabled
+                } else {
+                    MsgKey::HelpMcpSseAvailable
+                },
+            );
+            (
+                t(lang, MsgKey::HelpMcpVerifyHealthy).into_owned(),
+                theme::signal_live_bg(),
+                theme::signal_live_text(),
+                Some(t_fmt(
+                    lang,
+                    MsgKey::HelpMcpVerifyHealthyDetail,
+                    &[
+                        ("version", version.as_str()),
+                        ("tools", tools_str.as_str()),
+                        ("sse", sse_str.as_ref()),
+                    ],
+                )),
+            )
+        }
         McpVerifyState::Error(err) => (
-            "Unreachable".to_string(),
+            t(lang, MsgKey::HelpMcpVerifyUnreachable).into_owned(),
             theme::rose_bg(),
             theme::rose_300(),
             Some(err.clone()),
@@ -775,7 +882,7 @@ fn render_mcp_setup_tab(
         .gap(px(14.))
         // Live Endpoint & Verify card
         .child(drawer_card(
-            "Streamable HTTP MCP Endpoint",
+            t(lang, MsgKey::HelpMcpEndpointCard).into_owned(),
             div()
                 .flex()
                 .flex_col()
@@ -826,15 +933,21 @@ fn render_mcp_setup_tab(
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                         endpoint_copy.clone(),
                                     ));
-                                    this.show_toast("Copied MCP endpoint URL", "info", cx);
+                                    let toast = t(
+                                        this.resolved_language,
+                                        MsgKey::HelpMcpToastCopiedUrl,
+                                    )
+                                    .into_owned();
+                                    this.show_toast(toast, "info", cx);
                                 }))
-                                .child("Copy URL"),
+                                .child(t(lang, MsgKey::HelpMcpCopyUrl).into_owned()),
                         ),
                 )
                 .child(
                     div()
                         .w_full()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_2()
@@ -888,7 +1001,7 @@ fn render_mcp_setup_tab(
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.verify_mcp_engine(cx);
                                 }))
-                                .child("Verify Engine"),
+                                .child(t(lang, MsgKey::HelpMcpVerifyEngine).into_owned()),
                         ),
                 )
                 .when(api_token_set, |col| {
@@ -903,13 +1016,20 @@ fn render_mcp_setup_tab(
                             .border_color(theme::amber_border())
                             .text_size(px(theme::TEXT_2XS))
                             .text_color(theme::amber_300())
-                            .child("VERSYXDESK_API_TOKEN is active — replace <YOUR_VERSYXDESK_API_TOKEN> in the snippet below with your bearer token."),
+                            .child(t_fmt(
+                                lang,
+                                MsgKey::HelpMcpApiTokenBanner,
+                                &[
+                                    ("env_var", "VERSYXDESK_API_TOKEN"),
+                                    ("placeholder", "<YOUR_VERSYXDESK_API_TOKEN>"),
+                                ],
+                            )),
                     )
                 }),
         ))
         // Client Quick-Setup Snippets
         .child(drawer_card(
-            "One-Click Client Configuration",
+            t(lang, MsgKey::HelpMcpConfigCard).into_owned(),
             div()
                 .flex()
                 .flex_col()
@@ -974,7 +1094,7 @@ fn render_mcp_setup_tab(
                         .w_full()
                         .text_size(px(theme::TEXT_XS))
                         .text_color(theme::text_muted())
-                        .child(selected_client.hint()),
+                        .child(localized_mcp_client_hint(selected_client, lang)),
                 )
                 .child(
                     div()
@@ -1002,6 +1122,7 @@ fn render_mcp_setup_tab(
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_2()
@@ -1011,7 +1132,11 @@ fn render_mcp_setup_tab(
                                 .min_w_0()
                                 .text_size(px(theme::TEXT_2XS))
                                 .text_color(theme::text_dim())
-                                .child("Exposes 20 desktop tools, Playbook Prompts & SSE Resources (power/wake excluded)."),
+                                .child(t_fmt(
+                                    lang,
+                                    MsgKey::HelpMcpCapabilitiesNote,
+                                    &[("count", mcp_count_str.as_str())],
+                                )),
                         )
                         .child(
                             div()
@@ -1038,18 +1163,19 @@ fn render_mcp_setup_tab(
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                         snippet_copy.clone(),
                                     ));
-                                    this.show_toast(
-                                        format!("Copied {} MCP config", selected_client.label()),
-                                        "info",
-                                        cx,
+                                    let toast = t_fmt(
+                                        this.resolved_language,
+                                        MsgKey::HelpMcpToastCopiedConfig,
+                                        &[("client", selected_client.label())],
                                     );
+                                    this.show_toast(toast, "info", cx);
                                 }))
                                 .child(
                                     Icon::new(IconName::Copy)
                                         .size(px(12.))
                                         .text_color(theme::text_white()),
                                 )
-                                .child("Copy Config"),
+                                .child(t(lang, MsgKey::HelpMcpCopyConfig).into_owned()),
                         ),
                 ),
         ))
@@ -1060,6 +1186,7 @@ fn render_diagnostics_tab(
     wb: &VersyxDeskWorkbench,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let fallback_bundle;
     let bundle = match wb.diagnostics_preview_bundle.as_ref() {
         Some(cached) => cached,
@@ -1090,13 +1217,15 @@ fn render_diagnostics_tab(
         .join("\n");
     let total_lines = bundle.markdown.lines().count();
     let exported_path = wb.last_diagnostics_export.clone();
+    let total_sess_str = format_integer(lang.locale, bundle.summary.active_sessions as u64);
+    let live_sess_str = format_integer(lang.locale, bundle.summary.connected_sessions as u64);
 
     div()
         .flex()
         .flex_col()
         .gap(px(14.))
         .child(drawer_card(
-            "Sanitized Diagnostics Bundle",
+            t(lang, MsgKey::HelpDiagCard).into_owned(),
             div()
                 .flex()
                 .flex_col()
@@ -1112,19 +1241,20 @@ fn render_diagnostics_tab(
                         .border_color(theme::signal_live_border())
                         .text_size(px(theme::TEXT_XS))
                         .text_color(theme::signal_live_text())
-                        .child("Strict zero-secret export: passwords, access tokens, API keys, OAuth tokens/emails, bearer tokens, clipboard content, screenshots, and playbook templates are never included."),
+                        .child(t(lang, MsgKey::HelpDiagZeroSecretBanner).into_owned()),
                 )
                 .child(
                     div()
                         .w_full()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_2()
                         .child(
                             Checkbox::new("help-diag-mask-hosts")
                                 .checked(wb.diagnostics_mask_hosts)
-                                .label("Mask hostnames & IPs (recommended for public issues)")
+                                .label(t(lang, MsgKey::HelpDiagMaskHosts).into_owned())
                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
                                     this.diagnostics_mask_hosts = *v;
                                     this.refresh_diagnostics_preview();
@@ -1153,7 +1283,7 @@ fn render_diagnostics_tab(
                                     this.refresh_diagnostics_preview();
                                     cx.notify();
                                 }))
-                                .child("Refresh"),
+                                .child(t(lang, MsgKey::CommonRefresh).into_owned()),
                         ),
                 )
                 .child(
@@ -1163,27 +1293,35 @@ fn render_diagnostics_tab(
                         .grid_cols(2)
                         .gap(px(8.))
                         .child(diag_stat_tile(
-                            "Saved Targets",
-                            bundle.summary.saved_hosts.to_string(),
+                            t(lang, MsgKey::HelpAboutSavedTargets).into_owned(),
+                            format_integer(lang.locale, bundle.summary.saved_hosts as u64),
                         ))
                         .child(diag_stat_tile(
-                            "Active Sessions",
-                            format!(
-                                "{} ({} live)",
-                                bundle.summary.active_sessions, bundle.summary.connected_sessions
+                            t(lang, MsgKey::HelpAboutActiveSessions).into_owned(),
+                            t_fmt(
+                                lang,
+                                MsgKey::HelpDiagSessionsLive,
+                                &[
+                                    ("total", total_sess_str.as_str()),
+                                    ("live", live_sess_str.as_str()),
+                                ],
                             ),
                         ))
                         .child(diag_stat_tile(
-                            "Active Provider",
+                            t(lang, MsgKey::HelpDiagActiveProvider).into_owned(),
                             bundle.summary.active_provider.clone(),
                         ))
                         .child(diag_stat_tile(
-                            "Local FFmpeg",
-                            if bundle.summary.ffmpeg_available {
-                                "Available".into()
-                            } else {
-                                "Not detected".into()
-                            },
+                            t(lang, MsgKey::HelpDiagLocalFfmpeg).into_owned(),
+                            t(
+                                lang,
+                                if bundle.summary.ffmpeg_available {
+                                    MsgKey::HelpDiagFfmpegAvailable
+                                } else {
+                                    MsgKey::HelpDiagFfmpegMissing
+                                },
+                            )
+                            .into_owned(),
                         )),
                 )
                 .child(
@@ -1215,7 +1353,7 @@ fn render_diagnostics_tab(
                                         .size(px(12.))
                                         .text_color(theme::text_white()),
                                 )
-                                .child("Copy Sanitized Report"),
+                                .child(t(lang, MsgKey::HelpDiagCopyReport).into_owned()),
                         )
                         .child(
                             div()
@@ -1245,7 +1383,7 @@ fn render_diagnostics_tab(
                                         .size(px(12.))
                                         .text_color(theme::text_white()),
                                 )
-                                .child("Export .md Bundle"),
+                                .child(t(lang, MsgKey::HelpDiagExportBundle).into_owned()),
                         )
                         .when_some(exported_path, |row, path| {
                             row.child(
@@ -1271,13 +1409,13 @@ fn render_diagnostics_tab(
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_local_path_in_explorer(path.clone(), true, cx);
                                     }))
-                                    .child("Reveal in Explorer"),
+                                    .child(t(lang, MsgKey::HelpDiagRevealExplorer).into_owned()),
                             )
                         }),
                 ),
         ))
         .child(drawer_card(
-            &format!("Preview ({total_lines} lines)"),
+            t_plural(lang, MsgKey::HelpDiagPreviewTitle, total_lines as u64, &[]),
             div()
                 .w_full()
                 .min_w_0()
@@ -1298,10 +1436,13 @@ fn render_diagnostics_tab(
                         .text_color(theme::text_secondary())
                         .whitespace_nowrap()
                         .child(if total_lines > 28 {
-                            format!(
-                                "{preview_lines}\n… ({} more lines in full report)",
-                                total_lines - 28
-                            )
+                            let more = t_plural(
+                                lang,
+                                MsgKey::HelpDiagPreviewMore,
+                                (total_lines - 28) as u64,
+                                &[],
+                            );
+                            format!("{preview_lines}\n{more}")
                         } else {
                             preview_lines
                         }),
@@ -1310,7 +1451,7 @@ fn render_diagnostics_tab(
         .into_any_element()
 }
 
-fn diag_stat_tile(label: &str, value: String) -> impl IntoElement {
+fn diag_stat_tile(label: impl Into<gpui::SharedString>, value: String) -> impl IntoElement {
     div()
         .w_full()
         .min_w_0()
@@ -1329,7 +1470,7 @@ fn diag_stat_tile(label: &str, value: String) -> impl IntoElement {
                 .truncate()
                 .text_size(px(theme::TEXT_2XS))
                 .text_color(theme::text_dim())
-                .child(label.to_string()),
+                .child(label.into()),
         )
         .child(
             div()
@@ -1347,14 +1488,21 @@ fn render_licenses_tab(
     wb: &VersyxDeskWorkbench,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let selected = wb.help_license_section;
     let exported_path = wb.last_licenses_export.clone();
-    let sections: [(HelpLicenseSection, &str); 5] = [
-        (HelpLicenseSection::Notice, "NOTICE"),
-        (HelpLicenseSection::Apache2, "Apache-2.0"),
-        (HelpLicenseSection::FontsIcons, "Fonts & Icons"),
-        (HelpLicenseSection::Mpl2, "MPL-2.0"),
-        (HelpLicenseSection::ThirdParty, "All Crates"),
+    let sections: [(HelpLicenseSection, String); 5] = [
+        (HelpLicenseSection::Notice, "NOTICE".to_string()),
+        (HelpLicenseSection::Apache2, "Apache-2.0".to_string()),
+        (
+            HelpLicenseSection::FontsIcons,
+            t(lang, MsgKey::HelpLicTabFontsIcons).into_owned(),
+        ),
+        (HelpLicenseSection::Mpl2, "MPL-2.0".to_string()),
+        (
+            HelpLicenseSection::ThirdParty,
+            t(lang, MsgKey::HelpLicTabAllCrates).into_owned(),
+        ),
     ];
 
     let crate_count = versyxdesk_core::licenses::compiled_crate_count();
@@ -1363,23 +1511,25 @@ fn render_licenses_tab(
     let (section_title, section_body, truncated_note): (String, String, Option<String>) =
         match selected {
             HelpLicenseSection::Notice => (
-                "NOTICE — Attribution & Third-Party Summary".to_string(),
+                t(lang, MsgKey::HelpLicSecNoticeTitle).into_owned(),
                 versyxdesk_core::licenses::VERSYXDESK_NOTICE.to_string(),
                 None,
             ),
             HelpLicenseSection::Apache2 => (
-                "LICENSE — Apache License, Version 2.0".to_string(),
+                t(lang, MsgKey::HelpLicSecApacheTitle).into_owned(),
                 versyxdesk_core::licenses::VERSYXDESK_LICENSE.to_string(),
                 None,
             ),
             HelpLicenseSection::FontsIcons => (
-                "Bundled Fonts (SIL OFL 1.1) & Icons (Lucide ISC / Feather MIT)".to_string(),
+                t(lang, MsgKey::HelpLicSecFontsIconsTitle).into_owned(),
                 versyxdesk_core::licenses::fonts_and_icons_licenses_excerpt().to_string(),
                 None,
             ),
             HelpLicenseSection::Mpl2 => (
-                format!(
-                    "option-ext {option_ext_ver} — Mozilla Public License 2.0 (Section 3.2 Notice)"
+                t_fmt(
+                    lang,
+                    MsgKey::HelpLicSecMplTitle,
+                    &[("version", option_ext_ver)],
                 ),
                 versyxdesk_core::licenses::mpl2_license_excerpt().to_string(),
                 None,
@@ -1389,14 +1539,23 @@ fn render_licenses_tab(
                 let total_lines = full.lines().count();
                 let preview: String = full.lines().take(120).collect::<Vec<_>>().join("\n");
                 let note = if total_lines > 120 {
-                    Some(format!(
-                        "Showing first 120 of {total_lines} lines. Use Copy Full Notices or Export .txt Notices above for the complete {crate_count}-crate inventory and verbatim upstream notices."
+                    let shown_str = format_integer(lang.locale, 120);
+                    let total_str = format_integer(lang.locale, total_lines as u64);
+                    let crates_str = format_integer(lang.locale, crate_count as u64);
+                    Some(t_fmt(
+                        lang,
+                        MsgKey::HelpLicTruncatedNote,
+                        &[
+                            ("shown", shown_str.as_str()),
+                            ("total", total_str.as_str()),
+                            ("crates", crates_str.as_str()),
+                        ],
                     ))
                 } else {
                     None
                 };
                 (
-                    "Upstream Notices, Crate Copyrights & Compiled Inventory".to_string(),
+                    t(lang, MsgKey::HelpLicSecThirdPartyTitle).into_owned(),
                     preview,
                     note,
                 )
@@ -1408,17 +1567,30 @@ fn render_licenses_tab(
         .flex_col()
         .gap(px(14.))
         .child(drawer_card(
-            "Open Source License Compliance",
+            t(lang, MsgKey::HelpLicComplianceCard).into_owned(),
             div()
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(kv_row("VersyxDesk License", "Apache-2.0 (Versyx Digital)".into()))
-                .child(kv_row("Bundled Fonts", "Geist & Geist Mono · SIL OFL-1.1".into()))
-                .child(kv_row("Bundled Icons", "Lucide (ISC) · Feather (MIT)".into()))
                 .child(kv_row(
-                    "Weak Copyleft (§3.3)",
-                    format!("option-ext {option_ext_ver} · MPL-2.0 (unmodified)"),
+                    t(lang, MsgKey::HelpLicVersyxLicense).into_owned(),
+                    t(lang, MsgKey::HelpLicVersyxLicenseVal).into_owned(),
+                ))
+                .child(kv_row(
+                    t(lang, MsgKey::HelpLicBundledFonts).into_owned(),
+                    "Geist & Geist Mono · SIL OFL-1.1".into(),
+                ))
+                .child(kv_row(
+                    t(lang, MsgKey::HelpLicBundledIcons).into_owned(),
+                    "Lucide (ISC) · Feather (MIT)".into(),
+                ))
+                .child(kv_row(
+                    t(lang, MsgKey::HelpLicWeakCopyleft).into_owned(),
+                    t_fmt(
+                        lang,
+                        MsgKey::HelpLicWeakCopyleftVal,
+                        &[("version", option_ext_ver)],
+                    ),
                 ))
                 .child(
                     div()
@@ -1450,7 +1622,7 @@ fn render_licenses_tab(
                                         .size(px(12.))
                                         .text_color(theme::text_white()),
                                 )
-                                .child("Copy Full Notices"),
+                                .child(t(lang, MsgKey::HelpLicCopyFull).into_owned()),
                         )
                         .child(
                             div()
@@ -1480,11 +1652,11 @@ fn render_licenses_tab(
                                         .size(px(12.))
                                         .text_color(theme::text_white()),
                                 )
-                                .child("Export .txt Notices"),
+                                .child(t(lang, MsgKey::HelpLicExportTxt).into_owned()),
                         )
                         .child(external_link_btn(
                             "help-lic-option-ext-src",
-                            "option-ext Source",
+                            t(lang, MsgKey::HelpLicOptionExtSource).into_owned(),
                             OPTION_EXT_SOURCE_URL,
                             cx,
                         ))
@@ -1512,13 +1684,13 @@ fn render_licenses_tab(
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_local_path_in_explorer(path.clone(), true, cx);
                                     }))
-                                    .child("Reveal in Explorer"),
+                                    .child(t(lang, MsgKey::HelpDiagRevealExplorer).into_owned()),
                             )
                         }),
                 ),
         ))
         .child(drawer_card(
-            &section_title,
+            section_title,
             div()
                 .flex()
                 .flex_col()

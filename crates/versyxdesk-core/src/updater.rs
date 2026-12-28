@@ -263,6 +263,23 @@ pub enum DownloadStage {
     ReadyToInstall,
 }
 
+impl DownloadStage {
+    /// Returns the localized human-facing status label for this download/verification stage.
+    pub fn localized_label(
+        self,
+        lang: crate::i18n::ResolvedLanguage,
+    ) -> std::borrow::Cow<'static, str> {
+        use crate::i18n::{self, MsgKey};
+        let key = match self {
+            Self::FetchingChecksums => MsgKey::CoreUpdaterStageFetchingChecksums,
+            Self::DownloadingBinary => MsgKey::CoreUpdaterStageDownloadingBinary,
+            Self::VerifyingChecksum => MsgKey::CoreUpdaterStageVerifyingChecksum,
+            Self::ReadyToInstall => MsgKey::CoreUpdaterStageReadyToInstall,
+        };
+        i18n::t(lang, key)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DownloadProgress {
     pub downloaded_bytes: u64,
@@ -298,6 +315,21 @@ impl InstallEligibility {
             | Self::ReadOnlyDirectory { exe_path } => Some(exe_path.as_path()),
             Self::UnsupportedPlatform => None,
         }
+    }
+
+    /// Returns a localized user-facing explanation of this self-update eligibility state.
+    pub fn localized_summary(
+        &self,
+        lang: crate::i18n::ResolvedLanguage,
+    ) -> std::borrow::Cow<'static, str> {
+        use crate::i18n::{self, MsgKey};
+        let key = match self {
+            Self::Supported { .. } => MsgKey::CoreUpdaterEligibilitySupported,
+            Self::CargoCheckout { .. } => MsgKey::CoreUpdaterEligibilityCargoCheckout,
+            Self::ReadOnlyDirectory { .. } => MsgKey::CoreUpdaterEligibilityReadOnlyDir,
+            Self::UnsupportedPlatform => MsgKey::CoreUpdaterEligibilityUnsupportedPlatform,
+        };
+        i18n::t(lang, key)
     }
 }
 
@@ -3179,5 +3211,42 @@ mod tests {
         assert!(!has_leftover_backup_executables(&target_exe));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn download_stage_and_install_eligibility_localized_labels_support_english_and_pseudo() {
+        let en = crate::i18n::ResolvedLanguage::ENGLISH;
+        let pseudo = crate::i18n::ResolvedLanguage::pseudo();
+
+        for stage in [
+            DownloadStage::FetchingChecksums,
+            DownloadStage::DownloadingBinary,
+            DownloadStage::VerifyingChecksum,
+            DownloadStage::ReadyToInstall,
+        ] {
+            let en_lbl = stage.localized_label(en);
+            let pseudo_lbl = stage.localized_label(pseudo);
+            assert!(!en_lbl.is_empty());
+            assert_ne!(en_lbl, pseudo_lbl);
+        }
+
+        let cases = [
+            InstallEligibility::Supported {
+                exe_path: PathBuf::from("C:\\Program Files\\VersyxDesk\\versyxdesk.exe"),
+            },
+            InstallEligibility::CargoCheckout {
+                exe_path: PathBuf::from("C:\\src\\target\\release\\versyxdesk.exe"),
+            },
+            InstallEligibility::ReadOnlyDirectory {
+                exe_path: PathBuf::from("C:\\Program Files\\VersyxDesk\\versyxdesk.exe"),
+            },
+            InstallEligibility::UnsupportedPlatform,
+        ];
+        for el in &cases {
+            let en_sum = el.localized_summary(en);
+            let pseudo_sum = el.localized_summary(pseudo);
+            assert!(!en_sum.is_empty());
+            assert_ne!(en_sum, pseudo_sum);
+        }
     }
 }

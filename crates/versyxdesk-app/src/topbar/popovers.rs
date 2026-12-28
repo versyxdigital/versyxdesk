@@ -16,8 +16,8 @@ use crate::state::{
 };
 use crate::theme::{self, ScaleMode, SidebarTab};
 use crate::topbar::commands::{
-    ChromeCommandId, CommandAvailability, CommandEvalContext, HELP_GUIDES_DISPLAY_URL,
-    dispatch_command, evaluate_command,
+    ChromeCommandId, CommandAvailability, CommandBadgeTone, CommandEvalContext,
+    HELP_GUIDES_DISPLAY_URL, dispatch_command, evaluate_command,
 };
 use crate::topbar::layout::{
     OUTER_INSET, PaletteButtonStyle, PanelItemKind, ResolvedChromeLayout, TITLEBAR_HEIGHT,
@@ -26,18 +26,20 @@ use crate::topbar::layout::{
 use crate::topbar::{
     AudioUiTone, ConnectionHealthState, RttTone, active_owner_label_for_session,
     audio_popover_controls_enabled, audio_topbar_button_presentation, audio_ui_status,
-    evaluate_connection_health, format_bandwidth, format_clipboard_bytes,
-    format_cwnd_bytes, format_fps, format_ram_gb, format_recording_hms, format_remaining_token_ttl,
-    infer_active_rdp_layout_preset, rtt_tone, telemetry_protocol_badge,
+    evaluate_connection_health, format_bandwidth_for_locale, format_clipboard_bytes_for_locale,
+    format_cwnd_bytes_for_locale, format_fps_for_locale, format_ram_gb_for_locale,
+    format_recording_hms, format_remaining_token_ttl, infer_active_rdp_layout_preset,
+    localized_token_role, rtt_tone, telemetry_protocol_badge,
 };
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window,
-    canvas, div, prelude::FluentBuilder as _, px, relative, rgba,
+    MouseMoveEvent, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, canvas, div, prelude::FluentBuilder as _, px, relative, rgba,
 };
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName};
 use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
+use versyxdesk_core::i18n::{self, MsgKey, ResolvedLanguage};
 use versyxdesk_core::types::{
     ActiveTransportKind, ControlMode, HostProtocol, HostReachabilityState, KeyboardGrabEscapeChord,
     PinchGestureMode, RdpMonitorLayoutPreset, SessionInfo, VaultLockMode,
@@ -45,17 +47,22 @@ use versyxdesk_core::types::{
 
 /// Canonical Help menu command order shared between the Title Bar `?` popover,
 /// `< 900 px` `More (···)` overflow, and `↑`/`↓`/`Enter` keyboard navigation.
-pub const HELP_MENU_COMMANDS: [ChromeCommandId; 6] = [
+pub const HELP_MENU_COMMANDS: [ChromeCommandId; 7] = [
     ChromeCommandId::OpenHelpAbout,
     ChromeCommandId::OpenHelpShortcuts,
     ChromeCommandId::OpenHelpMcp,
     ChromeCommandId::OpenHelpGuides,
     ChromeCommandId::OpenSecurityVault,
+    ChromeCommandId::OpenLanguagePicker,
     ChromeCommandId::CheckUpdates,
 ];
 
-fn help_guides_tooltip() -> String {
-    format!("Open online Help Guides ({HELP_GUIDES_DISPLAY_URL})")
+fn help_guides_tooltip(lang: ResolvedLanguage) -> String {
+    i18n::t_fmt(
+        lang,
+        MsgKey::ChromeHelpGuidesTip,
+        &[("url", HELP_GUIDES_DISPLAY_URL)],
+    )
 }
 
 /// Pure deterministic resolver for the ordered keyboard-selectable commands in a menu popover.
@@ -298,6 +305,25 @@ pub fn render_topbar_popovers(
             render_audio_popover(wb, active_info, default_anchor_x, client_w, cx)
         }
         ActiveChromePopover::Help => render_help_popover(wb, default_anchor_x, client_w, cx),
+        ActiveChromePopover::LanguagePicker => {
+            let (top_offset, lang_max_h) = if let Some(anchor_y) = wb.popover_anchor_y {
+                let desired_top = (anchor_y - top_bar_origin).max(4.0);
+                let max_top = (client_h - top_bar_origin - 216.0).max(4.0);
+                let clamped_top = desired_top.min(max_top);
+                let avail_h = (client_h - top_bar_origin - clamped_top - 12.0).max(160.0);
+                (clamped_top, avail_h)
+            } else {
+                (4.0, max_pop_h)
+            };
+            crate::language_picker::render_language_picker_popover(
+                wb,
+                default_anchor_x,
+                top_offset,
+                client_w,
+                lang_max_h,
+                cx,
+            )
+        }
     };
 
     // Full-window click-away backdrop starting directly below the active chrome row.
@@ -384,7 +410,7 @@ fn popover_shell(id: &'static str, left_px: f32, width_px: f32) -> gpui::Statefu
         .on_scroll(|_, _, cx| cx.stop_propagation())
 }
 
-fn menu_section_header(title: &'static str) -> impl IntoElement {
+fn menu_section_header(title: impl Into<SharedString>) -> impl IntoElement {
     div()
         .px(px(8.))
         .pt(px(6.))
@@ -393,7 +419,7 @@ fn menu_section_header(title: &'static str) -> impl IntoElement {
         .text_size(px(10.5))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme::chrome_text_secondary())
-        .child(title)
+        .child(title.into())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -412,6 +438,7 @@ fn menu_command_row(
     let active = av.active;
     let reason = av.disabled_reason.clone();
     let badge = av.badge.clone();
+    let badge_is_stop = av.badge_tone == CommandBadgeTone::Stop;
 
     div()
         .id(id)
@@ -485,7 +512,7 @@ fn menu_command_row(
                                     .px(px(5.))
                                     .py(px(1.))
                                     .rounded(px(theme::RADIUS_XS))
-                                    .bg(if b == "REC" {
+                                    .bg(if badge_is_stop {
                                         theme::chrome_status_stop_bg()
                                     } else {
                                         theme::chrome_status_positive_bg()
@@ -493,7 +520,7 @@ fn menu_command_row(
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(10.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(if b == "REC" {
+                                    .text_color(if badge_is_stop {
                                         theme::chrome_status_stop()
                                     } else {
                                         theme::chrome_status_positive()
@@ -554,12 +581,14 @@ fn render_connection_diagnostics_popover(
     max_h: f32,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let pop_w = 316.0f32.min(client_w - 16.0);
     let left = clamp_popover_left(anchor_x, pop_w, client_w, false);
     let health = evaluate_connection_health(
         info,
         is_connecting,
         wb.active_session_quic_loss_delta(&info.id),
+        lang,
     );
     let tel = info.telemetry.unwrap_or_default();
     let stale = !info.connected;
@@ -570,7 +599,7 @@ fn render_connection_diagnostics_popover(
             .as_ref()
             .map(|_| ActiveTransportKind::SshTcp)
     });
-    let session_proto = telemetry_protocol_badge(info.protocol, effective_transport);
+    let session_proto = telemetry_protocol_badge(info.protocol, effective_transport, lang);
 
     let rtt_str = if stale {
         "—".to_string()
@@ -582,31 +611,36 @@ fn render_connection_diagnostics_popover(
     let fps_str = if stale {
         "—".to_string()
     } else {
-        format_fps(tel.fps)
+        format_fps_for_locale(tel.fps, lang.locale)
     };
     let transfer_str = if stale || info.protocol != HostProtocol::Native {
         dash.clone()
     } else {
-        format_bandwidth(tel.rx_bytes_per_sec)
+        format_bandwidth_for_locale(tel.rx_bytes_per_sec, lang.locale)
     };
     let (video_str, video_enc_sub) = if stale {
         ("— / —".to_string(), None)
     } else if let Some(vc) = info.video_codec.as_ref().filter(|_| info.video_codec_supported) {
         let codec_name = match vc.active_codec {
-            versyxdesk_core::types::ActiveVideoCodec::Hevc => "HEVC",
-            versyxdesk_core::types::ActiveVideoCodec::H264 => "H.264",
-            versyxdesk_core::types::ActiveVideoCodec::Tiles => "LZ4 Tiles",
+            versyxdesk_core::types::ActiveVideoCodec::Hevc => std::borrow::Cow::Borrowed("HEVC"),
+            versyxdesk_core::types::ActiveVideoCodec::H264 => std::borrow::Cow::Borrowed("H.264"),
+            versyxdesk_core::types::ActiveVideoCodec::Tiles => {
+                i18n::t(lang, MsgKey::ChromeDiagVideoTiles)
+            }
         };
         let accel = if vc.active_codec == versyxdesk_core::types::ActiveVideoCodec::Tiles {
-            "Lossless"
+            i18n::t(lang, MsgKey::ChromeDiagVideoLossless)
         } else if vc.hardware_accelerated {
-            "Hardware"
+            i18n::t(lang, MsgKey::ChromeDiagVideoHardware)
         } else {
-            "Software"
+            i18n::t(lang, MsgKey::ChromeDiagVideoSoftware)
         };
         (format!("{codec_name} / {accel}"), vc.encoder_name.clone())
     } else if info.protocol == HostProtocol::Native {
-        ("LZ4 Tiles / —".to_string(), None)
+        (
+            format!("{} / —", i18n::t(lang, MsgKey::ChromeDiagVideoTiles)),
+            None,
+        )
     } else {
         ("— / —".to_string(), None)
     };
@@ -653,10 +687,11 @@ fn render_connection_diagnostics_popover(
         let ttl = info
             .token_expires_at
             .as_deref()
-            .and_then(format_remaining_token_ttl);
+            .and_then(|s| format_remaining_token_ttl(s, lang));
+        let role_lbl = localized_token_role(role, lang);
         let badge = match ttl {
-            Some(t) => format!("{} · {t}", role.label()),
-            None => role.label().to_string(),
+            Some(t) => format!("{role_lbl} · {t}"),
+            None => role_lbl.into_owned(),
         };
         Some(badge)
     });
@@ -726,22 +761,22 @@ fn render_connection_diagnostics_popover(
                                 .flex_col()
                                 .gap(px(6.))
                                 .child(diag_kv_row(
-                                    "Remote display",
+                                    i18n::t(lang, MsgKey::ChromeDiagRemoteDisplay).into_owned(),
                                     format!("{} × {}", info.width, info.height),
                                     theme::chrome_text_primary(),
                                 ))
                                 .child(diag_kv_row(
-                                    "Session",
-                                    session_proto.to_string(),
+                                    i18n::t(lang, MsgKey::ChromeDiagSession).into_owned(),
+                                    session_proto.into_owned(),
                                     theme::chrome_text_primary(),
                                 ))
                                 .child(diag_kv_row(
-                                    "Latency and frame rate",
+                                    i18n::t(lang, MsgKey::ChromeDiagLatencyFps).into_owned(),
                                     format!("{rtt_str}  /  {fps_str}"),
                                     rtt_color,
                                 ))
                                 .child(diag_kv_row(
-                                    "Transfer rate",
+                                    i18n::t(lang, MsgKey::ChromeDiagTransferRate).into_owned(),
                                     transfer_str,
                                     if stale {
                                         theme::chrome_text_disabled()
@@ -750,7 +785,7 @@ fn render_connection_diagnostics_popover(
                                     },
                                 ))
                                 .child(diag_kv_row(
-                                    "Video",
+                                    i18n::t(lang, MsgKey::ChromeDiagVideo).into_owned(),
                                     video_str,
                                     if stale {
                                         theme::chrome_text_disabled()
@@ -760,14 +795,14 @@ fn render_connection_diagnostics_popover(
                                 ))
                                 .when_some(info.ssh_jump_via.clone(), |col, via| {
                                     col.child(diag_kv_row(
-                                        "SSH bastion",
+                                        i18n::t(lang, MsgKey::ChromeDiagSshBastion).into_owned(),
                                         via,
                                         theme::chrome_text_secondary(),
                                     ))
                                 })
                                 .when_some(scope_detail, |col, scope| {
                                     col.child(diag_kv_row(
-                                        "Access scope",
+                                        i18n::t(lang, MsgKey::ChromeDiagAccessScope).into_owned(),
                                         scope,
                                         if info.input_allowed {
                                             theme::chrome_text_secondary()
@@ -786,7 +821,7 @@ fn render_connection_diagnostics_popover(
                                 let lost = tel.quic_lost_packets.unwrap_or(0);
                                 let cwnd = tel
                                     .quic_cwnd_bytes
-                                    .map(format_cwnd_bytes)
+                                    .map(|b| format_cwnd_bytes_for_locale(b, lang.locale))
                                     .unwrap_or_else(|| "—".into());
                                 col.child(
                                     div()
@@ -805,7 +840,12 @@ fn render_connection_diagnostics_popover(
                                         .child(
                                             div()
                                                 .text_color(theme::chrome_text_secondary())
-                                                .child(format!("QUIC lost: {lost} pkts")),
+                                                .child(i18n::t_plural(
+                                                    lang,
+                                                    MsgKey::ChromeDiagQuicLost,
+                                                    lost,
+                                                    &[],
+                                                )),
                                         )
                                         .child(
                                             div()
@@ -845,8 +885,11 @@ fn render_connection_diagnostics_popover(
                                                 theme::chrome_status_positive()
                                             };
                                             sec.child(diag_resource_bar(
-                                                "Host CPU",
-                                                format!("{c:.1}%"),
+                                                i18n::t(lang, MsgKey::ChromeDiagHostCpu).into_owned(),
+                                                format!(
+                                                    "{}%",
+                                                    i18n::format_decimal(lang.locale, f64::from(c), 1)
+                                                ),
                                                 c / 100.0,
                                                 bar_col,
                                             ))
@@ -866,8 +909,11 @@ fn render_connection_diagnostics_popover(
                                                 theme::chrome_status_positive()
                                             };
                                             sec.child(diag_resource_bar(
-                                                "Host RAM",
-                                                format!("{} ({pct:.0}%)", format_ram_gb(used, total)),
+                                                i18n::t(lang, MsgKey::ChromeDiagHostRam).into_owned(),
+                                                format!(
+                                                    "{} ({pct:.0}%)",
+                                                    format_ram_gb_for_locale(used, total, lang.locale)
+                                                ),
                                                 pct / 100.0,
                                                 bar_col,
                                             ))
@@ -908,7 +954,10 @@ fn render_connection_diagnostics_popover(
                                                 this.reconnect_active_session(window, cx);
                                             }))
                                             .child(Icon::new(VersyxIcon::RefreshCw).size(px(12.5)))
-                                            .child("Reconnect now"),
+                                            .child(
+                                                i18n::t(lang, MsgKey::ChromeDiagReconnectNow)
+                                                    .into_owned(),
+                                            ),
                                     )
                                     .when(is_reconnecting, |row| {
                                         row.child(
@@ -929,7 +978,9 @@ fn render_connection_diagnostics_popover(
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.cancel_active_auto_reconnect(cx);
                                                 }))
-                                                .child("Cancel"),
+                                                .child(
+                                                    i18n::t(lang, MsgKey::CommonCancel).into_owned(),
+                                                ),
                                         )
                                     }),
                             )
@@ -939,7 +990,13 @@ fn render_connection_diagnostics_popover(
                             let ver = info
                                 .host_version
                                 .as_deref()
-                                .map(|v| format!("Host v{v}"))
+                                .map(|v| {
+                                    i18n::t_fmt(
+                                        lang,
+                                        MsgKey::ChromeDiagHostVersion,
+                                        &[("version", v)],
+                                    )
+                                })
                                 .unwrap_or_default();
                             let footer = match (video_enc_sub, ver.is_empty()) {
                                 (Some(enc), false) => format!("{ver} · {enc}"),
@@ -965,7 +1022,11 @@ fn render_connection_diagnostics_popover(
         .into_any_element()
 }
 
-fn diag_kv_row(label: &'static str, value: String, value_color: gpui::Hsla) -> impl IntoElement {
+fn diag_kv_row(
+    label: impl Into<SharedString>,
+    value: String,
+    value_color: gpui::Hsla,
+) -> impl IntoElement {
     div()
         .w_full()
         .flex()
@@ -976,7 +1037,7 @@ fn diag_kv_row(label: &'static str, value: String, value_color: gpui::Hsla) -> i
             div()
                 .text_size(px(12.))
                 .text_color(theme::chrome_text_secondary())
-                .child(label),
+                .child(label.into()),
         )
         .child(
             div()
@@ -989,7 +1050,7 @@ fn diag_kv_row(label: &'static str, value: String, value_color: gpui::Hsla) -> i
 }
 
 fn diag_resource_bar(
-    label: &'static str,
+    label: impl Into<SharedString>,
     value: String,
     fill_frac: f32,
     fill_color: gpui::Hsla,
@@ -1010,7 +1071,7 @@ fn diag_resource_bar(
                     div()
                         .text_size(px(11.5))
                         .text_color(theme::chrome_text_secondary())
-                        .child(label),
+                        .child(label.into()),
                 )
                 .child(
                     div()
@@ -1041,6 +1102,7 @@ fn render_mode_menu_popover(
     client_w: f32,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let pop_w = 248.0f32.min(client_w - 16.0);
     let left = clamp_popover_left(anchor_x, pop_w, client_w, false);
     let sel = wb.popover_selected_idx;
@@ -1048,26 +1110,22 @@ fn render_mode_menu_popover(
     let items = [
         (
             ControlMode::Human,
-            "Human",
-            "Normal local keyboard & mouse input",
+            MsgKey::ChromeModeHuman,
             Icon::new(VersyxIcon::Keyboard).size(px(14.)),
         ),
         (
             ControlMode::Copilot,
-            "Co-Pilot",
-            "Review and approve each AI action",
+            MsgKey::ChromeModeCopilot,
             Icon::new(VersyxIcon::ShieldCheck).size(px(14.)),
         ),
         (
             ControlMode::Autonomous,
-            "Auto",
-            "Autonomous agent policy (manual start)",
+            MsgKey::ChromeModeAuto,
             Icon::new(IconName::Bot).size(px(14.)),
         ),
         (
             ControlMode::Watch,
-            "Watch",
-            "View-only — remote input disabled",
+            MsgKey::ChromeModeWatch,
             Icon::new(IconName::Eye).size(px(14.)),
         ),
     ];
@@ -1077,8 +1135,10 @@ fn render_mode_menu_popover(
         .flex()
         .flex_col()
         .gap(px(2.))
-        .child(menu_section_header("CONTROL MODE"))
-        .children(items.into_iter().enumerate().map(|(ix, (mode, lbl, _desc, icon))| {
+        .child(menu_section_header(
+            i18n::t(lang, MsgKey::ChromeModeSection).into_owned(),
+        ))
+        .children(items.into_iter().enumerate().map(|(ix, (mode, lbl_key, icon))| {
             let cmd = ChromeCommandId::SetControlMode(mode);
             let av = evaluate_command(cmd, eval_ctx);
             let sid = active_sid.clone();
@@ -1092,7 +1152,7 @@ fn render_mode_menu_popover(
                     theme::chrome_text_secondary()
                 })
                 .into_any_element(),
-                lbl.to_string(),
+                i18n::t(lang, lbl_key).into_owned(),
                 None,
                 None,
                 None,
@@ -1116,14 +1176,15 @@ fn render_input_menu_popover(
     client_w: f32,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let pop_w = 256.0f32.min(client_w - 16.0);
     let left = clamp_popover_left(anchor_x, pop_w, client_w, false);
     let sel = wb.popover_selected_idx;
 
-    let rows: [(ChromeCommandId, &str, Option<&'static str>, AnyElement); 4] = [
+    let rows: [(ChromeCommandId, MsgKey, Option<&'static str>, AnyElement); 4] = [
         (
             ChromeCommandId::SendWin,
-            "Windows key",
+            MsgKey::ChromeInputWinKey,
             Some("Win"),
             Icon::new(VersyxIcon::Keyboard)
                 .size(px(14.))
@@ -1132,7 +1193,7 @@ fn render_input_menu_popover(
         ),
         (
             ChromeCommandId::SendRun,
-            "Run dialog",
+            MsgKey::ChromeInputRunDialog,
             Some("Win + R"),
             Icon::new(IconName::SquareTerminal)
                 .size(px(14.))
@@ -1141,7 +1202,7 @@ fn render_input_menu_popover(
         ),
         (
             ChromeCommandId::SendCad,
-            "Ctrl + Alt + Del",
+            MsgKey::ChromeInputCad,
             Some("CAD"),
             Icon::new(VersyxIcon::ShieldCheck)
                 .size(px(14.))
@@ -1150,7 +1211,7 @@ fn render_input_menu_popover(
         ),
         (
             ChromeCommandId::OpenClipboard,
-            "Clipboard",
+            MsgKey::ChromeInputClipboard,
             None,
             Icon::new(IconName::Copy)
                 .size(px(14.))
@@ -1164,14 +1225,16 @@ fn render_input_menu_popover(
         .flex()
         .flex_col()
         .gap(px(2.))
-        .child(menu_section_header("SEND INPUT"))
-        .children(rows.into_iter().enumerate().map(|(ix, (cmd, label, sc, icon))| {
+        .child(menu_section_header(
+            i18n::t(lang, MsgKey::ChromeInputSection).into_owned(),
+        ))
+        .children(rows.into_iter().enumerate().map(|(ix, (cmd, label_key, sc, icon))| {
             let av = evaluate_command(cmd, eval_ctx);
             let sid = active_sid.clone();
             menu_command_row(
                 ("input-menu-row", ix),
                 icon,
-                label.to_string(),
+                i18n::t(lang, label_key).into_owned(),
                 sc,
                 None,
                 None,
@@ -1198,6 +1261,7 @@ fn render_scaling_display_popover(
     max_h: f32,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let pop_w = 320.0f32.min(client_w - 16.0);
     let left = clamp_popover_left(anchor_x, pop_w, client_w, true);
 
@@ -1213,9 +1277,9 @@ fn render_scaling_display_popover(
     let active_mon_idx = active_info.map(|i| i.active_monitor_index).unwrap_or(0);
 
     let scale_choices = [
-        (ScaleMode::Fit, "Fit", ChromeCommandId::SetScaleFit),
-        (ScaleMode::Fill, "Fill", ChromeCommandId::SetScaleFill),
-        (ScaleMode::Native, "1:1", ChromeCommandId::SetScaleNative),
+        (ScaleMode::Fit, MsgKey::ChromeScaleFit, ChromeCommandId::SetScaleFit),
+        (ScaleMode::Fill, MsgKey::ChromeScaleFill, ChromeCommandId::SetScaleFill),
+        (ScaleMode::Native, MsgKey::ChromeScaleNative, ChromeCommandId::SetScaleNative),
     ];
 
     popover_shell("popover-scaling-display", left, pop_w)
@@ -1244,7 +1308,9 @@ fn render_scaling_display_popover(
                                 .flex()
                                 .flex_col()
                                 .gap(px(6.))
-                                .child(menu_section_header("SCALING"))
+                                .child(menu_section_header(
+                                    i18n::t(lang, MsgKey::ChromeScaleSection).into_owned(),
+                                ))
                                 .child(
                                     div()
                                         .w_full()
@@ -1255,7 +1321,7 @@ fn render_scaling_display_popover(
                                         .items_center()
                                         .gap(px(2.))
                                         .children(scale_choices.into_iter().enumerate().map(
-                                            |(ix, (mode, lbl, cmd))| {
+                                            |(ix, (mode, lbl_key, cmd))| {
                                                 let active = wb.scale_mode == mode;
                                                 let sid = active_sid.clone();
                                                 div()
@@ -1300,7 +1366,7 @@ fn render_scaling_display_popover(
                                                             cx,
                                                         );
                                                     }))
-                                                    .child(lbl)
+                                                    .child(i18n::t(lang, lbl_key).into_owned())
                                             },
                                         )),
                                 ),
@@ -1317,11 +1383,15 @@ fn render_scaling_display_popover(
                                     .bg(theme::bg_input())
                                     .text_size(px(11.5))
                                     .text_color(theme::chrome_text_secondary())
-                                    .child("Awaiting monitor list from VersyxDesk-Host…"),
+                                    .child(
+                                        i18n::t(lang, MsgKey::ChromeDisplayAwaitingMonitors)
+                                            .into_owned(),
+                                    ),
                             )
                         })
                         .when(!remote_monitors.is_empty(), |col| {
                             let count = remote_monitors.len();
+                            let count_str = count.to_string();
                             let mm_supported =
                                 active_info.is_some_and(|i| i.multi_monitor_supported);
                             let sbs_active =
@@ -1344,7 +1414,11 @@ fn render_scaling_display_popover(
                                                     .text_size(px(10.5))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(theme::chrome_text_secondary())
-                                                    .child(format!("REMOTE MONITORS ({count})")),
+                                                    .child(i18n::t_fmt(
+                                                        lang,
+                                                        MsgKey::ChromeDisplayRemoteMonitors,
+                                                        &[("count", count_str.as_str())],
+                                                    )),
                                             )
                                             .when(count > 1 && mm_supported, |hdr| {
                                                 hdr.child(
@@ -1376,11 +1450,17 @@ fn render_scaling_display_popover(
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.toggle_side_by_side_monitors(window, cx);
                                                         }))
-                                                        .child(if sbs_active {
-                                                            "Side-by-Side · On"
-                                                        } else {
-                                                            "Side-by-Side"
-                                                        }),
+                                                        .child(
+                                                            i18n::t(
+                                                                lang,
+                                                                if sbs_active {
+                                                                    MsgKey::ChromeDisplaySideBySideOn
+                                                                } else {
+                                                                    MsgKey::ChromeDisplaySideBySide
+                                                                },
+                                                            )
+                                                            .into_owned(),
+                                                        ),
                                                 )
                                             }),
                                     )
@@ -1491,11 +1571,17 @@ fn render_scaling_display_popover(
                                                                             s.bg(theme::chrome_hover_bg())
                                                                         })
                                                                         .tooltip(move |window, cx| {
-                                                                            Tooltip::new(if is_popped {
-                                                                                "Focus pop-out monitor window"
-                                                                            } else {
-                                                                                "Pop out into separate window"
-                                                                            })
+                                                                            Tooltip::new(
+                                                                                i18n::t(
+                                                                                    lang,
+                                                                                    if is_popped {
+                                                                                        MsgKey::ChromeDisplayPopoutFocus
+                                                                                    } else {
+                                                                                        MsgKey::ChromeDisplayPopoutOpen
+                                                                                    },
+                                                                                )
+                                                                                .into_owned(),
+                                                                            )
                                                                             .build(window, cx)
                                                                         })
                                                                         .on_mouse_down(
@@ -1549,10 +1635,10 @@ fn render_scaling_display_popover(
                                     &rdp_info.remote_monitors,
                                 );
                                 let layout_presets = [
-                                    ("Single", RdpMonitorLayoutPreset::Single),
-                                    ("Match Local", RdpMonitorLayoutPreset::MatchLocal),
-                                    ("Dual 1080p", RdpMonitorLayoutPreset::Dual1080p),
-                                    ("Dual 1440p", RdpMonitorLayoutPreset::Dual1440p),
+                                    (MsgKey::ChromeDisplayRdpLayoutSingle, RdpMonitorLayoutPreset::Single),
+                                    (MsgKey::ChromeDisplayRdpLayoutMatchLocal, RdpMonitorLayoutPreset::MatchLocal),
+                                    (MsgKey::ChromeDisplayRdpLayoutDual1080, RdpMonitorLayoutPreset::Dual1080p),
+                                    (MsgKey::ChromeDisplayRdpLayoutDual1440, RdpMonitorLayoutPreset::Dual1440p),
                                 ];
                                 col.child(
                                     div()
@@ -1562,14 +1648,17 @@ fn render_scaling_display_popover(
                                         .flex()
                                         .flex_col()
                                         .gap(px(6.))
-                                        .child(menu_section_header("RDP MONITOR LAYOUT"))
+                                        .child(menu_section_header(
+                                            i18n::t(lang, MsgKey::ChromeDisplayRdpLayoutSection)
+                                                .into_owned(),
+                                        ))
                                         .child(
                                             div()
                                                 .flex()
                                                 .flex_wrap()
                                                 .gap(px(5.))
                                                 .children(layout_presets.into_iter().enumerate().map(
-                                                    |(ix, (lbl, preset))| {
+                                                    |(ix, (lbl_key, preset))| {
                                                         let is_act = active_preset == Some(preset);
                                                         div()
                                                             .id(("disp-rdp-layout", ix))
@@ -1593,7 +1682,7 @@ fn render_scaling_display_popover(
                                                                     );
                                                                 },
                                                             ))
-                                                            .child(lbl)
+                                                            .child(i18n::t(lang, lbl_key).into_owned())
                                                     },
                                                 )),
                                         ),
@@ -1610,7 +1699,10 @@ fn render_scaling_display_popover(
                                     .flex()
                                     .flex_col()
                                     .gap(px(6.))
-                                    .child(menu_section_header("RESOLUTION"))
+                                    .child(menu_section_header(
+                                        i18n::t(lang, MsgKey::ChromeDisplayResolutionSection)
+                                            .into_owned(),
+                                    ))
                                     .child(
                                         div()
                                             .flex()
@@ -1640,9 +1732,16 @@ fn render_scaling_display_popover(
                                                                     )
                                                                 {
                                                                     this.close_topbar_popovers();
+                                                                    let w_s = nw.to_string();
+                                                                    let h_s = nh.to_string();
                                                                     this.show_toast(
-                                                                        format!(
-                                                                            "Requested {nw}×{nh} display resize"
+                                                                        i18n::t_fmt(
+                                                                            this.resolved_language,
+                                                                            MsgKey::ChromeDisplayResizeRequestedToast,
+                                                                            &[
+                                                                                ("width", w_s.as_str()),
+                                                                                ("height", h_s.as_str()),
+                                                                            ],
                                                                         ),
                                                                         "info",
                                                                         cx,
@@ -1669,7 +1768,10 @@ fn render_scaling_display_popover(
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.match_viewport_size(window, cx);
                                                     }))
-                                                    .child("Match Window"),
+                                                    .child(
+                                                        i18n::t(lang, MsgKey::ChromeDisplayMatchWindow)
+                                                            .into_owned(),
+                                                    ),
                                             ),
                                     ),
                             )
@@ -1687,7 +1789,10 @@ fn render_scaling_display_popover(
                                     .flex()
                                     .flex_col()
                                     .gap(px(6.))
-                                    .child(menu_section_header("POINTER & GRAB"))
+                                    .child(menu_section_header(
+                                        i18n::t(lang, MsgKey::ChromeDisplayPointerSection)
+                                            .into_owned(),
+                                    ))
                                     .child(
                                         div()
                                             .flex()
@@ -1697,7 +1802,10 @@ fn render_scaling_display_popover(
                                                 div()
                                                     .text_size(px(12.))
                                                     .text_color(theme::chrome_text_primary())
-                                                    .child("Remote Cursor Sync"),
+                                                    .child(
+                                                        i18n::t(lang, MsgKey::ChromeDisplayCursorSync)
+                                                            .into_owned(),
+                                                    ),
                                             )
                                             .child(
                                                 div()
@@ -1721,11 +1829,17 @@ fn render_scaling_display_popover(
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.toggle_remote_cursor_sync(cx);
                                                     }))
-                                                    .child(if wb.remote_cursor_sync {
-                                                        "On"
-                                                    } else {
-                                                        "Off"
-                                                    }),
+                                                    .child(
+                                                        i18n::t(
+                                                            lang,
+                                                            if wb.remote_cursor_sync {
+                                                                MsgKey::CommonOn
+                                                            } else {
+                                                                MsgKey::CommonOff
+                                                            },
+                                                        )
+                                                        .into_owned(),
+                                                    ),
                                             ),
                                     )
                                     .child(menu_command_row(
@@ -1738,7 +1852,8 @@ fn render_scaling_display_popover(
                                                 theme::chrome_text_secondary()
                                             })
                                             .into_any_element(),
-                                        "Relative Mouse Lock (3D / CAD)".into(),
+                                        i18n::t(lang, MsgKey::ChromeDisplayRelMouseRow)
+                                            .into_owned(),
                                         None,
                                         None,
                                         None,
@@ -1763,7 +1878,10 @@ fn render_scaling_display_popover(
                                                 div()
                                                     .text_size(px(11.5))
                                                     .text_color(theme::chrome_text_secondary())
-                                                    .child("Pinch Zoom"),
+                                                    .child(
+                                                        i18n::t(lang, MsgKey::ChromeDisplayPinchZoom)
+                                                            .into_owned(),
+                                                    ),
                                             )
                                             .child(
                                                 div()
@@ -1772,12 +1890,12 @@ fn render_scaling_display_popover(
                                                     .gap(px(4.))
                                                     .children(
                                                         [
-                                                            (PinchGestureMode::CtrlWheel, "Ctrl+Wheel"),
-                                                            (PinchGestureMode::TouchPinch, "Touch"),
+                                                            (PinchGestureMode::CtrlWheel, MsgKey::ChromeDisplayPinchCtrlWheel),
+                                                            (PinchGestureMode::TouchPinch, MsgKey::ChromeDisplayPinchTouch),
                                                         ]
                                                         .into_iter()
                                                         .enumerate()
-                                                        .map(|(idx, (mode, lbl))| {
+                                                        .map(|(idx, (mode, lbl_key))| {
                                                             let sel = wb.pinch_gesture_mode == mode;
                                                             div()
                                                                 .id(("disp-pinch", idx))
@@ -1800,7 +1918,7 @@ fn render_scaling_display_popover(
                                                                         );
                                                                     },
                                                                 ))
-                                                                .child(lbl)
+                                                                .child(i18n::t(lang, lbl_key).into_owned())
                                                         }),
                                                     ),
                                             ),
@@ -1814,7 +1932,10 @@ fn render_scaling_display_popover(
                                                 div()
                                                     .text_size(px(11.5))
                                                     .text_color(theme::chrome_text_secondary())
-                                                    .child("Auto-Grab in Fullscreen"),
+                                                    .child(
+                                                        i18n::t(lang, MsgKey::ChromeDisplayAutoGrabFs)
+                                                            .into_owned(),
+                                                    ),
                                             )
                                             .child(
                                                 div()
@@ -1838,11 +1959,17 @@ fn render_scaling_display_popover(
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.toggle_auto_grab_in_fullscreen(cx);
                                                     }))
-                                                    .child(if wb.auto_grab_in_fullscreen {
-                                                        "On"
-                                                    } else {
-                                                        "Off"
-                                                    }),
+                                                    .child(
+                                                        i18n::t(
+                                                            lang,
+                                                            if wb.auto_grab_in_fullscreen {
+                                                                MsgKey::CommonOn
+                                                            } else {
+                                                                MsgKey::CommonOff
+                                                            },
+                                                        )
+                                                        .into_owned(),
+                                                    ),
                                             ),
                                     )
                                     .child(
@@ -1903,6 +2030,7 @@ fn render_more_menu_popover(
     max_h: f32,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let pop_w = 276.0f32.min(client_w - 16.0);
     let left = clamp_popover_left(anchor_x, pop_w, client_w, true);
     let on_session = active_info.is_some();
@@ -1921,7 +2049,7 @@ fn render_more_menu_popover(
         let av = evaluate_command(cmd, eval_ctx);
         let sid = active_sid.clone();
         let (trailing_icon, tooltip) = if cmd == ChromeCommandId::OpenHelpGuides {
-            (Some(IconName::ExternalLink), Some(help_guides_tooltip()))
+            (Some(IconName::ExternalLink), Some(help_guides_tooltip(lang)))
         } else {
             (None, None)
         };
@@ -1950,14 +2078,16 @@ fn render_more_menu_popover(
     if on_session {
         // Capture section: Save PNG, Grab, Start/Stop recording (Spec §03)
         content = content
-            .child(menu_section_header("CAPTURE"))
+            .child(menu_section_header(
+                i18n::t(lang, MsgKey::ChromeMoreSectionCapture).into_owned(),
+            ))
             .child(next_row(
                 ChromeCommandId::SavePng,
                 Icon::new(VersyxIcon::Camera)
                     .size(px(14.))
                     .text_color(theme::chrome_text_secondary())
                     .into_any_element(),
-                "Save PNG snapshot".into(),
+                i18n::t(lang, MsgKey::ChromeMoreSavePng).into_owned(),
                 None,
             ))
             .child(next_row(
@@ -1970,11 +2100,15 @@ fn render_more_menu_popover(
                         theme::chrome_text_secondary()
                     })
                     .into_any_element(),
-                if wb.keyboard_grab_enabled {
-                    "Release Grab All Keys".into()
-                } else {
-                    "Grab All Keys".into()
-                },
+                i18n::t(
+                    lang,
+                    if wb.keyboard_grab_enabled {
+                        MsgKey::ChromeMoreReleaseGrabKeys
+                    } else {
+                        MsgKey::ChromeMoreGrabKeys
+                    },
+                )
+                .into_owned(),
                 None,
             ))
             .child(next_row(
@@ -1987,16 +2121,22 @@ fn render_more_menu_popover(
                         theme::chrome_text_secondary()
                     })
                     .into_any_element(),
-                if is_recording {
-                    "Stop recording".into()
-                } else {
-                    "Start recording".into()
-                },
+                i18n::t(
+                    lang,
+                    if is_recording {
+                        MsgKey::ChromeRecStop
+                    } else {
+                        MsgKey::ChromeRecStart
+                    },
+                )
+                .into_owned(),
                 None,
             ))
             .child(div().w_full().h(px(1.)).my(px(4.)).bg(theme::chrome_divider()))
             // Overlays section: Grid, Zones, Laser (Spec §03)
-            .child(menu_section_header("OVERLAYS"))
+            .child(menu_section_header(
+                i18n::t(lang, MsgKey::ChromeMoreSectionOverlays).into_owned(),
+            ))
             .child(next_row(
                 ChromeCommandId::OpenGridSettings,
                 Icon::new(IconName::Frame)
@@ -2007,7 +2147,7 @@ fn render_more_menu_popover(
                         theme::chrome_text_secondary()
                     })
                     .into_any_element(),
-                "Coordinate Grid…".into(),
+                i18n::t(lang, MsgKey::ChromeMoreCoordGrid).into_owned(),
                 None,
             ))
             .child(next_row(
@@ -2020,7 +2160,7 @@ fn render_more_menu_popover(
                         theme::chrome_text_secondary()
                     })
                     .into_any_element(),
-                "Regions & Zones…".into(),
+                i18n::t(lang, MsgKey::ChromeMoreRegionsZones).into_owned(),
                 None,
             ))
             .child(next_row(
@@ -2033,11 +2173,15 @@ fn render_more_menu_popover(
                         theme::chrome_text_secondary()
                     })
                     .into_any_element(),
-                if wb.annotation_mode.is_some() {
-                    "Exit Laser / Annotations".into()
-                } else {
-                    "Laser Pointer & Annotations".into()
-                },
+                i18n::t(
+                    lang,
+                    if wb.annotation_mode.is_some() {
+                        MsgKey::ChromeMoreLaserExit
+                    } else {
+                        MsgKey::ChromeMoreLaserEnter
+                    },
+                )
+                .into_owned(),
                 None,
             ))
             .when(wb.annotation_mode.is_some(), |col| {
@@ -2047,7 +2191,7 @@ fn render_more_menu_popover(
                         .size(px(14.))
                         .text_color(theme::chrome_text_secondary())
                         .into_any_element(),
-                    "Clear On-Screen Annotations".into(),
+                    i18n::t(lang, MsgKey::ChromeMoreClearAnnotations).into_owned(),
                     None,
                 ))
             });
@@ -2056,14 +2200,16 @@ fn render_more_menu_popover(
         if layout.is_some_and(|l| !l.titlebar.show_input_in_bar) {
             content = content
                 .child(div().w_full().h(px(1.)).my(px(4.)).bg(theme::chrome_divider()))
-                .child(menu_section_header("INPUT"))
+                .child(menu_section_header(
+                    i18n::t(lang, MsgKey::ChromeMoreSectionInput).into_owned(),
+                ))
                 .child(next_row(
                     ChromeCommandId::SendWin,
                     Icon::new(VersyxIcon::Keyboard)
                         .size(px(14.))
                         .text_color(theme::chrome_text_secondary())
                         .into_any_element(),
-                    "Windows key".into(),
+                    i18n::t(lang, MsgKey::ChromeInputWinKey).into_owned(),
                     Some("Win"),
                 ))
                 .child(next_row(
@@ -2072,7 +2218,7 @@ fn render_more_menu_popover(
                         .size(px(14.))
                         .text_color(theme::chrome_text_secondary())
                         .into_any_element(),
-                    "Run dialog".into(),
+                    i18n::t(lang, MsgKey::ChromeInputRunDialog).into_owned(),
                     Some("Win+R"),
                 ))
                 .child(next_row(
@@ -2081,7 +2227,7 @@ fn render_more_menu_popover(
                         .size(px(14.))
                         .text_color(theme::chrome_status_warning())
                         .into_any_element(),
-                    "Ctrl + Alt + Del".into(),
+                    i18n::t(lang, MsgKey::ChromeInputCad).into_owned(),
                     Some("CAD"),
                 ))
                 .child(next_row(
@@ -2090,7 +2236,7 @@ fn render_more_menu_popover(
                         .size(px(14.))
                         .text_color(theme::chrome_text_secondary())
                         .into_any_element(),
-                    "Clipboard…".into(),
+                    i18n::t(lang, MsgKey::ChromeMoreClipboardEllipsis).into_owned(),
                     None,
                 ));
         }
@@ -2099,14 +2245,16 @@ fn render_more_menu_popover(
         if layout.is_some_and(|l| !l.titlebar.show_scale_in_bar) {
             content = content
                 .child(div().w_full().h(px(1.)).my(px(4.)).bg(theme::chrome_divider()))
-                .child(menu_section_header("SCALING"))
+                .child(menu_section_header(
+                    i18n::t(lang, MsgKey::ChromeScaleSection).into_owned(),
+                ))
                 .child(next_row(
                     ChromeCommandId::SetScaleFit,
                     Icon::new(VersyxIcon::Monitor)
                         .size(px(14.))
                         .text_color(theme::chrome_text_secondary())
                         .into_any_element(),
-                    "Scale: Fit".into(),
+                    i18n::t(lang, MsgKey::ChromeMoreScaleFit).into_owned(),
                     None,
                 ))
                 .child(next_row(
@@ -2115,7 +2263,7 @@ fn render_more_menu_popover(
                         .size(px(14.))
                         .text_color(theme::chrome_text_secondary())
                         .into_any_element(),
-                    "Scale: Fill".into(),
+                    i18n::t(lang, MsgKey::ChromeMoreScaleFill).into_owned(),
                     None,
                 ))
                 .child(next_row(
@@ -2124,7 +2272,7 @@ fn render_more_menu_popover(
                         .size(px(14.))
                         .text_color(theme::chrome_text_secondary())
                         .into_any_element(),
-                    "Scale: 1:1".into(),
+                    i18n::t(lang, MsgKey::ChromeMoreScaleNative).into_owned(),
                     None,
                 ));
         }
@@ -2135,16 +2283,18 @@ fn render_more_menu_popover(
         {
             content = content
                 .child(div().w_full().h(px(1.)).my(px(4.)).bg(theme::chrome_divider()))
-                .child(menu_section_header("PANELS"));
+                .child(menu_section_header(
+                    i18n::t(lang, MsgKey::ChromeMoreSectionPanels).into_owned(),
+                ));
             for &panel in ov_panels {
-                let (cmd, ic, lbl, sc) = match panel {
+                let (cmd, ic, lbl_key, sc) = match panel {
                     PanelItemKind::Audio => (
                         ChromeCommandId::OpenAudioOptions,
                         Icon::new(VersyxIcon::Volume2)
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary())
                             .into_any_element(),
-                        "Audio options…",
+                        MsgKey::ChromeMoreAudioOptions,
                         None,
                     ),
                     PanelItemKind::Chat => (
@@ -2153,7 +2303,7 @@ fn render_more_menu_popover(
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary())
                             .into_any_element(),
-                        "Host Support Chat",
+                        MsgKey::ChromeMoreSupportChat,
                         None,
                     ),
                     PanelItemKind::Shell => (
@@ -2162,7 +2312,7 @@ fn render_more_menu_popover(
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary())
                             .into_any_element(),
-                        "Remote Shell",
+                        MsgKey::ChromeMoreRemoteShell,
                         Some("Ctrl+`"),
                     ),
                     PanelItemKind::Files => (
@@ -2171,7 +2321,7 @@ fn render_more_menu_popover(
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary())
                             .into_any_element(),
-                        "Remote File Browser",
+                        MsgKey::ChromeMoreFileBrowser,
                         None,
                     ),
                     PanelItemKind::Agent => (
@@ -2180,7 +2330,7 @@ fn render_more_menu_popover(
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary())
                             .into_any_element(),
-                        "Agent Sidebar",
+                        MsgKey::ChromeMoreAgentSidebar,
                         None,
                     ),
                     PanelItemKind::Fullscreen => (
@@ -2189,11 +2339,11 @@ fn render_more_menu_popover(
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary())
                             .into_any_element(),
-                        "Full screen",
+                        MsgKey::ChromeMoreFullscreen,
                         Some("F11"),
                     ),
                 };
-                content = content.child(next_row(cmd, ic, lbl.into(), sc));
+                content = content.child(next_row(cmd, ic, i18n::t(lang, lbl_key).into_owned(), sc));
             }
         }
 
@@ -2205,7 +2355,9 @@ fn render_more_menu_popover(
         });
         content = content
             .child(div().w_full().h(px(1.)).my(px(4.)).bg(theme::chrome_divider()))
-            .child(menu_section_header("SESSION"));
+            .child(menu_section_header(
+                i18n::t(lang, MsgKey::ChromeMoreSectionSession).into_owned(),
+            ));
         if !audio_in_panels_overflow {
             content = content.child(next_row(
                 ChromeCommandId::OpenAudioOptions,
@@ -2213,7 +2365,7 @@ fn render_more_menu_popover(
                     .size(px(14.))
                     .text_color(theme::chrome_text_secondary())
                     .into_any_element(),
-                "Audio options…".into(),
+                i18n::t(lang, MsgKey::ChromeMoreAudioOptions).into_owned(),
                 None,
             ));
         }
@@ -2223,11 +2375,15 @@ fn render_more_menu_popover(
                 .size(px(14.))
                 .text_color(theme::chrome_text_secondary())
                 .into_any_element(),
-            if active_info.is_some_and(|i| i.privacy_curtain_active) {
-                "Disable Privacy Curtain".into()
-            } else {
-                "Enable Privacy Curtain".into()
-            },
+            i18n::t(
+                lang,
+                if active_info.is_some_and(|i| i.privacy_curtain_active) {
+                    MsgKey::ChromeCurtainDisable
+                } else {
+                    MsgKey::ChromeCurtainEnable
+                },
+            )
+            .into_owned(),
             None,
         ));
     }
@@ -2242,7 +2398,9 @@ fn render_more_menu_popover(
         if on_session {
             content = content.child(div().w_full().h(px(1.)).my(px(4.)).bg(theme::chrome_divider()));
         }
-        content = content.child(menu_section_header("WORKBENCH"));
+        content = content.child(menu_section_header(
+            i18n::t(lang, MsgKey::ChromeMoreSectionWorkbench).into_owned(),
+        ));
         if palette_in_more {
             content = content.child(next_row(
                 ChromeCommandId::OpenCommandPalette,
@@ -2250,7 +2408,7 @@ fn render_more_menu_popover(
                     .size(px(14.))
                     .text_color(theme::chrome_text_secondary())
                     .into_any_element(),
-                "Command Palette".into(),
+                i18n::t(lang, MsgKey::ChromeMoreCommandPalette).into_owned(),
                 Some("Ctrl+K"),
             ));
         }
@@ -2262,46 +2420,57 @@ fn render_more_menu_popover(
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary())
                             .into_any_element(),
-                        "About & Diagnostics",
+                        i18n::t(lang, MsgKey::ChromeHelpAbout).into_owned(),
                     ),
                     ChromeCommandId::OpenHelpShortcuts => (
                         Icon::new(VersyxIcon::Keyboard)
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary())
                             .into_any_element(),
-                        "Keyboard Shortcuts",
+                        i18n::t(lang, MsgKey::ChromeHelpShortcuts).into_owned(),
                     ),
                     ChromeCommandId::OpenHelpMcp => (
                         Icon::new(IconName::SquareTerminal)
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary())
                             .into_any_element(),
-                        "MCP Quick-Setup",
+                        i18n::t(lang, MsgKey::ChromeHelpMcp).into_owned(),
                     ),
                     ChromeCommandId::OpenHelpGuides => (
                         Icon::new(VersyxIcon::BookOpen)
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary())
                             .into_any_element(),
-                        "Help Guides",
+                        i18n::t(lang, MsgKey::ChromeHelpGuides).into_owned(),
                     ),
                     ChromeCommandId::OpenSecurityVault => (
                         Icon::new(VersyxIcon::ShieldCheck)
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary())
                             .into_any_element(),
-                        "Security Vault & Backup",
+                        i18n::t(lang, MsgKey::ChromeHelpVault).into_owned(),
+                    ),
+                    ChromeCommandId::OpenLanguagePicker => (
+                        Icon::new(IconName::Globe)
+                            .size(px(14.))
+                            .text_color(theme::chrome_text_secondary())
+                            .into_any_element(),
+                        format!(
+                            "{} ({})",
+                            i18n::t(lang, MsgKey::LangPickerMenuRow),
+                            crate::language_picker::language_badge_code(lang),
+                        ),
                     ),
                     ChromeCommandId::CheckUpdates => (
                         Icon::new(VersyxIcon::RefreshCw)
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary())
                             .into_any_element(),
-                        "Check for updates",
+                        i18n::t(lang, MsgKey::ChromeHelpUpdateCheck).into_owned(),
                     ),
                     _ => continue,
                 };
-                content = content.child(next_row(cmd, icon, label.into(), None));
+                content = content.child(next_row(cmd, icon, label, None));
             }
         }
         if lock_eligible {
@@ -2311,7 +2480,7 @@ fn render_more_menu_popover(
                     .size(px(14.))
                     .text_color(theme::chrome_text_secondary())
                     .into_any_element(),
-                "Lock Security Vault".into(),
+                i18n::t(lang, MsgKey::ChromeVaultLockLabel).into_owned(),
                 None,
             ));
         }
@@ -2343,6 +2512,7 @@ fn render_recording_controls_popover(
     client_w: f32,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let pop_w = 280.0f32.min(client_w - 16.0);
     let left = clamp_popover_left(anchor_x, pop_w, client_w, false);
     let rec = info.video_recording.as_ref();
@@ -2354,10 +2524,15 @@ fn render_recording_controls_popover(
         .unwrap_or_else(|| wb.recording_format.label());
     let codec_lbl = rec
         .and_then(|r| r.codec)
-        .map(|c| c.badge_label(false))
-        .unwrap_or("Awaiting keyframe");
+        .map(|c| c.badge_label(false).to_string())
+        .unwrap_or_else(|| i18n::t(lang, MsgKey::ChromeRecAwaitingKeyframe).into_owned());
     let frames = rec.map(|r| r.video_frames).unwrap_or(0);
-    let size_mb = rec.map(|r| r.bytes_written as f64 / (1024.0 * 1024.0)).unwrap_or(0.0);
+    let size_mb = i18n::format_decimal(
+        lang.locale,
+        rec.map(|r| r.bytes_written as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0),
+        1,
+    );
     let busy = wb.recording_busy.contains(&info.id);
 
     popover_shell("popover-recording-controls", left, pop_w)
@@ -2389,7 +2564,11 @@ fn render_recording_controls_popover(
                                 .text_size(px(12.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::chrome_text_primary())
-                                .child(format!("Recording {}", info.host_name)),
+                                .child(i18n::t_fmt(
+                                    lang,
+                                    MsgKey::ChromeRecTitle,
+                                    &[("host", info.host_name.as_str())],
+                                )),
                         ),
                 )
                 .child(
@@ -2407,18 +2586,23 @@ fn render_recording_controls_popover(
                 .flex_col()
                 .gap(px(5.))
                 .child(diag_kv_row(
-                    "Container",
+                    i18n::t(lang, MsgKey::ChromeRecContainer).into_owned(),
                     format_lbl.to_string(),
                     theme::chrome_text_primary(),
                 ))
                 .child(diag_kv_row(
-                    "Video stream",
-                    codec_lbl.to_string(),
+                    i18n::t(lang, MsgKey::ChromeRecVideoStream).into_owned(),
+                    codec_lbl,
                     theme::chrome_text_primary(),
                 ))
                 .child(diag_kv_row(
-                    "Captured",
-                    format!("{frames} frames · {size_mb:.1} MB"),
+                    i18n::t(lang, MsgKey::ChromeRecCaptured).into_owned(),
+                    i18n::t_plural(
+                        lang,
+                        MsgKey::ChromeRecCapturedSummary,
+                        frames,
+                        &[("size", size_mb.as_str())],
+                    ),
                     theme::chrome_text_secondary(),
                 )),
         )
@@ -2452,11 +2636,17 @@ fn render_recording_controls_popover(
                         .rounded(px(1.5))
                         .bg(theme::chrome_status_stop()),
                 )
-                .child(if busy {
-                    "Finishing…"
-                } else {
-                    "Stop recording"
-                }),
+                .child(
+                    i18n::t(
+                        lang,
+                        if busy {
+                            MsgKey::CommonFinishing
+                        } else {
+                            MsgKey::ChromeRecStop
+                        },
+                    )
+                    .into_owned(),
+                ),
         )
         .into_any_element()
 }
@@ -2470,6 +2660,7 @@ fn render_session_overflow_picker(
     max_h: f32,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let pop_w = 312.0f32.min(client_w - 16.0);
     let left = clamp_popover_left(anchor_x, pop_w, client_w, false);
     let query = wb
@@ -2497,6 +2688,7 @@ fn render_session_overflow_picker(
         })
         .collect();
     let list_max_h = (max_h - 84.0).max(120.0);
+    let sess_count_str = wb.sessions.len().to_string();
 
     popover_shell("popover-session-overflow", left, pop_w)
         .p(px(8.))
@@ -2514,7 +2706,11 @@ fn render_session_overflow_picker(
                         .text_size(px(10.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::chrome_text_secondary())
-                        .child(format!("OPEN SESSIONS ({})", wb.sessions.len())),
+                        .child(i18n::t_fmt(
+                            lang,
+                            MsgKey::ChromePickerOpenSessions,
+                            &[("count", sess_count_str.as_str())],
+                        )),
                 )
                 .child(
                     div()
@@ -2552,7 +2748,10 @@ fn render_session_overflow_picker(
                                             .py(px(10.))
                                             .text_size(px(12.))
                                             .text_color(theme::chrome_text_disabled())
-                                            .child("No matching open sessions."),
+                                            .child(
+                                                i18n::t(lang, MsgKey::ChromePickerNoOpenSessions)
+                                                    .into_owned(),
+                                            ),
                                     )
                                 })
                                 .children(matching.into_iter().enumerate().map(|(ix, sess)| {
@@ -2580,7 +2779,8 @@ fn render_session_overflow_picker(
                                         .find(|h| h.id == sess.host_id)
                                         .map(|h| {
                                             if h.protocol == HostProtocol::Sandbox {
-                                                "Windows 11 Sandbox".to_string()
+                                                i18n::t(lang, MsgKey::CoreDvrProtoSandbox)
+                                                    .into_owned()
                                             } else {
                                                 crate::state::format_host_port(&h.hostname, h.port)
                                             }
@@ -2683,7 +2883,10 @@ fn render_session_overflow_picker(
                                                             .text_size(px(9.5))
                                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                                             .text_color(theme::chrome_status_stop())
-                                                            .child("REC"),
+                                                            .child(
+                                                                i18n::t(lang, MsgKey::ChromeRecShort)
+                                                                    .into_owned(),
+                                                            ),
                                                     )
                                                 })
                                                 .when(pending_n > 0, |r| {
@@ -2771,6 +2974,7 @@ fn render_new_session_picker(
     max_h: f32,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let pop_w = 320.0f32.min(client_w - 16.0);
     let left = clamp_popover_left(anchor_x, pop_w, client_w, false);
     let query = wb
@@ -2817,7 +3021,7 @@ fn render_new_session_picker(
                         .text_size(px(10.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::chrome_text_secondary())
-                        .child("NEW SESSION"),
+                        .child(i18n::t(lang, MsgKey::ChromePickerNewSession).into_owned()),
                 )
                 .child(
                     div()
@@ -2835,7 +3039,7 @@ fn render_new_session_picker(
                             this.close_topbar_popovers();
                             this.open_new_host_modal(window, cx);
                         }))
-                        .child("+ Add PC"),
+                        .child(i18n::t(lang, MsgKey::ChromePickerAddPc).into_owned()),
                 ),
         )
         .child(theme::styled_compact_input(&wb.new_session_picker_input))
@@ -2866,7 +3070,10 @@ fn render_new_session_picker(
                                             .py(px(10.))
                                             .text_size(px(12.))
                                             .text_color(theme::chrome_text_disabled())
-                                            .child("No matching saved PCs. Click + Add PC to add one."),
+                                            .child(
+                                                i18n::t(lang, MsgKey::ChromePickerNoSavedPcs)
+                                                    .into_owned(),
+                                            ),
                                     )
                                 })
                                 .children(visible_hosts.into_iter().enumerate().map(|(ix, host)| {
@@ -2887,14 +3094,17 @@ fn render_new_session_picker(
                                     } else {
                                         theme::chrome_text_disabled()
                                     };
-                                    let proto = match host.protocol {
-                                        HostProtocol::Native => "Native",
-                                        HostProtocol::Sandbox => "Sandbox",
-                                        HostProtocol::Rdp => "RDP",
-                                        HostProtocol::Vnc => "VNC",
-                                    };
+                                    let proto = i18n::t(
+                                        lang,
+                                        match host.protocol {
+                                            HostProtocol::Native => MsgKey::CommonProtoNative,
+                                            HostProtocol::Sandbox => MsgKey::CommonProtoSandbox,
+                                            HostProtocol::Rdp => MsgKey::CommonProtoRdp,
+                                            HostProtocol::Vnc => MsgKey::CommonProtoVnc,
+                                        },
+                                    );
                                     let sub = if host.protocol == HostProtocol::Sandbox {
-                                        "Built-in Windows 11 Simulator".to_string()
+                                        i18n::t(lang, MsgKey::ChromePickerSandboxLabel).into_owned()
                                     } else {
                                         format!(
                                             "{} · {proto}",
@@ -2966,6 +3176,11 @@ fn render_new_session_picker(
                                                 ),
                                         )
                                         .when_some(existing_sid, |row, sid_switch| {
+                                            let switch_tip = i18n::t(
+                                                lang,
+                                                MsgKey::ChromePickerSwitchTabTip,
+                                            )
+                                            .into_owned();
                                             row.child(
                                                 div()
                                                     .id(("nsp-switch", ix))
@@ -2984,11 +3199,9 @@ fn render_new_session_picker(
                                                     .text_color(theme::chrome_status_positive())
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(rgba(0x72e2ac38)))
-                                                    .tooltip(|window, cx| {
-                                                        Tooltip::new(
-                                                            "Switch to existing open session tab",
-                                                        )
-                                                        .build(window, cx)
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(switch_tip.clone())
+                                                            .build(window, cx)
                                                     })
                                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                         cx.stop_propagation()
@@ -3005,7 +3218,10 @@ fn render_new_session_picker(
                                                             }
                                                         },
                                                     ))
-                                                    .child("Switch"),
+                                                    .child(
+                                                        i18n::t(lang, MsgKey::CommonSwitch)
+                                                            .into_owned(),
+                                                    ),
                                             )
                                         })
                                 })),
@@ -3024,6 +3240,7 @@ fn render_tab_context_menu(
     client_w: f32,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let Some(sess) = wb.sessions.iter().find(|s| s.id == session_id) else {
         return div().into_any_element();
     };
@@ -3035,7 +3252,7 @@ fn render_tab_context_menu(
         .find(|h| h.id == sess.host_id)
         .map(|h| {
             if h.protocol == HostProtocol::Sandbox {
-                "Windows 11 Sandbox".to_string()
+                i18n::t(lang, MsgKey::CoreDvrProtoSandbox).into_owned()
             } else {
                 crate::state::format_host_port(&h.hostname, h.port)
             }
@@ -3114,7 +3331,7 @@ fn render_tab_context_menu(
                         .size(px(14.))
                         .text_color(theme::chrome_text_secondary()),
                 )
-                .child("Connection details"),
+                .child(i18n::t(lang, MsgKey::ChromeTabsCtxDetails).into_owned()),
         )
         .when(can_reconnect, |menu| {
             menu.child(
@@ -3146,7 +3363,7 @@ fn render_tab_context_menu(
                             .size(px(14.))
                             .text_color(theme::chrome_text_secondary()),
                     )
-                    .child("Reconnect"),
+                    .child(i18n::t(lang, MsgKey::CommonReconnect).into_owned()),
             )
         })
         .child(div().w_full().h(px(1.)).my(px(2.)).bg(theme::chrome_divider()))
@@ -3174,7 +3391,7 @@ fn render_tab_context_menu(
                         .size(px(14.))
                         .text_color(theme::chrome_status_stop()),
                 )
-                .child("Disconnect"),
+                .child(i18n::t(lang, MsgKey::CommonDisconnect).into_owned()),
         )
         .into_any_element()
 }
@@ -3188,14 +3405,15 @@ fn render_tab_close_confirm(
     client_w: f32,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let Some(sess) = wb.sessions.iter().find(|s| s.id == session_id) else {
         return div().into_any_element();
     };
     let pop_w = 292.0f32.min(client_w - 16.0);
     let left = clamp_popover_left(anchor_x, pop_w, client_w, false);
-    let reason = wb
+    let reason_key = wb
         .session_has_active_work(session_id)
-        .unwrap_or("active session work");
+        .unwrap_or(MsgKey::ChromeTabsCloseBodyGeneric);
     let sid_confirm = sess.id.clone();
 
     popover_shell("popover-tab-close-confirm", left, pop_w)
@@ -3220,20 +3438,23 @@ fn render_tab_close_confirm(
                         .text_size(px(12.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::chrome_text_primary())
-                        .child(format!("Disconnect {}?", sess.host_name)),
+                        .child(i18n::t_fmt(
+                            lang,
+                            MsgKey::ChromeTabsCloseTitle,
+                            &[("host", sess.host_name.as_str())],
+                        )),
                 ),
         )
         .child(
             div()
                 .text_size(px(12.))
                 .text_color(theme::chrome_text_secondary())
-                .child(format!(
-                    "This session has {reason}. Disconnecting will stop it immediately."
-                )),
+                .child(i18n::t(lang, reason_key).into_owned()),
         )
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_end()
                 .gap(px(6.))
@@ -3255,7 +3476,7 @@ fn render_tab_close_confirm(
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.close_topbar_popovers_and_restore_focus(window, cx);
                         }))
-                        .child("Keep open"),
+                        .child(i18n::t(lang, MsgKey::ChromeTabsCloseKeepOpen).into_owned()),
                 )
                 .child(
                     div()
@@ -3278,7 +3499,7 @@ fn render_tab_close_confirm(
                             this.close_topbar_popovers();
                             this.confirm_close_session_tab(&sid_confirm, window, cx);
                         }))
-                        .child("Stop & Disconnect"),
+                        .child(i18n::t(lang, MsgKey::ChromeTabsCloseStopDisconnect).into_owned()),
                 ),
         )
         .into_any_element()
@@ -3294,6 +3515,7 @@ fn render_clipboard_popover(
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let pop_w = 388.0f32.min(client_w - 16.0);
     let left = clamp_popover_left(anchor_x, pop_w, client_w, true);
     let remote_img_meta = active_info.and_then(|i| i.clipboard_image.clone());
@@ -3319,7 +3541,7 @@ fn render_clipboard_popover(
                         .text_size(px(12.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::chrome_text_primary())
-                        .child("Clipboard Sync"),
+                        .child(i18n::t(lang, MsgKey::ChromeClipTitle).into_owned()),
                 )
                 .child(
                     div()
@@ -3364,11 +3586,17 @@ fn render_clipboard_popover(
                                         } else {
                                             theme::chrome_text_secondary()
                                         })
-                                        .child(if auto_sync {
-                                            "Auto-Sync On"
-                                        } else {
-                                            "Auto-Sync Off"
-                                        }),
+                                        .child(
+                                            i18n::t(
+                                                lang,
+                                                if auto_sync {
+                                                    MsgKey::ChromeClipAutoSyncOn
+                                                } else {
+                                                    MsgKey::ChromeClipAutoSyncOff
+                                                },
+                                            )
+                                            .into_owned(),
+                                        ),
                                 ),
                         )
                         .child(
@@ -3416,7 +3644,7 @@ fn render_clipboard_popover(
                                     .text_size(px(12.))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::chrome_text_primary())
-                                    .child("Synced Clipboard Image"),
+                                    .child(i18n::t(lang, MsgKey::ChromeClipSyncedImage).into_owned()),
                             )
                             .child(
                                 div()
@@ -3429,7 +3657,10 @@ fn render_clipboard_popover(
                                         "{}×{} · {}",
                                         meta.width,
                                         meta.height,
-                                        format_clipboard_bytes(meta.bytes_len)
+                                        format_clipboard_bytes_for_locale(
+                                            meta.bytes_len,
+                                            lang.locale
+                                        )
                                     )),
                             ),
                     )
@@ -3448,7 +3679,7 @@ fn render_clipboard_popover(
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.copy_remote_image_to_local(cx);
                             }))
-                            .child("Copy Image"),
+                            .child(i18n::t(lang, MsgKey::ChromeClipCopyImage).into_owned()),
                     ),
             )
         })
@@ -3457,13 +3688,14 @@ fn render_clipboard_popover(
                 div()
                     .text_size(px(11.))
                     .text_color(theme::chrome_text_disabled())
-                    .child("Image clipboard sync requires VersyxDesk-Host v0.1.8+."),
+                    .child(i18n::t(lang, MsgKey::ChromeClipLegacyImageHint).into_owned()),
             )
         })
         .child(theme::styled_textarea(&wb.clipboard_input, 110., window, cx))
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(4.))
@@ -3483,7 +3715,7 @@ fn render_clipboard_popover(
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.paste_from_local_clipboard(window, cx);
                         }))
-                        .child("Sync Local → PC"),
+                        .child(i18n::t(lang, MsgKey::ChromeClipSyncLocalToPc).into_owned()),
                 )
                 .child(
                     div()
@@ -3501,7 +3733,7 @@ fn render_clipboard_popover(
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.pull_remote_clipboard_to_local(window, cx);
                         }))
-                        .child("Copy Text"),
+                        .child(i18n::t(lang, MsgKey::ChromeClipCopyText).into_owned()),
                 )
                 .child(
                     div()
@@ -3518,7 +3750,7 @@ fn render_clipboard_popover(
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.sync_clipboard_to_remote(window, cx);
                         }))
-                        .child("Push Text"),
+                        .child(i18n::t(lang, MsgKey::ChromeClipPushText).into_owned()),
                 ),
         )
         .into_any_element()
@@ -3530,6 +3762,7 @@ fn render_zones_popover(
     client_w: f32,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let pop_w = 280.0f32.min(client_w - 16.0);
     let left = clamp_popover_left(anchor_x, pop_w, client_w, true);
     let region_count = wb.active_host_regions.len();
@@ -3551,7 +3784,7 @@ fn render_zones_popover(
                         .text_size(px(12.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::chrome_text_primary())
-                        .child("Regions & Zones"),
+                        .child(i18n::t(lang, MsgKey::ChromeZonesTitle).into_owned()),
                 )
                 .child(
                     div()
@@ -3599,11 +3832,17 @@ fn render_zones_popover(
                                 } else {
                                     theme::chrome_text_secondary()
                                 })
-                                .child(if overlays_on {
-                                    "Overlays On"
-                                } else {
-                                    "Overlays Off"
-                                }),
+                                .child(
+                                    i18n::t(
+                                        lang,
+                                        if overlays_on {
+                                            MsgKey::ChromeZonesOverlaysOn
+                                        } else {
+                                            MsgKey::ChromeZonesOverlaysOff
+                                        },
+                                    )
+                                    .into_owned(),
+                                ),
                         ),
                 ),
         )
@@ -3625,7 +3864,7 @@ fn render_zones_popover(
                             div()
                                 .text_size(px(11.5))
                                 .text_color(theme::chrome_text_secondary())
-                                .child("Regions"),
+                                .child(i18n::t(lang, MsgKey::ChromeZonesRegions).into_owned()),
                         )
                         .child(
                             div()
@@ -3649,7 +3888,7 @@ fn render_zones_popover(
                             div()
                                 .text_size(px(11.5))
                                 .text_color(theme::chrome_text_secondary())
-                                .child("No-Click"),
+                                .child(i18n::t(lang, MsgKey::ChromeZonesNoClick).into_owned()),
                         )
                         .child(
                             div()
@@ -3678,6 +3917,7 @@ fn render_zones_popover(
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(8.))
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::sky_bg_hover()))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -3689,13 +3929,17 @@ fn render_zones_popover(
                         }))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(12.))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::sky_200())
-                                .child("+ Draw Saved Region"),
+                                .child(i18n::t(lang, MsgKey::ChromeZonesDrawRegion).into_owned()),
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(10.5))
                                 .text_color(theme::sky_300())
@@ -3715,6 +3959,7 @@ fn render_zones_popover(
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(8.))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgba(0xffd28b36)))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -3726,17 +3971,21 @@ fn render_zones_popover(
                         }))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(12.))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::chrome_status_warning())
-                                .child("+ Draw Protected Zone"),
+                                .child(i18n::t(lang, MsgKey::ChromeZonesDrawProtected).into_owned()),
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(10.5))
                                 .text_color(theme::chrome_status_warning())
-                                .child("No-Click"),
+                                .child(i18n::t(lang, MsgKey::ChromeZonesNoClick).into_owned()),
                         ),
                 ),
         )
@@ -3765,7 +4014,7 @@ fn render_zones_popover(
                     div()
                         .text_size(px(12.))
                         .text_color(theme::chrome_text_secondary())
-                        .child("Manage in Controls"),
+                        .child(i18n::t(lang, MsgKey::ChromeZonesManageControls).into_owned()),
                 )
                 .child(
                     Icon::new(IconName::ChevronRight)
@@ -3783,9 +4032,10 @@ fn render_audio_popover(
     client_w: f32,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let pop_w = 276.0f32.min(client_w - 16.0);
     let left = clamp_popover_left(anchor_x, pop_w, client_w, true);
-    let audio_ui = audio_ui_status(active_info, wb.audio_muted, wb.audio_volume_percent);
+    let audio_ui = audio_ui_status(active_info, wb.audio_muted, wb.audio_volume_percent, lang);
     let pct = wb.audio_volume_percent.min(100);
     let effective_muted = wb.is_active_audio_effectively_muted();
     let fill_frac = if effective_muted {
@@ -3823,7 +4073,7 @@ fn render_audio_popover(
                         .items_center()
                         .gap(px(6.))
                         .child(
-                            Icon::new(if audio_topbar_button_presentation(&audio_ui, pct).0 {
+                            Icon::new(if audio_topbar_button_presentation(&audio_ui, pct, lang).0 {
                                 VersyxIcon::Volume2
                             } else {
                                 VersyxIcon::VolumeX
@@ -3836,7 +4086,7 @@ fn render_audio_popover(
                                 .text_size(px(12.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::chrome_text_primary())
-                                .child("Remote Audio"),
+                                .child(i18n::t(lang, MsgKey::ChromeAudioTitle).into_owned()),
                         ),
                 )
                 .child(
@@ -3848,7 +4098,7 @@ fn render_audio_popover(
                         .font_family(theme::MONO_FONT)
                         .text_size(px(10.5))
                         .text_color(badge_fg)
-                        .child(audio_ui.badge),
+                        .child(audio_ui.badge.clone()),
                 ),
         )
         .when(audio_popover_controls_enabled(active_info, &audio_ui), |col| {
@@ -3965,11 +4215,11 @@ fn render_audio_popover(
                             .gap(px(4.))
                             .children(
                                 [
-                                    ("Mute", 0u8, true),
-                                    ("25%", 25, false),
-                                    ("50%", 50, false),
-                                    ("75%", 75, false),
-                                    ("100%", 100, false),
+                                    (i18n::t(lang, MsgKey::CommonMute).into_owned(), 0u8, true),
+                                    ("25%".to_string(), 25, false),
+                                    ("50%".to_string(), 50, false),
+                                    ("75%".to_string(), 75, false),
+                                    ("100%".to_string(), 100, false),
                                 ]
                                 .into_iter()
                                 .enumerate()
@@ -3981,7 +4231,8 @@ fn render_audio_popover(
                                     };
                                     div()
                                         .id(("audio-preset", ix))
-                                        .flex_1()
+                                        .when(is_mute, |el| el.flex_none().px(px(7.)))
+                                        .when(!is_mute, |el| el.flex_1())
                                         .py(px(4.))
                                         .rounded(px(theme::RADIUS_SM))
                                         .bg(if sel {
@@ -4036,49 +4287,65 @@ fn render_help_popover(
     client_w: f32,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let pop_w = 248.0f32.min(client_w - 16.0);
     let left = clamp_popover_left(anchor_x, pop_w, client_w, true);
     let current_ver = versyxdesk_core::core_version();
     let sel = wb.popover_selected_idx;
 
     let (update_label, update_badge, update_live) = match &wb.update_state {
-        UpdateUiState::Checking => ("Checking for updates…", None, false),
+        UpdateUiState::Checking => (
+            i18n::t(lang, MsgKey::ChromeHelpUpdateChecking).into_owned(),
+            None,
+            false,
+        ),
         UpdateUiState::Available { release } if !wb.is_version_skipped(&release.version) => (
-            "Update available",
+            i18n::t(lang, MsgKey::ChromeHelpUpdateAvailable).into_owned(),
             Some(format!("v{}", release.version)),
             true,
         ),
         UpdateUiState::Downloading { release, .. } => (
-            "Downloading update…",
+            i18n::t(lang, MsgKey::ChromeHelpUpdateDownloading).into_owned(),
             Some(format!("v{}", release.version)),
             false,
         ),
         UpdateUiState::ReadyToInstall { release, .. } => (
-            "Restart to update",
+            i18n::t(lang, MsgKey::ChromeHelpUpdateRestart).into_owned(),
             Some(format!("v{}", release.version)),
             true,
         ),
         UpdateUiState::Installing { release } => (
-            "Installing update…",
+            i18n::t(lang, MsgKey::ChromeHelpUpdateInstalling).into_owned(),
             Some(format!("v{}", release.version)),
             false,
         ),
-        _ => ("Check for updates", None, false),
+        _ => (
+            i18n::t(lang, MsgKey::ChromeHelpUpdateCheck).into_owned(),
+            None,
+            false,
+        ),
     };
 
     let vault_badge = match wb.vault_status.mode {
-        VaultLockMode::DpapiOnly => "DPAPI",
-        VaultLockMode::WindowsHello => "Hello",
-        VaultLockMode::Passphrase => "Pass",
+        VaultLockMode::DpapiOnly => std::borrow::Cow::Borrowed("DPAPI"),
+        VaultLockMode::WindowsHello => i18n::t(lang, MsgKey::ChromeHelpVaultBadgeHello),
+        VaultLockMode::Passphrase => i18n::t(lang, MsgKey::ChromeHelpVaultBadgePass),
     };
     let sandbox_enabled = wb.is_sandbox_enabled();
+
+    #[derive(Clone, Copy)]
+    enum HelpBadgeTone {
+        Neutral,
+        Positive,
+        Warning,
+    }
 
     type HelpRowClick = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>;
     let help_row = |id: &'static str,
                     idx: usize,
                     icon: AnyElement,
-                    title: &'static str,
-                    badge: Option<(&str, bool)>,
+                    title: String,
+                    badge: Option<(&str, HelpBadgeTone)>,
                     trailing_icon: Option<IconName>,
                     tooltip: Option<String>,
                     on_click: HelpRowClick| {
@@ -4121,25 +4388,28 @@ fn render_help_popover(
                             .child(title),
                     ),
             )
-            .when_some(badge, |r, (txt, live)| {
+            .when_some(badge, |r, (txt, tone)| {
+                let (bg, fg) = match tone {
+                    HelpBadgeTone::Positive => (
+                        theme::chrome_status_positive_bg(),
+                        theme::chrome_status_positive(),
+                    ),
+                    HelpBadgeTone::Warning => (
+                        theme::chrome_status_warning_bg(),
+                        theme::chrome_status_warning(),
+                    ),
+                    HelpBadgeTone::Neutral => (theme::bg_pill(), theme::chrome_text_secondary()),
+                };
                 r.child(
                     div()
                         .flex_none()
                         .px(px(5.))
                         .py(px(1.))
                         .rounded(px(theme::RADIUS_XS))
-                        .bg(if live {
-                            theme::chrome_status_positive_bg()
-                        } else {
-                            theme::bg_pill()
-                        })
+                        .bg(bg)
                         .font_family(theme::MONO_FONT)
                         .text_size(px(10.))
-                        .text_color(if live {
-                            theme::chrome_status_positive()
-                        } else {
-                            theme::chrome_text_secondary()
-                        })
+                        .text_color(fg)
                         .child(txt.to_string()),
                 )
             })
@@ -4175,7 +4445,7 @@ fn render_help_popover(
                     .size(px(14.))
                     .text_color(theme::chrome_text_secondary())
                     .into_any_element(),
-                "About & Diagnostics",
+                i18n::t(lang, MsgKey::ChromeHelpAbout).into_owned(),
                 None,
                 None,
                 None,
@@ -4186,7 +4456,7 @@ fn render_help_popover(
                     .size(px(14.))
                     .text_color(theme::chrome_text_secondary())
                     .into_any_element(),
-                "Keyboard Shortcuts",
+                i18n::t(lang, MsgKey::ChromeHelpShortcuts).into_owned(),
                 None,
                 None,
                 None,
@@ -4197,7 +4467,7 @@ fn render_help_popover(
                     .size(px(14.))
                     .text_color(theme::chrome_text_secondary())
                     .into_any_element(),
-                "MCP Quick-Setup",
+                i18n::t(lang, MsgKey::ChromeHelpMcp).into_owned(),
                 None,
                 None,
                 None,
@@ -4208,10 +4478,10 @@ fn render_help_popover(
                     .size(px(14.))
                     .text_color(theme::chrome_text_secondary())
                     .into_any_element(),
-                "Help Guides",
+                i18n::t(lang, MsgKey::ChromeHelpGuides).into_owned(),
                 None,
                 Some(IconName::ExternalLink),
-                Some(help_guides_tooltip()),
+                Some(help_guides_tooltip(lang)),
             ),
             ChromeCommandId::OpenSecurityVault => (
                 "help-vault",
@@ -4219,10 +4489,28 @@ fn render_help_popover(
                     .size(px(14.))
                     .text_color(theme::chrome_text_secondary())
                     .into_any_element(),
-                "Security Vault & Backup",
-                Some((vault_badge, false)),
+                i18n::t(lang, MsgKey::ChromeHelpVault).into_owned(),
+                Some((vault_badge.as_ref(), HelpBadgeTone::Neutral)),
                 None,
                 None,
+            ),
+            ChromeCommandId::OpenLanguagePicker => (
+                "help-language",
+                Icon::new(IconName::Globe)
+                    .size(px(14.))
+                    .text_color(theme::chrome_text_secondary())
+                    .into_any_element(),
+                i18n::t(lang, MsgKey::LangPickerMenuRow).into_owned(),
+                Some((
+                    crate::language_picker::language_badge_code(lang),
+                    if lang.pseudo {
+                        HelpBadgeTone::Warning
+                    } else {
+                        HelpBadgeTone::Neutral
+                    },
+                )),
+                Some(IconName::ChevronRight),
+                Some(i18n::t(lang, MsgKey::LangPickerTriggerTooltip).into_owned()),
             ),
             ChromeCommandId::CheckUpdates => (
                 "help-updates",
@@ -4238,8 +4526,17 @@ fn render_help_popover(
                     theme::chrome_text_secondary()
                 })
                 .into_any_element(),
-                update_label,
-                update_badge.as_deref().map(|b| (b, update_live)),
+                update_label.clone(),
+                update_badge.as_deref().map(|b| {
+                    (
+                        b,
+                        if update_live {
+                            HelpBadgeTone::Positive
+                        } else {
+                            HelpBadgeTone::Neutral
+                        },
+                    )
+                }),
                 None,
                 None,
             ),
@@ -4271,11 +4568,15 @@ fn render_help_popover(
             .size(px(14.))
             .text_color(theme::chrome_text_secondary())
             .into_any_element(),
-            if sandbox_enabled {
-                "Hide Windows Sandbox"
-            } else {
-                "Show Windows Sandbox"
-            },
+            i18n::t(
+                lang,
+                if sandbox_enabled {
+                    MsgKey::ChromeHelpSandboxHide
+                } else {
+                    MsgKey::ChromeHelpSandboxShow
+                },
+            )
+            .into_owned(),
             None,
             None,
             None,
@@ -4297,11 +4598,17 @@ fn render_help_popover(
                 .text_size(px(10.5))
                 .text_color(theme::chrome_text_disabled())
                 .child(format!("VersyxDesk v{current_ver}"))
-                .child(if theme::is_high_contrast_enabled() {
-                    "High Contrast"
-                } else {
-                    "Windows"
-                }),
+                .child(
+                    i18n::t(
+                        lang,
+                        if theme::is_high_contrast_enabled() {
+                            MsgKey::CommonHighContrast
+                        } else {
+                            MsgKey::CommonWindows
+                        },
+                    )
+                    .into_owned(),
+                ),
         )
         .into_any_element()
 }
@@ -4337,6 +4644,7 @@ mod tests {
             Vec::new()
         };
         let input = ChromeLayoutInput {
+            lang: ResolvedLanguage::ENGLISH,
             client_width: width,
             caption_width: WINDOW_CAPTION_WIDTH,
             on_session,
@@ -4377,7 +4685,8 @@ mod tests {
             assert_eq!(cmds[2], ChromeCommandId::OpenHelpMcp);
             assert_eq!(cmds[3], ChromeCommandId::OpenHelpGuides);
             assert_eq!(cmds[4], ChromeCommandId::OpenSecurityVault);
-            assert_eq!(cmds[5], ChromeCommandId::CheckUpdates);
+            assert_eq!(cmds[5], ChromeCommandId::OpenLanguagePicker);
+            assert_eq!(cmds[6], ChromeCommandId::CheckUpdates);
         }
     }
 

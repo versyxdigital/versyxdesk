@@ -9,6 +9,9 @@ use gpui::{
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ElementExt as _, Icon, IconName};
+use versyxdesk_core::i18n::{
+    Locale, MsgKey, ResolvedLanguage, format_date_short, format_decimal, format_integer, t, t_fmt,
+};
 use versyxdesk_core::updater::{
     DEFAULT_RELEASES_PAGE_URL, DownloadProgress, DownloadStage, InstallEligibility, SemVer,
     StagedUpdate, UpdateReleaseInfo,
@@ -26,23 +29,28 @@ pub fn render_update_modal(
         return None;
     }
 
+    let lang = wb.resolved_language;
     let current_ver = versyxdesk_core::core_version();
     let max_modal_h = (f32::from(window.viewport_size().height) - 48.0).clamp(240.0, 620.0);
     let is_installing = matches!(wb.update_state, UpdateUiState::Installing { .. });
-    let header_title = match &wb.update_state {
-        UpdateUiState::Idle | UpdateUiState::Checking => "Checking for Updates",
-        UpdateUiState::UpToDate { .. } => "VersyxDesk Updates",
-        UpdateUiState::Available { .. } => "Update Available",
-        UpdateUiState::Downloading { .. } => "Downloading Update",
-        UpdateUiState::ReadyToInstall { .. } => "Update Ready",
-        UpdateUiState::Installing { .. } => "Installing Update",
-        UpdateUiState::Error { .. } => "Update Error",
-    };
+    let header_title = t(
+        lang,
+        match &wb.update_state {
+            UpdateUiState::Idle | UpdateUiState::Checking => MsgKey::ModalUpdateTitleChecking,
+            UpdateUiState::UpToDate { .. } => MsgKey::ModalUpdateTitleUpToDate,
+            UpdateUiState::Available { .. } => MsgKey::ModalUpdateTitleAvailable,
+            UpdateUiState::Downloading { .. } => MsgKey::ModalUpdateTitleDownloading,
+            UpdateUiState::ReadyToInstall { .. } => MsgKey::ModalUpdateTitleReady,
+            UpdateUiState::Installing { .. } => MsgKey::ModalUpdateTitleInstalling,
+            UpdateUiState::Error { .. } => MsgKey::ModalUpdateTitleError,
+        },
+    )
+    .into_owned();
 
     let (body_el, footer_el) = match &wb.update_state {
-        UpdateUiState::Idle | UpdateUiState::Checking => render_checking_content(cx),
+        UpdateUiState::Idle | UpdateUiState::Checking => render_checking_content(lang, cx),
         UpdateUiState::UpToDate { latest_version } => {
-            render_up_to_date_content(current_ver, latest_version.as_deref(), cx)
+            render_up_to_date_content(lang, current_ver, latest_version.as_deref(), cx)
         }
         UpdateUiState::Available { release } => {
             render_available_content(wb, current_ver, release, cx)
@@ -51,13 +59,13 @@ pub fn render_update_modal(
             release,
             progress,
             save_only,
-        } => render_downloading_content(release, *progress, *save_only, cx),
+        } => render_downloading_content(lang, release, *progress, *save_only, cx),
         UpdateUiState::ReadyToInstall { release, staged } => {
             render_ready_content(wb, release, staged, cx)
         }
-        UpdateUiState::Installing { release } => render_installing_content(release),
+        UpdateUiState::Installing { release } => render_installing_content(lang, release),
         UpdateUiState::Error { message, release } => {
-            render_error_content(message, release.as_ref(), cx)
+            render_error_content(lang, message, release.as_ref(), cx)
         }
     };
 
@@ -201,7 +209,10 @@ pub fn render_update_modal(
     )
 }
 
-fn render_checking_content(cx: &mut Context<VersyxDeskWorkbench>) -> (AnyElement, AnyElement) {
+fn render_checking_content(
+    lang: ResolvedLanguage,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> (AnyElement, AnyElement) {
     let body = div()
         .w_full()
         .px(px(20.))
@@ -221,7 +232,7 @@ fn render_checking_content(cx: &mut Context<VersyxDeskWorkbench>) -> (AnyElement
                 .text_size(px(theme::TEXT_SM))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::text_primary())
-                .child("Checking GitHub Releases for updates…"),
+                .child(t(lang, MsgKey::ModalUpdateCheckingGithub).into_owned()),
         )
         .child(
             div()
@@ -234,17 +245,20 @@ fn render_checking_content(cx: &mut Context<VersyxDeskWorkbench>) -> (AnyElement
 
     let footer = modal_footer()
         .justify_end()
-        .child(ghost_button("um-checking-close", "Close", cx.listener(
-            |this, _, window, cx| {
+        .child(ghost_button(
+            "um-checking-close",
+            t(lang, MsgKey::CommonClose).into_owned(),
+            cx.listener(|this, _, window, cx| {
                 this.close_update_modal(window, cx);
-            },
-        )))
+            }),
+        ))
         .into_any_element();
 
     (body, footer)
 }
 
 fn render_up_to_date_content(
+    lang: ResolvedLanguage,
     current_ver: &str,
     latest_version: Option<&str>,
     cx: &mut Context<VersyxDeskWorkbench>,
@@ -253,8 +267,10 @@ fn render_up_to_date_content(
         let cur = SemVer::parse(current_ver)?;
         let lat = SemVer::parse(lv)?;
         (lat > cur).then(|| {
-            format!(
-                "Tag v{lv} was found on GitHub, but release binaries and SHA256SUMS.txt are not yet published."
+            t_fmt(
+                lang,
+                MsgKey::ModalUpdatePublishingNote,
+                &[("version", lv)],
             )
         })
     });
@@ -289,14 +305,16 @@ fn render_up_to_date_content(
                 .text_size(px(theme::TEXT_BASE))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::text_white())
-                .child("VersyxDesk is up to date"),
+                .child(t(lang, MsgKey::ModalUpdateUpToDateHeading).into_owned()),
         )
         .child(
             div()
                 .text_size(px(theme::TEXT_XS))
                 .text_color(theme::text_muted())
-                .child(format!(
-                    "You are running VersyxDesk v{current_ver}, the latest stable release."
+                .child(t_fmt(
+                    lang,
+                    MsgKey::ModalUpdateUpToDateDetail,
+                    &[("version", current_ver)],
                 )),
         )
         .when_some(publishing_note, |col, note| {
@@ -321,7 +339,7 @@ fn render_up_to_date_content(
         .justify_between()
         .child(ghost_button(
             "um-uptodate-releases",
-            "GitHub Releases ↗",
+            t(lang, MsgKey::ModalUpdateGithubReleasesLink).into_owned(),
             cx.listener(|_this, _, _, cx| {
                 open_safe_url(DEFAULT_RELEASES_PAGE_URL, cx);
             }),
@@ -329,6 +347,7 @@ fn render_up_to_date_content(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(6.))
                 .child(
@@ -343,6 +362,7 @@ fn render_up_to_date_content(
                         .flex()
                         .items_center()
                         .gap(px(6.))
+                        .whitespace_nowrap()
                         .text_size(px(theme::TEXT_XS))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text_primary())
@@ -360,11 +380,11 @@ fn render_up_to_date_content(
                                 .size(px(12.5))
                                 .text_color(theme::text_secondary()),
                         )
-                        .child("Check Again"),
+                        .child(t(lang, MsgKey::ModalUpdateCheckAgain).into_owned()),
                 )
                 .child(ghost_button(
                     "um-uptodate-close",
-                    "Close",
+                    t(lang, MsgKey::CommonClose).into_owned(),
                     cx.listener(|this, _, window, cx| {
                         this.close_update_modal(window, cx);
                     }),
@@ -381,13 +401,15 @@ fn render_available_content(
     release: &UpdateReleaseInfo,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> (AnyElement, AnyElement) {
+    let lang = wb.resolved_language;
     let eligibility_known = wb.install_eligibility.is_some();
     let can_install_in_place = wb
         .install_eligibility
         .as_ref()
         .is_some_and(InstallEligibility::is_supported);
-    let release_date = format_release_date(release.published_at.as_deref());
-    let size_label = (release.asset_size > 0).then(|| format_bytes(release.asset_size));
+    let release_date = format_release_date_for_locale(release.published_at.as_deref(), lang);
+    let size_label =
+        (release.asset_size > 0).then(|| format_bytes_for_locale(release.asset_size, lang));
     let meta_parts: Vec<String> = release_date.into_iter().chain(size_label).collect();
     let meta_text = meta_parts.join(" · ");
 
@@ -403,15 +425,19 @@ fn render_available_content(
     let eligibility_notice = wb
         .install_eligibility
         .as_ref()
-        .and_then(render_eligibility_notice);
+        .and_then(|e| render_eligibility_notice(lang, e));
     let github_url = release.html_url.clone();
-    let skip_label = format!("Skip v{}", release.version);
+    let skip_label = t_fmt(
+        lang,
+        MsgKey::ModalUpdateSkipVersion,
+        &[("version", release.version.as_str())],
+    );
 
     let notes_content = if release.body.trim().is_empty() {
         div()
             .text_size(px(theme::TEXT_XS))
             .text_color(theme::text_dim())
-            .child("No release notes were provided for this version.")
+            .child(t(lang, MsgKey::ModalUpdateNoReleaseNotes).into_owned())
             .into_any_element()
     } else {
         div()
@@ -524,21 +550,34 @@ fn render_available_content(
         // Contextual notices
         .when(can_install_in_place, |col| {
             col.when_some(active_work_warning, |c, summary| {
-                c.child(amber_notice(format!(
-                    "{summary} Installing an update will close active sessions and restart VersyxDesk."
+                c.child(amber_notice(t_fmt(
+                    lang,
+                    MsgKey::ModalUpdateAvailableActiveWork,
+                    &[("summary", summary.as_str())],
                 )))
             })
         })
         .when_some(eligibility_notice, |col, notice| col.child(notice))
         .into_any_element();
 
+    let cta_label = t(
+        lang,
+        if !eligibility_known {
+            MsgKey::ModalUpdateCheckingPermissions
+        } else if can_install_in_place {
+            MsgKey::ModalUpdateDownloadAndUpdate
+        } else {
+            MsgKey::ModalUpdateDownloadSaveExe
+        },
+    )
+    .into_owned();
+
     let footer = modal_footer()
         .justify_between()
-        .flex_wrap()
-        .gap(px(8.))
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(4.))
                 .child(ghost_button(
@@ -550,7 +589,7 @@ fn render_available_content(
                 ))
                 .child(ghost_button(
                     "um-view-github",
-                    "View on GitHub ↗",
+                    t(lang, MsgKey::ModalUpdateViewOnGithub).into_owned(),
                     cx.listener(move |_this, _, _, cx| {
                         open_safe_url(&github_url, cx);
                     }),
@@ -559,11 +598,12 @@ fn render_available_content(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(6.))
                 .child(ghost_button(
                     "um-not-now",
-                    "Not Now",
+                    t(lang, MsgKey::ModalUpdateNotNow).into_owned(),
                     cx.listener(|this, _, window, cx| {
                         this.close_update_modal(window, cx);
                     }),
@@ -589,6 +629,7 @@ fn render_available_content(
                         .items_center()
                         .justify_center()
                         .gap(px(6.))
+                        .whitespace_nowrap()
                         .text_size(px(theme::TEXT_XS))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if eligibility_known {
@@ -616,13 +657,7 @@ fn render_available_content(
                                 .size(px(13.))
                                 .text_color(theme::text_dim())
                         })
-                        .child(if !eligibility_known {
-                            "Checking permissions…"
-                        } else if can_install_in_place {
-                            "Download & Update"
-                        } else {
-                            "Download & Save EXE…"
-                        }),
+                        .child(cta_label),
                 ),
         )
         .into_any_element();
@@ -631,22 +666,17 @@ fn render_available_content(
 }
 
 fn render_downloading_content(
+    lang: ResolvedLanguage,
     release: &UpdateReleaseInfo,
     progress: DownloadProgress,
     save_only: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> (AnyElement, AnyElement) {
     let stage_label = match progress.stage {
-        DownloadStage::FetchingChecksums => "Fetching SHA256SUMS.txt…",
-        DownloadStage::DownloadingBinary => {
-            if save_only {
-                "Downloading verified executable…"
-            } else {
-                "Downloading VersyxDesk update…"
-            }
+        DownloadStage::DownloadingBinary if save_only => {
+            t(lang, MsgKey::ModalUpdateStageDownloadingSaveOnly).into_owned()
         }
-        DownloadStage::VerifyingChecksum => "Verifying Windows PE header & SHA-256 checksum…",
-        DownloadStage::ReadyToInstall => "Finalizing verified package…",
+        stage => stage.localized_label(lang).into_owned(),
     };
 
     let ratio = match progress.stage {
@@ -663,16 +693,28 @@ fn render_downloading_content(
     let bytes_label = match progress.total_bytes {
         Some(total) if total > 0 => {
             let pct = ((progress.downloaded_bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
-            format!(
-                "{} / {} ({pct:.0}%)",
-                format_bytes(progress.downloaded_bytes),
-                format_bytes(total)
+            let dl = format_bytes_for_locale(progress.downloaded_bytes, lang);
+            let tot = format_bytes_for_locale(total, lang);
+            let pct_str = format_integer(lang.locale, pct.round() as u64);
+            t_fmt(
+                lang,
+                MsgKey::ModalUpdateProgressRatio,
+                &[
+                    ("downloaded", dl.as_str()),
+                    ("total", tot.as_str()),
+                    ("percent", pct_str.as_str()),
+                ],
             )
         }
         _ if progress.downloaded_bytes > 0 => {
-            format!("{} downloaded", format_bytes(progress.downloaded_bytes))
+            let dl = format_bytes_for_locale(progress.downloaded_bytes, lang);
+            t_fmt(
+                lang,
+                MsgKey::ModalUpdateProgressDownloaded,
+                &[("downloaded", dl.as_str())],
+            )
         }
-        _ => "Preparing download…".to_string(),
+        _ => t(lang, MsgKey::ModalUpdateProgressPreparing).into_owned(),
     };
 
     let body = div()
@@ -701,6 +743,7 @@ fn render_downloading_content(
                         )
                         .child(
                             div()
+                                .min_w_0()
                                 .truncate()
                                 .text_size(px(theme::TEXT_SM))
                                 .font_weight(FontWeight::MEDIUM)
@@ -756,19 +799,25 @@ fn render_downloading_content(
                         .font_family(theme::MONO_FONT)
                         .text_size(px(theme::TEXT_XS))
                         .text_color(theme::text_muted())
-                        .child(release.asset_name.clone())
-                        .child(bytes_label),
+                        .child(div().min_w_0().truncate().child(release.asset_name.clone()))
+                        .child(div().flex_none().child(bytes_label)),
                 ),
         )
         .child(
             div()
                 .text_size(px(theme::TEXT_XS))
                 .text_color(theme::text_dim())
-                .child(if save_only {
-                    "Verifying SHA-256 against GitHub Releases before saving to your chosen folder."
-                } else {
-                    "Verifying SHA-256 against GitHub Releases. Nothing will restart until you confirm."
-                }),
+                .child(
+                    t(
+                        lang,
+                        if save_only {
+                            MsgKey::ModalUpdateVerifySaveOnlyHint
+                        } else {
+                            MsgKey::ModalUpdateVerifyInPlaceHint
+                        },
+                    )
+                    .into_owned(),
+                ),
         )
         .into_any_element();
 
@@ -776,7 +825,7 @@ fn render_downloading_content(
         .justify_end()
         .child(ghost_button(
             "um-cancel-download",
-            "Cancel",
+            t(lang, MsgKey::CommonCancel).into_owned(),
             cx.listener(|this, _, _, cx| {
                 this.cancel_update_download(cx);
             }),
@@ -792,6 +841,7 @@ fn render_ready_content(
     staged: &StagedUpdate,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> (AnyElement, AnyElement) {
+    let lang = wb.resolved_language;
     let can_install_in_place = wb
         .install_eligibility
         .as_ref()
@@ -800,7 +850,7 @@ fn render_ready_content(
     let eligibility_notice = wb
         .install_eligibility
         .as_ref()
-        .and_then(render_eligibility_notice);
+        .and_then(|e| render_eligibility_notice(lang, e));
     let short_hash = short_sha256_preview(&staged.sha256_hex);
 
     let body = div()
@@ -838,7 +888,7 @@ fn render_ready_content(
                                 .text_size(px(theme::TEXT_SM))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::signal_live_text())
-                                .child("SHA-256 checksum verified"),
+                                .child(t(lang, MsgKey::ModalUpdateChecksumVerified).into_owned()),
                         )
                         .child(
                             div()
@@ -850,7 +900,7 @@ fn render_ready_content(
                                 .child(format!(
                                     "v{} · {} · {}",
                                     release.version,
-                                    format_bytes(staged.size_bytes),
+                                    format_bytes_for_locale(staged.size_bytes, lang),
                                     short_hash
                                 )),
                         ),
@@ -861,16 +911,19 @@ fn render_ready_content(
                 div()
                     .text_size(px(theme::TEXT_XS))
                     .text_color(theme::text_muted())
-                    .child(format!(
-                        "{} is verified and staged locally. Click Install & Restart Now to replace the executable and relaunch VersyxDesk.",
-                        release.asset_name
+                    .child(t_fmt(
+                        lang,
+                        MsgKey::ModalUpdateReadyStagedDesc,
+                        &[("asset", release.asset_name.as_str())],
                     )),
             )
         })
         .when(can_install_in_place, |col| {
             col.when_some(active_work_warning, |c, summary| {
-                c.child(amber_notice(format!(
-                    "{summary} Installing now will stop running tasks and disconnect active remote sessions."
+                c.child(amber_notice(t_fmt(
+                    lang,
+                    MsgKey::ModalUpdateReadyActiveWork,
+                    &[("summary", summary.as_str())],
                 )))
             })
         })
@@ -880,17 +933,16 @@ fn render_ready_content(
     let footer = if can_install_in_place {
         modal_footer()
             .justify_end()
-            .gap(px(8.))
             .child(ghost_button(
                 "um-ready-later",
-                "Later",
+                t(lang, MsgKey::ModalUpdateLater).into_owned(),
                 cx.listener(|this, _, window, cx| {
                     this.close_update_modal(window, cx);
                 }),
             ))
             .child(primary_button(
                 "um-install-restart",
-                "Install & Restart Now",
+                t(lang, MsgKey::ModalUpdateInstallRestartNow).into_owned(),
                 cx.listener(|this, _, window, cx| {
                     this.install_staged_update_and_restart(window, cx);
                 }),
@@ -899,17 +951,16 @@ fn render_ready_content(
     } else {
         modal_footer()
             .justify_end()
-            .gap(px(8.))
             .child(ghost_button(
                 "um-ready-close",
-                "Close",
+                t(lang, MsgKey::CommonClose).into_owned(),
                 cx.listener(|this, _, window, cx| {
                     this.close_update_modal(window, cx);
                 }),
             ))
             .child(primary_button(
                 "um-save-verified-exe",
-                "Save Verified EXE…",
+                t(lang, MsgKey::ModalUpdateSaveVerifiedExe).into_owned(),
                 cx.listener(|this, _, _, cx| {
                     this.save_verified_update_as(cx);
                 }),
@@ -920,7 +971,10 @@ fn render_ready_content(
     (body, footer)
 }
 
-fn render_installing_content(release: &UpdateReleaseInfo) -> (AnyElement, AnyElement) {
+fn render_installing_content(
+    lang: ResolvedLanguage,
+    release: &UpdateReleaseInfo,
+) -> (AnyElement, AnyElement) {
     let body = div()
         .w_full()
         .px(px(20.))
@@ -940,14 +994,18 @@ fn render_installing_content(release: &UpdateReleaseInfo) -> (AnyElement, AnyEle
                 .text_size(px(theme::TEXT_SM))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::text_white())
-                .child("Replacing executable and restarting VersyxDesk…"),
+                .child(t(lang, MsgKey::ModalUpdateReplacingRestarting).into_owned()),
         )
         .child(
             div()
                 .font_family(theme::MONO_FONT)
                 .text_size(px(theme::TEXT_XS))
                 .text_color(theme::text_dim())
-                .child(format!("Applying v{}", release.version)),
+                .child(t_fmt(
+                    lang,
+                    MsgKey::ModalUpdateApplyingVersion,
+                    &[("version", release.version.as_str())],
+                )),
         )
         .into_any_element();
 
@@ -968,7 +1026,7 @@ fn render_installing_content(release: &UpdateReleaseInfo) -> (AnyElement, AnyEle
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::text_dim())
                 .cursor_default()
-                .child("Installing…"),
+                .child(t(lang, MsgKey::ModalUpdateInstallingEllipsis).into_owned()),
         )
         .into_any_element();
 
@@ -976,6 +1034,7 @@ fn render_installing_content(release: &UpdateReleaseInfo) -> (AnyElement, AnyEle
 }
 
 fn render_error_content(
+    lang: ResolvedLanguage,
     message: &str,
     release: Option<&UpdateReleaseInfo>,
     cx: &mut Context<VersyxDeskWorkbench>,
@@ -1020,7 +1079,7 @@ fn render_error_content(
             div()
                 .text_size(px(theme::TEXT_XS))
                 .text_color(theme::text_muted())
-                .child("You can retry or download the release directly from GitHub Releases."),
+                .child(t(lang, MsgKey::ModalUpdateErrorHint).into_owned()),
         )
         .into_any_element();
 
@@ -1028,7 +1087,7 @@ fn render_error_content(
         .justify_between()
         .child(ghost_button(
             "um-err-releases",
-            "GitHub Releases ↗",
+            t(lang, MsgKey::ModalUpdateGithubReleasesLink).into_owned(),
             cx.listener(move |_this, _, _, cx| {
                 open_safe_url(&releases_url, cx);
             }),
@@ -1036,18 +1095,19 @@ fn render_error_content(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(6.))
                 .child(ghost_button(
                     "um-err-close",
-                    "Close",
+                    t(lang, MsgKey::CommonClose).into_owned(),
                     cx.listener(|this, _, window, cx| {
                         this.close_update_modal(window, cx);
                     }),
                 ))
                 .child(primary_button(
                     "um-err-retry",
-                    "Retry",
+                    t(lang, MsgKey::CommonRetry).into_owned(),
                     cx.listener(|this, _, _, cx| {
                         this.retry_from_update_error(cx);
                     }),
@@ -1058,7 +1118,10 @@ fn render_error_content(
     (body, footer)
 }
 
-fn render_eligibility_notice(eligibility: &InstallEligibility) -> Option<AnyElement> {
+fn render_eligibility_notice(
+    lang: ResolvedLanguage,
+    eligibility: &InstallEligibility,
+) -> Option<AnyElement> {
     match eligibility {
         InstallEligibility::Supported { .. } => None,
         InstallEligibility::CargoCheckout { .. } => Some(
@@ -1085,9 +1148,7 @@ fn render_eligibility_notice(eligibility: &InstallEligibility) -> Option<AnyElem
                         .min_w_0()
                         .text_size(px(theme::TEXT_XS))
                         .text_color(theme::text_secondary())
-                        .child(
-                            "Running from a Cargo development build — in-place replacement is disabled to protect your workspace. You can still download and save a SHA-256 verified release EXE.",
-                        ),
+                        .child(t(lang, MsgKey::ModalUpdateEligibilityCargoCheckout).into_owned()),
                 )
                 .into_any_element(),
         ),
@@ -1096,8 +1157,10 @@ fn render_eligibility_notice(eligibility: &InstallEligibility) -> Option<AnyElem
                 .parent()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| exe_path.display().to_string());
-            Some(amber_notice(format!(
-                "Install folder is read-only ({folder}). Download and save the SHA-256 verified EXE, then replace VersyxDesk.exe with administrator permissions."
+            Some(amber_notice(t_fmt(
+                lang,
+                MsgKey::ModalUpdateEligibilityReadOnlyDir,
+                &[("folder", folder.as_str())],
             )))
         }
         InstallEligibility::UnsupportedPlatform => Some(
@@ -1125,7 +1188,7 @@ fn render_eligibility_notice(eligibility: &InstallEligibility) -> Option<AnyElem
                         .text_size(px(theme::TEXT_XS))
                         .text_color(theme::text_secondary())
                         .child(
-                            "In-place executable self-update is only available on Windows. You can download and save the verified release package manually.",
+                            t(lang, MsgKey::ModalUpdateEligibilityUnsupportedPlatform).into_owned(),
                         ),
                 )
                 .into_any_element(),
@@ -1171,7 +1234,9 @@ fn modal_footer() -> gpui::Div {
         .border_color(theme::border_hairline())
         .bg(theme::bg_composer())
         .flex()
+        .flex_wrap()
         .items_center()
+        .gap(px(8.))
 }
 
 fn ghost_button(
@@ -1187,6 +1252,7 @@ fn ghost_button(
         .flex()
         .items_center()
         .justify_center()
+        .whitespace_nowrap()
         .text_size(px(theme::TEXT_XS))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme::text_secondary())
@@ -1198,7 +1264,7 @@ fn ghost_button(
 
 fn primary_button(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
@@ -1212,6 +1278,7 @@ fn primary_button(
         .flex()
         .items_center()
         .justify_center()
+        .whitespace_nowrap()
         .text_size(px(theme::TEXT_XS))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme::text_white())
@@ -1221,7 +1288,7 @@ fn primary_button(
                 .border_color(theme::btn_primary_border_hover())
         })
         .on_click(on_click)
-        .child(label)
+        .child(label.into())
 }
 
 fn open_safe_url(raw: &str, cx: &mut App) {
@@ -1232,28 +1299,44 @@ fn open_safe_url(raw: &str, cx: &mut App) {
     }
 }
 
-fn format_bytes(bytes: u64) -> String {
+fn format_bytes_for_locale(bytes: u64, lang: ResolvedLanguage) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     if bytes as f64 >= MB {
-        format!("{:.1} MB", bytes as f64 / MB)
+        format!("{} MB", format_decimal(lang.locale, bytes as f64 / MB, 1))
     } else if bytes as f64 >= KB {
-        format!("{:.1} KB", bytes as f64 / KB)
+        format!("{} KB", format_decimal(lang.locale, bytes as f64 / KB, 1))
     } else {
-        format!("{bytes} B")
+        format!("{} B", format_integer(lang.locale, bytes))
     }
 }
 
-fn format_release_date(published_at: Option<&str>) -> Option<String> {
+#[cfg(test)]
+fn format_bytes(bytes: u64) -> String {
+    format_bytes_for_locale(bytes, ResolvedLanguage::ENGLISH)
+}
+
+fn format_release_date_for_locale(
+    published_at: Option<&str>,
+    lang: ResolvedLanguage,
+) -> Option<String> {
     let raw = published_at?.trim();
     if raw.is_empty() {
         return None;
     }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
-        return Some(dt.format("%b %d, %Y").to_string());
+        if lang.locale == Locale::En {
+            return Some(dt.format("%b %d, %Y").to_string());
+        }
+        return Some(format_date_short(lang.locale, dt.date_naive()));
     }
     let date_prefix = raw.split('T').next().unwrap_or(raw).trim();
     (!date_prefix.is_empty()).then(|| date_prefix.to_string())
+}
+
+#[cfg(test)]
+fn format_release_date(published_at: Option<&str>) -> Option<String> {
+    format_release_date_for_locale(published_at, ResolvedLanguage::ENGLISH)
 }
 
 fn short_sha256_preview(hex: &str) -> String {
@@ -1288,6 +1371,21 @@ mod tests {
         );
         assert_eq!(format_release_date(Some("   ")), None);
         assert_eq!(format_release_date(None), None);
+    }
+
+    #[test]
+    fn format_bytes_and_release_date_respect_locale() {
+        let de = ResolvedLanguage::new(Locale::De);
+        let ja = ResolvedLanguage::new(Locale::Ja);
+        assert_eq!(format_bytes_for_locale(1536, de), "1,5 KB");
+        assert_eq!(
+            format_release_date_for_locale(Some("2026-04-12T18:30:00Z"), de).as_deref(),
+            Some("12.04.2026")
+        );
+        assert_eq!(
+            format_release_date_for_locale(Some("2026-04-12T18:30:00Z"), ja).as_deref(),
+            Some("2026/04/12")
+        );
     }
 
     #[test]

@@ -4125,6 +4125,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
             probe_host_reachability: true,
             mission_control_group_by_tag: false,
+            language: versyxdesk_core::i18n::LanguagePreference::System,
         }
     );
     assert_eq!(
@@ -4143,6 +4144,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
             probe_host_reachability: true,
             mission_control_group_by_tag: false,
+            language: versyxdesk_core::i18n::LanguagePreference::System,
         }
     );
 
@@ -4164,6 +4166,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
             probe_host_reachability: true,
             mission_control_group_by_tag: false,
+            language: versyxdesk_core::i18n::LanguagePreference::System,
         }
     );
 
@@ -4184,6 +4187,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
             probe_host_reachability: true,
             mission_control_group_by_tag: false,
+            language: versyxdesk_core::i18n::LanguagePreference::System,
         }
     );
     assert_eq!(
@@ -4202,6 +4206,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
             probe_host_reachability: true,
             mission_control_group_by_tag: false,
+            language: versyxdesk_core::i18n::LanguagePreference::System,
         }
     );
     assert!(
@@ -4230,6 +4235,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
             probe_host_reachability: true,
             mission_control_group_by_tag: false,
+            language: versyxdesk_core::i18n::LanguagePreference::System,
         }
     );
     let reloaded2 = ConfigStore::new_at(tmp_dir.clone());
@@ -4249,6 +4255,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
             probe_host_reachability: true,
             mission_control_group_by_tag: false,
+            language: versyxdesk_core::i18n::LanguagePreference::System,
         }
     );
 
@@ -4277,6 +4284,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
             probe_host_reachability: true,
             mission_control_group_by_tag: false,
+            language: versyxdesk_core::i18n::LanguagePreference::System,
         }
     );
 
@@ -4304,6 +4312,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
             probe_host_reachability: true,
             mission_control_group_by_tag: false,
+            language: versyxdesk_core::i18n::LanguagePreference::System,
         }
     );
 
@@ -4336,6 +4345,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
             probe_host_reachability: true,
             mission_control_group_by_tag: false,
+            language: versyxdesk_core::i18n::LanguagePreference::System,
         }
     );
     assert!(!malformed_ui_store.get_update_preferences().check_on_launch);
@@ -4367,6 +4377,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             pinch_gesture_mode: versyxdesk_core::types::PinchGestureMode::CtrlWheel,
             probe_host_reachability: true,
             mission_control_group_by_tag: false,
+            language: versyxdesk_core::i18n::LanguagePreference::System,
         }
     );
     let sandbox_count = restore_store
@@ -36416,4 +36427,218 @@ async fn native_v2_file_transfer_dismiss_clear_rest_and_csrf_guard_e2e() {
     CONFIG_STORE.delete_host(&host_id);
     mock_host.abort();
     let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn test_m21_config_store_and_backup_language_persistence() {
+    use versyxdesk_core::i18n::{LanguagePreference, Locale};
+    use versyxdesk_core::store::backup::{
+        BackupExportOptions, BackupImportMode, decrypt_and_preview_backup, export_backup_bytes,
+    };
+
+    let dir_a = std::env::temp_dir().join(format!(
+        "versyxdesk-m21-cfg-a-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let dir_b = std::env::temp_dir().join(format!(
+        "versyxdesk-m21-cfg-b-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+
+    let store_a = ConfigStore::new_at(dir_a.clone());
+    assert_eq!(store_a.get_ui_preferences().language, LanguagePreference::System);
+
+    let updated = store_a.set_language(LanguagePreference::Locale(Locale::Ja));
+    assert_eq!(updated.language, LanguagePreference::Locale(Locale::Ja));
+    drop(store_a);
+
+    // Reload from disk preserves `ja`.
+    let reloaded = ConfigStore::new_at(dir_a.clone());
+    assert_eq!(
+        reloaded.get_ui_preferences().language,
+        LanguagePreference::Locale(Locale::Ja)
+    );
+
+    // Export `.vxdbackup` with `Locale::Ja` and import into a fresh store.
+    let opts = BackupExportOptions {
+        include_host_secrets: false,
+        include_ai_providers: false,
+        include_playbooks: false,
+        include_preferences: true,
+    };
+    let backup_bytes = export_backup_bytes(&reloaded, &opts, "StrongBackupPass#2026!").unwrap();
+    let store_b = ConfigStore::new_at(dir_b.clone());
+    let decrypted =
+        decrypt_and_preview_backup(&store_b, &backup_bytes, "StrongBackupPass#2026!").unwrap();
+    assert_eq!(
+        decrypted.payload.ui.as_ref().map(|u| u.language),
+        Some(LanguagePreference::Locale(Locale::Ja))
+    );
+    store_b
+        .apply_backup(decrypted.payload, BackupImportMode::Merge)
+        .unwrap();
+    assert_eq!(
+        store_b.get_ui_preferences().language,
+        LanguagePreference::Locale(Locale::Ja)
+    );
+
+    // Exporting dev-only `Pseudo` sanitizes to `System` inside portable `.vxdbackup`.
+    reloaded.set_language(LanguagePreference::Pseudo);
+    let pseudo_backup = export_backup_bytes(&reloaded, &opts, "StrongBackupPass#2026!").unwrap();
+    let dec_pseudo =
+        decrypt_and_preview_backup(&store_b, &pseudo_backup, "StrongBackupPass#2026!").unwrap();
+    assert_eq!(
+        dec_pseudo.payload.ui.as_ref().map(|u| u.language),
+        Some(LanguagePreference::System)
+    );
+
+    // Unknown language tags in disk `config.json` fall back safely to `System`.
+    let cfg_path = dir_a.join("config.json");
+    let mut disk_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    disk_val["ui"]["language"] = serde_json::Value::String("xx-UNKNOWN".into());
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&disk_val).unwrap()).unwrap();
+    let fallback_store = ConfigStore::new_at(dir_a.clone());
+    assert_eq!(
+        fallback_store.get_ui_preferences().language,
+        LanguagePreference::System
+    );
+
+    // Release-mode semantics reject/strip `Pseudo` deterministically even inside debug test builds.
+    assert_eq!(
+        LanguagePreference::Pseudo.normalize_for_runtime(false),
+        LanguagePreference::System
+    );
+    assert_eq!(
+        LanguagePreference::Pseudo.normalize_for_runtime(true),
+        LanguagePreference::Pseudo
+    );
+    assert!(LanguagePreference::Pseudo.validate_for_write(false).is_err());
+    assert_eq!(
+        LanguagePreference::Locale(Locale::De).validate_for_write(false),
+        Ok(LanguagePreference::Locale(Locale::De))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[tokio::test]
+async fn test_m21_http_config_ui_language_endpoints_and_security_guards() {
+    use reqwest::StatusCode;
+    use versyxdesk_core::i18n::{LanguagePreference, Locale};
+
+    struct LangHttpGuard {
+        prev_lang: LanguagePreference,
+        handle: Option<versyxdesk_core::server::ServerHandle>,
+    }
+    impl Drop for LangHttpGuard {
+        fn drop(&mut self) {
+            CONFIG_STORE.set_language(self.prev_lang);
+            if let Some(h) = self.handle.take() {
+                h.shutdown();
+            }
+        }
+    }
+
+    let prev_lang = CONFIG_STORE.get_ui_preferences().language;
+    let handle = start_server("127.0.0.1", 0, None).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", handle.local_addr.port());
+    let _guard = LangHttpGuard {
+        prev_lang,
+        handle: Some(handle),
+    };
+    let client = reqwest::Client::new();
+
+    // 1. GET /api/config returns SanitizedConfig with ui.language and omits hosts & raw secrets.
+    let get_resp = client.get(format!("{base}/api/config")).send().await.unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_json: serde_json::Value = get_resp.json().await.unwrap();
+    assert!(get_json["ui"]["language"].is_string());
+    assert!(get_json.get("hosts").is_none(), "GET /api/config must not expose hosts array");
+    assert!(
+        get_json["providers"]["anthropic"].get("apiKey").is_none(),
+        "GET /api/config must mask provider secrets (no raw apiKey)"
+    );
+    assert!(
+        get_json["providers"]["gemini"].get("apiKey").is_none(),
+        "GET /api/config must mask Gemini apiKey"
+    );
+
+    // 2. PUT /api/config/ui updates language cleanly.
+    let put_resp = client
+        .put(format!("{base}/api/config/ui"))
+        .json(&json!({ "language": "pt-BR" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let put_json: serde_json::Value = put_resp.json().await.unwrap();
+    assert_eq!(put_json["ui"]["language"], "pt-BR");
+    assert_eq!(put_json["config"]["ui"]["language"], "pt-BR");
+    assert_eq!(
+        CONFIG_STORE.get_ui_preferences().language,
+        LanguagePreference::Locale(Locale::PtBr)
+    );
+
+    // 3. Invalid language tag, unknown fields (400), and > 16 KiB body (413) are rejected.
+    let bad_lang = client
+        .put(format!("{base}/api/config/ui"))
+        .json(&json!({ "language": "xx-INVALID" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_lang.status(), StatusCode::BAD_REQUEST);
+
+    let bad_field = client
+        .put(format!("{base}/api/config/ui"))
+        .json(&json!({ "unknownField": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_field.status(), StatusCode::BAD_REQUEST);
+
+    let oversized = format!(r#"{{"language":"{}"}}"#, "a".repeat(20 * 1024));
+    let too_big = client
+        .put(format!("{base}/api/config/ui"))
+        .header("Content-Type", "application/json")
+        .body(oversized)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 4. Cross-origin Origin header blocked on PUT /api/config/ui (CSRF protection).
+    let csrf = client
+        .put(format!("{base}/api/config/ui"))
+        .header("Origin", "https://evil.example")
+        .json(&json!({ "language": "en" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf.status(), StatusCode::FORBIDDEN);
+
+    // 5. Non-loopback Host header blocked on GET /api/config (DNS rebinding protection).
+    let dns = client
+        .get(format!("{base}/api/config"))
+        .header("Host", "evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dns.status(), StatusCode::FORBIDDEN);
+
+    // 6. MCP tool count remains strictly 25 (zero MCP exposure for language/config mutation).
+    let mcp_resp = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_resp.status(), StatusCode::OK);
+    let mcp_json: serde_json::Value = mcp_resp.json().await.unwrap();
+    assert_eq!(mcp_json["result"]["tools"].as_array().unwrap().len(), 25);
 }

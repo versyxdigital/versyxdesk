@@ -167,6 +167,11 @@ pub struct HostSnapshot {
     pub scoped_tokens: Vec<ScopedTokenDto>,
     #[serde(default)]
     pub recent_sessions: Vec<SessionAuditEntry>,
+    #[serde(
+        default,
+        deserialize_with = "versyxdesk_core::i18n::deserialize_language_preference_or_default"
+    )]
+    pub language: versyxdesk_core::i18n::LanguagePreference,
 }
 
 impl HostSnapshot {
@@ -244,6 +249,7 @@ impl HostSnapshot {
             clients,
             scoped_tokens: shared.scoped_tokens_snapshot(),
             recent_sessions: shared.recent_audit_sessions_snapshot(MAX_SNAPSHOT_AUDIT_ENTRIES),
+            language: shared.current_language(),
         }
     }
 
@@ -313,6 +319,9 @@ pub enum IpcRequest {
         max_bytes: usize,
     },
     ClearLog,
+    SetLanguage {
+        language: versyxdesk_core::i18n::LanguagePreference,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -564,6 +573,13 @@ fn dispatch_ipc_request(shared: &SharedHostState, req: IpcRequest) -> IpcRespons
             Err(err) => IpcResponse::Error {
                 message: format!("Failed clearing host log: {err}"),
             },
+        },
+        IpcRequest::SetLanguage { language } => match shared.set_language(language) {
+            Ok(_) => IpcResponse::State {
+                snapshot: Box::new(HostSnapshot::from_shared(shared)),
+                message: None,
+            },
+            Err(err) => IpcResponse::Error { message: err },
         },
     }
 }
@@ -2390,5 +2406,123 @@ mod tests {
             other => panic!("expected Log on ReadLog after ClearLog, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&tmp_log_dir);
+    }
+
+    #[test]
+    fn ipc_set_language_and_backwards_compatible_snapshot() {
+        use versyxdesk_core::i18n::{LanguagePreference, Locale};
+        use versyxdesk_core::store::vault::{DPAPI_PREFIX, dpapi_supported};
+
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "versyxdesk-ipc-lang-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let _cleanup = TempDirGuard(tmp_dir.clone());
+
+        let mut fixture = SharedHostState::new_test_fixture();
+        fixture.data_dir = tmp_dir.clone();
+        fixture.persist_config = true;
+
+        // Default is System.
+        assert_eq!(fixture.current_language(), LanguagePreference::System);
+        assert_eq!(
+            HostSnapshot::from_shared(&fixture).language,
+            LanguagePreference::System
+        );
+
+        // Framed SetLanguage IPC updates snapshot & persists host.json cleanly.
+        let set_bytes = encode_framed_json(
+            &IpcRequest::SetLanguage {
+                language: LanguagePreference::Locale(Locale::De),
+            },
+            MAX_IPC_REQUEST_BYTES,
+        )
+        .unwrap();
+        let set_dec: IpcRequest = decode_framed_json(&set_bytes, MAX_IPC_REQUEST_BYTES).unwrap();
+        match dispatch_ipc_request(&fixture, set_dec) {
+            IpcResponse::State { snapshot, .. } => {
+                assert_eq!(snapshot.language, LanguagePreference::Locale(Locale::De));
+            }
+            other => panic!("expected State on SetLanguage, got {other:?}"),
+        }
+
+        // Verify persisted host.json stores "de", DPAPI-seals the token on Windows, and never
+        // writes the plaintext fixture token.
+        let saved_raw = std::fs::read_to_string(tmp_dir.join("host.json")).unwrap();
+        let saved_json: serde_json::Value = serde_json::from_str(&saved_raw).unwrap();
+        assert_eq!(saved_json["language"], "de");
+        let saved_token = saved_json["token"].as_str().unwrap_or("");
+        assert!(!saved_token.is_empty());
+        if dpapi_supported() {
+            assert!(
+                saved_token.starts_with(DPAPI_PREFIX),
+                "host.json token must stay DPAPI-sealed after set_language"
+            );
+            assert!(
+                !saved_raw.contains("VXD-DEMO-1111-2222-3333"),
+                "plaintext token must never appear in host.json"
+            );
+        }
+
+        // Reloading via `load_or_create_host_config` preserves `"de"` and token, and malformed
+        // `"language"` falls back cleanly to `System` without rotating the token.
+        let cli = crate::parse_cli_args_from(std::iter::empty::<String>());
+        let reloaded = crate::load_or_create_host_config(&tmp_dir, &cli).unwrap();
+        assert_eq!(reloaded.language, LanguagePreference::Locale(Locale::De));
+        assert_eq!(reloaded.token, "VXD-DEMO-1111-2222-3333");
+
+        let mut corrupt_lang_json = saved_json.clone();
+        corrupt_lang_json["language"] = serde_json::Value::String("xx-CORRUPT".into());
+        std::fs::write(
+            tmp_dir.join("host.json"),
+            serde_json::to_string_pretty(&corrupt_lang_json).unwrap(),
+        )
+        .unwrap();
+        let fallback_loaded = crate::load_or_create_host_config(&tmp_dir, &cli).unwrap();
+        assert_eq!(fallback_loaded.language, LanguagePreference::System);
+        assert_eq!(
+            fallback_loaded.token, "VXD-DEMO-1111-2222-3333",
+            "unknown language tag must never trigger token rotation"
+        );
+
+        // Disk persistence failure rolls back both `config_snapshot.language` and `self.language`.
+        let blocking_file = tmp_dir.join("not-a-directory");
+        std::fs::write(&blocking_file, b"x").unwrap();
+        fixture.data_dir = blocking_file;
+        let err = fixture
+            .set_language(LanguagePreference::Locale(Locale::Ja))
+            .expect_err("persisting under a regular file must fail");
+        assert!(err.contains("Failed saving host.json"), "got: {err}");
+        assert_eq!(
+            fixture.current_language(),
+            LanguagePreference::Locale(Locale::De),
+            "in-memory language must roll back on disk failure"
+        );
+        assert_eq!(
+            fixture.config_snapshot.lock().unwrap().language,
+            LanguagePreference::Locale(Locale::De),
+            "config_snapshot.language must roll back on disk failure"
+        );
+
+        // Backwards-compatible HostSnapshot JSON without `language` or with unknown tag -> System.
+        let mut legacy_val = serde_json::to_value(HostSnapshot::from_shared(&fixture)).unwrap();
+        let obj = legacy_val.as_object_mut().unwrap();
+        obj.remove("language");
+        let legacy_snap: HostSnapshot = serde_json::from_value(legacy_val.clone()).unwrap();
+        assert_eq!(legacy_snap.language, LanguagePreference::System);
+
+        legacy_val["language"] = serde_json::Value::String("xx-FUTURE".into());
+        let future_snap: HostSnapshot = serde_json::from_value(legacy_val).unwrap();
+        assert_eq!(future_snap.language, LanguagePreference::System);
     }
 }

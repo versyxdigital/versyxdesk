@@ -324,17 +324,11 @@ pub fn validate_canonical_english_catalog(en_json: &str) -> Result<BTreeMap<Stri
     Ok(parsed)
 }
 
-/// Validates a non-English locale catalog JSON against the canonical English catalog:
-/// - Exact key bijection (zero missing keys, zero orphan keys, zero duplicates)
-/// - Entry kind parity (`Text` vs `Plural`)
-/// - Exact placeholder-set parity across every text and plural variant
-/// - Complete required CLDR plural categories for `locale` (`one`/`few`/`many`/`other` as applicable)
-pub fn validate_locale_parity(
+fn validate_locale_parity_map(
     en_catalog: &BTreeMap<String, CatalogEntry>,
     locale: Locale,
-    locale_json: &str,
+    target: &BTreeMap<String, CatalogEntry>,
 ) -> Result<(), String> {
-    let target = parse_catalog_json(locale_json)?;
     let tag = locale.bcp47();
 
     for key in en_catalog.keys() {
@@ -399,6 +393,297 @@ pub fn validate_locale_parity(
                 ));
             }
         }
+    }
+
+    Ok(())
+}
+
+/// Validates a non-English locale catalog JSON against the canonical English catalog:
+/// - Exact key bijection (zero missing keys, zero orphan keys, zero duplicates)
+/// - Entry kind parity (`Text` vs `Plural`)
+/// - Exact placeholder-set parity across every text and plural variant
+/// - Complete required CLDR plural categories for `locale` (`one`/`few`/`many`/`other` as applicable)
+pub fn validate_locale_parity(
+    en_catalog: &BTreeMap<String, CatalogEntry>,
+    locale: Locale,
+    locale_json: &str,
+) -> Result<(), String> {
+    let target = parse_catalog_json(locale_json)?;
+    validate_locale_parity_map(en_catalog, locale, &target)
+}
+
+fn contains_whole_word_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let lower = haystack.to_lowercase();
+    let needle_lower = needle.to_lowercase();
+    lower
+        .split(|c: char| !c.is_alphabetic())
+        .any(|word| word == needle_lower)
+}
+
+fn is_multi_word_prose(en_text: &str) -> bool {
+    let alpha_words = en_text
+        .split_whitespace()
+        .filter(|tok| {
+            !tok.contains('{')
+                && !tok.contains('}')
+                && !tok.contains("://")
+                && tok.chars().any(|c| c.is_ascii_alphabetic())
+        })
+        .count();
+    alpha_words >= 4
+}
+
+fn check_single_string_hygiene(
+    tag: &str,
+    locale: Locale,
+    key: &str,
+    en_text: &str,
+    loc_text: &str,
+) -> Result<(), String> {
+    // 1. Reject accidental pseudo-locale bracket wrapping when English source is not bracketed.
+    let en_bracketed = en_text.starts_with('[') && en_text.ends_with(']');
+    if !en_bracketed
+        && loc_text.starts_with('[')
+        && loc_text.ends_with(']')
+        && (loc_text.contains("~·") || loc_text.contains("áé"))
+    {
+        return Err(format!(
+            "{tag}.json key \"{key}\" contains accidental pseudo-locale artifact: {loc_text:?}"
+        ));
+    }
+
+    // 2. Preserve verbatim keyboard shortcuts (e.g. Privacy Curtain escapes & global chords).
+    for critical in [
+        "Ctrl+Alt+Del",
+        "Ctrl+Alt+Esc",
+        "Ctrl+K",
+        "Ctrl+Enter",
+        "Ctrl+Shift+N",
+    ] {
+        if en_text.contains(critical) && !loc_text.contains(critical) {
+            return Err(format!(
+                "{tag}.json key \"{key}\" must preserve critical shortcut \"{critical}\" verbatim"
+            ));
+        }
+    }
+
+    // 3. Locale-specific script & register guardrails.
+    match locale {
+        Locale::Ru
+            if loc_text
+                .chars()
+                .any(|c| matches!(c, 'і' | 'ї' | 'є' | 'ґ' | 'І' | 'Ї' | 'Є' | 'Ґ')) =>
+        {
+            return Err(format!(
+                "{tag}.json key \"{key}\" contains Ukrainian-only Cyrillic glyph: {loc_text:?}"
+            ));
+        }
+        Locale::Uk
+            if loc_text
+                .chars()
+                .any(|c| matches!(c, 'ы' | 'э' | 'ъ' | 'ё' | 'Ы' | 'Э' | 'Ъ' | 'Ё')) =>
+        {
+            return Err(format!(
+                "{tag}.json key \"{key}\" contains Russian-only Cyrillic glyph: {loc_text:?}"
+            ));
+        }
+        Locale::PtBr => {
+            for pt_pt in [
+                "ecrã",
+                "ecrãs",
+                "ficheiro",
+                "ficheiros",
+                "guardar",
+                "utilizador",
+                "utilizadores",
+                "rato",
+            ] {
+                if contains_whole_word_case_insensitive(loc_text, pt_pt) {
+                    return Err(format!(
+                        "{tag}.json key \"{key}\" uses European Portuguese term \"{pt_pt}\" instead of pt-BR: {loc_text:?}"
+                    ));
+                }
+            }
+        }
+        Locale::Fr
+            if loc_text.contains(" :")
+                || loc_text.contains(" ?")
+                || loc_text.contains(" !")
+                || loc_text.contains(" ;")
+                || loc_text.contains("« ")
+                || loc_text.contains(" »") =>
+        {
+            return Err(format!(
+                "{tag}.json key \"{key}\" uses plain ASCII space with French punctuation/guillemets (use NBSP/NNBSP): {loc_text:?}"
+            ));
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+/// Runs full structural parity (`validate_locale_parity`) plus linguistic quality, script hygiene,
+/// critical-shortcut preservation, untranslated prose ratio, and Slavic 4-form declension checks
+/// for a complete translated non-English locale catalog.
+///
+/// Note: expects a full locale catalog when evaluating full-alphabet diacritic/script presence.
+pub fn validate_locale_quality(
+    en_catalog: &BTreeMap<String, CatalogEntry>,
+    locale: Locale,
+    locale_json: &str,
+) -> Result<(), String> {
+    let target = parse_catalog_json(locale_json)?;
+    validate_locale_parity_map(en_catalog, locale, &target)?;
+    if locale == Locale::En {
+        return Ok(());
+    }
+
+    let tag = locale.bcp47();
+
+    let mut multi_word_total = 0usize;
+    let mut multi_word_translated = 0usize;
+    let mut slavic_plural_total = 0usize;
+    let mut slavic_plural_differentiated = 0usize;
+    let mut combined_chars = String::new();
+
+    for (key, en_entry) in en_catalog {
+        let Some(loc_entry) = target.get(key) else {
+            continue;
+        };
+        match (en_entry, loc_entry) {
+            (CatalogEntry::Text(en_text), CatalogEntry::Text(loc_text)) => {
+                check_single_string_hygiene(tag, locale, key, en_text, loc_text)?;
+                combined_chars.push_str(loc_text);
+                if is_multi_word_prose(en_text) {
+                    multi_word_total += 1;
+                    if loc_text != en_text {
+                        multi_word_translated += 1;
+                    }
+                }
+            }
+            (CatalogEntry::Plural(en_forms), CatalogEntry::Plural(loc_forms)) => {
+                let en_other = en_forms.select(PluralCategory::Other).unwrap_or("");
+                for (cat, variant) in loc_forms.iter_present() {
+                    let en_variant = en_forms.select(cat).unwrap_or(en_other);
+                    let scoped_key = format!("{key} ({cat:?})");
+                    check_single_string_hygiene(tag, locale, &scoped_key, en_variant, variant)?;
+                    combined_chars.push_str(variant);
+                }
+                if matches!(locale, Locale::Pl | Locale::Ru | Locale::Uk) {
+                    slavic_plural_total += 1;
+                    let one = loc_forms.exact(PluralCategory::One).unwrap_or("");
+                    let few = loc_forms.exact(PluralCategory::Few).unwrap_or("");
+                    let many = loc_forms.exact(PluralCategory::Many).unwrap_or("");
+                    if one != few && few != many && one != many {
+                        slavic_plural_differentiated += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Require genuine translation across multi-word prose entries (>= 92%).
+    if multi_word_total >= 10 {
+        let pct = (multi_word_translated * 100) / multi_word_total;
+        if pct < 92 {
+            return Err(format!(
+                "{tag}.json translated only {multi_word_translated}/{multi_word_total} ({pct}%) multi-word entries (minimum 92%)"
+            ));
+        }
+    }
+
+    // Require genuine Slavic 4-form declension differentiation across plural keys (>= 60%).
+    if matches!(locale, Locale::Pl | Locale::Ru | Locale::Uk) && slavic_plural_total >= 5 {
+        let pct = (slavic_plural_differentiated * 100) / slavic_plural_total;
+        if pct < 60 {
+            return Err(format!(
+                "{tag}.json differentiated only {slavic_plural_differentiated}/{slavic_plural_total} ({pct}%) Slavic plural keys across one/few/many (minimum 60%)"
+            ));
+        }
+    }
+
+    // Verify expected script/diacritic presence across the full catalog.
+    let has_any = |chars: &[char]| chars.iter().any(|c| combined_chars.contains(*c));
+    let has_all = |chars: &[char]| chars.iter().all(|c| combined_chars.contains(*c));
+    match locale {
+        Locale::Fr => {
+            if !has_all(&['é', 'è', 'à', 'ç']) {
+                return Err(format!("{tag}.json is missing expected French diacritics"));
+            }
+            if !has_any(&['\u{00A0}', '\u{202F}']) {
+                return Err(format!(
+                    "{tag}.json is missing expected French non-breaking spaces before punctuation"
+                ));
+            }
+        }
+        Locale::De => {
+            if !has_all(&['ä', 'ö', 'ü', 'ß']) {
+                return Err(format!("{tag}.json is missing expected German umlauts/ß"));
+            }
+        }
+        Locale::Es => {
+            if !has_all(&['á', 'é', 'í', 'ó', 'ú', 'ñ']) || !has_any(&['¿']) {
+                return Err(format!(
+                    "{tag}.json is missing expected Spanish accents or inverted punctuation"
+                ));
+            }
+        }
+        Locale::It => {
+            if !has_all(&['à', 'è', 'ò', 'ù']) {
+                return Err(format!("{tag}.json is missing expected Italian diacritics"));
+            }
+        }
+        Locale::PtBr => {
+            if !has_all(&['á', 'ã', 'ç', 'é', 'ê', 'ó', 'õ']) {
+                return Err(format!(
+                    "{tag}.json is missing expected Brazilian Portuguese diacritics"
+                ));
+            }
+        }
+        Locale::Pl => {
+            if !has_all(&['ą', 'ć', 'ę', 'ł', 'ń', 'ó', 'ś', 'ź', 'ż']) {
+                return Err(format!("{tag}.json is missing expected Polish diacritics"));
+            }
+        }
+        Locale::Ru => {
+            if !has_all(&['а', 'д', 'ж', 'й', 'ф', 'щ', 'ы', 'я']) {
+                return Err(format!("{tag}.json is missing expected Russian Cyrillic characters"));
+            }
+        }
+        Locale::Uk => {
+            if !has_all(&['і', 'ї', 'є', 'а', 'д', 'ж', 'й', 'я']) {
+                return Err(format!(
+                    "{tag}.json is missing expected Ukrainian Cyrillic characters"
+                ));
+            }
+        }
+        Locale::Ja => {
+            if !combined_chars
+                .chars()
+                .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c))
+            {
+                return Err(format!("{tag}.json is missing expected Japanese Kana characters"));
+            }
+        }
+        Locale::ZhCn => {
+            if !combined_chars
+                .chars()
+                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+            {
+                return Err(format!("{tag}.json is missing expected Simplified Chinese Han characters"));
+            }
+        }
+        Locale::Ko => {
+            if !combined_chars
+                .chars()
+                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
+            {
+                return Err(format!("{tag}.json is missing expected Korean Hangul characters"));
+            }
+        }
+        Locale::En => {}
     }
 
     Ok(())

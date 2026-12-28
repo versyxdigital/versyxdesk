@@ -11855,8 +11855,20 @@ mod tests {
             vec![
                 LanguagePreference::System,
                 LanguagePreference::Locale(Locale::En),
+                LanguagePreference::Locale(Locale::De),
+                LanguagePreference::Locale(Locale::Es),
+                LanguagePreference::Locale(Locale::Fr),
+                LanguagePreference::Locale(Locale::It),
+                LanguagePreference::Locale(Locale::Pl),
+                LanguagePreference::Locale(Locale::PtBr),
+                LanguagePreference::Locale(Locale::Ru),
+                LanguagePreference::Locale(Locale::Uk),
             ]
         );
+        let mut expected_dev_pseudo = prod.clone();
+        expected_dev_pseudo.push(LanguagePreference::Pseudo);
+        assert_eq!(host_language_options(false, true), expected_dev_pseudo);
+
         let preview = host_language_options(true, true);
         assert_eq!(preview.len(), 1 + Locale::ALL.len() + 1);
         assert_eq!(preview[0], LanguagePreference::System);
@@ -11989,6 +12001,39 @@ mod tests {
             let pseudo_desc = crate::service::update_exit::localized_describe(code, pseudo);
             assert!(pseudo_desc.starts_with('['));
             assert!(!pseudo_desc.contains('{'));
+        }
+
+        // Verify all 8 European locales render genuine localized Host Card helpers without placeholder leaks.
+        let en_idle = format_idle_subtitle_localized(true, false, 60, en);
+        let en_caps = summarize_token_caps_localized(&perms, en);
+        let (en_rev, _) = localize_ipc_mutation_toast(Some("Revoked scoped access token"), en).unwrap();
+        let en_exit = crate::service::update_exit::localized_describe(
+            crate::service::update_exit::HEALTH_CHECK_ROLLED_BACK,
+            en,
+        );
+        for loc in [
+            super::Locale::De,
+            super::Locale::Fr,
+            super::Locale::Es,
+            super::Locale::It,
+            super::Locale::PtBr,
+            super::Locale::Pl,
+            super::Locale::Ru,
+            super::Locale::Uk,
+        ] {
+            let lang = ResolvedLanguage::new(loc);
+            let idle = format_idle_subtitle_localized(true, false, 60, lang);
+            assert!(idle.contains("60") && !idle.contains('{') && idle != en_idle);
+            let caps = summarize_token_caps_localized(&perms, lang);
+            assert!(caps.contains(" · ") && !caps.contains('{') && caps != en_caps);
+            let (rev_eu, warn_eu) =
+                localize_ipc_mutation_toast(Some("Revoked scoped access token"), lang).unwrap();
+            assert!(!rev_eu.is_empty() && !rev_eu.contains('{') && !warn_eu && rev_eu != en_rev);
+            let exit_eu = crate::service::update_exit::localized_describe(
+                crate::service::update_exit::HEALTH_CHECK_ROLLED_BACK,
+                lang,
+            );
+            assert!(!exit_eu.is_empty() && !exit_eu.contains('{') && exit_eu != en_exit);
         }
     }
 }

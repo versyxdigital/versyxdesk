@@ -678,4 +678,42 @@ mod tests {
             "[ṼéŕšýẋĎéšǩ Äĺéŕţš ~~~~]"
         );
     }
+
+    #[test]
+    fn european_locale_tray_tooltips_and_toasts_survive_utf16_truncation() {
+        use versyxdesk_core::i18n::{self, Locale, MsgKey, ResolvedLanguage};
+
+        for loc in [
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::It,
+            Locale::PtBr,
+            Locale::Pl,
+            Locale::Ru,
+            Locale::Uk,
+        ] {
+            let lang = ResolvedLanguage::new(loc);
+            let tip = i18n::t(lang, MsgKey::NotifyTrayTip);
+            assert!(!tip.trim().is_empty());
+            assert_ne!(
+                tip.as_ref(),
+                "VersyxDesk Alerts",
+                "{loc:?} NotifyTrayTip must be translated"
+            );
+            let mut sz_tip = [0xFFFFu16; 128];
+            write_utf16_nul_truncated(&mut sz_tip, &tip);
+            assert_eq!(sz_tip[127], 0);
+            let nul = sz_tip.iter().position(|&u| u == 0).expect("NUL terminator");
+            assert_eq!(String::from_utf16(&sz_tip[..nul]).unwrap(), tip.as_ref());
+
+            // Also verify long translated toast messages truncate cleanly inside Win32 szInfoTitle (64)
+            let body = i18n::t(lang, MsgKey::StateToastDvrMp4NeedsFfmpeg);
+            let mut sz_title = [0xFFFFu16; 64];
+            write_utf16_nul_truncated(&mut sz_title, &body);
+            assert_eq!(sz_title[63], 0);
+            let end = sz_title.iter().position(|&u| u == 0).expect("NUL terminator");
+            assert!(String::from_utf16(&sz_title[..end]).is_ok());
+        }
+    }
 }

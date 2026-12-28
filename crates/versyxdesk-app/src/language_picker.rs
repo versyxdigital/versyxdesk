@@ -425,24 +425,25 @@ mod tests {
 
     #[test]
     fn language_picker_options_respect_production_preview_and_pseudo_gates() {
+        let expected_prod = vec![
+            LanguagePreference::System,
+            LanguagePreference::Locale(Locale::En),
+            LanguagePreference::Locale(Locale::De),
+            LanguagePreference::Locale(Locale::Es),
+            LanguagePreference::Locale(Locale::Fr),
+            LanguagePreference::Locale(Locale::It),
+            LanguagePreference::Locale(Locale::Pl),
+            LanguagePreference::Locale(Locale::PtBr),
+            LanguagePreference::Locale(Locale::Ru),
+            LanguagePreference::Locale(Locale::Uk),
+        ];
         let prod = language_picker_options(false, false);
-        assert_eq!(
-            prod,
-            vec![
-                LanguagePreference::System,
-                LanguagePreference::Locale(Locale::En)
-            ]
-        );
+        assert_eq!(prod, expected_prod);
 
+        let mut expected_dev_pseudo = expected_prod;
+        expected_dev_pseudo.push(LanguagePreference::Pseudo);
         let dev_pseudo = language_picker_options(false, true);
-        assert_eq!(
-            dev_pseudo,
-            vec![
-                LanguagePreference::System,
-                LanguagePreference::Locale(Locale::En),
-                LanguagePreference::Pseudo,
-            ]
-        );
+        assert_eq!(dev_pseudo, expected_dev_pseudo);
 
         let preview_all = language_picker_options(true, true);
         assert_eq!(preview_all.len(), 1 + Locale::ALL.len() + 1);
@@ -465,6 +466,38 @@ mod tests {
         assert_eq!(
             preference_display_label(LanguagePreference::System, Locale::De, en),
             "System Default (German)"
+        );
+        assert_eq!(
+            preference_display_label(
+                LanguagePreference::Locale(Locale::De),
+                Locale::En,
+                ResolvedLanguage::new(Locale::Fr)
+            ),
+            "Deutsch (Allemand)"
+        );
+        assert_eq!(
+            preference_display_label(
+                LanguagePreference::Locale(Locale::Fr),
+                Locale::En,
+                ResolvedLanguage::new(Locale::Ru)
+            ),
+            "Français (Французский)"
+        );
+        assert_eq!(
+            preference_display_label(
+                LanguagePreference::Locale(Locale::Pl),
+                Locale::En,
+                ResolvedLanguage::new(Locale::Uk)
+            ),
+            "Polski (Польська)"
+        );
+        assert_eq!(
+            preference_display_label(
+                LanguagePreference::Locale(Locale::It),
+                Locale::En,
+                ResolvedLanguage::new(Locale::Es)
+            ),
+            "Italiano"
         );
     }
 

@@ -300,15 +300,15 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 23. European Locales — Western, Central & Slavic (`fr`, `it`, `de`, `pl`, `es`, `pt-BR`, `ru`, `uk`) *(Planned)*
+## 23. European Locales — Western, Central & Slavic (`fr`, `it`, `de`, `pl`, `es`, `pt-BR`, `ru`, `uk`) *(In Progress on `develop`, targeting `v0.2.0`)*
 
-- `[ ]` **Western European & Brazilian Portuguese Translations (`fr`, `it`, `de`, `es`, `pt-BR`)**
+- `[~]` **Western European & Brazilian Portuguese Translations (`fr`, `it`, `de`, `es`, `pt-BR`)** *(in progress on `develop`, targeting `v0.2.0`)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`
   - **Scope:** Author complete, native-quality, domain-consistent translations across the full Client, Host, Tray, Curtain, Toast, Playbook, and DVR export catalog for **French (`fr`)**, **Italian (`it`)**, **German (`de`)**, **Spanish (`es`)**, and **Portuguese (Brazil) (`pt-BR`)**. Establish a consistent remote-desktop & AI-workbench terminology glossary (*Host*, *Session*, *Playbook*, *Privacy Curtain*, *Knock to Connect*, *Security Vault*, *Scoped Token*, *Take over*, *Protected Zone*, *Saved Region*), apply locale-appropriate punctuation and spacing (including French non-breaking spaces before `:`, `?`, `!`, and guillemets `« »`), and activate all 5 locales in the Client and Host Language Picker dropdowns.
-- `[ ]` **Central & Eastern European / Slavic Translations (`pl`, `ru`, `uk`)**
+- `[~]` **Central & Eastern European / Slavic Translations (`pl`, `ru`, `uk`)** *(in progress on `develop`, targeting `v0.2.0`)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`
   - **Scope:** Author complete, native-quality translations for **Polish (`pl`)**, **Russian (`ru`)**, and **Ukrainian (`uk`)** across every catalog key with full 4-form Slavic CLDR pluralization (`one` / `few` / `many` / `other` across sessions, files, seconds, minutes, steps, tokens, and hosts) and natural grammatical case agreement in dynamic phrases. Verify crisp rendering of Polish diacritics (`ą ć ę ł ń ó ś ź ż`) and Russian/Ukrainian Cyrillic (`ё`, `і`, `ї`, `є`, `ґ`) across GPUI (`Geist` / `Geist Mono`), Win32 tray menus, Action Center toasts, and Privacy Curtain GDI overlays, and activate all 3 locales in the Language Picker dropdowns.
-- `[ ]` **Verbose-Locale Layout QA, Bilingual Search & Catalog Parity Tests**
+- `[~]` **Verbose-Locale Layout QA, Bilingual Search & Catalog Parity Tests** *(in progress on `develop`, targeting `v0.2.0`)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`
   - **Scope:** Perform isolated visual and automated layout QA across `480 px`–`4K` (`100%–200%` DPI) Client windows and the fixed `408 × 712` Host Card under verbose European locales (especially German, French, Polish, Russian, and Ukrainian) to confirm zero clipped controls, intact `topbar/layout.rs` measured tier transitions, and preserved `WindowControlArea::Drag` headroom. Verify bilingual `Ctrl+K` Command Palette matching, live hot-switching across open pop-out monitor windows and `SYSTEM`-service IPC, and 100% automated key/placeholder/plural-form unit test parity for all 8 European locales.
 

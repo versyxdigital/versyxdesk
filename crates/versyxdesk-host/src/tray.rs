@@ -1191,6 +1191,10 @@ mod tests {
         assert!(pseudo_lbl.starts_with('[') && pseudo_lbl.ends_with(']'));
         assert_eq!(
             format_update_menu_label_for_lang(ResolvedLanguage::new(Locale::De), Some("0.1.38")),
+            "Update verfügbar (v0.1.38)…"
+        );
+        assert_eq!(
+            format_update_menu_label_for_lang(ResolvedLanguage::new(Locale::Ja), Some("0.1.38")),
             "Update Available (v0.1.38)…"
         );
         assert_eq!(
@@ -1296,5 +1300,64 @@ mod tests {
         ));
         assert!(update_tray_language_state(&state, ResolvedLanguage::pseudo()));
         assert_eq!(state.lock().unwrap().language, ResolvedLanguage::pseudo());
+    }
+
+    #[test]
+    fn tray_labels_and_tooltips_encode_cleanly_across_all_8_european_locales() {
+        for loc in [
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::It,
+            Locale::PtBr,
+            Locale::Pl,
+            Locale::Ru,
+            Locale::Uk,
+        ] {
+            let lang = ResolvedLanguage::new(loc);
+            for service_mode in [false, true] {
+                let menu = build_tray_menu_labels(lang, Some("0.2.0"), service_mode);
+                for item in [
+                    &menu.open,
+                    &menu.copy_pairing,
+                    &menu.copy_addr,
+                    &menu.copy_token,
+                    &menu.open_transfers,
+                    &menu.updates,
+                    &menu.disconnect,
+                    &menu.quit,
+                ] {
+                    assert!(!item.trim().is_empty(), "{loc:?} empty tray menu item");
+                    assert!(!item.contains('{'), "{loc:?} placeholder leak: {item}");
+                }
+                assert!(menu.updates.contains("0.2.0"));
+            }
+
+            for kind in [
+                TrayTooltipKind::Ready("192.0.2.10:4685"),
+                TrayTooltipKind::ReadySystem("192.0.2.10:4685"),
+                TrayTooltipKind::ConnectedSingle {
+                    client_name: "DESKTOP-01",
+                    ip: "192.0.2.20",
+                },
+                TrayTooltipKind::PendingKnocks(1),
+                TrayTooltipKind::PendingKnocks(3),
+                TrayTooltipKind::PendingKnocks(5),
+                TrayTooltipKind::ConnectedMany(2),
+                TrayTooltipKind::ConnectedMany(5),
+            ] {
+                let tip = format_tray_tooltip(lang, kind);
+                assert!(!tip.contains('{'), "{loc:?} tooltip placeholder leak: {tip}");
+                let mut dst = [0xFFFFu16; 128];
+                write_tip_utf16(&mut dst, &tip);
+                assert_eq!(dst[127], 0);
+                let nul = dst.iter().position(|&c| c == 0).unwrap();
+                assert_eq!(
+                    String::from_utf16(&dst[..nul]).unwrap(),
+                    tip,
+                    "{loc:?} tooltip unexpectedly truncated past 127 UTF-16 units: {tip}"
+                );
+            }
+        }
     }
 }

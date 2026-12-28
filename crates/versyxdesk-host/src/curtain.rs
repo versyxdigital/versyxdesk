@@ -1853,6 +1853,31 @@ mod tests {
         let mgr = HostCurtainManager::new();
         mgr.set_language(ResolvedLanguage::new(Locale::Ja));
         mgr.set_language(ResolvedLanguage::pseudo());
+
+        // All 8 European locales must translate the curtain notice while keeping safety escape chords verbatim.
+        for loc in [
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::It,
+            Locale::PtBr,
+            Locale::Pl,
+            Locale::Ru,
+            Locale::Uk,
+        ] {
+            assert_eq!(curtain_gdi_font_face(loc), "Segoe UI");
+            let (title, sub) = curtain_overlay_strings(ResolvedLanguage::new(loc));
+            assert_ne!(title, en_title, "{loc:?} curtain title must be translated");
+            assert_ne!(sub, en_sub, "{loc:?} curtain subtitle must be translated");
+            assert!(
+                sub.contains("Ctrl+Alt+Del"),
+                "{loc:?} curtain subtitle missing Ctrl+Alt+Del: {sub}"
+            );
+            assert!(
+                sub.contains("Ctrl+Alt+Esc"),
+                "{loc:?} curtain subtitle missing Ctrl+Alt+Esc: {sub}"
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]

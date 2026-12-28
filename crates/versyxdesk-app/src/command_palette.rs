@@ -2324,7 +2324,8 @@ mod tests {
 
     #[test]
     fn language_palette_items_respect_gates_and_match_native_localized_and_bcp47_queries() {
-        // Production gating: only picker opener + System Default + English.
+        // Production gating: picker opener + System Default + English + all 8 European locales
+        // (CJK stays gated until Milestone 24).
         let prod = build_language_palette_items(
             LanguagePreference::System,
             Locale::En,
@@ -2333,7 +2334,22 @@ mod tests {
             false,
         );
         let prod_ids: Vec<&str> = prod.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(prod_ids, vec!["wb:language", "wb:language:system", "wb:language:en"]);
+        assert_eq!(
+            prod_ids,
+            vec![
+                "wb:language",
+                "wb:language:system",
+                "wb:language:en",
+                "wb:language:de",
+                "wb:language:es",
+                "wb:language:fr",
+                "wb:language:it",
+                "wb:language:pl",
+                "wb:language:pt-BR",
+                "wb:language:ru",
+                "wb:language:uk",
+            ]
+        );
 
         // Dev preview + pseudo-locale exposes all 12 scripts plus qps-ploc.
         let dev = build_language_palette_items(
@@ -2364,5 +2380,128 @@ mod tests {
             pseudo_hit.first().map(|i| i.id.as_str()),
             Some("wb:language:qps-ploc")
         );
+    }
+
+    #[test]
+    fn european_locales_support_bilingual_command_palette_search() {
+        let info: SessionInfo = serde_json::from_value(serde_json::json!({
+            "id": "sess-eu",
+            "hostId": "h-eu",
+            "hostName": "WORKSTATION",
+            "protocol": "native",
+            "width": 1920,
+            "height": 1080,
+            "connected": true,
+            "browserAttached": false,
+            "headlessReady": true,
+            "controlMode": "copilot",
+            "mcpApprovalMode": "auto",
+            "monitorPreset": "primary",
+            "createdAt": "2026-12-28T00:00:00Z",
+            "lastActivityAt": "2026-12-28T00:00:00Z",
+            "clipboardText": "",
+            "recordedActionCount": 0,
+            "timelineCount": 0,
+            "fileTransferV2Supported": true,
+            "filesAllowed": true,
+            "remoteShellSupported": true,
+            "remoteShellAllowed": true,
+            "fileBrowserSupported": true,
+            "fileBrowserAllowed": true,
+            "tokenRole": "owner"
+        }))
+        .expect("valid SessionInfo");
+
+        for loc in [
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::It,
+            Locale::PtBr,
+            Locale::Pl,
+            Locale::Ru,
+            Locale::Uk,
+        ] {
+            let lang = ResolvedLanguage::new(loc);
+
+            // Session controls match canonical English keywords AND their own localized titles.
+            let m15 = build_m15_session_palette_items(&info, false, lang);
+            assert_ne!(
+                m15[0].title, "Toggle Integrated Remote Shell Drawer",
+                "{loc:?} should translate Remote Shell palette title"
+            );
+            assert_eq!(
+                filter_palette_items(m15.clone(), "powershell")
+                    .first()
+                    .map(|i| i.id.as_str()),
+                Some("ctrl:shell-ps"),
+                "{loc:?} must match English 'powershell'"
+            );
+            assert_eq!(
+                filter_palette_items(m15.clone(), "file browser")
+                    .first()
+                    .map(|i| i.id.as_str()),
+                Some("ctrl:file-browser"),
+                "{loc:?} must match English 'file browser'"
+            );
+            let localized_fb_title = m15
+                .iter()
+                .find(|i| i.id == "ctrl:file-browser")
+                .unwrap()
+                .title
+                .clone();
+            assert_eq!(
+                filter_palette_items(m15, &localized_fb_title)
+                    .first()
+                    .map(|i| i.id.as_str()),
+                Some("ctrl:file-browser"),
+                "{loc:?} must match localized File Browser title"
+            );
+
+            // Help Guides matches both localized title and canonical English 'guides'.
+            let guides = help_guides_palette_item(lang);
+            assert_ne!(guides.title, "Help Guides");
+            assert_eq!(filter_palette_items(vec![guides.clone()], "guides").len(), 1);
+            assert_eq!(
+                filter_palette_items(vec![guides.clone()], &guides.title).len(),
+                1
+            );
+
+            // Language switcher items match native endonym, active exonym, English exonym, and Unicode case-folding.
+            let lang_items = build_language_palette_items(
+                LanguagePreference::Locale(loc),
+                Locale::En,
+                lang,
+                false,
+                false,
+            );
+            assert_eq!(
+                filter_palette_items(lang_items.clone(), "ukrainian")
+                    .first()
+                    .map(|i| i.id.as_str()),
+                Some("wb:language:uk")
+            );
+            assert_eq!(
+                filter_palette_items(lang_items.clone(), "українська")
+                    .first()
+                    .map(|i| i.id.as_str()),
+                Some("wb:language:uk")
+            );
+            assert_eq!(
+                filter_palette_items(lang_items.clone(), "УКРАЇНСЬКА")
+                    .first()
+                    .map(|i| i.id.as_str()),
+                Some("wb:language:uk"),
+                "{loc:?} must support Unicode case-folding on native Cyrillic endonym"
+            );
+            let active_exonym = versyxdesk_core::i18n::localized_name(Locale::Uk, loc);
+            assert_eq!(
+                filter_palette_items(lang_items, active_exonym)
+                    .first()
+                    .map(|i| i.id.as_str()),
+                Some("wb:language:uk"),
+                "{loc:?} must match active locale exonym '{active_exonym}'"
+            );
+        }
     }
 }

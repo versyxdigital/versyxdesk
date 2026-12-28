@@ -29,17 +29,44 @@ pub use names::{
 /// Environment variable enabling the `+35%` pseudo-locale (`qps-ploc`) in release builds for QA.
 pub const ENV_ENABLE_PSEUDO_LOCALE: &str = "VERSYXDESK_ENABLE_PSEUDO_LOCALE";
 /// Environment variable exposing all 12 script rows in Language Picker dropdowns during dev QA
-/// before non-English translation catalogs are populated in Milestones 23–24.
+/// before the remaining East Asian (CJK) translation catalogs are populated in Milestone 24.
 pub const ENV_PREVIEW_ALL_LOCALES: &str = "VERSYXDESK_PREVIEW_ALL_LOCALES";
 
 const EN_CATALOG_JSON: &str = include_str!("../../locales/en.json");
+const FR_CATALOG_JSON: &str = include_str!("../../locales/fr.json");
+const IT_CATALOG_JSON: &str = include_str!("../../locales/it.json");
+const DE_CATALOG_JSON: &str = include_str!("../../locales/de.json");
+const PL_CATALOG_JSON: &str = include_str!("../../locales/pl.json");
+const ES_CATALOG_JSON: &str = include_str!("../../locales/es.json");
+const PT_BR_CATALOG_JSON: &str = include_str!("../../locales/pt-BR.json");
+const RU_CATALOG_JSON: &str = include_str!("../../locales/ru.json");
+const UK_CATALOG_JSON: &str = include_str!("../../locales/uk.json");
 
-static EN_CATALOG: LazyLock<IndexedCatalog> = LazyLock::new(|| {
-    IndexedCatalog::from_json_str(EN_CATALOG_JSON).unwrap_or_else(|err| {
-        tracing::error!("Failed loading embedded en.json catalog: {err}");
+fn load_embedded_catalog(tag: &str, json: &str) -> IndexedCatalog {
+    IndexedCatalog::from_json_str(json).unwrap_or_else(|err| {
+        tracing::error!("Failed loading embedded {tag}.json catalog: {err}");
         IndexedCatalog::empty()
     })
-});
+}
+
+static EN_CATALOG: LazyLock<IndexedCatalog> =
+    LazyLock::new(|| load_embedded_catalog("en", EN_CATALOG_JSON));
+static FR_CATALOG: LazyLock<IndexedCatalog> =
+    LazyLock::new(|| load_embedded_catalog("fr", FR_CATALOG_JSON));
+static IT_CATALOG: LazyLock<IndexedCatalog> =
+    LazyLock::new(|| load_embedded_catalog("it", IT_CATALOG_JSON));
+static DE_CATALOG: LazyLock<IndexedCatalog> =
+    LazyLock::new(|| load_embedded_catalog("de", DE_CATALOG_JSON));
+static PL_CATALOG: LazyLock<IndexedCatalog> =
+    LazyLock::new(|| load_embedded_catalog("pl", PL_CATALOG_JSON));
+static ES_CATALOG: LazyLock<IndexedCatalog> =
+    LazyLock::new(|| load_embedded_catalog("es", ES_CATALOG_JSON));
+static PT_BR_CATALOG: LazyLock<IndexedCatalog> =
+    LazyLock::new(|| load_embedded_catalog("pt-BR", PT_BR_CATALOG_JSON));
+static RU_CATALOG: LazyLock<IndexedCatalog> =
+    LazyLock::new(|| load_embedded_catalog("ru", RU_CATALOG_JSON));
+static UK_CATALOG: LazyLock<IndexedCatalog> =
+    LazyLock::new(|| load_embedded_catalog("uk", UK_CATALOG_JSON));
 
 /// All 12 VersyxDesk target locales (English baseline + 11 localized languages).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -116,17 +143,28 @@ impl Locale {
 
     /// Whether this locale currently has 100% verified catalog coverage for production pickers.
     ///
-    /// Milestone 21 enables `En` in production builds; Milestone 23 enables European locales
-    /// (`Fr`, `It`, `De`, `Pl`, `Es`, `PtBr`, `Ru`, `Uk`); Milestone 24 enables CJK (`Ja`, `ZhCn`, `Ko`).
+    /// Milestone 21 enabled `En`; Milestone 23 enables all 8 European locales (`Fr`, `It`, `De`,
+    /// `Pl`, `Es`, `PtBr`, `Ru`, `Uk`); Milestone 24 will enable CJK (`Ja`, `ZhCn`, `Ko`).
     pub const fn is_production_ready(self) -> bool {
-        matches!(self, Locale::En)
+        matches!(
+            self,
+            Locale::En
+                | Locale::Fr
+                | Locale::It
+                | Locale::De
+                | Locale::Pl
+                | Locale::Es
+                | Locale::PtBr
+                | Locale::Ru
+                | Locale::Uk
+        )
     }
 
     /// Returns locales shown in the Language Picker dropdown.
     ///
     /// Production builds only expose `is_production_ready()` locales so users never encounter
     /// half-translated screens; setting `include_dev_preview = true` exposes all 12 script rows
-    /// for Milestone 21 visual & DirectWrite font-fallback QA.
+    /// for QA before Milestone 24 adds East Asian (CJK) translations.
     pub fn selectable_locales(include_dev_preview: bool) -> Vec<Locale> {
         if include_dev_preview {
             Locale::ALL.to_vec()
@@ -398,8 +436,8 @@ pub fn is_pseudo_locale_allowed() -> bool {
     cfg!(debug_assertions) || env_flag_enabled(ENV_ENABLE_PSEUDO_LOCALE)
 }
 
-/// Returns `true` when `VERSYXDESK_PREVIEW_ALL_LOCALES=1` is set so Milestone 21 QA can inspect
-/// all 12 script rows in the Language Picker dropdown before Milestones 23–24 add translations.
+/// Returns `true` when `VERSYXDESK_PREVIEW_ALL_LOCALES=1` is set so QA can inspect all 12 script
+/// rows in the Language Picker dropdown before Milestone 24 adds East Asian (CJK) translations.
 pub fn is_dev_locale_preview_enabled() -> bool {
     env_flag_enabled(ENV_PREVIEW_ALL_LOCALES)
 }
@@ -626,12 +664,20 @@ pub const fn required_plural_categories(locale: Locale) -> &'static [PluralCateg
 }
 
 fn catalog_for_locale(locale: Locale) -> Option<&'static IndexedCatalog> {
-    // Milestones 23–24 will wire dedicated `LazyLock<IndexedCatalog>` tables for each translated
-    // locale. Returning `None` for untranslated locales guarantees `lookup_plural_template` falls
-    // through cleanly to `EN_CATALOG` using English CLDR plural rules (never applying e.g. French
-    // `0 -> One` or Russian `21 -> One` onto English templates).
+    // Each translated locale is parsed lazily on first use via `LazyLock<IndexedCatalog>` so
+    // inactive locales incur zero startup latency and zero heap memory. Returning `None` for
+    // untranslated locales guarantees `lookup_plural_template` falls through cleanly to
+    // `EN_CATALOG` using English CLDR plural rules.
     match locale {
         Locale::En => Some(&EN_CATALOG),
+        Locale::Fr => Some(&FR_CATALOG),
+        Locale::It => Some(&IT_CATALOG),
+        Locale::De => Some(&DE_CATALOG),
+        Locale::Pl => Some(&PL_CATALOG),
+        Locale::Es => Some(&ES_CATALOG),
+        Locale::PtBr => Some(&PT_BR_CATALOG),
+        Locale::Ru => Some(&RU_CATALOG),
+        Locale::Uk => Some(&UK_CATALOG),
         _ => None,
     }
 }
@@ -648,8 +694,13 @@ fn lookup_text_template(locale: Locale, key: MsgKey) -> &'static str {
     }
 }
 
-fn lookup_plural_template(locale: Locale, key: MsgKey, count: u64) -> &'static str {
-    if let Some(entry) = catalog_for_locale(locale).and_then(|c| c.get(key)) {
+fn lookup_plural_template_in(
+    primary_catalog: Option<&IndexedCatalog>,
+    locale: Locale,
+    key: MsgKey,
+    count: u64,
+) -> &str {
+    if let Some(entry) = primary_catalog.and_then(|c| c.get(key)) {
         let cat = plural_category(locale, count);
         match entry {
             CatalogEntry::Plural(forms) => {
@@ -666,6 +717,10 @@ fn lookup_plural_template(locale: Locale, key: MsgKey, count: u64) -> &'static s
         Some(CatalogEntry::Text(s)) => s.as_str(),
         None => key.key(),
     }
+}
+
+fn lookup_plural_template(locale: Locale, key: MsgKey, count: u64) -> &'static str {
+    lookup_plural_template_in(catalog_for_locale(locale), locale, key, count)
 }
 
 fn unescape_braces(text: &str) -> String {
@@ -1029,8 +1084,87 @@ mod tests {
     use super::*;
     use catalog::{
         extract_placeholders, parse_catalog_json, validate_canonical_english_catalog,
-        validate_locale_parity,
+        validate_locale_parity, validate_locale_quality,
     };
+
+    /// Shared test gate verifying any translated non-English catalog passes strict parity,
+    /// quality/script hygiene, and zero-unresolved-placeholder rendering across all 2,690 keys
+    /// and critical CLDR plural boundaries.
+    fn assert_translated_locale_complete(locale: Locale, locale_json: &str) {
+        let en = validate_canonical_english_catalog(EN_CATALOG_JSON)
+            .expect("en.json must pass canonical validation");
+        validate_locale_quality(&en, locale, locale_json)
+            .unwrap_or_else(|e| panic!("Locale {locale:?} failed quality validation: {e}"));
+
+        // Verify the runtime loader is actually wired and populated (not silently falling back to EN).
+        let runtime_catalog = catalog_for_locale(locale)
+            .unwrap_or_else(|| panic!("Locale {locale:?} is not wired in catalog_for_locale()"));
+        for &key in MsgKey::ALL {
+            assert!(
+                runtime_catalog.get(key).is_some(),
+                "Locale {locale:?} runtime catalog missing MsgKey::{key:?} (\"{}\")",
+                key.key()
+            );
+        }
+
+        let lang = ResolvedLanguage::new(locale);
+        let counts = [0u64, 1, 2, 4, 5, 11, 12, 14, 21, 22, 101, 112];
+        for &key in MsgKey::ALL {
+            let entry = EN_CATALOG
+                .get(key)
+                .unwrap_or_else(|| panic!("MsgKey::{key:?} missing from EN_CATALOG"));
+            match entry {
+                CatalogEntry::Text(en_tpl) => {
+                    let phs = extract_placeholders(en_tpl).unwrap();
+                    if phs.is_empty() {
+                        let rendered = t(lang, key);
+                        assert!(
+                            !rendered.trim().is_empty(),
+                            "locale {locale:?} t({key:?}) rendered empty"
+                        );
+                    } else {
+                        let args: Vec<(&str, &str)> =
+                            phs.iter().map(|p| (p.as_str(), "VAL")).collect();
+                        let rendered = t_fmt(lang, key, &args);
+                        assert!(
+                            !rendered.trim().is_empty(),
+                            "locale {locale:?} t_fmt({key:?}) rendered empty"
+                        );
+                        assert!(
+                            !phs.iter().any(|p| rendered.contains(&format!("{{{p}}}"))),
+                            "unresolved placeholder in {locale:?} t_fmt({key:?}): {rendered:?}"
+                        );
+                    }
+                }
+                CatalogEntry::Plural(en_forms) => {
+                    let baseline = extract_placeholders(
+                        en_forms
+                            .exact(PluralCategory::Other)
+                            .expect("other form must exist"),
+                    )
+                    .unwrap();
+                    let extra_args: Vec<(&str, &str)> = baseline
+                        .iter()
+                        .filter(|p| p.as_str() != "count")
+                        .map(|p| (p.as_str(), "VAL"))
+                        .collect();
+                    for &n in &counts {
+                        let rendered = t_plural(lang, key, n, &extra_args);
+                        assert!(
+                            !rendered.trim().is_empty(),
+                            "locale {locale:?} t_plural({key:?}, {n}) rendered empty"
+                        );
+                        assert!(
+                            !baseline
+                                .iter()
+                                .any(|p| rendered.contains(&format!("{{{p}}}"))),
+                            "unresolved placeholder in {locale:?} t_plural({key:?}, {n}): {rendered:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn canonical_english_catalog_is_valid_bijection() {
@@ -1245,11 +1379,48 @@ mod tests {
 
     #[test]
     fn production_gate_hides_untranslated_and_pseudo_locales() {
-        // Production (allow_pseudo = false, allow_dev_locales = false) resolves to En.
-        assert_eq!(
-            resolve_language_preference(LanguagePreference::Locale(Locale::De), Locale::De, false, false),
-            ResolvedLanguage::ENGLISH
-        );
+        // Production (allow_pseudo = false, allow_dev_locales = false) enables EN + all 8 European
+        // locales while keeping untranslated CJK locales and dev-only Pseudo gated until M24.
+        for ready in [
+            Locale::En,
+            Locale::De,
+            Locale::Es,
+            Locale::Fr,
+            Locale::It,
+            Locale::Pl,
+            Locale::PtBr,
+            Locale::Ru,
+            Locale::Uk,
+        ] {
+            assert_eq!(
+                resolve_language_preference(
+                    LanguagePreference::Locale(ready),
+                    Locale::En,
+                    false,
+                    false
+                ),
+                ResolvedLanguage::new(ready)
+            );
+            assert_eq!(
+                resolve_language_preference(LanguagePreference::System, ready, false, false),
+                ResolvedLanguage::new(ready)
+            );
+        }
+        for gated_cjk in [Locale::Ja, Locale::ZhCn, Locale::Ko] {
+            assert_eq!(
+                resolve_language_preference(
+                    LanguagePreference::Locale(gated_cjk),
+                    Locale::En,
+                    false,
+                    false
+                ),
+                ResolvedLanguage::ENGLISH
+            );
+            assert_eq!(
+                resolve_language_preference(LanguagePreference::System, gated_cjk, false, false),
+                ResolvedLanguage::ENGLISH
+            );
+        }
         assert_eq!(
             resolve_language_preference(LanguagePreference::Pseudo, Locale::En, false, false),
             ResolvedLanguage::ENGLISH
@@ -1263,8 +1434,28 @@ mod tests {
             resolve_language_preference(LanguagePreference::Pseudo, Locale::En, true, false),
             ResolvedLanguage::pseudo()
         );
-        assert_eq!(Locale::selectable_locales(false), vec![Locale::En]);
+        assert_eq!(
+            Locale::selectable_locales(false),
+            vec![
+                Locale::En,
+                Locale::De,
+                Locale::Es,
+                Locale::Fr,
+                Locale::It,
+                Locale::Pl,
+                Locale::PtBr,
+                Locale::Ru,
+                Locale::Uk,
+            ]
+        );
         assert_eq!(Locale::selectable_locales(true).len(), 12);
+        for loc in Locale::ALL {
+            assert_eq!(
+                loc.is_production_ready(),
+                catalog_for_locale(loc).is_some(),
+                "Locale::{loc:?} production gate must stay 1:1 synchronized with catalog_for_locale()"
+            );
+        }
     }
 
     #[test]
@@ -1311,24 +1502,288 @@ mod tests {
 
     #[test]
     fn untranslated_locale_plural_fallback_uses_english_plural_rules() {
-        // French treats 0 as `One`, and Russian/Ukrainian treat 21 as `One`. When falling back to
-        // English strings (no translated catalog yet), English `Other` plural rules must apply.
+        // Untranslated locales falling back to English templates must always use English CLDR
+        // plural rules (never applying e.g. CJK `Other` for 1 or Slavic `One` for 21 onto EN).
         assert_eq!(
-            t_plural(ResolvedLanguage::new(Locale::Fr), MsgKey::LangUnitSecond, 0, &[]),
-            "0 seconds"
-        );
-        assert_eq!(
-            t_plural(ResolvedLanguage::new(Locale::Ru), MsgKey::LangUnitSecond, 21, &[]),
-            "21 seconds"
-        );
-        assert_eq!(
-            t_plural(ResolvedLanguage::new(Locale::Uk), MsgKey::LangUnitHost, 21, &[]),
-            "21 hosts"
-        );
-        assert_eq!(
-            t_plural(ResolvedLanguage::new(Locale::Ru), MsgKey::LangUnitSecond, 1, &[]),
+            t_plural(ResolvedLanguage::new(Locale::Ja), MsgKey::LangUnitSecond, 1, &[]),
             "1 second"
         );
+        assert_eq!(
+            t_plural(ResolvedLanguage::new(Locale::Ja), MsgKey::LangUnitSecond, 2, &[]),
+            "2 seconds"
+        );
+        // Empty catalog fallback always uses English CLDR plural rules regardless of locale.
+        let empty = IndexedCatalog::empty();
+        assert_eq!(
+            lookup_plural_template_in(Some(&empty), Locale::Fr, MsgKey::LangUnitSecond, 0),
+            "{count} seconds"
+        );
+        assert_eq!(
+            lookup_plural_template_in(Some(&empty), Locale::Ru, MsgKey::LangUnitSecond, 21),
+            "{count} seconds"
+        );
+        assert_eq!(
+            lookup_plural_template_in(Some(&empty), Locale::Uk, MsgKey::LangUnitHost, 21),
+            "{count} hosts"
+        );
+        assert_eq!(
+            lookup_plural_template_in(None, Locale::Ru, MsgKey::LangUnitSecond, 1),
+            "{count} second"
+        );
+    }
+
+    #[test]
+    fn western_european_fr_de_es_catalogs_pass_full_validation_and_plural_checks() {
+        assert_translated_locale_complete(Locale::Fr, FR_CATALOG_JSON);
+        assert_translated_locale_complete(Locale::De, DE_CATALOG_JSON);
+        assert_translated_locale_complete(Locale::Es, ES_CATALOG_JSON);
+
+        // French CLDR: 0 and 1 are both singular (`one`), 2 is plural (`other`).
+        let fr = ResolvedLanguage::new(Locale::Fr);
+        assert_eq!(t_plural(fr, MsgKey::LangUnitSecond, 0, &[]), "0 seconde");
+        assert_eq!(t_plural(fr, MsgKey::LangUnitSecond, 1, &[]), "1 seconde");
+        assert_eq!(t_plural(fr, MsgKey::LangUnitSecond, 2, &[]), "2 secondes");
+        assert!(t(fr, MsgKey::ChromeTakeoverShort).contains("Prendre la main"));
+        assert!(t(fr, MsgKey::HostCurtainTitle).contains("Rideau de confidentialité"));
+
+        // German CLDR: 1 is singular (`one`), 0 and 2 are plural (`other`).
+        let de = ResolvedLanguage::new(Locale::De);
+        assert_eq!(t_plural(de, MsgKey::LangUnitSecond, 0, &[]), "0 Sekunden");
+        assert_eq!(t_plural(de, MsgKey::LangUnitSecond, 1, &[]), "1 Sekunde");
+        assert_eq!(t_plural(de, MsgKey::LangUnitSecond, 2, &[]), "2 Sekunden");
+        assert!(t(de, MsgKey::ChromeTakeoverShort).contains("Übernehmen"));
+        assert!(t(de, MsgKey::HostCurtainTitle).contains("Sichtschutz"));
+
+        // Spanish CLDR: 1 is singular (`one`), 0 and 2 are plural (`other`).
+        let es = ResolvedLanguage::new(Locale::Es);
+        assert_eq!(t_plural(es, MsgKey::LangUnitSecond, 0, &[]), "0 segundos");
+        assert_eq!(t_plural(es, MsgKey::LangUnitSecond, 1, &[]), "1 segundo");
+        assert_eq!(t_plural(es, MsgKey::LangUnitSecond, 2, &[]), "2 segundos");
+        assert!(t(es, MsgKey::ChromeTakeoverShort).contains("Tomar el control"));
+        assert!(t(es, MsgKey::HostCurtainTitle).contains("Cortina de privacidad"));
+    }
+
+    #[test]
+    fn italian_and_brazilian_portuguese_catalogs_pass_full_validation_and_plural_checks() {
+        assert_translated_locale_complete(Locale::It, IT_CATALOG_JSON);
+        assert_translated_locale_complete(Locale::PtBr, PT_BR_CATALOG_JSON);
+
+        // Italian CLDR: 1 is singular (`one`), 0 and 2 are plural (`other`).
+        let it = ResolvedLanguage::new(Locale::It);
+        assert_eq!(t_plural(it, MsgKey::LangUnitSecond, 0, &[]), "0 secondi");
+        assert_eq!(t_plural(it, MsgKey::LangUnitSecond, 1, &[]), "1 secondo");
+        assert_eq!(t_plural(it, MsgKey::LangUnitSecond, 2, &[]), "2 secondi");
+        assert!(t(it, MsgKey::ChromeTakeoverShort).contains("Prendi il controllo"));
+        assert!(t(it, MsgKey::HostCurtainTitle).contains("Schermo privacy"));
+
+        // Brazilian Portuguese CLDR: 0 and 1 are both singular (`one`), 2 is plural (`other`).
+        let pt = ResolvedLanguage::new(Locale::PtBr);
+        assert_eq!(t_plural(pt, MsgKey::LangUnitSecond, 0, &[]), "0 segundo");
+        assert_eq!(t_plural(pt, MsgKey::LangUnitSecond, 1, &[]), "1 segundo");
+        assert_eq!(t_plural(pt, MsgKey::LangUnitSecond, 2, &[]), "2 segundos");
+        assert!(t(pt, MsgKey::ChromeTakeoverShort).contains("Assumir o controle"));
+        assert!(t(pt, MsgKey::HostCurtainTitle).contains("Cortina de privacidade"));
+    }
+
+    #[test]
+    fn slavic_pl_ru_uk_catalogs_pass_full_validation_and_4form_plural_checks() {
+        assert_translated_locale_complete(Locale::Pl, PL_CATALOG_JSON);
+        assert_translated_locale_complete(Locale::Ru, RU_CATALOG_JSON);
+        assert_translated_locale_complete(Locale::Uk, UK_CATALOG_JSON);
+
+        // Polish 4-form CLDR: 1 -> one, 2..4/22..24 -> few, 0/5..21/112 -> many (notably 21 is `many`).
+        let pl = ResolvedLanguage::new(Locale::Pl);
+        assert_eq!(t_plural(pl, MsgKey::LangUnitSecond, 0, &[]), "0 sekund");
+        assert_eq!(t_plural(pl, MsgKey::LangUnitSecond, 1, &[]), "1 sekunda");
+        assert_eq!(t_plural(pl, MsgKey::LangUnitSecond, 2, &[]), "2 sekundy");
+        assert_eq!(t_plural(pl, MsgKey::LangUnitSecond, 4, &[]), "4 sekundy");
+        assert_eq!(t_plural(pl, MsgKey::LangUnitSecond, 5, &[]), "5 sekund");
+        assert_eq!(t_plural(pl, MsgKey::LangUnitSecond, 12, &[]), "12 sekund");
+        assert_eq!(t_plural(pl, MsgKey::LangUnitSecond, 21, &[]), "21 sekund");
+        assert_eq!(t_plural(pl, MsgKey::LangUnitSecond, 22, &[]), "22 sekundy");
+        assert_eq!(t_plural(pl, MsgKey::LangUnitSecond, 112, &[]), "112 sekund");
+        assert_eq!(t_plural(pl, MsgKey::LangUnitHost, 1, &[]), "1 host");
+        assert_eq!(t_plural(pl, MsgKey::LangUnitHost, 2, &[]), "2 hosty");
+        assert_eq!(t_plural(pl, MsgKey::LangUnitHost, 5, &[]), "5 hostów");
+        assert!(t(pl, MsgKey::ChromeTakeoverShort).contains("Przejmij kontrolę"));
+        assert!(t(pl, MsgKey::HostCurtainTitle).contains("Kurtyna prywatności"));
+
+        // Russian 4-form CLDR: 1/21/101 -> one, 2..4/22..24 -> few, 0/5..20/11/111 -> many.
+        let ru = ResolvedLanguage::new(Locale::Ru);
+        assert_eq!(t_plural(ru, MsgKey::LangUnitSecond, 0, &[]), "0 секунд");
+        assert_eq!(t_plural(ru, MsgKey::LangUnitSecond, 1, &[]), "1 секунда");
+        assert_eq!(t_plural(ru, MsgKey::LangUnitSecond, 2, &[]), "2 секунды");
+        assert_eq!(t_plural(ru, MsgKey::LangUnitSecond, 4, &[]), "4 секунды");
+        assert_eq!(t_plural(ru, MsgKey::LangUnitSecond, 5, &[]), "5 секунд");
+        assert_eq!(t_plural(ru, MsgKey::LangUnitSecond, 11, &[]), "11 секунд");
+        assert_eq!(t_plural(ru, MsgKey::LangUnitSecond, 21, &[]), "21 секунда");
+        assert_eq!(t_plural(ru, MsgKey::LangUnitSecond, 22, &[]), "22 секунды");
+        assert_eq!(t_plural(ru, MsgKey::LangUnitSecond, 101, &[]), "101 секунда");
+        assert_eq!(t_plural(ru, MsgKey::LangUnitSecond, 111, &[]), "111 секунд");
+        assert_eq!(t_plural(ru, MsgKey::LangUnitHost, 1, &[]), "1 хост");
+        assert_eq!(t_plural(ru, MsgKey::LangUnitHost, 2, &[]), "2 хоста");
+        assert_eq!(t_plural(ru, MsgKey::LangUnitHost, 5, &[]), "5 хостов");
+        assert!(t(ru, MsgKey::ChromeTakeoverShort).contains("Перехватить"));
+        assert!(t(ru, MsgKey::HostCurtainTitle).contains("Шторка приватности"));
+
+        // Ukrainian 4-form CLDR: 1/21/101 -> one, 2..4/22..24 -> few, 0/5..20/11/111 -> many.
+        let uk = ResolvedLanguage::new(Locale::Uk);
+        assert_eq!(t_plural(uk, MsgKey::LangUnitSecond, 0, &[]), "0 секунд");
+        assert_eq!(t_plural(uk, MsgKey::LangUnitSecond, 1, &[]), "1 секунда");
+        assert_eq!(t_plural(uk, MsgKey::LangUnitSecond, 2, &[]), "2 секунди");
+        assert_eq!(t_plural(uk, MsgKey::LangUnitSecond, 4, &[]), "4 секунди");
+        assert_eq!(t_plural(uk, MsgKey::LangUnitSecond, 5, &[]), "5 секунд");
+        assert_eq!(t_plural(uk, MsgKey::LangUnitSecond, 11, &[]), "11 секунд");
+        assert_eq!(t_plural(uk, MsgKey::LangUnitSecond, 21, &[]), "21 секунда");
+        assert_eq!(t_plural(uk, MsgKey::LangUnitSecond, 22, &[]), "22 секунди");
+        assert_eq!(t_plural(uk, MsgKey::LangUnitSecond, 101, &[]), "101 секунда");
+        assert_eq!(t_plural(uk, MsgKey::LangUnitSecond, 111, &[]), "111 секунд");
+        // Verify Ukrainian nominative plural (`2 хости`), distinct from Russian genitive singular (`2 хоста`).
+        assert_eq!(t_plural(uk, MsgKey::LangUnitHost, 1, &[]), "1 хост");
+        assert_eq!(t_plural(uk, MsgKey::LangUnitHost, 2, &[]), "2 хости");
+        assert_eq!(t_plural(uk, MsgKey::LangUnitHost, 5, &[]), "5 хостів");
+        assert!(t(uk, MsgKey::ChromeTakeoverShort).contains("Перехопити"));
+        assert!(t(uk, MsgKey::HostCurtainTitle).contains("Шторка приватності"));
+    }
+
+    #[test]
+    fn locale_quality_validator_catches_script_leaks_shortcuts_pseudo_and_untranslated_blocks() {
+        let mut mini_en = std::collections::BTreeMap::new();
+        mini_en.insert(
+            "curtain.sub".to_string(),
+            CatalogEntry::Text("Press Ctrl+Alt+Del or Ctrl+Alt+Esc to unlock".to_string()),
+        );
+        mini_en.insert(
+            "prose".to_string(),
+            CatalogEntry::Text("Connect directly to your Windows host cleanly".to_string()),
+        );
+        mini_en.insert(
+            "items".to_string(),
+            CatalogEntry::Plural(catalog::PluralForms {
+                one: Some("{count} item".to_string()),
+                few: Some("{count} items".to_string()),
+                many: Some("{count} items".to_string()),
+                other: Some("{count} items".to_string()),
+            }),
+        );
+
+        // 1. Missing critical safety shortcut fails.
+        let no_esc = r#"{
+            "curtain.sub": "Натисніть Ctrl+Alt+Del для виходу",
+            "prose": "Підключайтеся напряму до вашого хоста Windows",
+            "items": {"one": "{count} елемент", "few": "{count} елементи", "many": "{count} елементів", "other": "{count} елементів"}
+        }"#;
+        let err = validate_locale_quality(&mini_en, Locale::Uk, no_esc).unwrap_err();
+        assert!(err.contains("Ctrl+Alt+Esc"), "got: {err}");
+
+        // 2. Russian-only glyph (`ы`) inside Ukrainian catalog fails.
+        let ru_in_uk = r#"{
+            "curtain.sub": "Натисніть Ctrl+Alt+Del або Ctrl+Alt+Esc для выхода",
+            "prose": "Підключайтеся напряму до вашого хоста Windows",
+            "items": {"one": "{count} елемент", "few": "{count} елементи", "many": "{count} елементів", "other": "{count} елементів"}
+        }"#;
+        let err = validate_locale_quality(&mini_en, Locale::Uk, ru_in_uk).unwrap_err();
+        assert!(err.contains("Russian-only Cyrillic"), "got: {err}");
+
+        // 3. Ukrainian-only glyph (`і`) inside Russian catalog fails.
+        let uk_in_ru = r#"{
+            "curtain.sub": "Нажмите Ctrl+Alt+Del или Ctrl+Alt+Esc для виходу і розблокування",
+            "prose": "Подключайтесь напрямую к вашему хосту Windows",
+            "items": {"one": "{count} элемент", "few": "{count} элемента", "many": "{count} элементов", "other": "{count} элементов"}
+        }"#;
+        let err = validate_locale_quality(&mini_en, Locale::Ru, uk_in_ru).unwrap_err();
+        assert!(err.contains("Ukrainian-only Cyrillic"), "got: {err}");
+
+        // 4. European Portuguese term (`ficheiro`) inside pt-BR fails.
+        let pt_pt = r#"{
+            "curtain.sub": "Pressione Ctrl+Alt+Del ou Ctrl+Alt+Esc para desbloquear",
+            "prose": "Abra o ficheiro diretamente no seu host Windows",
+            "items": {"one": "{count} item", "other": "{count} itens"}
+        }"#;
+        let err = validate_locale_quality(&mini_en, Locale::PtBr, pt_pt).unwrap_err();
+        assert!(err.contains("European Portuguese"), "got: {err}");
+
+        // 5. Plain ASCII space before French `?`, `:`, or inside guillemets fails; NBSP passes.
+        let bad_fr = r#"{
+            "curtain.sub": "Appuyez sur Ctrl+Alt+Del ou Ctrl+Alt+Esc ?",
+            "prose": "Connectez-vous directement à votre hôte Windows",
+            "items": {"one": "{count} élément", "other": "{count} éléments"}
+        }"#;
+        let err = validate_locale_quality(&mini_en, Locale::Fr, bad_fr).unwrap_err();
+        assert!(err.contains("French punctuation"), "got: {err}");
+
+        let bad_fr_colon = r#"{
+            "curtain.sub": "Raccourcis : Ctrl+Alt+Del ou Ctrl+Alt+Esc",
+            "prose": "Connectez-vous directement à votre hôte Windows",
+            "items": {"one": "{count} élément", "other": "{count} éléments"}
+        }"#;
+        let err = validate_locale_quality(&mini_en, Locale::Fr, bad_fr_colon).unwrap_err();
+        assert!(err.contains("French punctuation"), "got: {err}");
+
+        let good_fr = "{\n\
+            \"curtain.sub\": \"Raccourcis\u{00A0}: Ctrl+Alt+Del ou Ctrl+Alt+Esc\",\n\
+            \"prose\": \"Accès rapide à «\u{00A0}l’hôte\u{00A0}» français prêt\",\n\
+            \"items\": {\"one\": \"{count} élément\", \"other\": \"{count} éléments\"}\n\
+        }";
+        validate_locale_quality(&mini_en, Locale::Fr, good_fr)
+            .expect("valid French catalog with NBSP and required diacritics must pass");
+
+        // 6. Accidental pseudo-locale artifact fails.
+        let bad_pseudo = r#"{
+            "curtain.sub": "[Préšš Ctrl+Alt+Del ór Ctrl+Alt+Esc ~·áé]",
+            "prose": "Verbinden Sie sich direkt mit Ihrem Windows-Host",
+            "items": {"one": "{count} Element", "other": "{count} Elemente"}
+        }"#;
+        let err = validate_locale_quality(&mini_en, Locale::De, bad_pseudo).unwrap_err();
+        assert!(err.contains("pseudo-locale artifact"), "got: {err}");
+
+        // 7. Missing locale diacritics fail (German missing umlauts/ß).
+        let no_umlauts_de = r#"{
+            "curtain.sub": "Druecken Sie Ctrl+Alt+Del oder Ctrl+Alt+Esc zum Entsperren",
+            "prose": "Direkt mit Ihrem Windows-Host verbinden",
+            "items": {"one": "{count} Element", "other": "{count} Elemente"}
+        }"#;
+        let err = validate_locale_quality(&mini_en, Locale::De, no_umlauts_de).unwrap_err();
+        assert!(err.contains("German umlauts/ß"), "got: {err}");
+
+        // 8. Slavic 4-form plural differentiation gate: fails below 60% and passes at >= 60%.
+        let mut slavic_en = std::collections::BTreeMap::new();
+        for i in 0..5 {
+            slavic_en.insert(
+                format!("p{i}"),
+                CatalogEntry::Plural(catalog::PluralForms {
+                    one: Some("{count} file".to_string()),
+                    few: Some("{count} files".to_string()),
+                    many: Some("{count} files".to_string()),
+                    other: Some("{count} files".to_string()),
+                }),
+            );
+        }
+        let naive_pl = r#"{
+            "p0": {"one": "{count} plik", "few": "{count} pliki", "many": "{count} plików", "other": "{count} pliku"},
+            "p1": {"one": "{count} plik", "few": "{count} plik", "many": "{count} plik", "other": "{count} plik"},
+            "p2": {"one": "{count} plik", "few": "{count} plik", "many": "{count} plik", "other": "{count} plik"},
+            "p3": {"one": "{count} plik", "few": "{count} plik", "many": "{count} plik", "other": "{count} plik"},
+            "p4": {"one": "{count} plik", "few": "{count} plik", "many": "{count} plik", "other": "{count} plik"}
+        }"#;
+        let err = validate_locale_quality(&slavic_en, Locale::Pl, naive_pl).unwrap_err();
+        assert!(err.contains("Slavic plural keys"), "got: {err}");
+
+        // Includes all 9 Polish diacritics (ą ć ę ł ń ó ś ź ż) and 5/5 distinct one/few/many forms -> Ok(()).
+        let valid_pl = r#"{
+            "p0": {"one": "{count} plik", "few": "{count} pliki", "many": "{count} plików", "other": "{count} pliku"},
+            "p1": {"one": "{count} połączenie", "few": "{count} połączenia", "many": "{count} połączeń", "other": "{count} połączenia"},
+            "p2": {"one": "{count} ścieżka", "few": "{count} ścieżki", "many": "{count} ścieżek", "other": "{count} ścieżki"},
+            "p3": {"one": "{count} żądanie (połączyć)", "few": "{count} żądania (połączyć)", "many": "{count} żądań (połączyć)", "other": "{count} żądania (połączyć)"},
+            "p4": {"one": "{count} źródło błędu", "few": "{count} źródła błędu", "many": "{count} źródeł błędu", "other": "{count} źródła błędu"}
+        }"#;
+        validate_locale_quality(&slavic_en, Locale::Pl, valid_pl)
+            .expect("valid 4-form Polish catalog with full diacritics must pass");
+
+        // 9. Untranslated multi-word English catalog fails the >=92% threshold.
+        let en = validate_canonical_english_catalog(EN_CATALOG_JSON).unwrap();
+        let err = validate_locale_quality(&en, Locale::De, EN_CATALOG_JSON).unwrap_err();
+        assert!(err.contains("translated only"), "got: {err}");
     }
 
     #[test]

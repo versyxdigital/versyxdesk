@@ -2,11 +2,11 @@ use crate::assets::HostIcon;
 use crate::service;
 use crate::tray;
 use crate::ui::{
-    self, CARD_HEIGHT, HostCardView, MONO_FONT, RADIUS_MD, RADIUS_SM, RADIUS_XS, ServiceBusyOp,
-    UI_FONT, amber_bg, amber_border, amber_text, bg_card, bg_card_hover, bg_elevated, bg_field,
-    bg_hover, border_hairline, border_subtle, live_bg, live_border, live_dot, live_text, rose_bg,
+    self, CARD_HEIGHT, HostCardView, MONO_FONT, RADIUS_MD, RADIUS_SM, RADIUS_XS, amber_bg,
+    amber_border, amber_text, bg_card, bg_card_hover, bg_elevated, bg_field, bg_hover,
+    border_hairline, border_subtle, live_bg, live_border, live_dot, live_text, rose_bg,
     rose_border, rose_text, text_dim, text_muted, text_primary, text_secondary, text_white,
-    toggle_switch,
+    toggle_switch, ui_font_for_locale,
 };
 use gpui::{
     AnyElement, App, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
@@ -18,6 +18,7 @@ use gpui_component::{Icon, IconName};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use versyxdesk_core::i18n::{self, MsgKey, ResolvedLanguage};
 use versyxdesk_core::store::config::{atomic_write_bytes, restrict_path_to_owner};
 use versyxdesk_core::updater::{
     self, DEFAULT_RELEASES_PAGE_URL, DownloadProgress, DownloadStage, InstallEligibility, SemVer,
@@ -163,15 +164,29 @@ pub enum ServiceVersionMismatch {
 }
 
 impl ServiceVersionMismatch {
+    #[cfg(test)]
     pub fn banner_label(&self) -> String {
+        self.banner_label_localized(ResolvedLanguage::ENGLISH)
+    }
+
+    pub fn banner_label_localized(&self, lang: ResolvedLanguage) -> String {
         match self {
-            Self::LegacyService { card_version } => {
-                format!("Legacy service · Card v{card_version}")
-            }
+            Self::LegacyService { card_version } => i18n::t_fmt(
+                lang,
+                MsgKey::HostUpdateMismatchLegacy,
+                &[("card", card_version.as_str())],
+            ),
             Self::ServiceOlder {
                 service_version,
                 card_version,
-            } => format!("Service v{service_version} · Card v{card_version}"),
+            } => i18n::t_fmt(
+                lang,
+                MsgKey::HostUpdateMismatchOlder,
+                &[
+                    ("service", service_version.as_str()),
+                    ("card", card_version.as_str()),
+                ],
+            ),
         }
     }
 }
@@ -681,10 +696,13 @@ pub fn render_inline_banner(
     view: &HostCardView,
     cx: &mut Context<HostCardView>,
 ) -> Option<AnyElement> {
+    let lang = view.resolved_language;
     if let Some(mismatch) = view.service_version_mismatch() {
         let busy = view.service_busy;
         let disabled = busy.is_some() || view.is_installing_update();
-        let btn_label = busy.map(ServiceBusyOp::label).unwrap_or("Upgrade service");
+        let btn_label = busy
+            .map(|op| op.localized_label(lang))
+            .unwrap_or_else(|| i18n::t(lang, MsgKey::HostUpdateBannerUpgradeService));
         return Some(
             div()
                 .w_full()
@@ -716,13 +734,14 @@ pub fn render_inline_banner(
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(amber_text())
-                                .child(mismatch.banner_label()),
+                                .child(mismatch.banner_label_localized(lang)),
                         ),
                 )
                 .child(
                     div()
                         .id("banner-upgrade-svc-btn")
                         .flex_none()
+                        .whitespace_nowrap()
                         .h(px(20.))
                         .px(px(7.))
                         .rounded(px(RADIUS_XS))
@@ -752,7 +771,11 @@ pub fn render_inline_banner(
         HostUpdateState::Available { release }
             if !view.update_prefs.is_version_skipped(&release.version) =>
         {
-            let label = format!("Update v{} available", release.version);
+            let label = i18n::t_fmt(
+                lang,
+                MsgKey::HostUpdateBannerAvailable,
+                &[("version", release.version.as_str())],
+            );
             Some(
                 div()
                     .id("banner-update-available")
@@ -795,6 +818,7 @@ pub fn render_inline_banner(
                     .child(
                         div()
                             .flex_none()
+                            .whitespace_nowrap()
                             .h(px(20.))
                             .px(px(7.))
                             .rounded(px(RADIUS_XS))
@@ -807,13 +831,17 @@ pub fn render_inline_banner(
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(live_text())
-                            .child("Review"),
+                            .child(i18n::t(lang, MsgKey::HostUpdateBannerReview)),
                     )
                     .into_any_element(),
             )
         }
         HostUpdateState::ReadyToInstall { release, .. } => {
-            let label = format!("v{} verified & ready", release.version);
+            let label = i18n::t_fmt(
+                lang,
+                MsgKey::HostUpdateBannerReady,
+                &[("version", release.version.as_str())],
+            );
             Some(
                 div()
                     .id("banner-update-ready")
@@ -861,6 +889,7 @@ pub fn render_inline_banner(
                     .child(
                         div()
                             .flex_none()
+                            .whitespace_nowrap()
                             .h(px(20.))
                             .px(px(7.))
                             .rounded(px(RADIUS_XS))
@@ -873,7 +902,7 @@ pub fn render_inline_banner(
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(live_text())
-                            .child("Install"),
+                            .child(i18n::t(lang, MsgKey::HostUpdateBannerInstall)),
                     )
                     .into_any_element(),
             )
@@ -881,15 +910,24 @@ pub fn render_inline_banner(
         HostUpdateState::Downloading {
             release, progress, ..
         } if !view.update_overlay_open => {
-            let pct_suffix = progress
-                .total_bytes
-                .filter(|&t| t > 0)
-                .map(|t| {
+            let dl_label = match progress.total_bytes.filter(|&t| t > 0) {
+                Some(t) => {
                     let pct = ((progress.downloaded_bytes as f64 / t as f64) * 100.0)
-                        .clamp(0.0, 100.0);
-                    format!(" ({pct:.0}%)")
-                })
-                .unwrap_or_default();
+                        .clamp(0.0, 100.0)
+                        .round() as u64;
+                    let pct_s = i18n::format_integer(lang.locale, pct);
+                    i18n::t_fmt(
+                        lang,
+                        MsgKey::HostUpdateBannerDownloadingPct,
+                        &[("version", release.version.as_str()), ("pct", &pct_s)],
+                    )
+                }
+                None => i18n::t_fmt(
+                    lang,
+                    MsgKey::HostUpdateBannerDownloading,
+                    &[("version", release.version.as_str())],
+                ),
+            };
             Some(
                 div()
                     .id("banner-update-downloading")
@@ -930,19 +968,17 @@ pub fn render_inline_banner(
                                     .truncate()
                                     .text_size(px(11.5))
                                     .text_color(text_secondary())
-                                    .child(format!(
-                                        "Downloading v{}…{pct_suffix}",
-                                        release.version
-                                    )),
+                                    .child(dl_label),
                             ),
                     )
                     .child(
                         div()
                             .flex_none()
+                            .whitespace_nowrap()
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(text_primary())
-                            .child("View"),
+                            .child(i18n::t(lang, MsgKey::HostUpdateBannerView)),
                     )
                     .into_any_element(),
             )
@@ -961,6 +997,7 @@ pub fn render_update_overlay(
         return None;
     }
 
+    let lang = view.resolved_language;
     let is_service = view.is_service_mode();
     let is_installing = view.is_installing_update();
     let effective_ver = view.effective_version();
@@ -983,45 +1020,50 @@ pub fn render_update_overlay(
         view.install_eligibility.as_ref(),
     );
 
-    let header_title = match &view.update_state {
-        HostUpdateState::Idle | HostUpdateState::Checking => "Checking for updates",
-        HostUpdateState::UpToDate { .. } => "Host updates",
-        HostUpdateState::Available { .. } => "Update available",
-        HostUpdateState::Downloading { .. } => "Downloading update",
-        HostUpdateState::ReadyToInstall { .. } => "Update ready",
-        HostUpdateState::Installing { .. } => "Installing update",
-        HostUpdateState::Error { .. } => "Update error",
-    };
+    let header_title = i18n::t(
+        lang,
+        match &view.update_state {
+            HostUpdateState::Idle | HostUpdateState::Checking => MsgKey::HostUpdateTitleChecking,
+            HostUpdateState::UpToDate { .. } => MsgKey::HostUpdateTitleUpToDate,
+            HostUpdateState::Available { .. } => MsgKey::HostUpdateTitleAvailable,
+            HostUpdateState::Downloading { .. } => MsgKey::HostUpdateTitleDownloading,
+            HostUpdateState::ReadyToInstall { .. } => MsgKey::HostUpdateTitleReady,
+            HostUpdateState::Installing { .. } => MsgKey::HostUpdateTitleInstalling,
+            HostUpdateState::Error { .. } => MsgKey::HostUpdateTitleError,
+        },
+    );
 
     let (body_el, footer_el) = match &view.update_state {
         HostUpdateState::Idle | HostUpdateState::Checking => {
-            render_checking_content(view.update_prefs.check_on_launch, cx)
+            render_checking_content(view.update_prefs.check_on_launch, lang, cx)
         }
         HostUpdateState::UpToDate { latest_version } => render_up_to_date_content(
             view,
             &effective_ver,
             latest_version.as_deref(),
+            lang,
             cx,
         ),
         HostUpdateState::Available { release } => {
-            render_available_content(view, &effective_ver, release, install_mode, cx)
+            render_available_content(view, &effective_ver, release, install_mode, lang, cx)
         }
         HostUpdateState::Downloading {
             release,
             progress,
             save_only,
-        } => render_downloading_content(release, *progress, *save_only, cx),
+        } => render_downloading_content(release, *progress, *save_only, lang, cx),
         HostUpdateState::ReadyToInstall { release, staged } => {
-            render_ready_content(view, release, staged, install_mode, cx)
+            render_ready_content(view, release, staged, install_mode, lang, cx)
         }
         HostUpdateState::Installing {
             release,
             stage_label,
-        } => render_installing_content(release, stage_label, is_service),
+        } => render_installing_content(release, stage_label, is_service, lang),
         HostUpdateState::Error { message, release } => render_error_content(
             message,
             release.as_ref(),
             view.update_prefs.check_on_launch,
+            lang,
             cx,
         ),
     };
@@ -1037,7 +1079,7 @@ pub fn render_update_overlay(
             .flex()
             .items_center()
             .justify_center()
-            .font_family(UI_FONT)
+            .font(ui_font_for_locale(lang.locale))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -1122,6 +1164,8 @@ pub fn render_update_overlay(
                                                     .gap(px(6.))
                                                     .child(
                                                         div()
+                                                            .flex_none()
+                                                            .whitespace_nowrap()
                                                             .px(px(5.))
                                                             .py(px(1.))
                                                             .rounded(px(RADIUS_XS))
@@ -1143,11 +1187,14 @@ pub fn render_update_overlay(
                                                             } else {
                                                                 text_secondary()
                                                             })
-                                                            .child(if is_service {
-                                                                "SYSTEM service"
-                                                            } else {
-                                                                "Standalone"
-                                                            }),
+                                                            .child(i18n::t(
+                                                                lang,
+                                                                if is_service {
+                                                                    MsgKey::HostUpdateModeService
+                                                                } else {
+                                                                    MsgKey::HostUpdateModeStandalone
+                                                                },
+                                                            )),
                                                     )
                                                     .child(
                                                         div()
@@ -1197,6 +1244,7 @@ pub fn render_update_overlay(
 
 fn render_checking_content(
     check_on_launch: bool,
+    lang: ResolvedLanguage,
     cx: &mut Context<HostCardView>,
 ) -> (AnyElement, AnyElement) {
     let body = div()
@@ -1224,7 +1272,7 @@ fn render_checking_content(
                         .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(text_primary())
-                        .child("Checking GitHub Releases…"),
+                        .child(i18n::t(lang, MsgKey::HostUpdateCheckingReleases)),
                 )
                 .child(
                     div()
@@ -1234,14 +1282,14 @@ fn render_checking_content(
                         .child("versyxdigital/versyxdesk"),
                 ),
         )
-        .child(render_auto_check_toggle(check_on_launch, cx))
+        .child(render_auto_check_toggle(check_on_launch, lang, cx))
         .into_any_element();
 
     let footer = overlay_footer()
         .justify_end()
         .child(ghost_button(
             "host-upd-checking-close",
-            "Close",
+            i18n::t(lang, MsgKey::CommonClose),
             cx.listener(|this, _, _, cx| {
                 this.close_update_overlay(cx);
             }),
@@ -1255,15 +1303,14 @@ fn render_up_to_date_content(
     view: &HostCardView,
     effective_ver: &str,
     latest_version: Option<&str>,
+    lang: ResolvedLanguage,
     cx: &mut Context<HostCardView>,
 ) -> (AnyElement, AnyElement) {
     let publishing_note = latest_version.and_then(|lv| {
         let cur = SemVer::parse(effective_ver)?;
         let lat = SemVer::parse(lv)?;
         (lat > cur).then(|| {
-            format!(
-                "Tag v{lv} was found on GitHub, but release binaries and SHA256SUMS.txt are not yet published."
-            )
+            i18n::t_fmt(lang, MsgKey::HostUpdatePublishingNote, &[("version", lv)])
         })
     });
     let mismatch = view.service_version_mismatch();
@@ -1304,20 +1351,27 @@ fn render_up_to_date_content(
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(text_white())
-                        .child("VersyxDesk Host is up to date"),
+                        .text_center()
+                        .child(i18n::t(lang, MsgKey::HostUpdateUpToDateTitle)),
                 )
                 .child(
                     div()
                         .text_size(px(11.5))
                         .text_color(text_muted())
-                        .child(format!(
-                            "Running v{effective_ver}, the latest stable release."
+                        .text_center()
+                        .child(i18n::t_fmt(
+                            lang,
+                            MsgKey::HostUpdateUpToDateSub,
+                            &[("version", effective_ver)],
                         )),
                 ),
         )
         .when_some(mismatch, |col, mm| {
             let busy = view.service_busy;
             let disabled = busy.is_some() || view.is_installing_update();
+            let btn_label = busy
+                .map(|op| op.localized_label(lang))
+                .unwrap_or_else(|| i18n::t(lang, MsgKey::HostUpdateBannerUpgradeService));
             col.child(
                 div()
                     .w_full()
@@ -1338,12 +1392,13 @@ fn render_up_to_date_content(
                             .font_family(MONO_FONT)
                             .text_size(px(11.))
                             .text_color(amber_text())
-                            .child(mm.banner_label()),
+                            .child(mm.banner_label_localized(lang)),
                     )
                     .child(
                         div()
                             .id("host-upd-mismatch-upgrade")
                             .flex_none()
+                            .whitespace_nowrap()
                             .h(px(24.))
                             .px(px(8.))
                             .rounded(px(RADIUS_SM))
@@ -1364,21 +1419,27 @@ fn render_up_to_date_content(
                                         this.trigger_install_service(cx);
                                     }))
                             })
-                            .child(busy.map(ServiceBusyOp::label).unwrap_or("Upgrade service")),
+                            .child(btn_label),
                     ),
             )
         })
         .when_some(publishing_note, |col, note| {
             col.child(info_notice(note))
         })
-        .child(render_auto_check_toggle(view.update_prefs.check_on_launch, cx))
+        .child(render_auto_check_toggle(
+            view.update_prefs.check_on_launch,
+            lang,
+            cx,
+        ))
         .into_any_element();
 
     let footer = overlay_footer()
+        .flex_wrap()
+        .gap(px(6.))
         .justify_between()
         .child(ghost_button(
             "host-upd-releases",
-            "GitHub ↗",
+            i18n::t(lang, MsgKey::HostUpdateGithubLink),
             cx.listener(|_this, _, _, cx| {
                 open_safe_url(DEFAULT_RELEASES_PAGE_URL, cx);
             }),
@@ -1391,6 +1452,8 @@ fn render_up_to_date_content(
                 .child(
                     div()
                         .id("host-upd-check-again")
+                        .flex_none()
+                        .whitespace_nowrap()
                         .h(px(28.))
                         .px(px(9.))
                         .rounded(px(RADIUS_SM))
@@ -1411,13 +1474,14 @@ fn render_up_to_date_content(
                         .child(
                             Icon::new(HostIcon::RefreshCw)
                                 .size(px(11.5))
+                                .flex_none()
                                 .text_color(text_secondary()),
                         )
-                        .child("Check again"),
+                        .child(i18n::t(lang, MsgKey::HostUpdateCheckAgain)),
                 )
                 .child(ghost_button(
                     "host-upd-uptodate-close",
-                    "Close",
+                    i18n::t(lang, MsgKey::CommonClose),
                     cx.listener(|this, _, _, cx| {
                         this.close_update_overlay(cx);
                     }),
@@ -1433,10 +1497,12 @@ fn render_available_content(
     effective_ver: &str,
     release: &UpdateReleaseInfo,
     install_mode: HostInstallMode,
+    lang: ResolvedLanguage,
     cx: &mut Context<HostCardView>,
 ) -> (AnyElement, AnyElement) {
-    let release_date = format_release_date(release.published_at.as_deref());
-    let size_label = (release.asset_size > 0).then(|| format_bytes(release.asset_size));
+    let release_date = format_release_date_localized(release.published_at.as_deref(), lang);
+    let size_label =
+        (release.asset_size > 0).then(|| format_bytes_localized(release.asset_size, lang));
     let meta_parts: Vec<String> = release_date.into_iter().chain(size_label).collect();
     let meta_text = meta_parts.join(" · ");
 
@@ -1448,28 +1514,36 @@ fn render_available_content(
             && !name.eq_ignore_ascii_case(&format!("v{}", release.version))
     };
 
-    let active_clients_warning = active_clients_warning_text(view.snapshot.clients.len());
+    let active_clients_warning = active_clients_warning_text(view.snapshot.clients.len(), lang);
     let eligibility_notice = match install_mode {
         HostInstallMode::SaveOnly => view
             .install_eligibility
             .as_ref()
-            .and_then(render_eligibility_notice),
+            .and_then(|e| render_eligibility_notice(e, lang)),
         _ => None,
     };
 
     let github_url = release.html_url.clone();
-    let skip_label = format!("Skip v{}", release.version);
+    let skip_label = i18n::t_fmt(
+        lang,
+        MsgKey::HostUpdateSkipVersion,
+        &[("version", release.version.as_str())],
+    );
     let can_start_download = install_mode != HostInstallMode::Probing;
     let relaunch_only = install_mode == HostInstallMode::ServiceCardRelaunchOnly;
     let save_only = install_mode == HostInstallMode::SaveOnly;
-    let cta_label = match install_mode {
-        HostInstallMode::Probing => "Checking permissions…",
-        HostInstallMode::SystemService => "Download & Update",
-        HostInstallMode::ServiceCardRelaunchOnly => "Restart Card",
-        HostInstallMode::ServiceCardOnly => "Download & Update Card",
-        HostInstallMode::StandaloneInPlace => "Download & Update",
-        HostInstallMode::SaveOnly => "Download & Save EXE…",
-    };
+    let cta_label = i18n::t(
+        lang,
+        match install_mode {
+            HostInstallMode::Probing => MsgKey::HostUpdateCtaProbing,
+            HostInstallMode::SystemService | HostInstallMode::StandaloneInPlace => {
+                MsgKey::HostUpdateCtaDownloadUpdate
+            }
+            HostInstallMode::ServiceCardRelaunchOnly => MsgKey::HostUpdateCtaRestartCard,
+            HostInstallMode::ServiceCardOnly => MsgKey::HostUpdateCtaDownloadUpdateCard,
+            HostInstallMode::SaveOnly => MsgKey::HostUpdateCtaDownloadSaveExe,
+        },
+    );
 
     let body = div()
         .flex_1()
@@ -1566,7 +1640,7 @@ fn render_available_content(
                                 .flex()
                                 .flex_col()
                                 .gap(px(5.))
-                                .children(render_release_notes_elements(&release.body)),
+                                .children(render_release_notes_elements(&release.body, lang)),
                         ),
                 ),
         )
@@ -1581,38 +1655,44 @@ fn render_available_content(
         // UAC note in SYSTEM Service mode
         .when(install_mode == HostInstallMode::SystemService, |col| {
             col.child(info_notice(
-                "Updating the SYSTEM service requires Administrator approval (UAC) and briefly restarts the service."
-                    .to_string(),
+                i18n::t(lang, MsgKey::HostUpdateNoticeServiceUac).into_owned(),
             ))
         })
         // Service already updated and card runs from `%ProgramFiles%`: restart directly without re-downloading
         .when(install_mode == HostInstallMode::ServiceCardRelaunchOnly, |col| {
-            col.child(info_notice(format!(
-                "SYSTEM service is already on v{}. Restart the Host Card to load the updated binary (active sessions stay connected).",
-                view.snapshot.host_version
+            col.child(info_notice(i18n::t_fmt(
+                lang,
+                MsgKey::HostUpdateNoticeServiceRelaunchCard,
+                &[("version", view.snapshot.host_version.as_str())],
             )))
         })
         // Service already updated: only portable Host Card needs update
         .when(install_mode == HostInstallMode::ServiceCardOnly, |col| {
-            col.child(info_notice(format!(
-                "SYSTEM service is already on v{}. Only the Host Card will be updated (active sessions stay connected).",
-                view.snapshot.host_version
+            col.child(info_notice(i18n::t_fmt(
+                lang,
+                MsgKey::HostUpdateNoticeServiceCardOnly,
+                &[("version", view.snapshot.host_version.as_str())],
             )))
         })
         // Service already updated, card cannot self-replace (e.g., Cargo dev / read-only dir)
         .when(
             install_mode == HostInstallMode::SaveOnly && view.is_service_mode(),
             |col| {
-                col.child(info_notice(format!(
-                    "SYSTEM service is already on v{}. Download and save the verified Host Card EXE manually.",
-                    view.snapshot.host_version
+                col.child(info_notice(i18n::t_fmt(
+                    lang,
+                    MsgKey::HostUpdateNoticeServiceSaveOnly,
+                    &[("version", view.snapshot.host_version.as_str())],
                 )))
             },
         )
         // Standalone non-eligible notice (Cargo checkout / read-only dir)
         .when_some(eligibility_notice, |col, notice| col.child(notice))
         // Auto-check toggle
-        .child(render_auto_check_toggle(view.update_prefs.check_on_launch, cx))
+        .child(render_auto_check_toggle(
+            view.update_prefs.check_on_launch,
+            lang,
+            cx,
+        ))
         .into_any_element();
 
     // Two-row compact footer tailored for the 408px-wide Host Card
@@ -1630,8 +1710,10 @@ fn render_available_content(
             div()
                 .w_full()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap(px(6.))
                 .child(ghost_button(
                     "host-upd-skip",
                     skip_label,
@@ -1641,7 +1723,7 @@ fn render_available_content(
                 ))
                 .child(ghost_button(
                     "host-upd-github",
-                    "View on GitHub ↗",
+                    i18n::t(lang, MsgKey::HostUpdateViewGithub),
                     cx.listener(move |_this, _, _, cx| {
                         open_safe_url(&github_url, cx);
                     }),
@@ -1651,12 +1733,13 @@ fn render_available_content(
             div()
                 .w_full()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_end()
                 .gap(px(6.))
                 .child(ghost_button(
                     "host-upd-not-now",
-                    "Not Now",
+                    i18n::t(lang, MsgKey::HostUpdateNotNow),
                     cx.listener(|this, _, _, cx| {
                         this.close_update_overlay(cx);
                     }),
@@ -1664,6 +1747,8 @@ fn render_available_content(
                 .child(
                     div()
                         .id("host-upd-download-cta")
+                        .flex_none()
+                        .whitespace_nowrap()
                         .h(px(28.))
                         .px(px(12.))
                         .rounded(px(RADIUS_SM))
@@ -1704,6 +1789,7 @@ fn render_available_content(
                             btn.child(
                                 Icon::new(IconName::LoaderCircle)
                                     .size(px(12.))
+                                    .flex_none()
                                     .text_color(text_dim()),
                             )
                         })
@@ -1719,19 +1805,19 @@ fn render_downloading_content(
     release: &UpdateReleaseInfo,
     progress: DownloadProgress,
     save_only: bool,
+    lang: ResolvedLanguage,
     cx: &mut Context<HostCardView>,
 ) -> (AnyElement, AnyElement) {
     let stage_label = match progress.stage {
-        DownloadStage::FetchingChecksums => "Fetching SHA256SUMS.txt…",
-        DownloadStage::DownloadingBinary => {
+        DownloadStage::DownloadingBinary => i18n::t(
+            lang,
             if save_only {
-                "Downloading verified executable…"
+                MsgKey::HostUpdateDlBinarySaveOnly
             } else {
-                "Downloading VersyxDesk-Host…"
-            }
-        }
-        DownloadStage::VerifyingChecksum => "Verifying PE header & SHA-256…",
-        DownloadStage::ReadyToInstall => "Finalizing verified package…",
+                MsgKey::HostUpdateDlBinaryHost
+            },
+        ),
+        other => other.localized_label(lang),
     };
 
     let ratio = match progress.stage {
@@ -1747,18 +1833,23 @@ fn render_downloading_content(
 
     let bytes_label = match progress.total_bytes {
         Some(total) if total > 0 => {
-            let pct =
-                ((progress.downloaded_bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
-            format!(
-                "{} / {} ({pct:.0}%)",
-                format_bytes(progress.downloaded_bytes),
-                format_bytes(total)
+            let pct = ((progress.downloaded_bytes as f64 / total as f64) * 100.0)
+                .clamp(0.0, 100.0)
+                .round() as u64;
+            let dl_s = format_bytes_localized(progress.downloaded_bytes, lang);
+            let tot_s = format_bytes_localized(total, lang);
+            let pct_s = i18n::format_integer(lang.locale, pct);
+            i18n::t_fmt(
+                lang,
+                MsgKey::HostUpdateDlBytesProgress,
+                &[("downloaded", &dl_s), ("total", &tot_s), ("pct", &pct_s)],
             )
         }
         _ if progress.downloaded_bytes > 0 => {
-            format!("{} downloaded", format_bytes(progress.downloaded_bytes))
+            let dl_s = format_bytes_localized(progress.downloaded_bytes, lang);
+            i18n::t_fmt(lang, MsgKey::HostUpdateDlBytesOnly, &[("downloaded", &dl_s)])
         }
-        _ => "Preparing download…".to_string(),
+        _ => i18n::t(lang, MsgKey::HostUpdateDlPreparing).into_owned(),
     };
 
     let body = div()
@@ -1845,19 +1936,22 @@ fn render_downloading_content(
                         .font_family(MONO_FONT)
                         .text_size(px(10.5))
                         .text_color(text_muted())
-                        .child(release.asset_name.clone())
-                        .child(bytes_label),
+                        .child(div().min_w_0().truncate().child(release.asset_name.clone()))
+                        .child(div().flex_none().whitespace_nowrap().child(bytes_label)),
                 ),
         )
         .child(
             div()
                 .text_size(px(11.))
                 .text_color(text_dim())
-                .child(if save_only {
-                    "Verifying SHA-256 against GitHub Releases before saving."
-                } else {
-                    "Verifying SHA-256 against GitHub Releases. Nothing will restart until you confirm."
-                }),
+                .child(i18n::t(
+                    lang,
+                    if save_only {
+                        MsgKey::HostUpdateDlHintSaveOnly
+                    } else {
+                        MsgKey::HostUpdateDlHintConfirm
+                    },
+                )),
         )
         .into_any_element();
 
@@ -1865,7 +1959,7 @@ fn render_downloading_content(
         .justify_end()
         .child(ghost_button(
             "host-upd-cancel-dl",
-            "Cancel",
+            i18n::t(lang, MsgKey::CommonCancel),
             cx.listener(|this, _, _, cx| {
                 this.cancel_update_download(cx);
             }),
@@ -1880,15 +1974,16 @@ fn render_ready_content(
     release: &UpdateReleaseInfo,
     staged: &StagedUpdate,
     install_mode: HostInstallMode,
+    lang: ResolvedLanguage,
     cx: &mut Context<HostCardView>,
 ) -> (AnyElement, AnyElement) {
     let short_hash = short_sha256_preview(&staged.sha256_hex);
-    let active_clients_warning = active_clients_warning_text(view.snapshot.clients.len());
+    let active_clients_warning = active_clients_warning_text(view.snapshot.clients.len(), lang);
     let save_only = install_mode == HostInstallMode::SaveOnly;
     let eligibility_notice = if save_only {
         view.install_eligibility
             .as_ref()
-            .and_then(render_eligibility_notice)
+            .and_then(|e| render_eligibility_notice(e, lang))
     } else {
         None
     };
@@ -1928,7 +2023,7 @@ fn render_ready_content(
                                 .text_size(px(12.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(live_text())
-                                .child("SHA-256 checksum verified"),
+                                .child(i18n::t(lang, MsgKey::HostUpdateReadyVerified)),
                         )
                         .child(
                             div()
@@ -1940,7 +2035,7 @@ fn render_ready_content(
                                 .child(format!(
                                     "v{} · {} · {}",
                                     release.version,
-                                    format_bytes(staged.size_bytes),
+                                    format_bytes_localized(staged.size_bytes, lang),
                                     short_hash
                                 )),
                         ),
@@ -1950,26 +2045,19 @@ fn render_ready_content(
             div()
                 .text_size(px(11.5))
                 .text_color(text_muted())
-                .child(match install_mode {
-                    HostInstallMode::SystemService => {
-                        "Staged locally and verified. Click Update Service Now to approve UAC, atomically replace the SYSTEM service binary, and restart."
-                    }
-                    HostInstallMode::ServiceCardRelaunchOnly => {
-                        "The SYSTEM service and installed binary are already up to date — click Restart Card Now to reload the updated Host Card without interrupting sessions."
-                    }
-                    HostInstallMode::ServiceCardOnly => {
-                        "Staged locally and verified. The SYSTEM service is already up to date — click Update & Restart Card to update this Host Card without interrupting sessions."
-                    }
-                    HostInstallMode::StandaloneInPlace => {
-                        "Staged locally and verified. Click Install & Restart Now to replace VersyxDesk-Host.exe and relaunch."
-                    }
-                    HostInstallMode::SaveOnly => {
-                        "Staged locally and verified. Save the verified executable to your chosen folder."
-                    }
-                    HostInstallMode::Probing => {
-                        "Staged locally and verified. Checking installation permissions…"
-                    }
-                }),
+                .child(i18n::t(
+                    lang,
+                    match install_mode {
+                        HostInstallMode::SystemService => MsgKey::HostUpdateReadyDescService,
+                        HostInstallMode::ServiceCardRelaunchOnly => {
+                            MsgKey::HostUpdateReadyDescRelaunch
+                        }
+                        HostInstallMode::ServiceCardOnly => MsgKey::HostUpdateReadyDescCardOnly,
+                        HostInstallMode::StandaloneInPlace => MsgKey::HostUpdateReadyDescStandalone,
+                        HostInstallMode::SaveOnly => MsgKey::HostUpdateReadyDescSaveOnly,
+                        HostInstallMode::Probing => MsgKey::HostUpdateReadyDescProbing,
+                    },
+                )),
         )
         .when(
             matches!(
@@ -1980,8 +2068,7 @@ fn render_ready_content(
         )
         .when(install_mode == HostInstallMode::SystemService, |col| {
             col.child(info_notice(
-                "Administrator UAC approval is required to update the SYSTEM service. Automatic rollback restores the previous binary if startup fails."
-                    .to_string(),
+                i18n::t(lang, MsgKey::HostUpdateReadyUacRollback).into_owned(),
             ))
         })
         .when_some(eligibility_notice, |col, notice| col.child(notice))
@@ -1989,107 +2076,115 @@ fn render_ready_content(
 
     let footer = match install_mode {
         HostInstallMode::SystemService => overlay_footer()
+            .flex_wrap()
             .justify_end()
             .gap(px(6.))
             .child(ghost_button(
                 "host-upd-ready-later",
-                "Later",
+                i18n::t(lang, MsgKey::HostUpdateLater),
                 cx.listener(|this, _, _, cx| {
                     this.close_update_overlay(cx);
                 }),
             ))
             .child(primary_button(
                 "host-upd-install-svc",
-                "Update Service Now",
+                i18n::t(lang, MsgKey::HostUpdateBtnUpdateServiceNow),
                 cx.listener(|this, _, _, cx| {
                     this.install_staged_update(cx);
                 }),
             ))
             .into_any_element(),
         HostInstallMode::ServiceCardRelaunchOnly => overlay_footer()
+            .flex_wrap()
             .justify_end()
             .gap(px(6.))
             .child(ghost_button(
                 "host-upd-ready-later",
-                "Later",
+                i18n::t(lang, MsgKey::HostUpdateLater),
                 cx.listener(|this, _, _, cx| {
                     this.close_update_overlay(cx);
                 }),
             ))
             .child(primary_button(
                 "host-upd-relaunch-card",
-                "Restart Card Now",
+                i18n::t(lang, MsgKey::HostUpdateBtnRestartCardNow),
                 cx.listener(|this, _, _, cx| {
                     this.relaunch_installed_card(cx);
                 }),
             ))
             .into_any_element(),
         HostInstallMode::ServiceCardOnly => overlay_footer()
+            .flex_wrap()
             .justify_end()
             .gap(px(6.))
             .child(ghost_button(
                 "host-upd-ready-later",
-                "Later",
+                i18n::t(lang, MsgKey::HostUpdateLater),
                 cx.listener(|this, _, _, cx| {
                     this.close_update_overlay(cx);
                 }),
             ))
             .child(primary_button(
                 "host-upd-install-card",
-                "Update & Restart Card",
+                i18n::t(lang, MsgKey::HostUpdateBtnUpdateRestartCard),
                 cx.listener(|this, _, _, cx| {
                     this.install_staged_update(cx);
                 }),
             ))
             .into_any_element(),
         HostInstallMode::StandaloneInPlace => overlay_footer()
+            .flex_wrap()
             .justify_end()
             .gap(px(6.))
             .child(ghost_button(
                 "host-upd-ready-later",
-                "Later",
+                i18n::t(lang, MsgKey::HostUpdateLater),
                 cx.listener(|this, _, _, cx| {
                     this.close_update_overlay(cx);
                 }),
             ))
             .child(primary_button(
                 "host-upd-install-standalone",
-                "Install & Restart Now",
+                i18n::t(lang, MsgKey::HostUpdateBtnInstallRestartNow),
                 cx.listener(|this, _, _, cx| {
                     this.install_staged_update(cx);
                 }),
             ))
             .into_any_element(),
         HostInstallMode::SaveOnly => overlay_footer()
+            .flex_wrap()
             .justify_end()
             .gap(px(6.))
             .child(ghost_button(
                 "host-upd-ready-close",
-                "Close",
+                i18n::t(lang, MsgKey::CommonClose),
                 cx.listener(|this, _, _, cx| {
                     this.close_update_overlay(cx);
                 }),
             ))
             .child(primary_button(
                 "host-upd-save-exe",
-                "Save Verified EXE…",
+                i18n::t(lang, MsgKey::HostUpdateBtnSaveVerifiedExe),
                 cx.listener(|this, _, _, cx| {
                     this.save_verified_update_as(cx);
                 }),
             ))
             .into_any_element(),
         HostInstallMode::Probing => overlay_footer()
+            .flex_wrap()
             .justify_end()
             .gap(px(6.))
             .child(ghost_button(
                 "host-upd-ready-close",
-                "Close",
+                i18n::t(lang, MsgKey::CommonClose),
                 cx.listener(|this, _, _, cx| {
                     this.close_update_overlay(cx);
                 }),
             ))
             .child(
                 div()
+                    .flex_none()
+                    .whitespace_nowrap()
                     .h(px(28.))
                     .px(px(11.))
                     .rounded(px(RADIUS_SM))
@@ -2106,9 +2201,10 @@ fn render_ready_content(
                     .child(
                         Icon::new(IconName::LoaderCircle)
                             .size(px(12.))
+                            .flex_none()
                             .text_color(text_dim()),
                     )
-                    .child("Checking permissions…"),
+                    .child(i18n::t(lang, MsgKey::HostUpdateCtaProbing)),
             )
             .into_any_element(),
     };
@@ -2120,7 +2216,17 @@ fn render_installing_content(
     release: &UpdateReleaseInfo,
     stage_label: &str,
     is_service: bool,
+    lang: ResolvedLanguage,
 ) -> (AnyElement, AnyElement) {
+    let applying_line = i18n::t_fmt(
+        lang,
+        if is_service {
+            MsgKey::HostUpdateApplyingService
+        } else {
+            MsgKey::HostUpdateApplyingStandalone
+        },
+        &[("version", release.version.as_str())],
+    );
     let body = div()
         .w_full()
         .p(px(18.))
@@ -2140,6 +2246,7 @@ fn render_installing_content(
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(text_white())
+                .text_center()
                 .child(stage_label.to_string()),
         )
         .child(
@@ -2147,11 +2254,8 @@ fn render_installing_content(
                 .font_family(MONO_FONT)
                 .text_size(px(11.))
                 .text_color(text_dim())
-                .child(format!(
-                    "Applying v{}{}",
-                    release.version,
-                    if is_service { " · SYSTEM Service" } else { "" }
-                )),
+                .text_center()
+                .child(applying_line),
         )
         .into_any_element();
 
@@ -2159,6 +2263,8 @@ fn render_installing_content(
         .justify_end()
         .child(
             div()
+                .flex_none()
+                .whitespace_nowrap()
                 .h(px(28.))
                 .px(px(12.))
                 .rounded(px(RADIUS_SM))
@@ -2171,7 +2277,7 @@ fn render_installing_content(
                 .text_size(px(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(text_dim())
-                .child("Installing…"),
+                .child(i18n::t(lang, MsgKey::HostUpdateInstallingBtn)),
         )
         .into_any_element();
 
@@ -2182,6 +2288,7 @@ fn render_error_content(
     message: &str,
     release: Option<&UpdateReleaseInfo>,
     check_on_launch: bool,
+    lang: ResolvedLanguage,
     cx: &mut Context<HostCardView>,
 ) -> (AnyElement, AnyElement) {
     let releases_url = release
@@ -2224,16 +2331,18 @@ fn render_error_content(
             div()
                 .text_size(px(11.))
                 .text_color(text_muted())
-                .child("You can retry or download the release directly from GitHub Releases."),
+                .child(i18n::t(lang, MsgKey::HostUpdateErrorHint)),
         )
-        .child(render_auto_check_toggle(check_on_launch, cx))
+        .child(render_auto_check_toggle(check_on_launch, lang, cx))
         .into_any_element();
 
     let footer = overlay_footer()
+        .flex_wrap()
+        .gap(px(6.))
         .justify_between()
         .child(ghost_button(
             "host-upd-err-github",
-            "GitHub ↗",
+            i18n::t(lang, MsgKey::HostUpdateGithubLink),
             cx.listener(move |_this, _, _, cx| {
                 open_safe_url(&releases_url, cx);
             }),
@@ -2245,14 +2354,14 @@ fn render_error_content(
                 .gap(px(6.))
                 .child(ghost_button(
                     "host-upd-err-close",
-                    "Close",
+                    i18n::t(lang, MsgKey::CommonClose),
                     cx.listener(|this, _, _, cx| {
                         this.close_update_overlay(cx);
                     }),
                 ))
                 .child(primary_button(
                     "host-upd-err-retry",
-                    "Retry",
+                    i18n::t(lang, MsgKey::CommonRetry),
                     cx.listener(|this, _, _, cx| {
                         this.retry_from_update_error(cx);
                     }),
@@ -2265,6 +2374,7 @@ fn render_error_content(
 
 fn render_auto_check_toggle(
     enabled: bool,
+    lang: ResolvedLanguage,
     cx: &mut Context<HostCardView>,
 ) -> impl IntoElement {
     div()
@@ -2288,57 +2398,63 @@ fn render_auto_check_toggle(
         }))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
                 .text_size(px(11.5))
                 .text_color(text_secondary())
-                .child("Auto-check on launch"),
+                .child(i18n::t(lang, MsgKey::HostUpdateAutoCheck)),
         )
         .child(toggle_switch(enabled, false, false))
 }
 
-fn render_eligibility_notice(eligibility: &InstallEligibility) -> Option<AnyElement> {
+fn render_eligibility_notice(
+    eligibility: &InstallEligibility,
+    lang: ResolvedLanguage,
+) -> Option<AnyElement> {
     match eligibility {
         InstallEligibility::Supported { .. } => None,
         InstallEligibility::CargoCheckout { .. } => Some(info_notice(
-            "Running from a Cargo dev build — in-place replacement is disabled. You can still download and save a SHA-256 verified release EXE."
-                .to_string(),
+            i18n::t(lang, MsgKey::HostUpdateEligCargo).into_owned(),
         )),
         InstallEligibility::ReadOnlyDirectory { exe_path } => {
             let folder = exe_path
                 .parent()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| exe_path.display().to_string());
-            Some(amber_notice(format!(
-                "Install folder is read-only ({folder}). Download and save the verified EXE, then replace VersyxDesk-Host.exe as Administrator."
+            Some(amber_notice(i18n::t_fmt(
+                lang,
+                MsgKey::HostUpdateEligReadOnly,
+                &[("folder", folder.as_str())],
             )))
         }
         InstallEligibility::UnsupportedPlatform => Some(info_notice(
-            "In-place self-update is Windows-only. You can still download and save the verified release package."
-                .to_string(),
+            i18n::t(lang, MsgKey::HostUpdateEligUnsupported).into_owned(),
         )),
     }
 }
 
-fn active_clients_warning_text(client_count: usize) -> Option<String> {
-    match client_count {
-        0 => None,
-        1 => Some(
-            "1 remote client is currently connected. Installing an update will disconnect the active session."
-                .to_string(),
-        ),
-        n => Some(format!(
-            "{n} remote clients are currently connected. Installing an update will disconnect active sessions."
-        )),
+fn active_clients_warning_text(client_count: usize, lang: ResolvedLanguage) -> Option<String> {
+    if client_count == 0 {
+        None
+    } else {
+        Some(i18n::t_plural(
+            lang,
+            MsgKey::HostUpdateActiveClientsWarn,
+            client_count as u64,
+            &[],
+        ))
     }
 }
 
-fn render_release_notes_elements(body: &str) -> Vec<AnyElement> {
+fn render_release_notes_elements(body: &str, lang: ResolvedLanguage) -> Vec<AnyElement> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return vec![
             div()
                 .text_size(px(11.))
                 .text_color(text_dim())
-                .child("No release notes were provided for this version.")
+                .child(i18n::t(lang, MsgKey::HostUpdateNotesEmpty))
                 .into_any_element(),
         ];
     }
@@ -2409,7 +2525,7 @@ fn render_release_notes_elements(body: &str) -> Vec<AnyElement> {
             div()
                 .text_size(px(11.))
                 .text_color(text_dim())
-                .child("No release notes were provided for this version.")
+                .child(i18n::t(lang, MsgKey::HostUpdateNotesEmpty))
                 .into_any_element(),
         );
     }
@@ -2499,6 +2615,8 @@ fn ghost_button(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .flex_none()
+        .whitespace_nowrap()
         .h(px(28.))
         .px(px(8.))
         .rounded(px(RADIUS_SM))
@@ -2516,11 +2634,13 @@ fn ghost_button(
 
 fn primary_button(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
+        .flex_none()
+        .whitespace_nowrap()
         .h(px(28.))
         .px(px(11.))
         .rounded(px(RADIUS_SM))
@@ -2536,7 +2656,7 @@ fn primary_button(
         .cursor_pointer()
         .hover(|s| s.bg(rgba(0x16a34a2e)).text_color(text_white()))
         .on_click(on_click)
-        .child(label)
+        .child(label.into())
 }
 
 pub fn open_safe_url(raw: &str, cx: &mut App) {
@@ -2547,25 +2667,31 @@ pub fn open_safe_url(raw: &str, cx: &mut App) {
     }
 }
 
-fn format_bytes(bytes: u64) -> String {
+fn format_bytes_localized(bytes: u64, lang: ResolvedLanguage) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     if bytes as f64 >= MB {
-        format!("{:.1} MB", bytes as f64 / MB)
+        format!("{} MB", i18n::format_decimal(lang.locale, bytes as f64 / MB, 1))
     } else if bytes as f64 >= KB {
-        format!("{:.1} KB", bytes as f64 / KB)
+        format!("{} KB", i18n::format_decimal(lang.locale, bytes as f64 / KB, 1))
     } else {
-        format!("{bytes} B")
+        format!("{} B", i18n::format_integer(lang.locale, bytes))
     }
 }
 
-fn format_release_date(published_at: Option<&str>) -> Option<String> {
+fn format_release_date_localized(
+    published_at: Option<&str>,
+    lang: ResolvedLanguage,
+) -> Option<String> {
     let raw = published_at?.trim();
     if raw.is_empty() {
         return None;
     }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
-        return Some(dt.format("%b %d, %Y").to_string());
+        if lang.locale == i18n::Locale::En && !lang.pseudo {
+            return Some(dt.format("%b %d, %Y").to_string());
+        }
+        return Some(i18n::format_date_short(lang.locale, dt.date_naive()));
     }
     let date_prefix = raw.split('T').next().unwrap_or(raw).trim();
     (!date_prefix.is_empty()).then(|| date_prefix.to_string())
@@ -3063,5 +3189,38 @@ mod tests {
         assert!(service_lacks_m21_ipc(true, true, "0.1.37", "0.2.0"));
         assert!(!service_lacks_m21_ipc(true, true, "0.1.38", "0.2.0"));
         assert!(!service_lacks_m21_ipc(true, true, "0.1.38", "0.1.38"));
+    }
+
+    #[test]
+    fn host_update_ui_localized_helpers_cover_plurals_and_pseudo_locale() {
+        let en = ResolvedLanguage::ENGLISH;
+        let pseudo = ResolvedLanguage::pseudo();
+
+        assert_eq!(active_clients_warning_text(0, en), None);
+        assert_eq!(
+            active_clients_warning_text(1, en).as_deref(),
+            Some("1 remote client is currently connected. Installing an update will disconnect the active session.")
+        );
+        assert_eq!(
+            active_clients_warning_text(3, en).as_deref(),
+            Some("3 remote clients are currently connected. Installing an update will disconnect active sessions.")
+        );
+        let ps_warn = active_clients_warning_text(2, pseudo).expect("pseudo warning");
+        assert!(ps_warn.contains('2') && ps_warn.starts_with('[') && !ps_warn.contains('{'));
+
+        let older = ServiceVersionMismatch::ServiceOlder {
+            service_version: "0.1.36".into(),
+            card_version: "0.1.37".into(),
+        };
+        let ps_mm = older.banner_label_localized(pseudo);
+        assert!(ps_mm.contains("0.1.36") && ps_mm.contains("0.1.37") && ps_mm.starts_with('['));
+
+        let de = ResolvedLanguage::new(i18n::Locale::De);
+        assert_eq!(format_bytes_localized(1536, de), "1,5 KB");
+        assert_eq!(
+            format_release_date_localized(Some("2026-12-28T12:00:00Z"), en).as_deref(),
+            Some("Dec 28, 2026")
+        );
+        assert!(format_release_date_localized(Some("2026-12-28T12:00:00Z"), de).is_some());
     }
 }

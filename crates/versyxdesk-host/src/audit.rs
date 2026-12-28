@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use versyxdesk_core::desktop::native_proto::{
     TokenRole, is_disallowed_reparse_path, validate_dir_chain_no_disallowed_reparse,
 };
+use versyxdesk_core::i18n::{self, MsgKey, ResolvedLanguage};
 use versyxdesk_core::types::ActiveTransportKind;
 
 pub const AUDIT_HISTORY_FILENAME: &str = "audit-history.json";
@@ -68,6 +69,47 @@ impl SessionAuditOutcome {
             Self::Error => "Dropped",
         }
     }
+
+    pub fn localized_label(
+        self,
+        locked_out: bool,
+        lang: ResolvedLanguage,
+    ) -> std::borrow::Cow<'static, str> {
+        let key = match self {
+            Self::Active => MsgKey::HostAuditOutcomeLive,
+            Self::Closed => MsgKey::HostAuditOutcomeClosed,
+            Self::HostDisconnected => MsgKey::HostAuditOutcomeDisconnected,
+            Self::HostShutdown => MsgKey::HostAuditOutcomeHostRestart,
+            Self::HostPowerSleep => MsgKey::HostAuditOutcomeHostSleep,
+            Self::TokenExpired => MsgKey::HostAuditOutcomeExpired,
+            Self::TokenRevoked => MsgKey::HostAuditOutcomeRevoked,
+            Self::AuthRejected => {
+                if locked_out {
+                    MsgKey::HostAuditOutcomeLockedOut
+                } else {
+                    MsgKey::HostAuditOutcomeAuthFailed
+                }
+            }
+            Self::ApprovalDenied => MsgKey::HostAuditOutcomeDenied,
+            Self::ApprovalTimedOut => MsgKey::HostAuditOutcomeTimedOut,
+            Self::Error => MsgKey::HostAuditOutcomeDropped,
+        };
+        i18n::t(lang, key)
+    }
+}
+
+pub(crate) fn localized_token_role_label(
+    role: TokenRole,
+    lang: ResolvedLanguage,
+) -> std::borrow::Cow<'static, str> {
+    let key = match role {
+        TokenRole::Owner => MsgKey::CommonTokenRoleOwner,
+        TokenRole::SupportGuest => MsgKey::CommonTokenRoleSupportGuest,
+        TokenRole::AiAgent => MsgKey::CommonTokenRoleAiAgent,
+        TokenRole::ViewOnly => MsgKey::CommonTokenRoleViewOnly,
+        TokenRole::Custom => MsgKey::CommonTokenRoleCustom,
+    };
+    i18n::t(lang, key)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -963,33 +1005,46 @@ impl AuditLog {
 }
 
 /// Formats a compact local-time display string for an RFC 3339 audit timestamp.
+#[cfg(test)]
 pub fn format_audit_timestamp(iso: &str) -> String {
+    format_audit_timestamp_localized(iso, ResolvedLanguage::ENGLISH)
+}
+
+/// Formats a localized compact local-time display string for an RFC 3339 audit timestamp.
+pub fn format_audit_timestamp_localized(iso: &str, lang: ResolvedLanguage) -> String {
     let Ok(parsed) = DateTime::parse_from_rfc3339(iso) else {
         return sanitize_audit_text(iso, 19, "");
     };
     let local_dt = parsed.with_timezone(&Local);
     let today = Local::now().date_naive();
+    let hm = local_dt.format("%H:%M").to_string();
     if local_dt.date_naive() == today {
-        local_dt.format("Today %H:%M").to_string()
-    } else {
+        i18n::t_fmt(lang, MsgKey::HostAuditTimeToday, &[("time", &hm)])
+    } else if lang.locale == i18n::Locale::En && !lang.pseudo {
         local_dt.format("%b %d %H:%M").to_string()
+    } else {
+        format!(
+            "{} {}",
+            i18n::format_date_short(lang.locale, local_dt.date_naive()),
+            hm
+        )
     }
 }
 
-/// Formats a compact human-readable byte count (`0 B`, `1.2 KB`, `42.5 MB`, `1.4 GB`).
-pub fn format_audit_bytes(bytes: u64) -> String {
+/// Formats a locale-aware compact byte count (`0 B`, `1.2 KB`, `42.5 MB`, `1.4 GB`).
+pub fn format_audit_bytes_localized(bytes: u64, lang: ResolvedLanguage) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     let b = bytes as f64;
     if b >= GB {
-        format!("{:.1} GB", b / GB)
+        format!("{} GB", i18n::format_decimal(lang.locale, b / GB, 1))
     } else if b >= MB {
-        format!("{:.1} MB", b / MB)
+        format!("{} MB", i18n::format_decimal(lang.locale, b / MB, 1))
     } else if b >= KB {
-        format!("{:.1} KB", b / KB)
+        format!("{} KB", i18n::format_decimal(lang.locale, b / KB, 1))
     } else {
-        format!("{bytes} B")
+        format!("{} B", i18n::format_integer(lang.locale, bytes))
     }
 }
 
@@ -1000,18 +1055,39 @@ fn format_duration_hms(total: u64) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
-/// Builds a sanitized, human-readable plain-text audit summary for the clipboard.
+/// Builds a sanitized, human-readable plain-text audit summary for the clipboard in English.
 /// Never includes access tokens, certificates, or raw OS paths.
+#[cfg(test)]
 pub fn format_plain_audit_summary(host_name: &str, entries: &[SessionAuditEntry]) -> String {
+    format_plain_audit_summary_localized(host_name, entries, ResolvedLanguage::ENGLISH)
+}
+
+/// Builds a sanitized, localized plain-text audit summary for the clipboard while keeping the
+/// on-disk `audit-history.json` schema strictly canonical English.
+pub fn format_plain_audit_summary_localized(
+    host_name: &str,
+    entries: &[SessionAuditEntry],
+    lang: ResolvedLanguage,
+) -> String {
     let safe_host = sanitize_audit_text(host_name, 64, "VersyxDesk-Host");
     let mut out = String::new();
-    out.push_str(&format!(
-        "VersyxDesk Host Session Audit — {safe_host} (v{})\n",
-        env!("CARGO_PKG_VERSION")
+    out.push_str(&i18n::t_fmt(
+        lang,
+        MsgKey::HostAuditSummaryHeader,
+        &[("host", &safe_host), ("version", env!("CARGO_PKG_VERSION"))],
     ));
-    out.push_str(&format!("Exported: {}\n", now_utc_iso()));
+    out.push('\n');
+    let exported_ts = now_utc_iso();
+    out.push_str(&i18n::t_fmt(
+        lang,
+        MsgKey::HostAuditSummaryExported,
+        &[("timestamp", &exported_ts)],
+    ));
+    out.push('\n');
     if entries.is_empty() {
-        out.push_str("\nNo recent sessions recorded.\n");
+        out.push('\n');
+        out.push_str(&i18n::t(lang, MsgKey::HostAuditSummaryEmpty));
+        out.push('\n');
         return out;
     }
     out.push('\n');
@@ -1019,48 +1095,62 @@ pub fn format_plain_audit_summary(host_name: &str, entries: &[SessionAuditEntry]
         let name = sanitize_audit_text(&entry.client_name, MAX_CLIENT_NAME_CHARS, "client");
         let ip = sanitize_audit_text(&entry.peer_ip, MAX_PEER_IP_CHARS, "unknown");
         let ts = sanitize_audit_text(entry.display_timestamp_iso(), 40, "unknown");
-        let outcome = entry.outcome.label(entry.locked_out);
+        let outcome = entry.outcome.localized_label(entry.locked_out, lang);
         let token_attr = match (entry.token_role, entry.token_label.as_deref()) {
             (Some(role), Some(label)) if !label.is_empty() => {
+                let role_lbl = localized_token_role_label(role, lang);
                 let safe_label = sanitize_audit_text(label, MAX_TOKEN_LABEL_CHARS, "");
                 if safe_label.is_empty() {
-                    format!(" [{}]", role.label())
+                    format!(" [{role_lbl}]")
                 } else {
-                    format!(" [{}: {}]", role.label(), safe_label)
+                    format!(" [{role_lbl}: {safe_label}]")
                 }
             }
-            (Some(role), _) if role != TokenRole::Owner => format!(" [{}]", role.label()),
+            (Some(role), _) if role != TokenRole::Owner => {
+                format!(" [{}]", localized_token_role_label(role, lang))
+            }
             _ => String::new(),
         };
         if entry.outcome == SessionAuditOutcome::AuthRejected {
             let attempts = entry.attempt_count.max(1);
-            out.push_str(&format!(
-                "- [{}] {} ({}) | {} ({} attempt{})\n",
-                ts,
-                name,
-                ip,
-                outcome,
-                attempts,
-                if attempts == 1 { "" } else { "s" }
+            out.push_str(&i18n::t_plural(
+                lang,
+                MsgKey::HostAuditSummaryAuthRejected,
+                attempts as u64,
+                &[("ts", &ts), ("name", &name), ("ip", &ip), ("outcome", &outcome)],
             ));
+            out.push('\n');
         } else if matches!(
             entry.outcome,
             SessionAuditOutcome::ApprovalDenied | SessionAuditOutcome::ApprovalTimedOut
         ) {
-            out.push_str(&format!(
-                "- [{}] {} ({}){} | {}\n",
-                ts, name, ip, token_attr, outcome
+            out.push_str(&i18n::t_fmt(
+                lang,
+                MsgKey::HostAuditSummaryKnockRejected,
+                &[
+                    ("ts", &ts),
+                    ("name", &name),
+                    ("ip", &ip),
+                    ("token", &token_attr),
+                    ("outcome", &outcome),
+                ],
             ));
+            out.push('\n');
         } else {
-            out.push_str(&format!(
-                "- [{}] {} ({}){} | {} | duration {}\n",
-                ts,
-                name,
-                ip,
-                token_attr,
-                outcome,
-                format_duration_hms(entry.duration_secs)
+            let dur = format_duration_hms(entry.duration_secs);
+            out.push_str(&i18n::t_fmt(
+                lang,
+                MsgKey::HostAuditSummarySession,
+                &[
+                    ("ts", &ts),
+                    ("name", &name),
+                    ("ip", &ip),
+                    ("token", &token_attr),
+                    ("outcome", &outcome),
+                    ("duration", &dur),
+                ],
             ));
+            out.push('\n');
         }
 
         if !entry.files_received.is_empty() || entry.extra_files_received > 0 {
@@ -1074,13 +1164,20 @@ pub fn format_plain_audit_summary(host_name: &str, entries: &[SessionAuditEntry]
                 if !list.is_empty() {
                     list.push_str(", ");
                 }
-                list.push_str(&format!("+{} more", entry.extra_files_received));
+                let more_s = i18n::format_integer(lang.locale, entry.extra_files_received as u64);
+                list.push_str(&i18n::t_fmt(
+                    lang,
+                    MsgKey::HostAuditSummaryMore,
+                    &[("count", &more_s)],
+                ));
             }
-            out.push_str(&format!(
-                "  Received ({}): {}\n",
-                format_audit_bytes(entry.bytes_received),
-                list
+            let bytes_s = format_audit_bytes_localized(entry.bytes_received, lang);
+            out.push_str(&i18n::t_fmt(
+                lang,
+                MsgKey::HostAuditSummaryReceived,
+                &[("bytes", &bytes_s), ("files", &list)],
             ));
+            out.push('\n');
         }
         if !entry.files_sent.is_empty() || entry.extra_files_sent > 0 {
             let mut list = entry
@@ -1093,13 +1190,20 @@ pub fn format_plain_audit_summary(host_name: &str, entries: &[SessionAuditEntry]
                 if !list.is_empty() {
                     list.push_str(", ");
                 }
-                list.push_str(&format!("+{} more", entry.extra_files_sent));
+                let more_s = i18n::format_integer(lang.locale, entry.extra_files_sent as u64);
+                list.push_str(&i18n::t_fmt(
+                    lang,
+                    MsgKey::HostAuditSummaryMore,
+                    &[("count", &more_s)],
+                ));
             }
-            out.push_str(&format!(
-                "  Sent ({}): {}\n",
-                format_audit_bytes(entry.bytes_sent),
-                list
+            let bytes_s = format_audit_bytes_localized(entry.bytes_sent, lang);
+            out.push_str(&i18n::t_fmt(
+                lang,
+                MsgKey::HostAuditSummarySent,
+                &[("bytes", &bytes_s), ("files", &list)],
             ));
+            out.push('\n');
         }
         if !entry.power_actions.is_empty() || entry.extra_power_actions > 0 {
             let mut list = entry
@@ -1112,9 +1216,19 @@ pub fn format_plain_audit_summary(host_name: &str, entries: &[SessionAuditEntry]
                 if !list.is_empty() {
                     list.push_str(", ");
                 }
-                list.push_str(&format!("+{} more", entry.extra_power_actions));
+                let more_s = i18n::format_integer(lang.locale, entry.extra_power_actions as u64);
+                list.push_str(&i18n::t_fmt(
+                    lang,
+                    MsgKey::HostAuditSummaryMore,
+                    &[("count", &more_s)],
+                ));
             }
-            out.push_str(&format!("  Power actions: {}\n", list));
+            out.push_str(&i18n::t_fmt(
+                lang,
+                MsgKey::HostAuditSummaryPowerActions,
+                &[("actions", &list)],
+            ));
+            out.push('\n');
         }
         if !entry.shell_sessions.is_empty() || entry.extra_shell_sessions > 0 {
             let mut list = entry
@@ -1127,9 +1241,19 @@ pub fn format_plain_audit_summary(host_name: &str, entries: &[SessionAuditEntry]
                 if !list.is_empty() {
                     list.push_str(", ");
                 }
-                list.push_str(&format!("+{} more", entry.extra_shell_sessions));
+                let more_s = i18n::format_integer(lang.locale, entry.extra_shell_sessions as u64);
+                list.push_str(&i18n::t_fmt(
+                    lang,
+                    MsgKey::HostAuditSummaryMore,
+                    &[("count", &more_s)],
+                ));
             }
-            out.push_str(&format!("  Remote shells: {}\n", list));
+            out.push_str(&i18n::t_fmt(
+                lang,
+                MsgKey::HostAuditSummaryRemoteShells,
+                &[("shells", &list)],
+            ));
+            out.push('\n');
         }
     }
     out
@@ -1663,5 +1787,16 @@ mod tests {
         assert!(plain.contains("Remote shells: PowerShell 7"));
         assert!(plain.contains(&format!("+{} more", 18 - MAX_AUDIT_POWER_ACTIONS)));
         assert!(!plain.contains('\u{202E}'));
+
+        let pseudo = ResolvedLanguage::pseudo();
+        let plain_pseudo = format_plain_audit_summary_localized("DEV-HOST", &snap, pseudo);
+        assert!(plain_pseudo.contains("DEV-HOST"));
+        assert!(plain_pseudo.contains("PowerShell 7"));
+        assert!(plain_pseudo.contains('[') && plain_pseudo.contains(']'));
+        assert!(!plain_pseudo.contains('{') && !plain_pseudo.contains('}'));
+        assert_ne!(plain, plain_pseudo);
+
+        let de = ResolvedLanguage::new(i18n::Locale::De);
+        assert_eq!(format_audit_bytes_localized(1536, de), "1,5 KB");
     }
 }

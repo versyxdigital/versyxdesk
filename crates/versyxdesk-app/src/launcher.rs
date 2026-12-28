@@ -3,6 +3,7 @@ use crate::state::VersyxDeskWorkbench;
 use crate::theme::{self, SidebarTab};
 use std::collections::BTreeMap;
 use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
+use versyxdesk_core::i18n::{self, MsgKey, ResolvedLanguage};
 use versyxdesk_core::types::{
     HostProtocol, HostPublicConfig, HostReachabilityState, NativeTransportMode,
     RdpMonitorLayoutPreset,
@@ -22,6 +23,7 @@ pub fn render_launcher(
     _window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let ollama_ok = wb
         .ollama_discovery
         .as_ref()
@@ -106,9 +108,20 @@ pub fn render_launcher(
                     .description
                     .as_deref()
                     .is_some_and(|d| d.to_lowercase().contains(&search_lower));
+                let proto_localized = i18n::t(
+                    lang,
+                    match h.protocol {
+                        HostProtocol::Native => MsgKey::CommonProtoNative,
+                        HostProtocol::Rdp => MsgKey::CommonProtoRdp,
+                        HostProtocol::Vnc => MsgKey::CommonProtoVnc,
+                        HostProtocol::Sandbox => MsgKey::CommonProtoSandbox,
+                    },
+                )
+                .to_lowercase();
                 let proto_hit = format!("{:?}", h.protocol)
                     .to_lowercase()
-                    .contains(&search_lower);
+                    .contains(&search_lower)
+                    || proto_localized.contains(&search_lower);
                 let tag_hit = h.tags.as_deref().is_some_and(|tags| {
                     tags.iter()
                         .any(|t| format!("#{t}").to_lowercase().contains(&search_lower))
@@ -140,7 +153,7 @@ pub fn render_launcher(
                     .text_size(px(theme::TEXT_SM))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(theme::text_primary())
-                    .child("No saved Windows targets match your filter"),
+                    .child(i18n::t(lang, MsgKey::LauncherTargetsEmptyFiltered).into_owned()),
             )
             .child(
                 div()
@@ -158,7 +171,7 @@ pub fn render_launcher(
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.clear_mc_filters(window, cx);
                     }))
-                    .child("Clear Search & Tag Filter"),
+                    .child(i18n::t(lang, MsgKey::LauncherTargetsClearFilters).into_owned()),
             )
             .into_any_element()
     } else if group_by_tag {
@@ -178,7 +191,7 @@ pub fn render_launcher(
         let mut sections: Vec<(String, Vec<HostPublicConfig>)> =
             grouped.into_values().collect();
         if !untagged.is_empty() {
-            sections.push(("Untagged".into(), untagged));
+            sections.push((i18n::t(lang, MsgKey::CommonUntagged).into_owned(), untagged));
         }
         let mut card_ix = 0usize;
         let group_els: Vec<AnyElement> = sections
@@ -230,7 +243,7 @@ pub fn render_launcher(
             .gap(px(18.))
             .children(group_els)
             .when(!has_active_filters, |col| {
-                col.child(render_add_target_card(cx))
+                col.child(render_add_target_card(lang, cx))
             })
             .into_any_element()
     } else {
@@ -246,7 +259,7 @@ pub fn render_launcher(
             .gap(px(14.))
             .children(host_cards)
             .when(!has_active_filters, |grid| {
-                grid.child(render_add_target_card(cx))
+                grid.child(render_add_target_card(lang, cx))
             })
             .into_any_element()
     };
@@ -334,7 +347,11 @@ pub fn render_launcher(
                                                         .text_size(px(theme::TEXT_BASE))
                                                         .text_color(theme::text_secondary())
                                                         .child(
-                                                            "Native remote desktop workbench for Versyx Native (DXGI), direct RDP, and VNC with live AI co-pilot, DVR replay, and a built-in Streamable HTTP MCP server.",
+                                                            i18n::t(
+                                                                lang,
+                                                                MsgKey::LauncherHeroSubtitle,
+                                                            )
+                                                            .into_owned(),
                                                         ),
                                                 ),
                                         )
@@ -476,7 +493,13 @@ pub fn render_launcher(
                                                                 .size(px(12.5))
                                                                 .text_color(theme::text_muted()),
                                                         )
-                                                        .child("Commands")
+                                                        .child(
+                                                            i18n::t(
+                                                                lang,
+                                                                MsgKey::LauncherCtaCommands,
+                                                            )
+                                                            .into_owned(),
+                                                        )
                                                         .child(
                                                             div()
                                                                 .px(px(4.))
@@ -534,7 +557,10 @@ pub fn render_launcher(
                                                                 .size(px(13.5))
                                                                 .text_color(theme::text_secondary()),
                                                         )
-                                                        .child("Fleet Playbook"),
+                                                        .child(
+                                                            i18n::t(lang, MsgKey::LauncherCtaFleet)
+                                                                .into_owned(),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()
@@ -566,7 +592,10 @@ pub fn render_launcher(
                                                                 .size(px(14.))
                                                                 .text_color(theme::text_primary()),
                                                         )
-                                                        .child("Add Windows PC"),
+                                                        .child(
+                                                            i18n::t(lang, MsgKey::LauncherCtaAddPc)
+                                                                .into_owned(),
+                                                        ),
                                                 ),
                                         )
                                 })
@@ -592,8 +621,11 @@ pub fn render_launcher(
                                                     .min_w_0()
                                                     .text_size(px(theme::TEXT_XS))
                                                     .text_color(theme::amber_200())
-                                                    .child(format!(
-                                                        "{count} saved credential(s) were encrypted on another Windows account and could not be unlocked. Open Security Vault to review or import a .vxdbackup."
+                                                    .child(i18n::t_plural(
+                                                        lang,
+                                                        MsgKey::LauncherVaultUnsealWarning,
+                                                        count as u64,
+                                                        &[],
                                                     )),
                                             )
                                             .child(
@@ -618,13 +650,17 @@ pub fn render_launcher(
                                                             cx,
                                                         );
                                                     }))
-                                                    .child("Security Vault"),
+                                                    .child(
+                                                        i18n::t(lang, MsgKey::LauncherVaultCta)
+                                                            .into_owned(),
+                                                    ),
                                             ),
                                     )
                                 })
                                 // Smart Alerts Banner (Region Watcher notifications across open sessions)
                                 .when(!wb.watcher_alerts.is_empty(), |col| {
                                     let count = wb.watcher_alerts.len();
+                                    let count_str = count.to_string();
                                     col.child(
                                         div()
                                             .w_full()
@@ -663,8 +699,13 @@ pub fn render_launcher(
                                                                     .text_color(
                                                                         theme::signal_live_text(),
                                                                     )
-                                                                    .child(format!(
-                                                                        "REGION WATCHER ALERTS ({count})"
+                                                                    .child(i18n::t_fmt(
+                                                                        lang,
+                                                                        MsgKey::LauncherAlertsHeader,
+                                                                        &[(
+                                                                            "count",
+                                                                            count_str.as_str(),
+                                                                        )],
                                                                     )),
                                                             ),
                                                     )
@@ -684,7 +725,10 @@ pub fn render_launcher(
                                                                     );
                                                                 },
                                                             ))
-                                                            .child("Clear All"),
+                                                            .child(
+                                                                i18n::t(lang, MsgKey::CommonClearAll)
+                                                                    .into_owned(),
+                                                            ),
                                                     ),
                                             )
                                             .children(wb.watcher_alerts.iter().take(3).enumerate().map(
@@ -799,7 +843,13 @@ pub fn render_launcher(
                                                                                 );
                                                                             },
                                                                         ))
-                                                                        .child("Jump"),
+                                                                        .child(
+                                                                            i18n::t(
+                                                                                lang,
+                                                                                MsgKey::CommonJump,
+                                                                            )
+                                                                            .into_owned(),
+                                                                        ),
                                                                 )
                                                                 .child(
                                                                     div()
@@ -920,7 +970,13 @@ pub fn render_launcher(
                                                                         .text_size(px(theme::TEXT_SM))
                                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                                         .text_color(theme::text_primary())
-                                                                        .child("Native Engine"),
+                                                                        .child(
+                                                                            i18n::t(
+                                                                                lang,
+                                                                                MsgKey::LauncherTelemetryNativeTitle,
+                                                                            )
+                                                                            .into_owned(),
+                                                                        ),
                                                                 )
                                                                 .child(
                                                                     div()
@@ -944,7 +1000,11 @@ pub fn render_launcher(
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.trigger_discovery(cx);
                                                             this.show_toast(
-                                                                "Refreshing Ollama and CLI harnesses…",
+                                                                i18n::t(
+                                                                    this.resolved_language,
+                                                                    MsgKey::LauncherTelemetryRefreshToast,
+                                                                )
+                                                                .into_owned(),
                                                                 "info",
                                                                 cx,
                                                             );
@@ -1019,7 +1079,13 @@ pub fn render_launcher(
                                                                         .text_size(px(theme::TEXT_SM))
                                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                                         .text_color(theme::text_primary())
-                                                                        .child("Local Ollama"),
+                                                                        .child(
+                                                                            i18n::t(
+                                                                                lang,
+                                                                                MsgKey::LauncherTelemetryOllamaTitle,
+                                                                            )
+                                                                            .into_owned(),
+                                                                        ),
                                                                 )
                                                                 .child(
                                                                     div()
@@ -1029,11 +1095,19 @@ pub fn render_launcher(
                                                                         .text_size(px(theme::TEXT_XS))
                                                                         .text_color(theme::text_muted())
                                                                         .child(if ollama_ok {
-                                                                            format!(
-                                                                                "{ollama_count} model(s) · {ollama_vision} vision"
+                                                                            let vis = ollama_vision.to_string();
+                                                                            i18n::t_plural(
+                                                                                lang,
+                                                                                MsgKey::LauncherTelemetryOllamaSummary,
+                                                                                ollama_count as u64,
+                                                                                &[("vision", vis.as_str())],
                                                                             )
                                                                         } else {
-                                                                            "Not reachable".to_string()
+                                                                            i18n::t(
+                                                                                lang,
+                                                                                MsgKey::LauncherTelemetryOllamaUnreachable,
+                                                                            )
+                                                                            .into_owned()
                                                                         }),
                                                                 ),
                                                         ),
@@ -1109,7 +1183,13 @@ pub fn render_launcher(
                                                                         .text_size(px(theme::TEXT_SM))
                                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                                         .text_color(theme::text_primary())
-                                                                        .child("CLI Harnesses"),
+                                                                        .child(
+                                                                            i18n::t(
+                                                                                lang,
+                                                                                MsgKey::LauncherTelemetryHarnessesTitle,
+                                                                            )
+                                                                            .into_owned(),
+                                                                        ),
                                                                 )
                                                                 .child(
                                                                     div()
@@ -1119,11 +1199,15 @@ pub fn render_launcher(
                                                                         .text_size(px(theme::TEXT_XS))
                                                                         .text_color(theme::text_muted())
                                                                         .child(if installed_harnesses.is_empty() {
-                                                                            if wb.harnesses_scanned {
-                                                                                "None installed".to_string()
-                                                                            } else {
-                                                                                "Scanning PATH…".to_string()
-                                                                            }
+                                                                            i18n::t(
+                                                                                lang,
+                                                                                if wb.harnesses_scanned {
+                                                                                    MsgKey::LauncherTelemetryHarnessesNone
+                                                                                } else {
+                                                                                    MsgKey::LauncherTelemetryHarnessesScanning
+                                                                                },
+                                                                            )
+                                                                            .into_owned()
                                                                         } else {
                                                                             installed_harnesses.join(", ")
                                                                         }),
@@ -1179,14 +1263,26 @@ pub fn render_launcher(
                                                                     .text_size(px(theme::TEXT_BASE))
                                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                                     .text_color(theme::text_white())
-                                                                    .child("Active Persistent Sessions"),
+                                                                    .child(
+                                                                        i18n::t(
+                                                                            lang,
+                                                                            MsgKey::LauncherSessionsTitle,
+                                                                        )
+                                                                        .into_owned(),
+                                                                    ),
                                                             )
                                                             .child(
                                                                 div()
                                                                     .font_family(theme::MONO_FONT)
                                                                     .text_size(px(theme::TEXT_XS))
                                                                     .text_color(theme::text_muted())
-                                                                    .child("Survives detach · Ready for MCP"),
+                                                                    .child(
+                                                                        i18n::t(
+                                                                            lang,
+                                                                            MsgKey::LauncherSessionsSubtitle,
+                                                                        )
+                                                                        .into_owned(),
+                                                                    ),
                                                             ),
                                                     ),
                                             )
@@ -1204,11 +1300,12 @@ pub fn render_launcher(
                                                             let is_headless =
                                                                 wb.active_session_id.as_deref()
                                                                     != Some(sess.id.as_str());
-                                                            let frame_word = if sess.timeline_count == 1 {
-                                                                "DVR frame"
-                                                            } else {
-                                                                "DVR frames"
-                                                            };
+                                                            let dvr_count_str = i18n::t_plural(
+                                                                lang,
+                                                                MsgKey::LauncherSessionsDvrCount,
+                                                                sess.timeline_count as u64,
+                                                                &[],
+                                                            );
                                                             let thumb_img = wb
                                                                 .session_thumbnails
                                                                 .get(&sess.id)
@@ -1220,13 +1317,21 @@ pub fn render_launcher(
                                                             } else {
                                                                 theme::rose_400()
                                                             };
-                                                            let status_lbl = if sess.connected {
-                                                                if is_headless { "HEADLESS" } else { "LIVE" }
-                                                            } else if sess.reconnect.is_some() {
-                                                                "RECONNECTING"
-                                                            } else {
-                                                                "DISCONNECTED"
-                                                            };
+                                                            let status_lbl = i18n::t(
+                                                                lang,
+                                                                if sess.connected {
+                                                                    if is_headless {
+                                                                        MsgKey::LauncherSessionsBadgeHeadless
+                                                                    } else {
+                                                                        MsgKey::LauncherSessionsBadgeLive
+                                                                    }
+                                                                } else if sess.reconnect.is_some() {
+                                                                    MsgKey::LauncherSessionsBadgeReconnecting
+                                                                } else {
+                                                                    MsgKey::LauncherSessionsBadgeDisconnected
+                                                                },
+                                                            )
+                                                            .into_owned();
                                                             let mon_count = wb.session_active_monitor_count(sess);
                                                             let res_label = format!(
                                                                 "{}×{}",
@@ -1319,11 +1424,17 @@ pub fn render_launcher(
                                                                                         .font_family(theme::MONO_FONT)
                                                                                         .text_size(px(theme::TEXT_2XS))
                                                                                         .text_color(theme::text_dim())
-                                                                                        .child(if sess.connected {
-                                                                                            "Capturing live preview…"
-                                                                                        } else {
-                                                                                            "Awaiting connection…"
-                                                                                        }),
+                                                                                        .child(
+                                                                                            i18n::t(
+                                                                                                lang,
+                                                                                                if sess.connected {
+                                                                                                    MsgKey::LauncherSessionsCapturingPreview
+                                                                                                } else {
+                                                                                                    MsgKey::LauncherSessionsAwaitingConn
+                                                                                                },
+                                                                                            )
+                                                                                            .into_owned(),
+                                                                                        ),
                                                                                 )
                                                                                 .into_any_element()
                                                                         })
@@ -1429,9 +1540,8 @@ pub fn render_launcher(
                                                                                         .text_size(px(theme::TEXT_XS))
                                                                                         .text_color(theme::text_dim())
                                                                                         .child(format!(
-                                                                                            "{} · {} {frame_word}",
+                                                                                            "{} · {dvr_count_str}",
                                                                                             sess.id,
-                                                                                            sess.timeline_count
                                                                                         )),
                                                                                 ),
                                                                         )
@@ -1462,7 +1572,13 @@ pub fn render_launcher(
                                                                                                 }
                                                                                             },
                                                                                         ))
-                                                                                        .child("Attach"),
+                                                                                        .child(
+                                                                                            i18n::t(
+                                                                                                lang,
+                                                                                                MsgKey::CommonAttach,
+                                                                                            )
+                                                                                            .into_owned(),
+                                                                                        ),
                                                                                 )
                                                                                 .child(
                                                                                     div()
@@ -1493,12 +1609,12 @@ pub fn render_launcher(
                                 .when_some(sandbox_host, |col, sb| {
                                     let sb_id = sb.id.clone();
                                     let features = [
-                                        "Pure-Rust Simulator",
-                                        "Notepad",
-                                        "PowerShell",
-                                        "Calculator",
-                                        "File Explorer",
-                                        "Win+R / Start Menu",
+                                        MsgKey::LauncherSandboxFeatSimulator,
+                                        MsgKey::LauncherSandboxFeatNotepad,
+                                        MsgKey::LauncherSandboxFeatPowerShell,
+                                        MsgKey::LauncherSandboxFeatCalculator,
+                                        MsgKey::LauncherSandboxFeatExplorer,
+                                        MsgKey::LauncherSandboxFeatWinR,
                                     ];
                                     col.child(
                                         div()
@@ -1562,7 +1678,13 @@ pub fn render_launcher(
                                                                             .text_size(px(theme::TEXT_2XS))
                                                                             .font_weight(gpui::FontWeight::MEDIUM)
                                                                             .text_color(theme::text_secondary())
-                                                                            .child("ZERO SETUP"),
+                                                                            .child(
+                                                                                i18n::t(
+                                                                                    lang,
+                                                                                    MsgKey::LauncherSandboxBadgeZeroSetup,
+                                                                                )
+                                                                                .into_owned(),
+                                                                            ),
                                                                     ),
                                                             )
                                                             .child(
@@ -1570,7 +1692,11 @@ pub fn render_launcher(
                                                                     .text_size(px(theme::TEXT_SM))
                                                                     .text_color(theme::text_secondary())
                                                                     .child(
-                                                                        "Built-in Windows 11 simulator for validating AI agents, MCP tools, clipboard sync, and DVR replay with zero external dependencies.",
+                                                                        i18n::t(
+                                                                            lang,
+                                                                            MsgKey::LauncherSandboxDescription,
+                                                                        )
+                                                                        .into_owned(),
                                                                     ),
                                                             )
                                                             .child(
@@ -1580,7 +1706,7 @@ pub fn render_launcher(
                                                                     .flex_wrap()
                                                                     .gap(px(6.))
                                                                     .children(features.into_iter().map(
-                                                                        |feat| {
+                                                                        |feat_key| {
                                                                             div()
                                                                                 .px(px(7.))
                                                                                 .py(px(2.))
@@ -1589,7 +1715,13 @@ pub fn render_launcher(
                                                                                 .font_family(theme::MONO_FONT)
                                                                                 .text_size(px(theme::TEXT_XS))
                                                                                 .text_color(theme::text_muted())
-                                                                                .child(feat)
+                                                                                .child(
+                                                                                    i18n::t(
+                                                                                        lang,
+                                                                                        feat_key,
+                                                                                    )
+                                                                                    .into_owned(),
+                                                                                )
                                                                         },
                                                                     )),
                                                             ),
@@ -1619,7 +1751,10 @@ pub fn render_launcher(
                                                     .on_click(cx.listener(move |this, _, window, cx| {
                                                         this.launch_host(&sb_id, window, cx);
                                                     }))
-                                                    .child("▶  Launch Sandbox"),
+                                                    .child(format!(
+                                                        "▶  {}",
+                                                        i18n::t(lang, MsgKey::LauncherSandboxLaunchCta)
+                                                    )),
                                             ),
                                     )
                                 })
@@ -1645,12 +1780,22 @@ pub fn render_launcher(
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(theme::text_muted())
                                                         .child(if has_active_filters {
-                                                            format!(
-                                                                "SAVED WINDOWS TARGETS ({filtered_hosts_count} / {real_hosts_count})"
+                                                            let f_s = filtered_hosts_count.to_string();
+                                                            let t_s = real_hosts_count.to_string();
+                                                            i18n::t_fmt(
+                                                                lang,
+                                                                MsgKey::LauncherTargetsHeaderFiltered,
+                                                                &[
+                                                                    ("filtered", f_s.as_str()),
+                                                                    ("total", t_s.as_str()),
+                                                                ],
                                                             )
                                                         } else {
-                                                            format!(
-                                                                "SAVED WINDOWS TARGETS ({real_hosts_count})"
+                                                            let c_s = real_hosts_count.to_string();
+                                                            i18n::t_fmt(
+                                                                lang,
+                                                                MsgKey::LauncherTargetsHeader,
+                                                                &[("count", c_s.as_str())],
                                                             )
                                                         }),
                                                 )
@@ -1766,12 +1911,23 @@ pub fn render_launcher(
                                                                             this.toggle_mc_group_by_tag(cx);
                                                                         },
                                                                     ))
-                                                                    .child("Group by tag"),
+                                                                    .child(
+                                                                        i18n::t(
+                                                                            lang,
+                                                                            MsgKey::LauncherTargetsGroupByTag,
+                                                                        )
+                                                                        .into_owned(),
+                                                                    ),
                                                             )
                                                         })
                                                         // Optional TCP reachability toggle + manual refresh
                                                         .child({
                                                             let probe_on = wb.probe_host_reachability;
+                                                            let reach_tip = i18n::t(
+                                                                lang,
+                                                                MsgKey::LauncherTargetsReachabilityTip,
+                                                            )
+                                                            .into_owned();
                                                             div()
                                                                 .id("mc-reachability-toggle")
                                                                 .h(px(28.))
@@ -1802,11 +1958,9 @@ pub fn render_launcher(
                                                                     s.bg(theme::bg_pill_hover())
                                                                         .text_color(theme::text_white())
                                                                 })
-                                                                .tooltip(|window, cx| {
-                                                                    Tooltip::new(
-                                                                        "Toggle lightweight TCP reachability probes (Online / Sleeping / Offline)",
-                                                                    )
-                                                                    .build(window, cx)
+                                                                .tooltip(move |window, cx| {
+                                                                    Tooltip::new(reach_tip.clone())
+                                                                        .build(window, cx)
                                                                 })
                                                                 .on_click(cx.listener(
                                                                     |this, _, _, cx| {
@@ -1823,10 +1977,25 @@ pub fn render_launcher(
                                                                             theme::text_dim()
                                                                         }),
                                                                 )
-                                                                .child("Status")
+                                                                .child(
+                                                                    i18n::t(
+                                                                        lang,
+                                                                        MsgKey::CommonStatus,
+                                                                    )
+                                                                    .into_owned(),
+                                                                )
                                                         })
                                                         .when(wb.probe_host_reachability, |row| {
                                                             let busy = wb.reachability_probing;
+                                                            let probe_tip = i18n::t(
+                                                                lang,
+                                                                if busy {
+                                                                    MsgKey::LauncherTargetsProbingTip
+                                                                } else {
+                                                                    MsgKey::LauncherTargetsRefreshTip
+                                                                },
+                                                            )
+                                                            .into_owned();
                                                             row.child(
                                                                 div()
                                                                     .id("mc-reachability-refresh")
@@ -1858,11 +2027,9 @@ pub fn render_launcher(
                                                                             ))
                                                                     })
                                                                     .tooltip(move |window, cx| {
-                                                                        Tooltip::new(if busy {
-                                                                            "Probing host reachability…"
-                                                                        } else {
-                                                                            "Refresh host reachability"
-                                                                        })
+                                                                        Tooltip::new(
+                                                                            probe_tip.clone(),
+                                                                        )
                                                                         .build(window, cx)
                                                                     })
                                                                     .child(
@@ -1915,7 +2082,14 @@ pub fn render_launcher(
                                                             .on_click(cx.listener(|this, _, _, cx| {
                                                                 this.set_mc_tag_filter(None, cx);
                                                             }))
-                                                            .child(format!("All ({real_hosts_count})"))
+                                                            .child({
+                                                                let c_s = real_hosts_count.to_string();
+                                                                i18n::t_fmt(
+                                                                    lang,
+                                                                    MsgKey::LauncherTargetsAllTag,
+                                                                    &[("count", c_s.as_str())],
+                                                                )
+                                                            })
                                                     })
                                                     .children(all_tags.into_iter().enumerate().map(
                                                         |(tix, (tag_label, count))| {
@@ -2007,6 +2181,7 @@ pub fn render_launcher(
 }
 
 fn render_add_target_card(
+    lang: ResolvedLanguage,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     div()
@@ -2049,7 +2224,7 @@ fn render_add_target_card(
                 .text_size(px(theme::TEXT_BASE))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme::text_primary())
-                .child("Add Windows Target"),
+                .child(i18n::t(lang, MsgKey::LauncherTargetsAddTitle).into_owned()),
         )
         .child(
             div()
@@ -2066,6 +2241,7 @@ fn render_host_card(
     host: HostPublicConfig,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
+    let lang = wb.resolved_language;
     let hid_connect = host.id.clone();
     let hid_wake = host.id.clone();
     let hid_edit = host.id.clone();
@@ -2105,18 +2281,25 @@ fn render_host_card(
         .as_ref()
         .map(|(id, exp)| id == &host.id && std::time::Instant::now() < *exp)
         .unwrap_or(false);
-    let proto_label = match host.protocol {
-        HostProtocol::Native => "NATIVE",
-        HostProtocol::Rdp => "RDP",
-        HostProtocol::Vnc => "VNC",
-        HostProtocol::Sandbox => "SANDBOX",
-    };
-    let connect_label = match host.protocol {
-        HostProtocol::Native => "Connect Native",
-        HostProtocol::Rdp => "Connect RDP",
-        HostProtocol::Vnc => "Connect VNC",
-        HostProtocol::Sandbox => "Connect Sandbox",
-    };
+    let proto_label = i18n::t(
+        lang,
+        match host.protocol {
+            HostProtocol::Native => MsgKey::CommonProtoNative,
+            HostProtocol::Rdp => MsgKey::CommonProtoRdp,
+            HostProtocol::Vnc => MsgKey::CommonProtoVnc,
+            HostProtocol::Sandbox => MsgKey::CommonProtoSandbox,
+        },
+    )
+    .to_uppercase();
+    let connect_label = i18n::t(
+        lang,
+        match host.protocol {
+            HostProtocol::Native => MsgKey::LauncherCardConnectNative,
+            HostProtocol::Rdp => MsgKey::LauncherCardConnectRdp,
+            HostProtocol::Vnc => MsgKey::LauncherCardConnectVnc,
+            HostProtocol::Sandbox => MsgKey::LauncherCardConnectSandbox,
+        },
+    );
     let sec_label = format!(
         "{:?}",
         host.security
@@ -2128,12 +2311,14 @@ fn render_host_card(
         host.width.unwrap_or(1280),
         host.height.unwrap_or(720)
     );
+    let base_addr = crate::state::format_host_port(&host.hostname, host.port);
     let addr = match ssh_via.as_deref() {
-        Some(via) => format!(
-            "{} · via {via}",
-            crate::state::format_host_port(&host.hostname, host.port)
+        Some(via) => i18n::t_fmt(
+            lang,
+            MsgKey::LauncherCardViaSsh,
+            &[("addr", base_addr.as_str()), ("via", via)],
         ),
-        None => crate::state::format_host_port(&host.hostname, host.port),
+        None => base_addr,
     };
 
     div()
@@ -2206,8 +2391,16 @@ fn render_host_card(
                                                         .as_ref()
                                                         .and_then(|r| r.latency_ms)
                                                     {
-                                                        Some(ms) => format!("Online · {ms}ms"),
-                                                        None => "Online".to_string(),
+                                                        Some(ms) => {
+                                                            let ms_s = ms.to_string();
+                                                            i18n::t_fmt(
+                                                                lang,
+                                                                MsgKey::LauncherCardOnlineLatency,
+                                                                &[("ms", ms_s.as_str())],
+                                                            )
+                                                        }
+                                                        None => i18n::t(lang, MsgKey::CommonOnline)
+                                                            .into_owned(),
                                                     };
                                                     (
                                                         theme::signal_live(),
@@ -2218,18 +2411,21 @@ fn render_host_card(
                                                 HostReachabilityState::Sleeping => (
                                                     theme::amber_400(),
                                                     theme::amber_200(),
-                                                    "Sleeping".to_string(),
+                                                    i18n::t(lang, MsgKey::CommonSleeping)
+                                                        .into_owned(),
                                                 ),
                                                 HostReachabilityState::Offline => (
                                                     theme::text_dim(),
                                                     theme::text_dim(),
-                                                    "Offline".to_string(),
+                                                    i18n::t(lang, MsgKey::CommonOffline)
+                                                        .into_owned(),
                                                 ),
                                                 HostReachabilityState::Unknown => (
                                                     theme::border_strong(),
                                                     theme::text_dim(),
                                                     if probing_unknown {
-                                                        "Probing…".to_string()
+                                                        i18n::t(lang, MsgKey::CommonProbing)
+                                                            .into_owned()
                                                     } else {
                                                         String::new()
                                                     },
@@ -2321,7 +2517,10 @@ fn render_host_card(
                                         .text_size(px(theme::TEXT_XS))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::rose_200())
-                                        .child("Confirm?")
+                                        .child(
+                                            i18n::t(lang, MsgKey::CommonConfirmQuestion)
+                                                .into_owned(),
+                                        )
                                         .into_any_element()
                                 } else {
                                     Icon::new(IconName::Close)
@@ -2398,11 +2597,11 @@ fn render_host_card(
                         .flex_wrap()
                         .items_center()
                         .gap(px(5.))
-                        .child(meta_pill(proto_label))
+                        .child(meta_pill(&proto_label))
                         .child(if ssh_via.is_some() {
-                            ssh_tunnel_badge().into_any_element()
+                            ssh_tunnel_badge(lang).into_any_element()
                         } else {
-                            direct_badge().into_any_element()
+                            direct_badge(lang).into_any_element()
                         })
                         .when(host.protocol == HostProtocol::Native, |r| {
                             let mode_lbl = match host.transport_mode {
@@ -2418,14 +2617,21 @@ fn render_host_card(
                                     host.rdp_monitor_layout.is_some_and(|l| {
                                         l != RdpMonitorLayoutPreset::Single
                                     }),
-                                    |r| r.child(meta_pill("MULTI-MON")),
+                                    |r| {
+                                        r.child(meta_pill(
+                                            &i18n::t(lang, MsgKey::LauncherCardBadgeMultiMon),
+                                        ))
+                                    },
                                 )
                                 .when(host.rdp_drive_redirection == Some(true), |r| {
-                                    r.child(meta_pill(if host.rdp_drive_read_only == Some(true) {
-                                        "DRIVE RO"
-                                    } else {
-                                        "DRIVE"
-                                    }))
+                                    r.child(meta_pill(&i18n::t(
+                                        lang,
+                                        if host.rdp_drive_read_only == Some(true) {
+                                            MsgKey::LauncherCardBadgeDriveRo
+                                        } else {
+                                            MsgKey::LauncherCardBadgeDrive
+                                        },
+                                    )))
                                 })
                         })
                         .when(host.protocol != HostProtocol::Native, |r| {
@@ -2477,7 +2683,17 @@ fn render_host_card(
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.wake_saved_host(&hid_wake, cx);
                                     }))
-                                    .child(if is_sleeping { "Wake PC" } else { "Wake" }),
+                                    .child(
+                                        i18n::t(
+                                            lang,
+                                            if is_sleeping {
+                                                MsgKey::LauncherCardWakePc
+                                            } else {
+                                                MsgKey::LauncherCardWake
+                                            },
+                                        )
+                                        .into_owned(),
+                                    ),
                             )
                         })
                         .child(
@@ -2510,7 +2726,7 @@ fn render_host_card(
         )
 }
 
-fn direct_badge() -> impl IntoElement {
+fn direct_badge(lang: ResolvedLanguage) -> impl IntoElement {
     div()
         .px(px(6.))
         .py(px(1.))
@@ -2520,10 +2736,10 @@ fn direct_badge() -> impl IntoElement {
         .text_size(px(theme::TEXT_2XS))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(theme::signal_live_text())
-        .child("DIRECT")
+        .child(i18n::t(lang, MsgKey::LauncherCardBadgeDirect).into_owned())
 }
 
-fn ssh_tunnel_badge() -> impl IntoElement {
+fn ssh_tunnel_badge(lang: ResolvedLanguage) -> impl IntoElement {
     div()
         .px(px(6.))
         .py(px(1.))
@@ -2533,7 +2749,7 @@ fn ssh_tunnel_badge() -> impl IntoElement {
         .text_size(px(theme::TEXT_2XS))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(theme::signal_live_text())
-        .child("SSH TUNNEL")
+        .child(i18n::t(lang, MsgKey::LauncherCardBadgeSshTunnel).into_owned())
 }
 
 fn meta_pill(text: &str) -> impl IntoElement + use<> {

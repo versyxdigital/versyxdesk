@@ -286,15 +286,15 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 22. Full UI String Externalization (Client Workbench, Host Card & Core) *(Planned)*
+## 22. Full UI String Externalization (Client Workbench, Host Card & Core) *(In Progress on `develop`, targeting `v0.2.0`)*
 
-- `[ ]` **Client Chrome, Mission Control, Command Palette, Modals & Help Drawer Externalization**
+- `[~]` **Client Chrome, Mission Control, Command Palette, Modals & Help Drawer Externalization** *(in progress on `develop`, targeting `v0.2.0`)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Externalize every user-facing string into the canonical `en` catalog across `topbar/*` (Title Bar, Session Row, Popovers, `commands.rs` labels and disabled reasons, Fullscreen strip), `launcher.rs` (Mission Control cards, tag filters, reachability states, Sandbox card, Wake-on-LAN actions), `command_palette.rs` (searchable by both active localized label and canonical English keywords), `host_modal.rs` (including SSH Jump Host & discovery pairing), `vault_modal.rs` (Vault Lock screen, Windows Hello/Passphrase setup, `.vxdbackup` wizard), `update_modal.rs`, and `help_drawer.rs` (`About`, `Shortcuts`, `MCP Setup`, `Diagnostics` chrome, `Licenses`). Harden fixed-width controls, tabs, and popovers against `+35%` pseudo-locale expansion down to `480 × 420` without clipping or breaking `Display::Flex` scrolling invariants.
-- `[ ]` **Client Viewport, Pop-Out Windows, Sidebars, Drawers & Notifications Externalization**
+- `[~]` **Client Viewport, Pop-Out Windows, Sidebars, Drawers & Notifications Externalization** *(in progress on `develop`, targeting `v0.2.0`)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Externalize all remaining client UI surfaces into typed translation keys: `viewport.rs` and `monitor_window.rs` (connection HUDs, Auto-Reconnect, Knock-to-Connect overlay, 15-second Display Keep/Revert banner, Ghost Action Previews, Privacy Curtain pill, Annotations toolbar, Support Chat drawer), `sidebar/mod.rs` and all 4 Agent views (`Chat`, `Activity`, `Board`, `Playbooks`), `sidebar/controls_tab.rs` (Display, Curtain, Video Codec, Key Deck, File Transfers, Remote Power confirmation, Region Watchers, RDP Drive), `sidebar/dvr_tab.rs`, `sidebar/providers_tab.rs`, `file_browser.rs`, `shell_drawer.rs` chrome, `color_picker.rs`, `markdown.rs`/`mermaid.rs` controls, `notifications.rs` Win32 Action Center toasts (preserving surrogate-safe UTF-16 truncation), and `state.rs` user-facing toasts and error banners — while preserving user-authored content, hostnames, terminal PTY streams, and LLM responses verbatim.
-- `[ ]` **Host Agent Card, Win32 Tray, Privacy Curtain Overlay & Core Copy Externalization**
+- `[~]` **Host Agent Card, Win32 Tray, Privacy Curtain Overlay & Core Copy Externalization** *(in progress on `develop`, targeting `v0.2.0`)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`
   - **Scope:** Externalize all user-facing strings across `versyxdesk-host`: the `408 × 712` Host Card (`Overview | Access | Activity`, Scoped Token creator, Knock-to-Connect approval banners, VDD quick-setup guidance, Support Chat, Settings & Help popovers), `update_ui.rs` dialogs and service mismatch notices, `tray.rs` Win32 system tray right-click menu and tooltip (dynamically refreshed in UTF-16 on locale change), and `curtain.rs` physical-monitor Privacy Curtain GDI notice (using Unicode `DrawTextW` / `DEFAULT_CHARSET` so `Ctrl+Alt+Esc` and `Ctrl+Alt+Del` escape instructions are immediately readable in the local owner's language). Localize built-in Playbook display titles/descriptions (`playbooks.rs`), updater progress stages (`updater.rs`), and human-facing DVR Markdown/HUD export captions (`dvr_export.rs`) without changing persisted IDs or wire formats, and verify full `+35%` pseudo-locale smoke QA across both Client and Host.
 

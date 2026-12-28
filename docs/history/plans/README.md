@@ -40,6 +40,7 @@ Whenever an implementation plan is finalized and accepted by the user:
 | **19** | `v0.1.35` | [milestone-19-agent-chat-and-file-transfer-fixes.md](milestone-19-agent-chat-and-file-transfer-fixes.md) — Agent Chat & File Transfer Bug Fixes |
 | **20** | `v0.1.36` | [milestone-20-titlebar-help-guides-link.md](milestone-20-titlebar-help-guides-link.md) — Title Bar Help Guides Link |
 | **21** | `develop` | [milestone-21-localization-foundation-and-language-picker.md](milestone-21-localization-foundation-and-language-picker.md) — Localization Foundation, Language Picker & Multi-Script Typography |
+| **22** | `develop` | [milestone-22-full-ui-string-externalization.md](milestone-22-full-ui-string-externalization.md) — Full UI String Externalization (Client Workbench, Host Card & Core) |
 
 ---
 

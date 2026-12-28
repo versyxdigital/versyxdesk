@@ -10,6 +10,7 @@
 //! strictly canonical English.
 
 pub mod catalog;
+pub mod keys;
 pub mod names;
 
 use catalog::{CatalogEntry, IndexedCatalog};
@@ -19,6 +20,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::LazyLock;
 
+pub use keys::MsgKey;
 pub use names::{
     english_name, format_language_picker_label, format_system_default_label, localized_name,
     native_name,
@@ -621,59 +623,6 @@ pub const fn required_plural_categories(locale: Locale) -> &'static [PluralCateg
         ],
         Locale::Ja | Locale::ZhCn | Locale::Ko => &[PluralCategory::Other],
     }
-}
-
-macro_rules! define_msg_keys {
-    ($($variant:ident => $key:literal),* $(,)?) => {
-        /// Compile-time checked message identifiers mapped 1:1 to `locales/en.json`.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        #[repr(usize)]
-        pub enum MsgKey {
-            $($variant,)*
-        }
-
-        impl MsgKey {
-            pub const ALL: &'static [MsgKey] = &[$(MsgKey::$variant,)*];
-
-            pub const fn key(self) -> &'static str {
-                match self {
-                    $(MsgKey::$variant => $key,)*
-                }
-            }
-
-            #[inline]
-            pub const fn index(self) -> usize {
-                self as usize
-            }
-        }
-    };
-}
-
-define_msg_keys! {
-    LangPickerTitle => "lang.picker.title",
-    LangPickerTrigger => "lang.picker.trigger",
-    LangPickerTriggerTooltip => "lang.picker.trigger_tooltip",
-    LangPickerMenuRow => "lang.picker.menu_row",
-    LangPickerSystemDefault => "lang.picker.system_default",
-    LangPickerPseudoLabel => "lang.picker.pseudo_label",
-    LangPickerPseudoBadge => "lang.picker.pseudo_badge",
-    LangPickerLiveReloadHint => "lang.picker.live_reload_hint",
-    LangPickerPreviewHint => "lang.picker.preview_hint",
-    LangPickerHostServiceUpgradeHint => "lang.picker.host_service_upgrade_hint",
-    LangPickerToastUpdated => "lang.picker.toast_updated",
-    LangPickerToastSaveFailed => "lang.picker.toast_save_failed",
-    LangPaletteOpenTitle => "lang.palette.open_title",
-    LangPaletteOpenSubtitle => "lang.palette.open_subtitle",
-    LangPaletteSwitchTitle => "lang.palette.switch_title",
-    LangPaletteSwitchSubtitle => "lang.palette.switch_subtitle",
-    LangPaletteSystemTitle => "lang.palette.system_title",
-    LangPaletteSystemSubtitle => "lang.palette.system_subtitle",
-    LangUnitSecond => "lang.unit.second",
-    LangUnitMinute => "lang.unit.minute",
-    LangUnitHour => "lang.unit.hour",
-    LangUnitSession => "lang.unit.session",
-    LangUnitFile => "lang.unit.file",
-    LangUnitHost => "lang.unit.host",
 }
 
 fn catalog_for_locale(locale: Locale) -> Option<&'static IndexedCatalog> {
@@ -1334,7 +1283,7 @@ mod tests {
         assert!(err.contains("placeholder mismatch"), "got: {err}");
 
         // Missing Slavic `few` form fails for Polish/Russian/Ukrainian.
-        let missing_few = EN_CATALOG_JSON.replace(r#""few": "{count} files","#, "");
+        let missing_few = EN_CATALOG_JSON.replace(r#""few": "{count} hosts","#, "");
         let err = validate_locale_parity(&en, Locale::Pl, &missing_few).unwrap_err();
         assert!(err.contains("missing required CLDR form"), "got: {err}");
     }
@@ -1373,8 +1322,8 @@ mod tests {
             "21 seconds"
         );
         assert_eq!(
-            t_plural(ResolvedLanguage::new(Locale::Uk), MsgKey::LangUnitFile, 21, &[]),
-            "21 files"
+            t_plural(ResolvedLanguage::new(Locale::Uk), MsgKey::LangUnitHost, 21, &[]),
+            "21 hosts"
         );
         assert_eq!(
             t_plural(ResolvedLanguage::new(Locale::Ru), MsgKey::LangUnitSecond, 1, &[]),
@@ -1416,14 +1365,14 @@ mod tests {
         let en = validate_canonical_english_catalog(EN_CATALOG_JSON).unwrap();
         // Extra optional `few` field in `de.json` with a placeholder typo must still fail parity.
         let bad_optional = EN_CATALOG_JSON.replace(
-            r#""few": "{count} files","#,
-            r#""few": "{bad_var} Dateien","#,
+            r#""few": "{count} hosts","#,
+            r#""few": "{bad_var} Hosts","#,
         );
         let err = validate_locale_parity(&en, Locale::De, &bad_optional).unwrap_err();
         assert!(err.contains("placeholder mismatch"), "got: {err}");
 
         // Empty `few` variant must also fail parity.
-        let empty_optional = EN_CATALOG_JSON.replace(r#""few": "{count} files","#, r#""few": "","#);
+        let empty_optional = EN_CATALOG_JSON.replace(r#""few": "{count} hosts","#, r#""few": "","#);
         let err = validate_locale_parity(&en, Locale::De, &empty_optional).unwrap_err();
         assert!(err.contains("must not be empty"), "got: {err}");
     }
@@ -1508,5 +1457,128 @@ mod tests {
             LanguagePreference::System
         );
         assert!(serde_json::from_str::<LanguagePreference>(r#""bad-tag""#).is_err());
+    }
+
+    #[test]
+    fn canonical_english_catalog_passes_full_cldr_and_pseudo_locale_stress_checks() {
+        let parsed = validate_canonical_english_catalog(EN_CATALOG_JSON)
+            .expect("en.json must pass strict bijection and syntax validation");
+        assert_eq!(parsed.len(), MsgKey::ALL.len());
+
+        // en.json already satisfies every target locale's CLDR parity contract (including 4-form Slavic).
+        for loc in Locale::ALL {
+            validate_locale_parity(&parsed, loc, EN_CATALOG_JSON)
+                .unwrap_or_else(|e| panic!("en.json failed CLDR parity check for {loc:?}: {e}"));
+        }
+
+        let pseudo = ResolvedLanguage::pseudo();
+        let all_cats = [
+            PluralCategory::One,
+            PluralCategory::Few,
+            PluralCategory::Many,
+            PluralCategory::Other,
+        ];
+
+        for &key in MsgKey::ALL {
+            let entry = EN_CATALOG
+                .get(key)
+                .unwrap_or_else(|| panic!("MsgKey::{key:?} missing from EN_CATALOG"));
+            match entry {
+                CatalogEntry::Text(tpl) => {
+                    let phs = extract_placeholders(tpl).unwrap();
+                    let pseudo_tpl = pseudo_localize(tpl);
+                    assert!(
+                        pseudo_tpl.starts_with('[') && pseudo_tpl.ends_with(']'),
+                        "pseudo_localize({key:?}) missing brackets: {pseudo_tpl:?}"
+                    );
+                    assert!(
+                        !pseudo_tpl.ends_with(" ]"),
+                        "pseudo_localize({key:?}) left trailing space before ']': {pseudo_tpl:?}"
+                    );
+                    assert_eq!(
+                        extract_placeholders(&pseudo_tpl).unwrap(),
+                        phs,
+                        "pseudo_localize({key:?}) altered placeholders"
+                    );
+                    if phs.is_empty() {
+                        let rendered = t(pseudo, key);
+                        assert!(
+                            !rendered.trim().is_empty(),
+                            "pseudo t({key:?}) rendered empty"
+                        );
+                    } else {
+                        let args: Vec<(&str, &str)> =
+                            phs.iter().map(|p| (p.as_str(), "VAL")).collect();
+                        let rendered = t_fmt(pseudo, key, &args);
+                        assert!(
+                            !phs.iter().any(|p| rendered.contains(&format!("{{{p}}}"))),
+                            "unresolved placeholder in t_fmt({key:?}): {rendered:?}"
+                        );
+                    }
+                }
+                CatalogEntry::Plural(forms) => {
+                    let baseline = extract_placeholders(
+                        forms
+                            .exact(PluralCategory::Other)
+                            .expect("other form must exist"),
+                    )
+                    .unwrap();
+                    let extra_args: Vec<(&str, &str)> = baseline
+                        .iter()
+                        .filter(|p| p.as_str() != "count")
+                        .map(|p| (p.as_str(), "VAL"))
+                        .collect();
+                    let mut all_args = Vec::with_capacity(extra_args.len() + 1);
+                    all_args.push(("count", "5"));
+                    all_args.extend_from_slice(&extra_args);
+                    for cat in all_cats {
+                        let variant = forms.exact(cat).unwrap_or_else(|| {
+                            panic!(
+                                "en.json plural key \"{}\" missing CLDR form {cat:?}",
+                                key.key()
+                            )
+                        });
+                        let v_phs = extract_placeholders(variant).unwrap();
+                        assert_eq!(
+                            v_phs,
+                            baseline,
+                            "plural key \"{}\" form {cat:?} placeholder mismatch",
+                            key.key()
+                        );
+                        let pseudo_var = pseudo_localize(variant);
+                        assert!(
+                            pseudo_var.starts_with('[') && pseudo_var.ends_with(']'),
+                            "pseudo_localize plural({key:?}, {cat:?}) missing brackets: {pseudo_var:?}"
+                        );
+                        assert!(
+                            !pseudo_var.ends_with(" ]"),
+                            "pseudo_localize plural({key:?}, {cat:?}) left trailing space before ']': {pseudo_var:?}"
+                        );
+                        assert_eq!(
+                            extract_placeholders(&pseudo_var).unwrap(),
+                            baseline,
+                            "pseudo_localize altered plural placeholders on \"{}\" ({cat:?})",
+                            key.key()
+                        );
+                        let rendered_var = interpolate_single_pass(&pseudo_var, &all_args);
+                        assert!(
+                            !baseline
+                                .iter()
+                                .any(|p| rendered_var.contains(&format!("{{{p}}}"))),
+                            "unresolved placeholder in plural({key:?}, {cat:?}): {rendered_var:?}"
+                        );
+                    }
+                    for n in [0u64, 1, 2, 5, 21] {
+                        let rendered = t_plural(pseudo, key, n, &extra_args);
+                        assert!(
+                            !baseline
+                                .iter()
+                                .any(|p| rendered.contains(&format!("{{{p}}}"))),
+                            "unresolved placeholder in t_plural({key:?}, {n}): {rendered:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

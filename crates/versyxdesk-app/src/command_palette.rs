@@ -52,15 +52,16 @@ pub enum PaletteCategory {
 }
 
 impl PaletteCategory {
-    pub fn badge(self) -> &'static str {
-        match self {
-            Self::Session => "SESSION",
-            Self::Target => "TARGET",
-            Self::Control => "CONTROL",
-            Self::KeyDeck => "KEY DECK",
-            Self::Playbook => "PLAYBOOK",
-            Self::Workbench => "WORKBENCH",
-        }
+    pub fn localized_badge(self, lang: ResolvedLanguage) -> std::borrow::Cow<'static, str> {
+        let key = match self {
+            Self::Session => MsgKey::PaletteCatSession,
+            Self::Target => MsgKey::PaletteCatTarget,
+            Self::Control => MsgKey::PaletteCatControl,
+            Self::KeyDeck => MsgKey::PaletteCatKeyDeck,
+            Self::Playbook => MsgKey::PaletteCatPlaybook,
+            Self::Workbench => MsgKey::PaletteCatWorkbench,
+        };
+        i18n::t(lang, key)
     }
 }
 
@@ -223,10 +224,14 @@ pub fn filter_palette_items(items: Vec<PaletteItem>, query: &str) -> Vec<Palette
 }
 
 /// Builds the full dynamic Command Palette catalog for the current workbench & session state.
+///
+/// Displays localized `title` and `subtitle` in `wb.resolved_language` while always retaining
+/// canonical English search terms in `keywords` so bilingual queries work in every language.
 pub fn build_palette_items(
     wb: &VersyxDeskWorkbench,
     active_info: Option<&SessionInfo>,
 ) -> Vec<PaletteItem> {
+    let lang = wb.resolved_language;
     let mut items: Vec<PaletteItem> = Vec::with_capacity(64);
 
     // 1. Open Sessions
@@ -234,9 +239,13 @@ pub fn build_palette_items(
         items.push(PaletteItem {
             id: "sess:detach".into(),
             category: PaletteCategory::Session,
-            title: "Return to Mission Control".into(),
-            subtitle: format!("Detach {} (keeps session running in background)", info.host_name),
-            keywords: "home launcher mission control detach sessions overview".into(),
+            title: i18n::t(lang, MsgKey::PaletteDetachTitle).into_owned(),
+            subtitle: i18n::t_fmt(
+                lang,
+                MsgKey::PaletteDetachSub,
+                &[("host", info.host_name.as_str())],
+            ),
+            keywords: "return home launcher mission control detach sessions overview".into(),
             shortcut_hint: None,
             badge_override: None,
             reachability: None,
@@ -247,27 +256,45 @@ pub fn build_palette_items(
         if active_info.is_some_and(|a| a.id == sess.id) {
             continue;
         }
-        let status = if sess.connected {
-            "Connected"
-        } else if sess.reconnect.is_some() {
-            "Reconnecting"
-        } else {
-            "Disconnected"
-        };
+        let status = i18n::t(
+            lang,
+            if sess.connected {
+                MsgKey::CommonConnected
+            } else if sess.reconnect.is_some() {
+                MsgKey::CommonReconnecting
+            } else {
+                MsgKey::CommonDisconnected
+            },
+        );
         let unread = wb.support_chat_unread.get(&sess.id).copied().unwrap_or(0);
+        let w_s = sess.width.to_string();
+        let h_s = sess.height.to_string();
         let subtitle = if unread > 0 {
-            format!("{status} · {}×{} · {unread} unread chat", sess.width, sess.height)
+            i18n::t_plural(
+                lang,
+                MsgKey::PaletteSwitchSubUnread,
+                unread as u64,
+                &[
+                    ("status", status.as_ref()),
+                    ("width", w_s.as_str()),
+                    ("height", h_s.as_str()),
+                ],
+            )
         } else {
             format!("{status} · {}×{} · {}", sess.width, sess.height, sess.id)
         };
         items.push(PaletteItem {
             id: format!("sess:attach:{}", sess.id),
             category: PaletteCategory::Session,
-            title: format!("Switch to {}", sess.host_name),
+            title: i18n::t_fmt(
+                lang,
+                MsgKey::PaletteSwitchTitle,
+                &[("host", sess.host_name.as_str())],
+            ),
             subtitle,
             keywords: format!("session switch tab attach {} {}", sess.host_name, sess.id),
             shortcut_hint: Some("Ctrl+Tab".into()),
-            badge_override: Some("OPEN".into()),
+            badge_override: Some(i18n::t(lang, MsgKey::PaletteBadgeOpen).into_owned()),
             reachability: Some(if sess.connected {
                 HostReachabilityState::Online
             } else {
@@ -287,79 +314,83 @@ pub fn build_palette_items(
             items.push(PaletteItem {
                 id: "ctrl:takeover".into(),
                 category: PaletteCategory::Control,
-                title: format!("Take Over Control on {}", info.host_name),
-                subtitle: "Stop active AI agents and immediately reclaim remote input".into(),
-                keywords: "take over stop agent emergency reclaim input esc".into(),
+                title: i18n::t_fmt(
+                    lang,
+                    MsgKey::PaletteTakeoverTitle,
+                    &[("host", info.host_name.as_str())],
+                ),
+                subtitle: i18n::t(lang, MsgKey::PaletteTakeoverSub).into_owned(),
+                keywords: "take over control stop agent emergency reclaim input esc".into(),
                 shortcut_hint: Some("Esc".into()),
-                badge_override: Some("STOP".into()),
+                badge_override: Some(i18n::t(lang, MsgKey::PaletteBadgeStop).into_owned()),
                 reachability: None,
                 action: PaletteAction::ChromeCommand(ChromeCommandId::TakeOverSession),
             });
         }
 
-        for (cmd, id, title, sub, kw, sc) in [
+        for (cmd, id, title_key, sub_key, kw, sc) in [
             (
                 ChromeCommandId::SendWin,
                 "ctrl:input-win",
-                "Send Windows Key",
-                "Open Start menu on the selected remote host",
-                "input win start key hotkey",
+                MsgKey::PaletteSendWinTitle,
+                MsgKey::PaletteSendWinSub,
+                "send windows key input win start menu hotkey",
                 Some("Win"),
             ),
             (
                 ChromeCommandId::SendRun,
                 "ctrl:input-run",
-                "Send Run Dialog (Win + R)",
-                "Open Windows Run dialog on the selected remote host",
-                "input run win+r dialog hotkey",
+                MsgKey::PaletteSendRunTitle,
+                MsgKey::PaletteSendRunSub,
+                "send run dialog input win+r hotkey",
                 Some("Win+R"),
             ),
             (
                 ChromeCommandId::SendCad,
                 "ctrl:input-cad",
-                "Send Ctrl + Alt + Del",
-                "Send Secure Attention Sequence (Direct RDP)",
-                "input cad ctrl alt del security screen",
+                MsgKey::PaletteSendCadTitle,
+                MsgKey::PaletteSendCadSub,
+                "send input cad ctrl alt del security screen rdp",
                 Some("CAD"),
             ),
             (
                 ChromeCommandId::OpenClipboard,
                 "ctrl:input-clipboard",
-                "Open Clipboard Sync",
-                "Inspect, push, or pull remote text & PNG clipboard",
-                "clipboard copy paste sync image",
+                MsgKey::PaletteClipboardTitle,
+                MsgKey::PaletteClipboardSub,
+                "open clipboard copy paste sync image text",
                 None,
             ),
             (
                 ChromeCommandId::SavePng,
                 "ctrl:capture-png",
-                "Save PNG Snapshot",
-                "Save a lossless PNG screenshot of the remote desktop",
+                MsgKey::PaletteSavePngTitle,
+                MsgKey::PaletteSavePngSub,
                 "capture png screenshot snapshot save image",
                 None,
             ),
             (
                 ChromeCommandId::OpenZonesSettings,
                 "ctrl:overlays-zones",
-                "Regions & Protected Zones",
-                "Toggle overlays or draw Saved Regions / No-Click Zones",
+                MsgKey::PaletteZonesTitle,
+                MsgKey::PaletteZonesSub,
                 "overlays zones regions protected no-click draw",
                 None,
             ),
             (
                 ChromeCommandId::ToggleSideBySide,
                 "ctrl:side-by-side",
-                "Toggle Side-by-Side Multi-Monitor View",
-                "View multiple remote monitors simultaneously in one stage",
-                "monitors multi display side by side",
+                MsgKey::PaletteSideBySideTitle,
+                MsgKey::PaletteSideBySideSub,
+                "monitors multi display side by side view",
                 None,
             ),
             (
                 ChromeCommandId::OpenAudioOptions,
                 "ctrl:audio-options",
-                "Open Remote Audio Volume & Options",
-                "Adjust remote audio volume slider, mute, and presets",
-                "audio volume slider options sound speaker",
+                MsgKey::PaletteAudioOptionsTitle,
+                MsgKey::PaletteAudioOptionsSub,
+                "audio volume slider options sound speaker mute",
                 None,
             ),
         ] {
@@ -367,8 +398,8 @@ pub fn build_palette_items(
                 items.push(PaletteItem {
                     id: id.into(),
                     category: PaletteCategory::Control,
-                    title: title.into(),
-                    subtitle: sub.into(),
+                    title: i18n::t(lang, title_key).into_owned(),
+                    subtitle: i18n::t(lang, sub_key).into_owned(),
                     keywords: kw.into(),
                     shortcut_hint: sc.map(str::to_string),
                     badge_override: None,
@@ -380,21 +411,23 @@ pub fn build_palette_items(
 
         if evaluate_command(ChromeCommandId::ToggleVideoRecording, &eval_ctx).enabled {
             let recording = info.video_recording.as_ref().is_some_and(|r| r.recording);
+            let ext = wb.recording_format.extension().to_uppercase();
             items.push(PaletteItem {
                 id: "ctrl:record-video".into(),
                 category: PaletteCategory::Control,
                 title: if recording {
-                    "Stop Session Video Recording".into()
+                    i18n::t(lang, MsgKey::PaletteRecStopTitle).into_owned()
                 } else {
-                    format!(
-                        "Start Session Video Recording ({})",
-                        wb.recording_format.extension().to_uppercase()
-                    )
+                    i18n::t_fmt(lang, MsgKey::PaletteRecStartTitle, &[("format", ext.as_str())])
                 },
-                subtitle: "Zero-re-encode MP4 / MKV recording to local disk".into(),
-                keywords: "record video mp4 mkv rec capture stream save".into(),
+                subtitle: i18n::t(lang, MsgKey::PaletteRecSub).into_owned(),
+                keywords: "start stop record video recording mp4 mkv rec capture stream save".into(),
                 shortcut_hint: None,
-                badge_override: if recording { Some("REC".into()) } else { None },
+                badge_override: if recording {
+                    Some(i18n::t(lang, MsgKey::ChromeRecShort).into_owned())
+                } else {
+                    None
+                },
                 reachability: None,
                 action: PaletteAction::ToggleVideoRecording,
             });
@@ -405,9 +438,9 @@ pub fn build_palette_items(
                 items.push(PaletteItem {
                     id: "ctrl:annot-exit".into(),
                     category: PaletteCategory::Control,
-                    title: "Exit Laser / Annotation Mode".into(),
-                    subtitle: "Return normal remote mouse control".into(),
-                    keywords: "laser pointer annotate draw stop exit".into(),
+                    title: i18n::t(lang, MsgKey::PaletteAnnotExitTitle).into_owned(),
+                    subtitle: i18n::t(lang, MsgKey::PaletteAnnotExitSub).into_owned(),
+                    keywords: "laser pointer annotate annotation draw stop exit".into(),
                     shortcut_hint: Some("Esc".into()),
                     badge_override: None,
                     reachability: None,
@@ -417,9 +450,9 @@ pub fn build_palette_items(
             items.push(PaletteItem {
                 id: "ctrl:annot-laser".into(),
                 category: PaletteCategory::Control,
-                title: "Laser Pointer (Click-Through Overlay)".into(),
-                subtitle: "Highlight elements on the remote screen without clicking".into(),
-                keywords: "laser pointer annotate attended support highlight".into(),
+                title: i18n::t(lang, MsgKey::PaletteAnnotLaserTitle).into_owned(),
+                subtitle: i18n::t(lang, MsgKey::PaletteAnnotLaserSub).into_owned(),
+                keywords: "laser pointer annotate overlay attended support highlight".into(),
                 shortcut_hint: None,
                 badge_override: None,
                 reachability: None,
@@ -428,9 +461,9 @@ pub fn build_palette_items(
             items.push(PaletteItem {
                 id: "ctrl:annot-draw".into(),
                 category: PaletteCategory::Control,
-                title: "Freehand Screen Annotation (Draw)".into(),
-                subtitle: "Draw fading callout strokes on the remote monitor".into(),
-                keywords: "draw ink pen annotate callout attended support".into(),
+                title: i18n::t(lang, MsgKey::PaletteAnnotDrawTitle).into_owned(),
+                subtitle: i18n::t(lang, MsgKey::PaletteAnnotDrawSub).into_owned(),
+                keywords: "freehand draw ink pen annotate annotation callout attended support".into(),
                 shortcut_hint: None,
                 badge_override: None,
                 reachability: None,
@@ -439,8 +472,8 @@ pub fn build_palette_items(
             items.push(PaletteItem {
                 id: "ctrl:annot-clear".into(),
                 category: PaletteCategory::Control,
-                title: "Clear On-Screen Annotations".into(),
-                subtitle: "Remove all active laser and drawn strokes immediately".into(),
+                title: i18n::t(lang, MsgKey::PaletteAnnotClearTitle).into_owned(),
+                subtitle: i18n::t(lang, MsgKey::PaletteAnnotClearSub).into_owned(),
                 keywords: "clear erase annotations laser draw".into(),
                 shortcut_hint: None,
                 badge_override: None,
@@ -457,13 +490,17 @@ pub fn build_palette_items(
             items.push(PaletteItem {
                 id: "ctrl:support-chat".into(),
                 category: PaletteCategory::Control,
-                title: if wb.support_chat_open {
-                    "Close Host ↔ Client Support Chat".into()
-                } else {
-                    "Open Host ↔ Client Support Chat".into()
-                },
-                subtitle: "Ephemeral attended support messaging with the remote Host Card".into(),
-                keywords: "chat message support talk host card".into(),
+                title: i18n::t(
+                    lang,
+                    if wb.support_chat_open {
+                        MsgKey::PaletteChatCloseTitle
+                    } else {
+                        MsgKey::PaletteChatOpenTitle
+                    },
+                )
+                .into_owned(),
+                subtitle: i18n::t(lang, MsgKey::PaletteChatSub).into_owned(),
+                keywords: "open close chat message support talk host card".into(),
                 shortcut_hint: None,
                 badge_override: None,
                 reachability: None,
@@ -471,7 +508,11 @@ pub fn build_palette_items(
             });
         }
 
-        items.extend(build_m15_session_palette_items(info, wb.shell_drawer_open));
+        items.extend(build_m15_session_palette_items(
+            info,
+            wb.shell_drawer_open,
+            lang,
+        ));
 
         if is_native
             && info.connected
@@ -481,13 +522,17 @@ pub fn build_palette_items(
             items.push(PaletteItem {
                 id: "ctrl:curtain".into(),
                 category: PaletteCategory::Control,
-                title: if info.privacy_curtain_active {
-                    "Disable Privacy Curtain".into()
-                } else {
-                    "Enable Privacy Curtain (Blackout Remote Monitor)".into()
-                },
-                subtitle: "Blank physical remote display while keeping your stream live".into(),
-                keywords: "privacy curtain blackout blank screen shield".into(),
+                title: i18n::t(
+                    lang,
+                    if info.privacy_curtain_active {
+                        MsgKey::PaletteCurtainDisableTitle
+                    } else {
+                        MsgKey::PaletteCurtainEnableTitle
+                    },
+                )
+                .into_owned(),
+                subtitle: i18n::t(lang, MsgKey::PaletteCurtainSub).into_owned(),
+                keywords: "enable disable privacy curtain blackout blank screen shield".into(),
                 shortcut_hint: None,
                 badge_override: None,
                 reachability: None,
@@ -498,13 +543,17 @@ pub fn build_palette_items(
         items.push(PaletteItem {
             id: "ctrl:grid".into(),
             category: PaletteCategory::Control,
-            title: if wb.show_grid {
-                "Hide Coordinate Grid Overlay".into()
-            } else {
-                "Show Coordinate Grid Overlay".into()
-            },
-            subtitle: "Toggle visual pixel coordinate grid over remote viewport".into(),
-            keywords: "grid coordinates vision overlay ruler".into(),
+            title: i18n::t(
+                lang,
+                if wb.show_grid {
+                    MsgKey::PaletteGridHideTitle
+                } else {
+                    MsgKey::PaletteGridShowTitle
+                },
+            )
+            .into_owned(),
+            subtitle: i18n::t(lang, MsgKey::PaletteGridSub).into_owned(),
+            keywords: "show hide coordinate grid coordinates vision overlay ruler".into(),
             shortcut_hint: None,
             badge_override: None,
             reachability: None,
@@ -514,13 +563,17 @@ pub fn build_palette_items(
         items.push(PaletteItem {
             id: "ctrl:grab".into(),
             category: PaletteCategory::Control,
-            title: if wb.keyboard_grab_enabled {
-                "Disable Grab All Keys".into()
-            } else {
-                "Enable Grab All Keys (Forward Win / Alt+Tab)".into()
-            },
-            subtitle: "Forward Windows system hotkeys directly to the remote PC".into(),
-            keywords: "keyboard grab keys alt tab win shortcut".into(),
+            title: i18n::t(
+                lang,
+                if wb.keyboard_grab_enabled {
+                    MsgKey::PaletteGrabDisableTitle
+                } else {
+                    MsgKey::PaletteGrabEnableTitle
+                },
+            )
+            .into_owned(),
+            subtitle: i18n::t(lang, MsgKey::PaletteGrabSub).into_owned(),
+            keywords: "enable disable keyboard grab all keys alt tab win shortcut".into(),
             shortcut_hint: None,
             badge_override: None,
             reachability: None,
@@ -535,13 +588,17 @@ pub fn build_palette_items(
             items.push(PaletteItem {
                 id: "ctrl:rel-mouse".into(),
                 category: PaletteCategory::Control,
-                title: if wb.relative_mouse_locked {
-                    "Unlock Relative Mouse (3D / FPS Mode)".into()
-                } else {
-                    "Lock Relative Mouse (3D / CAD / Game Mode)".into()
-                },
-                subtitle: "Raw WM_INPUT mouse deltas locked to the viewport".into(),
-                keywords: "relative mouse lock raw 3d cad fps".into(),
+                title: i18n::t(
+                    lang,
+                    if wb.relative_mouse_locked {
+                        MsgKey::PaletteRelMouseUnlockTitle
+                    } else {
+                        MsgKey::PaletteRelMouseLockTitle
+                    },
+                )
+                .into_owned(),
+                subtitle: i18n::t(lang, MsgKey::PaletteRelMouseSub).into_owned(),
+                keywords: "relative mouse lock unlock raw 3d cad fps game".into(),
                 shortcut_hint: None,
                 badge_override: None,
                 reachability: None,
@@ -549,33 +606,60 @@ pub fn build_palette_items(
             });
         }
 
-        let next_scale = match wb.scale_mode {
-            ScaleMode::Fit => "Fill",
-            ScaleMode::Fill => "1:1 Native",
-            ScaleMode::Native => "Fit",
-        };
+        let next_scale = i18n::t(
+            lang,
+            match wb.scale_mode {
+                ScaleMode::Fit => MsgKey::ChromeScaleFill,
+                ScaleMode::Fill => MsgKey::PaletteScaleNativeLong,
+                ScaleMode::Native => MsgKey::ChromeScaleFit,
+            },
+        );
+        let cur_scale = crate::topbar::scale_mode_label(wb.scale_mode, lang);
         items.push(PaletteItem {
             id: "ctrl:scale".into(),
             category: PaletteCategory::Control,
-            title: format!("Cycle Viewport Scale Mode → {next_scale}"),
-            subtitle: format!("Current: {:?}", wb.scale_mode),
-            keywords: "scale fit fill 1:1 native zoom viewport".into(),
+            title: i18n::t_fmt(
+                lang,
+                MsgKey::PaletteScaleCycleTitle,
+                &[("next", next_scale.as_ref())],
+            ),
+            subtitle: i18n::t_fmt(
+                lang,
+                MsgKey::PaletteScaleCycleSub,
+                &[("current", cur_scale.as_ref())],
+            ),
+            keywords: "cycle scale fit fill 1:1 native zoom viewport".into(),
             shortcut_hint: None,
             badge_override: None,
             reachability: None,
             action: PaletteAction::CycleScaleMode,
         });
-        for (cmd, id, title, kw) in [
-            (ChromeCommandId::SetScaleFit, "ctrl:scale-fit", "Scale: Fit to Window", "scale fit"),
-            (ChromeCommandId::SetScaleFill, "ctrl:scale-fill", "Scale: Fill Window", "scale fill"),
-            (ChromeCommandId::SetScaleNative, "ctrl:scale-1to1", "Scale: 1:1 Native Pixels", "scale 1:1 native"),
+        for (cmd, id, title_key, kw) in [
+            (
+                ChromeCommandId::SetScaleFit,
+                "ctrl:scale-fit",
+                MsgKey::PaletteScaleFitTitle,
+                "scale fit window",
+            ),
+            (
+                ChromeCommandId::SetScaleFill,
+                "ctrl:scale-fill",
+                MsgKey::PaletteScaleFillTitle,
+                "scale fill window",
+            ),
+            (
+                ChromeCommandId::SetScaleNative,
+                "ctrl:scale-1to1",
+                MsgKey::PaletteScaleNativeTitle,
+                "scale 1:1 native pixels",
+            ),
         ] {
             if !evaluate_command(cmd, &eval_ctx).active {
                 items.push(PaletteItem {
                     id: id.into(),
                     category: PaletteCategory::Control,
-                    title: title.into(),
-                    subtitle: "Switch remote viewport scaling mode".into(),
+                    title: i18n::t(lang, title_key).into_owned(),
+                    subtitle: i18n::t(lang, MsgKey::PaletteScaleSwitchSub).into_owned(),
                     keywords: kw.into(),
                     shortcut_hint: None,
                     badge_override: None,
@@ -585,27 +669,39 @@ pub fn build_palette_items(
             }
         }
 
-        for (mode, label, desc) in [
-            (ControlMode::Human, "Control Mode: Human", "Full human input, AI paused"),
+        for (mode, title_key, desc_key, en_kw) in [
+            (
+                ControlMode::Human,
+                MsgKey::PaletteModeHumanTitle,
+                MsgKey::PaletteModeHumanSub,
+                "control mode human input",
+            ),
             (
                 ControlMode::Copilot,
-                "Control Mode: Co-Pilot",
-                "Human + AI share control with automatic yield",
+                MsgKey::PaletteModeCopilotTitle,
+                MsgKey::PaletteModeCopilotSub,
+                "control mode co-pilot copilot ai",
             ),
-            (ControlMode::Watch, "Control Mode: Watch", "View-only remote desktop"),
+            (
+                ControlMode::Watch,
+                MsgKey::PaletteModeWatchTitle,
+                MsgKey::PaletteModeWatchSub,
+                "control mode watch view-only",
+            ),
             (
                 ControlMode::Autonomous,
-                "Control Mode: Autonomous",
-                "AI agent operates remote desktop",
+                MsgKey::PaletteModeAutoTitle,
+                MsgKey::PaletteModeAutoSub,
+                "control mode autonomous auto ai agent",
             ),
         ] {
             if info.control_mode != mode && (mode == ControlMode::Watch || info.input_allowed) {
                 items.push(PaletteItem {
                     id: format!("ctrl:mode:{mode:?}"),
                     category: PaletteCategory::Control,
-                    title: label.into(),
-                    subtitle: desc.into(),
-                    keywords: format!("control mode {label} human copilot watch autonomous"),
+                    title: i18n::t(lang, title_key).into_owned(),
+                    subtitle: i18n::t(lang, desc_key).into_owned(),
+                    keywords: en_kw.into(),
                     shortcut_hint: None,
                     badge_override: None,
                     reachability: None,
@@ -617,13 +713,17 @@ pub fn build_palette_items(
         items.push(PaletteItem {
             id: "ctrl:fullscreen".into(),
             category: PaletteCategory::Control,
-            title: if wb.is_fullscreen {
-                "Exit Fullscreen".into()
-            } else {
-                "Enter Fullscreen".into()
-            },
-            subtitle: "Toggle borderless fullscreen remote desktop view".into(),
-            keywords: "fullscreen f11 maximize".into(),
+            title: i18n::t(
+                lang,
+                if wb.is_fullscreen {
+                    MsgKey::PaletteFullscreenExitTitle
+                } else {
+                    MsgKey::PaletteFullscreenEnterTitle
+                },
+            )
+            .into_owned(),
+            subtitle: i18n::t(lang, MsgKey::PaletteFullscreenSub).into_owned(),
+            keywords: "enter exit fullscreen f11 maximize".into(),
             shortcut_hint: Some("F11".into()),
             badge_override: None,
             reachability: None,
@@ -631,15 +731,20 @@ pub fn build_palette_items(
         });
 
         if info.audio_supported {
+            let vol = wb.audio_volume_percent.to_string();
             items.push(PaletteItem {
                 id: "ctrl:audio".into(),
                 category: PaletteCategory::Control,
-                title: if wb.audio_muted {
-                    "Unmute Remote System Audio".into()
-                } else {
-                    "Mute Remote System Audio".into()
-                },
-                subtitle: format!("Volume: {}%", wb.audio_volume_percent),
+                title: i18n::t(
+                    lang,
+                    if wb.audio_muted {
+                        MsgKey::PaletteAudioUnmuteTitle
+                    } else {
+                        MsgKey::PaletteAudioMuteTitle
+                    },
+                )
+                .into_owned(),
+                subtitle: i18n::t_fmt(lang, MsgKey::PaletteAudioSub, &[("volume", vol.as_str())]),
                 keywords: "audio sound mute unmute volume speaker".into(),
                 shortcut_hint: None,
                 badge_override: None,
@@ -652,9 +757,9 @@ pub fn build_palette_items(
             items.push(PaletteItem {
                 id: "ctrl:keyframe".into(),
                 category: PaletteCategory::Control,
-                title: "Request Video Keyframe (Refresh Screen)".into(),
-                subtitle: "Force fresh IDR / full-screen refresh from remote host".into(),
-                keywords: "keyframe idr refresh frame video".into(),
+                title: i18n::t(lang, MsgKey::PaletteKeyframeTitle).into_owned(),
+                subtitle: i18n::t(lang, MsgKey::PaletteKeyframeSub).into_owned(),
+                keywords: "request keyframe idr refresh frame screen video".into(),
                 shortcut_hint: None,
                 badge_override: None,
                 reachability: None,
@@ -664,13 +769,15 @@ pub fn build_palette_items(
                 items.push(PaletteItem {
                     id: "ctrl:match-res".into(),
                     category: PaletteCategory::Control,
-                    title: "Match Remote Display Resolution to Viewport".into(),
-                    subtitle: "Resize remote monitor dynamically to fit this window".into(),
+                    title: i18n::t(lang, MsgKey::PaletteMatchResTitle).into_owned(),
+                    subtitle: i18n::t(lang, MsgKey::PaletteMatchResSub).into_owned(),
                     keywords: "display resolution resize match viewport dpi".into(),
                     shortcut_hint: None,
                     badge_override: None,
                     reachability: None,
-                    action: PaletteAction::ChromeCommand(ChromeCommandId::MatchViewportResolution),
+                    action: PaletteAction::ChromeCommand(
+                        ChromeCommandId::MatchViewportResolution,
+                    ),
                 });
             }
         }
@@ -679,9 +786,13 @@ pub fn build_palette_items(
             items.push(PaletteItem {
                 id: "ctrl:reconnect".into(),
                 category: PaletteCategory::Control,
-                title: format!("Reconnect {}", info.host_name),
-                subtitle: "Tear down and re-establish transport connection".into(),
-                keywords: "reconnect restart connection refresh".into(),
+                title: i18n::t_fmt(
+                    lang,
+                    MsgKey::PaletteReconnectTitle,
+                    &[("host", info.host_name.as_str())],
+                ),
+                subtitle: i18n::t(lang, MsgKey::PaletteReconnectSub).into_owned(),
+                keywords: format!("reconnect restart connection refresh {}", info.host_name),
                 shortcut_hint: None,
                 badge_override: None,
                 reachability: None,
@@ -691,9 +802,13 @@ pub fn build_palette_items(
         items.push(PaletteItem {
             id: "ctrl:disconnect".into(),
             category: PaletteCategory::Session,
-            title: format!("Disconnect {}", info.host_name),
-            subtitle: "Close this session tab (prompts if active work is running)".into(),
-            keywords: "disconnect close end session tab".into(),
+            title: i18n::t_fmt(
+                lang,
+                MsgKey::PaletteDisconnectTitle,
+                &[("host", info.host_name.as_str())],
+            ),
+            subtitle: i18n::t(lang, MsgKey::PaletteDisconnectSub).into_owned(),
+            keywords: format!("disconnect close end session tab {}", info.host_name),
             shortcut_hint: None,
             badge_override: None,
             reachability: None,
@@ -726,19 +841,32 @@ pub fn build_palette_items(
             })
             .unwrap_or_default();
         let addr = if host.protocol == HostProtocol::Sandbox {
-            "Built-in Windows 11 Simulator".to_string()
+            i18n::t(lang, MsgKey::ChromePickerSandboxLabel).into_owned()
         } else {
             format_host_port(&host.hostname, host.port)
         };
+        let proto_lbl = i18n::t(
+            lang,
+            match host.protocol {
+                HostProtocol::Native => MsgKey::CommonProtoNative,
+                HostProtocol::Rdp => MsgKey::CommonProtoRdp,
+                HostProtocol::Vnc => MsgKey::CommonProtoVnc,
+                HostProtocol::Sandbox => MsgKey::CommonProtoSandbox,
+            },
+        );
         let subtitle = if tags_joined.is_empty() {
-            format!("{:?} · {addr}", host.protocol)
+            format!("{proto_lbl} · {addr}")
         } else {
-            format!("{:?} · {addr} · [{tags_joined}]", host.protocol)
+            format!("{proto_lbl} · {addr} · [{tags_joined}]")
         };
         items.push(PaletteItem {
             id: format!("host:connect:{}", host.id),
             category: PaletteCategory::Target,
-            title: format!("Connect to {}", host.name),
+            title: i18n::t_fmt(
+                lang,
+                MsgKey::PaletteConnectHostTitle,
+                &[("host", host.name.as_str())],
+            ),
             subtitle,
             keywords: format!(
                 "connect host pc target {} {} {} {} {} {:?}",
@@ -751,9 +879,15 @@ pub fn build_palette_items(
             ),
             shortcut_hint: None,
             badge_override: reach.and_then(|st| match st {
-                HostReachabilityState::Online => Some("ONLINE".into()),
-                HostReachabilityState::Sleeping => Some("SLEEPING".into()),
-                HostReachabilityState::Offline => Some("OFFLINE".into()),
+                HostReachabilityState::Online => {
+                    Some(i18n::t(lang, MsgKey::PaletteBadgeOnline).into_owned())
+                }
+                HostReachabilityState::Sleeping => {
+                    Some(i18n::t(lang, MsgKey::PaletteBadgeSleeping).into_owned())
+                }
+                HostReachabilityState::Offline => {
+                    Some(i18n::t(lang, MsgKey::PaletteBadgeOffline).into_owned())
+                }
                 HostReachabilityState::Unknown => None,
             }),
             reachability: reach,
@@ -764,10 +898,18 @@ pub fn build_palette_items(
             items.push(PaletteItem {
                 id: format!("host:wake:{}", host.id),
                 category: PaletteCategory::Target,
-                title: format!("Wake {} (Wake-on-LAN)", host.name),
-                subtitle: format!("Send Magic Packet to {}", host.name),
+                title: i18n::t_fmt(
+                    lang,
+                    MsgKey::PaletteWakeHostTitle,
+                    &[("host", host.name.as_str())],
+                ),
+                subtitle: i18n::t_fmt(
+                    lang,
+                    MsgKey::PaletteWakeHostSub,
+                    &[("host", host.name.as_str())],
+                ),
                 keywords: format!(
-                    "wake wol power on magic packet {} {} {}",
+                    "wake wol wake-on-lan power on magic packet {} {} {}",
                     host.name, tags_joined, tags_hash_kw
                 ),
                 shortcut_hint: None,
@@ -786,10 +928,25 @@ pub fn build_palette_items(
     {
         for (entry, is_host_override) in wb.effective_key_deck_entries() {
             let combo = format_key_deck_combo(&entry.keys);
-            let scope_tag = if is_host_override { "Host Key Deck" } else { "Key Deck" };
+            let scope_tag = i18n::t(
+                lang,
+                if is_host_override {
+                    MsgKey::PaletteKeyDeckScopeHost
+                } else {
+                    MsgKey::PaletteKeyDeckScopeGlobal
+                },
+            );
             let subtitle = match entry.description.as_deref().filter(|d| !d.is_empty()) {
                 Some(d) => format!("{scope_tag} · {d}"),
-                None => format!("{scope_tag} · Send {combo} to {}", info.host_name),
+                None => i18n::t_fmt(
+                    lang,
+                    MsgKey::PaletteKeyDeckSubDefault,
+                    &[
+                        ("scope", scope_tag.as_ref()),
+                        ("combo", combo.as_str()),
+                        ("host", info.host_name.as_str()),
+                    ],
+                ),
             };
             items.push(PaletteItem {
                 id: format!(
@@ -798,9 +955,13 @@ pub fn build_palette_items(
                     entry.id
                 ),
                 category: PaletteCategory::KeyDeck,
-                title: format!("Send Key Chord: {}", entry.label),
+                title: i18n::t_fmt(
+                    lang,
+                    MsgKey::PaletteKeyDeckTitle,
+                    &[("label", entry.label.as_str())],
+                ),
                 subtitle,
-                keywords: format!("key deck hotkey shortcut chord {} {combo}", entry.label),
+                keywords: format!("send key deck hotkey shortcut chord {} {combo}", entry.label),
                 shortcut_hint: Some(combo),
                 badge_override: None,
                 reachability: None,
@@ -817,17 +978,26 @@ pub fn build_palette_items(
         {
             continue;
         }
+        let localized_pb = versyxdesk_core::playbooks::localize_builtin_playbook_display(pb, lang);
         let tags_kw = pb.tags.join(" ");
         items.push(PaletteItem {
             id: format!("pb:{}", pb.id),
             category: PaletteCategory::Playbook,
-            title: format!("Run Playbook: {}", pb.name),
-            subtitle: pb
+            title: i18n::t_fmt(
+                lang,
+                MsgKey::PalettePlaybookTitle,
+                &[("name", localized_pb.name.as_str())],
+            ),
+            subtitle: localized_pb
                 .description
-                .clone()
                 .filter(|d| !d.is_empty())
-                .unwrap_or_else(|| "Execute reusable AI or deterministic action playbook".into()),
-            keywords: format!("playbook macro workflow run {} {tags_kw}", pb.name),
+                .unwrap_or_else(|| {
+                    i18n::t(lang, MsgKey::PalettePlaybookSubDefault).into_owned()
+                }),
+            keywords: format!(
+                "playbook macro workflow run {} {} {tags_kw}",
+                pb.name, localized_pb.name
+            ),
             shortcut_hint: None,
             badge_override: None,
             reachability: None,
@@ -839,9 +1009,9 @@ pub fn build_palette_items(
     items.push(PaletteItem {
         id: "wb:add-host".into(),
         category: PaletteCategory::Workbench,
-        title: "Add Windows Target".into(),
-        subtitle: "Configure a new Versyx Native, RDP, or VNC target".into(),
-        keywords: "add new pc host target pair".into(),
+        title: i18n::t(lang, MsgKey::PaletteAddHostTitle).into_owned(),
+        subtitle: i18n::t(lang, MsgKey::PaletteAddHostSub).into_owned(),
+        keywords: "add new windows pc host target pair rdp vnc native".into(),
         shortcut_hint: None,
         badge_override: None,
         reachability: None,
@@ -850,8 +1020,8 @@ pub fn build_palette_items(
     items.push(PaletteItem {
         id: "wb:fleet".into(),
         category: PaletteCategory::Workbench,
-        title: "Fleet Playbook Dispatch".into(),
-        subtitle: "Run a playbook concurrently across multiple Windows PCs".into(),
+        title: i18n::t(lang, MsgKey::PaletteFleetTitle).into_owned(),
+        subtitle: i18n::t(lang, MsgKey::PaletteFleetSub).into_owned(),
         keywords: "fleet multi host batch playbook dispatch".into(),
         shortcut_hint: None,
         badge_override: None,
@@ -861,37 +1031,49 @@ pub fn build_palette_items(
     items.push(PaletteItem {
         id: "wb:sidebar-toggle".into(),
         category: PaletteCategory::Workbench,
-        title: if wb.show_sidebar {
-            "Hide AI Co-Pilot Sidebar".into()
-        } else {
-            "Show AI Co-Pilot Sidebar".into()
-        },
-        subtitle: "Toggle the right-hand Agent / DVR / Controls / Providers panel".into(),
-        keywords: "sidebar panel toggle ai copilot".into(),
+        title: i18n::t(
+            lang,
+            if wb.show_sidebar {
+                MsgKey::PaletteSidebarHideTitle
+            } else {
+                MsgKey::PaletteSidebarShowTitle
+            },
+        )
+        .into_owned(),
+        subtitle: i18n::t(lang, MsgKey::PaletteSidebarSub).into_owned(),
+        keywords: "show hide sidebar panel toggle ai copilot".into(),
         shortcut_hint: None,
         badge_override: None,
         reachability: None,
         action: PaletteAction::ToggleSidebar,
     });
-    for (tab, name, kw) in [
-        (SidebarTab::Agent, "Open Agent Sidebar Tab", "agent ai chat playbooks"),
-        (SidebarTab::Dvr, "Open DVR Timeline Tab", "dvr replay timeline export"),
+    for (tab, title_key, kw) in [
+        (
+            SidebarTab::Agent,
+            MsgKey::PaletteTabAgentTitle,
+            "open agent ai chat playbooks",
+        ),
+        (
+            SidebarTab::Dvr,
+            MsgKey::PaletteTabDvrTitle,
+            "open dvr replay timeline export",
+        ),
         (
             SidebarTab::Controls,
-            "Open Controls & Key Deck Tab",
-            "controls key deck recording display regions zones",
+            MsgKey::PaletteTabControlsTitle,
+            "open controls key deck recording display regions zones",
         ),
         (
             SidebarTab::Providers,
-            "Open AI Providers & MCP Tab",
-            "providers models mcp ollama anthropic openai gemini",
+            MsgKey::PaletteTabProvidersTitle,
+            "open providers models mcp ollama anthropic openai gemini",
         ),
     ] {
         items.push(PaletteItem {
             id: format!("wb:tab:{tab:?}"),
             category: PaletteCategory::Workbench,
-            title: name.into(),
-            subtitle: "Show sidebar and focus this tab".into(),
+            title: i18n::t(lang, title_key).into_owned(),
+            subtitle: i18n::t(lang, MsgKey::PaletteTabSub).into_owned(),
             keywords: format!("sidebar tab {kw}"),
             shortcut_hint: None,
             badge_override: None,
@@ -902,8 +1084,8 @@ pub fn build_palette_items(
     items.push(PaletteItem {
         id: "wb:reachability".into(),
         category: PaletteCategory::Workbench,
-        title: "Refresh Host Reachability Status".into(),
-        subtitle: "Run bounded TCP liveness probe across saved Windows targets".into(),
+        title: i18n::t(lang, MsgKey::PaletteReachabilityTitle).into_owned(),
+        subtitle: i18n::t(lang, MsgKey::PaletteReachabilitySub).into_owned(),
         keywords: "reachability probe ping online sleeping offline refresh status".into(),
         shortcut_hint: None,
         badge_override: None,
@@ -913,9 +1095,9 @@ pub fn build_palette_items(
     items.push(PaletteItem {
         id: "wb:vault".into(),
         category: PaletteCategory::Workbench,
-        title: "Open Security Vault & Encrypted Backup".into(),
-        subtitle: "Manage DPAPI / Windows Hello / Passphrase Vault Lock & .vxdbackup".into(),
-        keywords: "vault security lock password backup export import".into(),
+        title: i18n::t(lang, MsgKey::PaletteVaultTitle).into_owned(),
+        subtitle: i18n::t(lang, MsgKey::PaletteVaultSub).into_owned(),
+        keywords: "open vault security lock password passphrase hello backup export import vxdbackup".into(),
         shortcut_hint: None,
         badge_override: None,
         reachability: None,
@@ -924,9 +1106,9 @@ pub fn build_palette_items(
     items.push(PaletteItem {
         id: "wb:updates".into(),
         category: PaletteCategory::Workbench,
-        title: "Check for VersyxDesk Updates".into(),
-        subtitle: "Query official GitHub Releases and verify SHA-256 checksums".into(),
-        keywords: "update upgrade version release".into(),
+        title: i18n::t(lang, MsgKey::PaletteUpdatesTitle).into_owned(),
+        subtitle: i18n::t(lang, MsgKey::PaletteUpdatesSub).into_owned(),
+        keywords: "check update updates upgrade version release github".into(),
         shortcut_hint: None,
         badge_override: None,
         reachability: None,
@@ -935,15 +1117,15 @@ pub fn build_palette_items(
     items.push(PaletteItem {
         id: "wb:help".into(),
         category: PaletteCategory::Workbench,
-        title: "Open Help & Keyboard Shortcuts".into(),
-        subtitle: "View docs, MCP setup snippets, and diagnostics bundle export".into(),
-        keywords: "help docs shortcuts diagnostics mcp".into(),
+        title: i18n::t(lang, MsgKey::PaletteHelpTitle).into_owned(),
+        subtitle: i18n::t(lang, MsgKey::PaletteHelpSub).into_owned(),
+        keywords: "open help docs keyboard shortcuts diagnostics mcp".into(),
         shortcut_hint: None,
         badge_override: None,
         reachability: None,
         action: PaletteAction::OpenHelpDocs,
     });
-    items.push(help_guides_palette_item());
+    items.push(help_guides_palette_item(lang));
     items.extend(build_language_palette_items(
         wb.language_pref,
         wb.os_detected_locale,
@@ -1002,11 +1184,17 @@ pub fn build_language_palette_items(
             english_name(os_locale)
         ),
         shortcut_hint: None,
-        badge_override: if current_pref == LanguagePreference::System {
-            Some("ACTIVE".into())
-        } else {
-            Some("SYSTEM".into())
-        },
+        badge_override: Some(
+            i18n::t(
+                resolved,
+                if current_pref == LanguagePreference::System {
+                    MsgKey::CommonActive
+                } else {
+                    MsgKey::CommonSystem
+                },
+            )
+            .into_owned(),
+        ),
         reachability: None,
         action: PaletteAction::SetLanguagePreference(LanguagePreference::System),
     });
@@ -1034,7 +1222,7 @@ pub fn build_language_palette_items(
             ),
             shortcut_hint: None,
             badge_override: Some(if is_active {
-                "ACTIVE".into()
+                i18n::t(resolved, MsgKey::CommonActive).into_owned()
             } else {
                 loc.bcp47().to_ascii_uppercase()
             }),
@@ -1058,9 +1246,9 @@ pub fn build_language_palette_items(
             keywords: "language locale pseudo qps-ploc qa expansion 35 stress test".into(),
             shortcut_hint: None,
             badge_override: Some(if is_active {
-                "ACTIVE".into()
+                i18n::t(resolved, MsgKey::CommonActive).into_owned()
             } else {
-                "QA".into()
+                i18n::t(resolved, MsgKey::LangPickerPseudoBadge).into_owned()
             }),
             reachability: None,
             action: PaletteAction::SetLanguagePreference(LanguagePreference::Pseudo),
@@ -1072,13 +1260,19 @@ pub fn build_language_palette_items(
 
 /// Builds the Command Palette entry for opening online VersyxDesk Help Guides via the
 /// shared topbar command registry (`ChromeCommandId::OpenHelpGuides`).
-pub fn help_guides_palette_item() -> PaletteItem {
+pub fn help_guides_palette_item(lang: ResolvedLanguage) -> PaletteItem {
     PaletteItem {
         id: "wb:help-guides".into(),
         category: PaletteCategory::Workbench,
-        title: "Help Guides".into(),
-        subtitle: format!("Open online VersyxDesk guides at {HELP_GUIDES_DISPLAY_URL}"),
-        keywords: "help guides documentation docs manual online web browser".into(),
+        title: i18n::t(lang, MsgKey::ChromeHelpGuides).into_owned(),
+        subtitle: i18n::t_fmt(
+            lang,
+            MsgKey::PaletteHelpGuidesSub,
+            &[("url", HELP_GUIDES_DISPLAY_URL)],
+        ),
+        keywords: format!(
+            "help guides documentation docs manual online web browser {HELP_GUIDES_DISPLAY_URL}"
+        ),
         shortcut_hint: None,
         badge_override: None,
         reachability: None,
@@ -1092,6 +1286,7 @@ pub fn help_guides_palette_item() -> PaletteItem {
 pub fn build_m15_session_palette_items(
     info: &SessionInfo,
     shell_drawer_open: bool,
+    lang: ResolvedLanguage,
 ) -> Vec<PaletteItem> {
     let mut items = Vec::new();
     let is_native = info.protocol == HostProtocol::Native;
@@ -1103,17 +1298,25 @@ pub fn build_m15_session_palette_items(
         items.push(PaletteItem {
             id: "ctrl:shell-toggle".into(),
             category: PaletteCategory::Control,
-            title: if shell_drawer_open {
-                "Hide Integrated Remote Shell Drawer".into()
-            } else {
-                "Toggle Integrated Remote Shell Drawer".into()
-            },
-            subtitle: if info.remote_shell_allowed {
-                "Interactive ConPTY terminal over Native v2 TLS 1.3".into()
-            } else {
-                "Opt-in disabled on host — open drawer for Host Card instructions".into()
-            },
-            keywords: "shell terminal conpty powershell cmd console cli".into(),
+            title: i18n::t(
+                lang,
+                if shell_drawer_open {
+                    MsgKey::PaletteShellHideTitle
+                } else {
+                    MsgKey::PaletteShellToggleTitle
+                },
+            )
+            .into_owned(),
+            subtitle: i18n::t(
+                lang,
+                if info.remote_shell_allowed {
+                    MsgKey::PaletteShellSubAllowed
+                } else {
+                    MsgKey::PaletteShellSubOptIn
+                },
+            )
+            .into_owned(),
+            keywords: "toggle hide remote shell terminal drawer conpty powershell cmd console cli".into(),
             shortcut_hint: Some("Ctrl+`".into()),
             badge_override: None,
             reachability: None,
@@ -1123,9 +1326,9 @@ pub fn build_m15_session_palette_items(
             items.push(PaletteItem {
                 id: "ctrl:shell-ps".into(),
                 category: PaletteCategory::Control,
-                title: "Open Remote Shell (PowerShell)".into(),
-                subtitle: "Launch a new interactive PowerShell ConPTY tab on the remote PC".into(),
-                keywords: "shell powershell pwsh terminal conpty new tab".into(),
+                title: i18n::t(lang, MsgKey::PaletteShellPsTitle).into_owned(),
+                subtitle: i18n::t(lang, MsgKey::PaletteShellPsSub).into_owned(),
+                keywords: "open remote shell powershell pwsh terminal conpty new tab".into(),
                 shortcut_hint: None,
                 badge_override: None,
                 reachability: None,
@@ -1134,9 +1337,9 @@ pub fn build_m15_session_palette_items(
             items.push(PaletteItem {
                 id: "ctrl:shell-cmd".into(),
                 category: PaletteCategory::Control,
-                title: "Open Remote Shell (Command Prompt)".into(),
-                subtitle: "Launch a new interactive CMD ConPTY tab on the remote PC".into(),
-                keywords: "shell cmd command prompt terminal conpty new tab".into(),
+                title: i18n::t(lang, MsgKey::PaletteShellCmdTitle).into_owned(),
+                subtitle: i18n::t(lang, MsgKey::PaletteShellCmdSub).into_owned(),
+                keywords: "open remote shell cmd command prompt terminal conpty new tab".into(),
                 shortcut_hint: None,
                 badge_override: None,
                 reachability: None,
@@ -1149,13 +1352,17 @@ pub fn build_m15_session_palette_items(
         items.push(PaletteItem {
             id: "ctrl:file-browser".into(),
             category: PaletteCategory::Control,
-            title: "Open Remote File Browser".into(),
-            subtitle: if info.file_browser_allowed {
-                "Browse remote folders, pull files/directories, upload, rename & delete".into()
-            } else {
-                "Opt-in disabled on host — open browser for Host Card instructions".into()
-            },
-            keywords: "file browser explorer folder directory pull upload remote files".into(),
+            title: i18n::t(lang, MsgKey::PaletteFilesOpenTitle).into_owned(),
+            subtitle: i18n::t(
+                lang,
+                if info.file_browser_allowed {
+                    MsgKey::PaletteFilesSubAllowed
+                } else {
+                    MsgKey::PaletteFilesSubOptIn
+                },
+            )
+            .into_owned(),
+            keywords: "open remote file browser explorer folder directory pull upload files".into(),
             shortcut_hint: None,
             badge_override: None,
             reachability: None,
@@ -1167,9 +1374,8 @@ pub fn build_m15_session_palette_items(
         items.push(PaletteItem {
             id: "ctrl:upload-folder".into(),
             category: PaletteCategory::Control,
-            title: "Send Folder to Remote PC".into(),
-            subtitle: "Recursively upload a local folder with resumable SHA-256 chunked sync"
-                .into(),
+            title: i18n::t(lang, MsgKey::PaletteUploadFolderTitle).into_owned(),
+            subtitle: i18n::t(lang, MsgKey::PaletteUploadFolderSub).into_owned(),
             keywords: "upload folder directory send recursive sync transfer".into(),
             shortcut_hint: None,
             badge_override: None,
@@ -1274,7 +1480,11 @@ pub fn execute_palette_action(
             if let Some(s) = wb.active_session.clone() {
                 if mode != ControlMode::Watch && !s.get_info().input_allowed {
                     wb.show_toast(
-                        "View-only access token: session is locked to Watch mode",
+                        i18n::t(
+                            wb.resolved_language,
+                            MsgKey::ChromeCmdReasonViewOnlyWatchLock,
+                        )
+                        .into_owned(),
                         "warning",
                         cx,
                     );
@@ -1297,7 +1507,12 @@ pub fn execute_palette_action(
             if let Some(ref s) = wb.active_session
                 && s.request_keyframe()
             {
-                wb.show_toast("Requested fresh video keyframe", "info", cx);
+                wb.show_toast(
+                    i18n::t(wb.resolved_language, MsgKey::PaletteToastKeyframeRequested)
+                        .into_owned(),
+                    "info",
+                    cx,
+                );
             }
         }
         PaletteAction::ChromeCommand(cmd) => {
@@ -1425,6 +1640,7 @@ pub fn render_command_palette(
         return None;
     }
 
+    let lang = wb.resolved_language;
     let query = wb.command_palette_input.read(cx).value().to_string();
     let all_items = build_palette_items(wb, active_info);
     let filtered = filter_palette_items(all_items, &query);
@@ -1562,14 +1778,18 @@ pub fn render_command_palette(
                                                     .text_size(px(theme::TEXT_SM))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::text_secondary())
-                                                    .child("No matching commands"),
+                                                    .child(
+                                                        i18n::t(lang, MsgKey::PaletteEmptyTitle)
+                                                            .into_owned(),
+                                                    ),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(theme::TEXT_XS))
                                                     .text_color(theme::text_dim())
                                                     .child(
-                                                        "Try searching a target name, tag, playbook, or control action.",
+                                                        i18n::t(lang, MsgKey::PaletteEmptySubtitle)
+                                                            .into_owned(),
                                                     ),
                                             )
                                             .into_any_element()
@@ -1593,7 +1813,9 @@ pub fn render_command_palette(
                                                         .badge_override
                                                         .clone()
                                                         .unwrap_or_else(|| {
-                                                            item.category.badge().to_string()
+                                                            item.category
+                                                                .localized_badge(lang)
+                                                                .into_owned()
                                                         });
                                                     let dot_col = item.reachability.map(|r| match r {
                                                         HostReachabilityState::Online => {
@@ -1834,19 +2056,29 @@ pub fn render_command_palette(
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(theme::TEXT_2XS))
                                     .text_color(theme::text_dim())
-                                    .child("↑↓ / Ctrl+N,P Navigate · Enter Execute · Esc Close"),
+                                    .child(i18n::t(lang, MsgKey::PaletteFooterHints).into_owned()),
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(theme::TEXT_2XS))
                                     .text_color(theme::text_dim())
-                                    .child(format!("{total} command{}", if total == 1 { "" } else { "s" })),
+                                    .child(i18n::t_plural(
+                                        lang,
+                                        MsgKey::PaletteCommandCount,
+                                        total as u64,
+                                        &[],
+                                    )),
                             ),
                     ),
             )
@@ -1972,10 +2204,11 @@ mod tests {
         }))
         .expect("valid SessionInfo");
 
-        let owner_ids: Vec<_> = build_m15_session_palette_items(&info, false)
-            .into_iter()
-            .map(|i| i.id)
-            .collect();
+        let owner_ids: Vec<_> =
+            build_m15_session_palette_items(&info, false, ResolvedLanguage::ENGLISH)
+                .into_iter()
+                .map(|i| i.id)
+                .collect();
         assert_eq!(
             owner_ids,
             vec![
@@ -1990,10 +2223,11 @@ mod tests {
         // Opt-in disabled on host keeps drawer/browser guidance toggles but hides PS/CMD launchers
         info.remote_shell_allowed = false;
         info.file_browser_allowed = false;
-        let optin_ids: Vec<_> = build_m15_session_palette_items(&info, true)
-            .into_iter()
-            .map(|i| i.id)
-            .collect();
+        let optin_ids: Vec<_> =
+            build_m15_session_palette_items(&info, true, ResolvedLanguage::ENGLISH)
+                .into_iter()
+                .map(|i| i.id)
+                .collect();
         assert_eq!(
             optin_ids,
             vec!["ctrl:shell-toggle", "ctrl:file-browser", "ctrl:upload-folder"]
@@ -2003,20 +2237,35 @@ mod tests {
         info.remote_shell_allowed = true;
         info.file_browser_allowed = true;
         info.token_role = Some(TokenRole::SupportGuest);
-        let guest_ids: Vec<_> = build_m15_session_palette_items(&info, false)
-            .into_iter()
-            .map(|i| i.id)
-            .collect();
+        let guest_ids: Vec<_> =
+            build_m15_session_palette_items(&info, false, ResolvedLanguage::ENGLISH)
+                .into_iter()
+                .map(|i| i.id)
+                .collect();
         assert_eq!(guest_ids, vec!["ctrl:upload-folder"]);
 
         // Disconnected or non-Native yields zero M15 commands
         info.connected = false;
-        assert!(build_m15_session_palette_items(&info, false).is_empty());
+        assert!(build_m15_session_palette_items(&info, false, ResolvedLanguage::ENGLISH).is_empty());
+
+        // Verify bilingual search works under pseudo-locale (canonical English keywords still match!)
+        info.connected = true;
+        info.token_role = Some(TokenRole::Owner);
+        let pseudo_items =
+            build_m15_session_palette_items(&info, false, ResolvedLanguage::pseudo());
+        assert_ne!(pseudo_items[0].title, "Toggle Integrated Remote Shell Drawer");
+        let shell_hits = filter_palette_items(pseudo_items.clone(), "powershell");
+        assert_eq!(shell_hits.first().map(|i| i.id.as_str()), Some("ctrl:shell-ps"));
+        let files_hits = filter_palette_items(pseudo_items, "file browser");
+        assert_eq!(
+            files_hits.first().map(|i| i.id.as_str()),
+            Some("ctrl:file-browser")
+        );
     }
 
     #[test]
     fn help_guides_palette_item_matches_registry_and_fuzzy_queries() {
-        let guides = help_guides_palette_item();
+        let guides = help_guides_palette_item(ResolvedLanguage::ENGLISH);
         assert_eq!(guides.id, "wb:help-guides");
         assert_eq!(guides.category, PaletteCategory::Workbench);
         assert_eq!(guides.title, "Help Guides");
@@ -2063,6 +2312,14 @@ mod tests {
                 "expected Help Guides ranked first for query '{query}'"
             );
         }
+
+        // Bilingual lookup under pseudo-locale still finds Help Guides via canonical English keywords.
+        let pseudo_guides = help_guides_palette_item(ResolvedLanguage::pseudo());
+        assert_ne!(pseudo_guides.title, "Help Guides");
+        assert_eq!(
+            filter_palette_items(vec![pseudo_guides], "guides").len(),
+            1
+        );
     }
 
     #[test]

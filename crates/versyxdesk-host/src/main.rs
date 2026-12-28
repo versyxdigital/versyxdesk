@@ -1635,6 +1635,7 @@ pub struct SharedHostState {
 
     access_token: RwLock<String>,
     scoped_tokens: RwLock<Vec<ScopedAccessToken>>,
+    os_detected_locale: versyxdesk_core::i18n::Locale,
     language: RwLock<versyxdesk_core::i18n::LanguagePreference>,
     token_epoch: AtomicU64,
     config_snapshot: Mutex<HostAgentConfig>,
@@ -2406,6 +2407,9 @@ impl SharedHostState {
         }
         *self.language.write().unwrap_or_else(|e| e.into_inner()) = language;
         drop(cfg);
+        let resolved =
+            versyxdesk_core::i18n::resolve_runtime_language(language, self.os_detected_locale);
+        self.curtain_manager.set_language(resolved);
         self.ui_notify.notify_waiters();
         Ok(language)
     }
@@ -2840,6 +2844,7 @@ impl SharedHostState {
             pending_knocks: Mutex::new(PendingKnockManager::default()),
             access_token: RwLock::new("VXD-DEMO-1111-2222-3333".into()),
             scoped_tokens: RwLock::new(Vec::new()),
+            os_detected_locale: versyxdesk_core::i18n::Locale::En,
             language: RwLock::new(versyxdesk_core::i18n::LanguagePreference::System),
             token_epoch: AtomicU64::new(1),
             config_snapshot: Mutex::new(HostAgentConfig {
@@ -4359,6 +4364,7 @@ fn main() -> anyhow::Result<()> {
 
     let initial_audit_log = AuditLog::load_from_dir(&data_dir);
     let audit_needs_initial_flush = initial_audit_log.revision() > 0;
+    let os_detected_locale = versyxdesk_core::i18n::detect_system_locale();
 
     let shared = Arc::new(SharedHostState {
         host_name,
@@ -4383,7 +4389,14 @@ fn main() -> anyhow::Result<()> {
         display_manager: Arc::new(display::HostDisplayManager::new()),
         display_mode_event_tx,
         display_reinit_gen: Arc::new(AtomicU64::new(0)),
-        curtain_manager: Arc::new(curtain::HostCurtainManager::new()),
+        curtain_manager: {
+            let cm = Arc::new(curtain::HostCurtainManager::new());
+            cm.set_language(versyxdesk_core::i18n::resolve_runtime_language(
+                cfg.language,
+                os_detected_locale,
+            ));
+            cm
+        },
         privacy_curtain_status_tx,
         privacy_curtain_policy_lock: Mutex::new(()),
         annotation_manager: Arc::new(annotations::HostAnnotationManager::new()),
@@ -4398,6 +4411,7 @@ fn main() -> anyhow::Result<()> {
         pending_knocks: Mutex::new(PendingKnockManager::default()),
         access_token: RwLock::new(cfg.token.clone()),
         scoped_tokens: RwLock::new(cfg.scoped_tokens.clone()),
+        os_detected_locale,
         language: RwLock::new(cfg.language),
         token_epoch: AtomicU64::new(1),
         config_snapshot: Mutex::new(cfg),

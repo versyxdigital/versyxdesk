@@ -1,8 +1,9 @@
 use crate::assets::VersyxIcon;
 use crate::markdown::{MarkdownVariant, render_copy_response_button, render_markdown};
 use crate::sidebar::agent::{
-    format_duration_ms, format_relative_short, format_time_hhmm, run_total_duration_ms,
-    short_model_display, short_provider_badge_label, stable_hash_id,
+    format_duration_ms_localized, format_relative_short_localized, format_time_hhmm_localized,
+    run_total_duration_ms, short_model_display_localized, short_provider_badge_label,
+    stable_hash_id,
 };
 use crate::state::{ComposerMentionOption, VersyxDeskWorkbench};
 use crate::theme::{self, ProvidersSubTab, SidebarTab};
@@ -23,10 +24,20 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{ElementExt as _, GlobalState, Icon, IconName};
 use versyxdesk_core::agent::threads::DEFAULT_THREAD_TITLE;
 use versyxdesk_core::desktop::coop::sanitize_single_line_text;
+use versyxdesk_core::i18n::{self, MsgKey, ResolvedLanguage, t, t_fmt, t_plural};
+use versyxdesk_core::playbooks::localize_builtin_playbook_display;
 use versyxdesk_core::types::{
     AgentRunState, AgentRunStatus, AutonomyMode, ConversationThread, PlaybookKind, ProviderId,
     SessionInfo, ThreadMessage, ThreadMessageRole,
 };
+
+fn localized_thread_title(thr: &ConversationThread, lang: ResolvedLanguage) -> String {
+    if !thr.title_edited && thr.title == DEFAULT_THREAD_TITLE {
+        t(lang, MsgKey::SidebarChatNewThread).into_owned()
+    } else {
+        thr.title.clone()
+    }
+}
 
 fn show_thread_message_context_menu(
     this: &mut VersyxDeskWorkbench,
@@ -36,6 +47,7 @@ fn show_thread_message_context_menu(
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) {
+    let lang = this.resolved_language;
     window.focus(&this.agent_feed_focus, cx);
     this.agent_chat_context_message_id = message_id.clone();
     this.agent_chat_context_run_id = run_id.clone();
@@ -49,24 +61,33 @@ fn show_thread_message_context_menu(
     let readonly = this.is_viewing_readonly_other_host_thread();
 
     let mut menu = NativeMenu::new().menu_with_disabled(
-        "Copy Selection",
+        t(lang, MsgKey::SidebarChatMenuCopySelection).into_owned(),
         !has_selection,
         Box::new(TextCopyAction),
     );
     if message_id.is_some() {
         menu = menu
             .menu_with_disabled(
-                "Reply to Message",
+                t(lang, MsgKey::SidebarChatMenuReply).into_owned(),
                 readonly,
                 Box::new(AgentChatReplyContextMessage),
             )
-            .menu("Branch Thread Here", Box::new(AgentChatBranchContextMessage))
-            .menu("Copy This Message", Box::new(AgentChatCopyContextRun));
+            .menu(
+                t(lang, MsgKey::SidebarChatMenuBranch).into_owned(),
+                Box::new(AgentChatBranchContextMessage),
+            )
+            .menu(
+                t(lang, MsgKey::SidebarChatMenuCopyMsg).into_owned(),
+                Box::new(AgentChatCopyContextRun),
+            );
     } else if run_id.is_some() {
-        menu = menu.menu("Copy This Turn", Box::new(AgentChatCopyContextRun));
+        menu = menu.menu(
+            t(lang, MsgKey::SidebarChatMenuCopyTurn).into_owned(),
+            Box::new(AgentChatCopyContextRun),
+        );
     }
     menu = menu.separator().menu_with_disabled(
-        "Copy Whole Thread",
+        t(lang, MsgKey::SidebarChatMenuCopyThread).into_owned(),
         !has_messages,
         Box::new(AgentChatCopyConversation),
     );
@@ -80,13 +101,14 @@ pub fn render_chat_view(
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let has_session = active_info.is_some();
     let readonly_other_host = wb.is_viewing_readonly_other_host_thread();
     let active_thread = wb.active_thread();
     let active_thread_id = active_thread.map(|t| t.id.clone());
     let active_thread_title = active_thread
-        .map(|t| t.title.clone())
-        .unwrap_or_else(|| DEFAULT_THREAD_TITLE.to_string());
+        .map(|thr| localized_thread_title(thr, lang))
+        .unwrap_or_else(|| t(lang, MsgKey::SidebarChatNewThread).into_owned());
     let is_renaming = wb
         .thread_rename_id
         .as_deref()
@@ -97,12 +119,20 @@ pub fn render_chat_view(
         .and_then(|t| t.parent_thread_id.as_ref().map(|pid| (pid, t.parent_thread_title.as_deref())))
         .map(|(pid, stored_title)| {
             if let Some(parent) = wb.threads_cache.iter().find(|t| t.id == *pid && !t.archived) {
-                (pid.clone(), parent.title.clone(), true)
+                (pid.clone(), localized_thread_title(parent, lang), true)
             } else {
                 let fallback = stored_title
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("parent thread")
-                    .to_string();
+                    .map(|s| {
+                        if s == DEFAULT_THREAD_TITLE {
+                            t(lang, MsgKey::SidebarChatNewThread).into_owned()
+                        } else {
+                            s.to_string()
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        t(lang, MsgKey::SidebarChatParentThreadFallback).into_owned()
+                    });
                 (pid.clone(), fallback, false)
             }
         });
@@ -110,10 +140,10 @@ pub fn render_chat_view(
     let other_host_banner: Option<(String, String)> = if readonly_other_host {
         let viewed_host = active_thread
             .map(|t| host_display_name(wb, &t.host_id))
-            .unwrap_or_else(|| "another host".to_string());
+            .unwrap_or_else(|| t(lang, MsgKey::SidebarChatAnotherHost).into_owned());
         let connected_host = active_info
             .map(|i| sanitize_single_line_text(&i.host_name, 22))
-            .unwrap_or_else(|| "Active Host".to_string());
+            .unwrap_or_else(|| t(lang, MsgKey::SidebarChatActiveHost).into_owned());
         Some((viewed_host, connected_host))
     } else {
         None
@@ -133,11 +163,15 @@ pub fn render_chat_view(
         .is_focused(window);
     let provider_badge = short_provider_badge_label(wb);
     let active_provider = wb.sanitized_config.agent.active_provider;
-    let autonomy_label = match wb.agent_autonomy_mode {
-        AutonomyMode::Autonomous => "Auto",
-        AutonomyMode::Confirm => "Confirm",
-        AutonomyMode::Ask => "Ask",
-    };
+    let autonomy_label = t(
+        lang,
+        match wb.agent_autonomy_mode {
+            AutonomyMode::Autonomous => MsgKey::SidebarChatModeAuto,
+            AutonomyMode::Confirm => MsgKey::SidebarChatModeConfirm,
+            AutonomyMode::Ask => MsgKey::SidebarChatModeAsk,
+        },
+    )
+    .into_owned();
 
     let slash_items = if wb.composer_slash_query.is_some() {
         wb.filtered_composer_slash_playbooks()
@@ -249,7 +283,7 @@ pub fn render_chat_view(
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(10.))
                                     .text_color(theme::text_dim())
-                                    .child("Rename"),
+                                    .child(t(lang, MsgKey::CommonRename).into_owned()),
                             )
                         })
                         .child(
@@ -354,6 +388,7 @@ pub fn render_chat_view(
                                 ),
                         )
                         .when_some(rename_tid, |row, tid| {
+                            let ren_tip = t(lang, MsgKey::SidebarChatRenameThreadTip).into_owned();
                             row.child(
                                 div()
                                     .id("thr-inline-rename-btn")
@@ -368,8 +403,8 @@ pub fn render_chat_view(
                                     .hover(|s| {
                                         s.bg(theme::bg_hover()).text_color(theme::text_white())
                                     })
-                                    .tooltip(|window, cx| {
-                                        Tooltip::new("Rename thread").build(window, cx)
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(ren_tip.clone()).build(window, cx)
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.start_rename_thread(tid.clone(), window, cx);
@@ -380,10 +415,12 @@ pub fn render_chat_view(
                         .into_any_element()
                 })
                 .when(!is_renaming, |bar| {
+                    let new_tip = t(lang, MsgKey::SidebarChatNewThreadTip).into_owned();
                     bar.child(
                         div()
                             .id("thr-new-btn")
                             .flex_none()
+                            .whitespace_nowrap()
                             .h(px(26.))
                             .px(px(8.))
                             .rounded(px(theme::RADIUS_SM))
@@ -402,14 +439,14 @@ pub fn render_chat_view(
                                     .border_color(theme::border_strong())
                                     .text_color(theme::text_white())
                             })
-                            .tooltip(|window, cx| {
-                                Tooltip::new("Start new thread (Ctrl+Shift+N)").build(window, cx)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(new_tip.clone()).build(window, cx)
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.create_new_thread(window, cx);
                             }))
                             .child(Icon::new(IconName::Plus).size(px(11.5)))
-                            .child("New thread"),
+                            .child(t(lang, MsgKey::SidebarChatNewThread).into_owned()),
                     )
                 }),
         )
@@ -435,12 +472,17 @@ pub fn render_chat_view(
                             .truncate()
                             .text_size(px(11.))
                             .text_color(theme::amber_200())
-                            .child(format!("Viewing {viewed_host} thread (read-only)")),
+                            .child(t_fmt(
+                                lang,
+                                MsgKey::SidebarChatReadonlyBanner,
+                                &[("host", viewed_host.as_str())],
+                            )),
                     )
                     .child(
                         div()
                             .id("thr-exit-ro")
                             .flex_none()
+                            .whitespace_nowrap()
                             .px(px(7.))
                             .py(px(2.))
                             .rounded(px(theme::RADIUS_XS))
@@ -496,7 +538,11 @@ pub fn render_chat_view(
                                         this.select_thread(pid.clone(), window, cx);
                                     }))
                             })
-                            .child(format!("Branched from \"{parent_title}\"")),
+                            .child(t_fmt(
+                                lang,
+                                MsgKey::SidebarChatBranchedFrom,
+                                &[("title", parent_title.as_str())],
+                            )),
                     ),
             )
         })
@@ -524,6 +570,7 @@ pub fn render_chat_view(
                             .child(
                                 div()
                                     .id("chat-scroll-new-pill")
+                                    .whitespace_nowrap()
                                     .px(px(10.))
                                     .py(px(4.5))
                                     .rounded(px(999.))
@@ -545,7 +592,7 @@ pub fn render_chat_view(
                                         this.scroll_chat_to_bottom(cx);
                                     }))
                                     .child(Icon::new(VersyxIcon::ArrowDown).size(px(11.5)))
-                                    .child("New messages"),
+                                    .child(t(lang, MsgKey::SidebarChatNewMessages).into_owned()),
                             ),
                     )
                 }),
@@ -586,13 +633,16 @@ pub fn render_chat_view(
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(9.5))
                                         .text_color(theme::text_dim())
-                                        .child("PLAYBOOKS · ↑↓ Enter to insert"),
+                                        .child(
+                                            t(lang, MsgKey::SidebarChatSlashHeader).into_owned(),
+                                        ),
                                 )
                                 .children(slash_items.iter().enumerate().map(|(ix, pb)| {
                                     let selected = ix == sel_ix;
                                     let is_seq =
                                         matches!(pb.kind, PlaybookKind::ActionSequence { .. });
-                                    let desc = pb
+                                    let disp = localize_builtin_playbook_display(pb, lang);
+                                    let desc = disp
                                         .description
                                         .as_deref()
                                         .map(|d| sanitize_single_line_text(d, 48))
@@ -633,7 +683,7 @@ pub fn render_chat_view(
                                                         .text_size(px(theme::TEXT_XS))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(theme::text_white())
-                                                        .child(pb.name.clone()),
+                                                        .child(disp.name),
                                                 )
                                                 .when_some(desc, |dcol, d| {
                                                     dcol.child(
@@ -649,6 +699,7 @@ pub fn render_chat_view(
                                         .child(
                                             div()
                                                 .flex_none()
+                                                .whitespace_nowrap()
                                                 .px(px(4.))
                                                 .py(px(0.5))
                                                 .rounded(px(theme::RADIUS_XS))
@@ -664,7 +715,17 @@ pub fn render_chat_view(
                                                 } else {
                                                     theme::text_muted()
                                                 })
-                                                .child(if is_seq { "SEQ" } else { "PROMPT" }),
+                                                .child(
+                                                    t(
+                                                        lang,
+                                                        if is_seq {
+                                                            MsgKey::SidebarChatBadgeSeq
+                                                        } else {
+                                                            MsgKey::SidebarChatBadgePrompt
+                                                        },
+                                                    )
+                                                    .into_owned(),
+                                                ),
                                         )
                                 })),
                         )
@@ -690,7 +751,9 @@ pub fn render_chat_view(
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(9.5))
                                         .text_color(theme::text_dim())
-                                        .child("ADDRESS CO-AGENT · ↑↓ Enter"),
+                                        .child(
+                                            t(lang, MsgKey::SidebarChatMentionHeader).into_owned(),
+                                        ),
                                 )
                                 .children(mention_items.iter().enumerate().map(|(ix, opt)| {
                                     let selected = ix == sel_ix;
@@ -750,10 +813,14 @@ pub fn render_chat_view(
                                                 .child(
                                                     div()
                                                         .flex_none()
+                                                        .whitespace_nowrap()
                                                         .font_family(theme::MONO_FONT)
                                                         .text_size(px(9.5))
                                                         .text_color(theme::signal_live_text())
-                                                        .child("STEER"),
+                                                        .child(
+                                                            t(lang, MsgKey::SidebarChatBadgeSteer)
+                                                                .into_owned(),
+                                                        ),
                                                 )
                                                 .into_any_element()
                                         }
@@ -789,7 +856,13 @@ pub fn render_chat_view(
                                                     .text_size(px(theme::TEXT_XS))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::text_primary())
-                                                    .child("Spawn New Co-Agent…"),
+                                                    .child(
+                                                        t(
+                                                            lang,
+                                                            MsgKey::SidebarChatSpawnNewCoAgent,
+                                                        )
+                                                        .into_owned(),
+                                                    ),
                                             )
                                             .into_any_element(),
                                     }
@@ -892,7 +965,11 @@ pub fn render_chat_view(
                                                 .text_size(px(10.5))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme::signal_live_text())
-                                                .child(format!("Steering @{tgt}")),
+                                                .child(t_fmt(
+                                                    lang,
+                                                    MsgKey::SidebarChatSteeringAgent,
+                                                    &[("agent", tgt.as_str())],
+                                                )),
                                         )
                                         .child(
                                             div()
@@ -967,9 +1044,16 @@ pub fn render_chat_view(
                                                         s.bg(theme::bg_hover())
                                                             .text_color(theme::text_white())
                                                     })
-                                                    .tooltip(|window, cx| {
-                                                        Tooltip::new("Switch AI provider & model")
-                                                            .build(window, cx)
+                                                    .tooltip({
+                                                        let prov_tip = t(
+                                                            lang,
+                                                            MsgKey::SidebarChatSwitchProviderTip,
+                                                        )
+                                                        .into_owned();
+                                                        move |window, cx| {
+                                                            Tooltip::new(prov_tip.clone())
+                                                                .build(window, cx)
+                                                        }
                                                     })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.save_current_thread_scroll_offset();
@@ -1029,6 +1113,7 @@ pub fn render_chat_view(
                                                 div()
                                                     .id("comp-mode-btn")
                                                     .flex_none()
+                                                    .whitespace_nowrap()
                                                     .px(px(6.))
                                                     .py(px(3.))
                                                     .rounded(px(theme::RADIUS_SM))
@@ -1042,11 +1127,16 @@ pub fn render_chat_view(
                                                     .gap(px(4.))
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(theme::bg_hover()))
-                                                    .tooltip(|window, cx| {
-                                                        Tooltip::new(
-                                                            "Autonomy mode, vision grid, UI tree & max steps",
+                                                    .tooltip({
+                                                        let mode_tip = t(
+                                                            lang,
+                                                            MsgKey::SidebarChatComposerSettingsTip,
                                                         )
-                                                        .build(window, cx)
+                                                        .into_owned();
+                                                        move |window, cx| {
+                                                            Tooltip::new(mode_tip.clone())
+                                                                .build(window, cx)
+                                                        }
                                                     })
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         let next = !this.composer_mode_popover_open;
@@ -1099,15 +1189,20 @@ pub fn render_chat_view(
                                             .gap(px(8.))
                                             .child(
                                                 div()
+                                                    .whitespace_nowrap()
                                                     .text_size(px(11.))
                                                     .text_color(theme::text_dim())
                                                     .child(if can_send {
-                                                        "Ctrl + Enter"
+                                                        "Ctrl + Enter".to_string()
                                                     } else {
-                                                        "No session"
+                                                        t(lang, MsgKey::SidebarChatNoSession)
+                                                            .into_owned()
                                                     }),
                                             )
                                             .child(if at_agent_cap && is_running && !steering_live {
+                                                let stop_tip =
+                                                    t(lang, MsgKey::SidebarChatStopExecTip)
+                                                        .into_owned();
                                                 div()
                                                     .id("ag-stop-btn")
                                                     .size(px(28.))
@@ -1125,8 +1220,8 @@ pub fn render_chat_view(
                                                         s.bg(rgba(0xef444444))
                                                             .text_color(theme::text_white())
                                                     })
-                                                    .tooltip(|window, cx| {
-                                                        Tooltip::new("Stop active execution (Esc)")
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(stop_tip.clone())
                                                             .build(window, cx)
                                                     })
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1141,6 +1236,15 @@ pub fn render_chat_view(
                                                     .child("■")
                                                     .into_any_element()
                                             } else {
+                                                let send_tip = t(
+                                                    lang,
+                                                    if steering_live {
+                                                        MsgKey::SidebarChatSteerSendTip
+                                                    } else {
+                                                        MsgKey::SidebarChatSendTip
+                                                    },
+                                                )
+                                                .into_owned();
                                                 div()
                                                     .id("ag-run-btn")
                                                     .size(px(28.))
@@ -1159,18 +1263,19 @@ pub fn render_chat_view(
                                                         })
                                                     })
                                                     .tooltip(move |window, cx| {
-                                                        Tooltip::new(if steering_live {
-                                                            "Steer live co-agent (Ctrl+Enter)"
-                                                        } else {
-                                                            "Send message (Ctrl+Enter)"
-                                                        })
-                                                        .build(window, cx)
+                                                        Tooltip::new(send_tip.clone())
+                                                            .build(window, cx)
                                                     })
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
                                                             if this.active_session.is_none() {
+                                                                let msg = t(
+                                                                    this.resolved_language,
+                                                                    MsgKey::SidebarChatToastConnectFirst,
+                                                                )
+                                                                .into_owned();
                                                                 this.show_toast(
-                                                                    "Connect to a Windows target first",
+                                                                    &msg,
                                                                     "warning",
                                                                     cx,
                                                                 );
@@ -1212,6 +1317,7 @@ fn render_empty_chat_state(
     has_session: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
+    let lang = wb.resolved_language;
     let active_hid = wb.active_session.as_ref().map(|s| s.host.id.as_str());
     let quick_playbooks: Vec<_> = wb
         .playbooks
@@ -1254,28 +1360,42 @@ fn render_empty_chat_state(
         )
         .child(
             div()
+                .text_center()
                 .text_size(px(theme::TEXT_SM))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme::text_white())
-                .child(if has_session {
-                    "Start a task thread"
-                } else {
-                    "Connect to a Windows host"
-                }),
+                .child(
+                    t(
+                        lang,
+                        if has_session {
+                            MsgKey::SidebarChatEmptyTitleSession
+                        } else {
+                            MsgKey::SidebarChatEmptyTitleNoSession
+                        },
+                    )
+                    .into_owned(),
+                ),
         )
         .child(
             div()
                 .max_w(px(290.))
+                .text_center()
                 .text_size(px(theme::TEXT_XS))
                 .line_height(px(18.))
                 .text_color(theme::text_muted())
-                .child(if has_session {
-                    "Each thread keeps its own conversation history and context. Type / for playbooks or @ to steer a co-agent."
-                } else if wb.is_sandbox_enabled() {
-                    "Launch the built-in Sandbox or connect a remote Windows PC to collaborate with your AI agent."
-                } else {
-                    "Connect a remote Windows PC to start a conversation thread with your AI agent."
-                }),
+                .child(
+                    t(
+                        lang,
+                        if has_session {
+                            MsgKey::SidebarChatEmptyDescSession
+                        } else if wb.is_sandbox_enabled() {
+                            MsgKey::SidebarChatEmptyDescSandbox
+                        } else {
+                            MsgKey::SidebarChatEmptyDescRemote
+                        },
+                    )
+                    .into_owned(),
+                ),
         )
         .when(has_session && !quick_playbooks.is_empty(), |col| {
             col.child(
@@ -1286,7 +1406,8 @@ fn render_empty_chat_state(
                     .flex_col()
                     .gap(px(5.))
                     .children(quick_playbooks.into_iter().enumerate().map(|(ix, pb)| {
-                        let pb_click = pb.clone();
+                        let disp = localize_builtin_playbook_display(&pb, lang);
+                        let pb_click = pb;
                         div()
                             .id(("chat-quick-pb", ix))
                             .w_full()
@@ -1319,7 +1440,7 @@ fn render_empty_chat_state(
                                     .text_size(px(theme::TEXT_XS))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_primary())
-                                    .child(pb.name),
+                                    .child(disp.name),
                             )
                             .child(
                                 Icon::new(IconName::ChevronRight)
@@ -1385,6 +1506,7 @@ fn render_user_message_bubble(
     readonly: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
+    let lang = wb.resolved_language;
     let msg_id_ctx = msg.id.clone();
     let run_id_ctx = msg.run_id.clone();
     let msg_id_reply = msg.id.clone();
@@ -1548,6 +1670,7 @@ fn render_user_message_bubble(
                     row.child(
                         div()
                             .id(("msg-u-reply", msg_hash))
+                            .whitespace_nowrap()
                             .px(px(5.))
                             .py(px(1.5))
                             .rounded(px(theme::RADIUS_XS))
@@ -1565,12 +1688,13 @@ fn render_user_message_bubble(
                                 this.set_reply_target_message(&msg_id_reply, window, cx);
                             }))
                             .child(Icon::new(VersyxIcon::Reply).size(px(10.5)))
-                            .child("Reply"),
+                            .child(t(lang, MsgKey::SidebarChatActionReply).into_owned()),
                     )
                 })
                 .child(
                     div()
                         .id(("msg-u-branch", msg_hash))
+                        .whitespace_nowrap()
                         .px(px(5.))
                         .py(px(1.5))
                         .rounded(px(theme::RADIUS_XS))
@@ -1581,8 +1705,9 @@ fn render_user_message_bubble(
                         .text_color(theme::text_dim())
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
-                        .tooltip(|window, cx| {
-                            Tooltip::new("Branch a new thread from this message").build(window, cx)
+                        .tooltip({
+                            let tip = t(lang, MsgKey::SidebarChatBranchTip).into_owned();
+                            move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             GlobalState::suppress_text_selection(cx);
@@ -1591,7 +1716,7 @@ fn render_user_message_bubble(
                             this.branch_thread_from_message(&tid_branch, &msg_id_branch, window, cx);
                         }))
                         .child(Icon::new(VersyxIcon::GitBranch).size(px(10.5)))
-                        .child("Branch"),
+                        .child(t(lang, MsgKey::SidebarChatActionBranch).into_owned()),
                 )
                 .child(
                     div()
@@ -1608,7 +1733,10 @@ fn render_user_message_bubble(
                         })
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
-                        .tooltip(|window, cx| Tooltip::new("Copy message").build(window, cx))
+                        .tooltip({
+                            let tip = t(lang, MsgKey::SidebarChatCopyMsgTip).into_owned();
+                            move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
+                        })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             GlobalState::suppress_text_selection(cx);
                         })
@@ -1635,8 +1763,9 @@ fn render_user_message_bubble(
                         .text_color(theme::text_dim())
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
-                        .tooltip(|window, cx| {
-                            Tooltip::new("Save prompt as Playbook").build(window, cx)
+                        .tooltip({
+                            let tip = t(lang, MsgKey::SidebarChatSavePbTip).into_owned();
+                            move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             GlobalState::suppress_text_selection(cx);
@@ -1697,6 +1826,7 @@ fn render_assistant_turn(
     readonly: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
+    let lang = wb.resolved_language;
     let linked_run = msg.run_id.as_deref().and_then(|rid| {
         wb.active_runs
             .iter()
@@ -1711,14 +1841,14 @@ fn render_assistant_turn(
         .or_else(|| linked_run.and_then(|r| r.agent_label.as_deref()))
         .map(|s| sanitize_single_line_text(s, 24))
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Agent".to_string());
+        .unwrap_or_else(|| t(lang, MsgKey::ViewportDefaultAgent).into_owned());
     let model_name = msg
         .model
         .as_deref()
         .or_else(|| linked_run.map(|r| r.model.as_str()))
-        .map(short_model_display)
+        .map(|m| short_model_display_localized(m, lang))
         .filter(|s| !s.is_empty());
-    let time_hhmm = format_time_hhmm(&msg.created_at);
+    let time_hhmm = format_time_hhmm_localized(&msg.created_at, lang);
 
     let agent_color_hex = msg
         .agent_color
@@ -1752,29 +1882,37 @@ fn render_assistant_turn(
     let live_progress_text: Option<String> = if is_live {
         linked_run.map(|r| {
             if r.status == AgentRunStatus::AwaitingApproval {
-                "Waiting for your approval…".to_string()
+                t(lang, MsgKey::SidebarChatProgressApproval).into_owned()
             } else if let Some(last_step) = r.steps.last() {
+                let thinking_lbl = t(lang, MsgKey::SidebarChatProgressThinking);
                 let act = last_step
                     .action_summary
                     .as_deref()
-                    .unwrap_or("Thinking…");
+                    .unwrap_or(thinking_lbl.as_ref());
                 if r.tool_call_count > 0 {
-                    format!(
-                        "{act} ({} tool{})…",
-                        r.tool_call_count,
-                        if r.tool_call_count == 1 { "" } else { "s" }
+                    t_plural(
+                        lang,
+                        MsgKey::SidebarChatProgressActionTools,
+                        u64::from(r.tool_call_count),
+                        &[("action", act)],
                     )
                 } else {
-                    format!("Step {} · {act}…", last_step.step_number)
+                    let num_s = last_step.step_number.to_string();
+                    t_fmt(
+                        lang,
+                        MsgKey::SidebarChatProgressStepAction,
+                        &[("num", num_s.as_str()), ("action", act)],
+                    )
                 }
             } else if r.tool_call_count > 0 {
-                format!(
-                    "Running ({} tool{})…",
-                    r.tool_call_count,
-                    if r.tool_call_count == 1 { "" } else { "s" }
+                t_plural(
+                    lang,
+                    MsgKey::SidebarChatProgressRunningTools,
+                    u64::from(r.tool_call_count),
+                    &[],
                 )
             } else {
-                "Thinking…".to_string()
+                t(lang, MsgKey::SidebarChatProgressThinking).into_owned()
             }
         })
     } else {
@@ -1821,22 +1959,26 @@ fn render_assistant_turn(
             };
 
             let unit_part = if tools > 0 && steps <= 1 {
-                format!("{tools} tool{}", if tools == 1 { "" } else { "s" })
+                t_plural(lang, MsgKey::SidebarChatSummaryTools, u64::from(tools), &[])
             } else if steps > 0 {
-                format!("{steps} step{}", if steps == 1 { "" } else { "s" })
+                t_plural(lang, MsgKey::SidebarChatSummarySteps, u64::from(steps), &[])
             } else if tools > 0 {
-                format!("{tools} tool{}", if tools == 1 { "" } else { "s" })
+                t_plural(lang, MsgKey::SidebarChatSummaryTools, u64::from(tools), &[])
             } else if status.is_live() {
-                "Running".to_string()
+                t(lang, MsgKey::SidebarChatSummaryRunning).into_owned()
             } else {
-                match status {
-                    AgentRunStatus::Error => "Failed".to_string(),
-                    AgentRunStatus::Stopped => "Stopped".to_string(),
-                    _ => "Activity".to_string(),
-                }
+                t(
+                    lang,
+                    match status {
+                        AgentRunStatus::Error => MsgKey::SidebarChatSummaryFailed,
+                        AgentRunStatus::Stopped => MsgKey::SidebarChatSummaryStopped,
+                        _ => MsgKey::SidebarAgentSubnavActivity,
+                    },
+                )
+                .into_owned()
             };
 
-            let label = match dur_ms.map(format_duration_ms) {
+            let label = match dur_ms.map(|ms| format_duration_ms_localized(ms, lang)) {
                 Some(dur) => format!("{unit_part} · {dur}"),
                 None => unit_part,
             };
@@ -1948,6 +2090,7 @@ fn render_assistant_turn(
                             row.child(
                                 div()
                                     .id(("msg-a-reply", msg_hash))
+                                    .whitespace_nowrap()
                                     .px(px(5.))
                                     .py(px(2.))
                                     .rounded(px(theme::RADIUS_XS))
@@ -1967,7 +2110,7 @@ fn render_assistant_turn(
                                         this.set_reply_target_message(&msg_id_reply, window, cx);
                                     }))
                                     .child(Icon::new(VersyxIcon::Reply).size(px(11.)))
-                                    .child("Reply"),
+                                    .child(t(lang, MsgKey::SidebarChatActionReply).into_owned()),
                             )
                         })
                         .child(
@@ -1985,8 +2128,9 @@ fn render_assistant_turn(
                                 })
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Copy response").build(window, cx)
+                                .tooltip({
+                                    let tip = t(lang, MsgKey::SidebarChatCopyRespTip).into_owned();
+                                    move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
                                 })
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     GlobalState::suppress_text_selection(cx);
@@ -2014,8 +2158,10 @@ fn render_assistant_turn(
                                 .text_color(theme::text_dim())
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Branch a new thread from here").build(window, cx)
+                                .tooltip({
+                                    let tip =
+                                        t(lang, MsgKey::SidebarChatBranchHereTip).into_owned();
+                                    move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
                                 })
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     GlobalState::suppress_text_selection(cx);
@@ -2162,9 +2308,12 @@ fn render_assistant_turn(
                                     .gap(px(5.))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme::bg_hover()))
-                                    .tooltip(|window, cx| {
-                                        Tooltip::new("Inspect tool calls & steps in Activity")
-                                            .build(window, cx)
+                                    .tooltip({
+                                        let tip = t(lang, MsgKey::SidebarChatInspectActivityTip)
+                                            .into_owned();
+                                        move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        }
                                     })
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         GlobalState::suppress_text_selection(cx);
@@ -2202,6 +2351,7 @@ pub(crate) fn render_thread_dropdown_overlay(
     active_thread_id: Option<String>,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
+    let lang = wb.resolved_language;
     let show_all = wb.thread_dropdown_all_hosts;
     let threads: Vec<&ConversationThread> = if show_all {
         wb.threads_cache
@@ -2279,21 +2429,35 @@ pub(crate) fn render_thread_dropdown_overlay(
                                 .gap(px(6.))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(10.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::text_muted())
-                                        .child(format!("THREADS ({})", threads.len())),
+                                        .child({
+                                            let cnt = i18n::format_integer(
+                                                lang.locale,
+                                                threads.len() as u64,
+                                            );
+                                            t_fmt(
+                                                lang,
+                                                MsgKey::SidebarChatThreadsHeader,
+                                                &[("count", cnt.as_str())],
+                                            )
+                                        }),
                                 )
                                 .when(has_other_hosts || show_all, |hdr| {
                                     hdr.child(
                                         div()
+                                            .flex_none()
                                             .flex()
                                             .items_center()
                                             .gap(px(2.))
                                             .child(
                                                 div()
                                                     .id("thr-dd-scope-host")
+                                                    .whitespace_nowrap()
                                                     .px(px(6.))
                                                     .py(px(1.5))
                                                     .rounded(px(theme::RADIUS_XS))
@@ -2313,11 +2477,15 @@ pub(crate) fn render_thread_dropdown_overlay(
                                                         this.thread_dropdown_all_hosts = false;
                                                         cx.notify();
                                                     }))
-                                                    .child("This Host"),
+                                                    .child(
+                                                        t(lang, MsgKey::SidebarChatScopeThisHost)
+                                                            .into_owned(),
+                                                    ),
                                             )
                                             .child(
                                                 div()
                                                     .id("thr-dd-scope-all")
+                                                    .whitespace_nowrap()
                                                     .px(px(6.))
                                                     .py(px(1.5))
                                                     .rounded(px(theme::RADIUS_XS))
@@ -2337,7 +2505,10 @@ pub(crate) fn render_thread_dropdown_overlay(
                                                         this.thread_dropdown_all_hosts = true;
                                                         cx.notify();
                                                     }))
-                                                    .child("All Hosts"),
+                                                    .child(
+                                                        t(lang, MsgKey::SidebarChatScopeAllHosts)
+                                                            .into_owned(),
+                                                    ),
                                             ),
                                     )
                                 }),
@@ -2363,7 +2534,10 @@ pub(crate) fn render_thread_dropdown_overlay(
                                             .px(px(8.))
                                             .text_size(px(theme::TEXT_XS))
                                             .text_color(theme::text_dim())
-                                            .child("No conversation threads yet."),
+                                            .child(
+                                                t(lang, MsgKey::SidebarChatThreadsEmpty)
+                                                    .into_owned(),
+                                            ),
                                     )
                                 })
                                 .children(threads.into_iter().map(|thr| {
@@ -2380,17 +2554,37 @@ pub(crate) fn render_thread_dropdown_overlay(
                                         .pending_delete_thread
                                         .as_ref()
                                         .is_some_and(|(id, _)| id == &tid);
-                                    let rel_age = format_relative_short(&thr.updated_at);
+                                    let rel_age =
+                                        format_relative_short_localized(&thr.updated_at, lang);
                                     let msg_count = thr.messages.len();
+                                    let msgs_str = t_plural(
+                                        lang,
+                                        MsgKey::SidebarChatThreadMsgs,
+                                        msg_count as u64,
+                                        &[],
+                                    );
                                     let host_lbl =
                                         show_all.then(|| host_display_name(wb, &thr.host_id));
                                     let meta = match host_lbl {
-                                        Some(h) => format!("{h} · {msg_count} msg · {rel_age}"),
-                                        None => format!(
-                                            "{msg_count} {} · {rel_age}",
-                                            if msg_count == 1 { "msg" } else { "msgs" }
+                                        Some(h) => t_fmt(
+                                            lang,
+                                            MsgKey::SidebarChatThreadMetaHost,
+                                            &[
+                                                ("host", h.as_str()),
+                                                ("msgs", msgs_str.as_str()),
+                                                ("age", rel_age.as_str()),
+                                            ],
+                                        ),
+                                        None => t_fmt(
+                                            lang,
+                                            MsgKey::SidebarChatThreadMeta,
+                                            &[
+                                                ("msgs", msgs_str.as_str()),
+                                                ("age", rel_age.as_str()),
+                                            ],
                                         ),
                                     };
+                                    let display_title = localized_thread_title(thr, lang);
 
                                     div()
                                         .id(("thr-dd-row", key))
@@ -2465,7 +2659,7 @@ pub(crate) fn render_thread_dropdown_overlay(
                                                                 } else {
                                                                     theme::text_primary()
                                                                 })
-                                                                .child(thr.title.clone()),
+                                                                .child(display_title),
                                                         ),
                                                 )
                                                 .child(
@@ -2561,7 +2755,9 @@ pub(crate) fn render_thread_dropdown_overlay(
                                                             },
                                                         ))
                                                         .child(if confirm_delete {
-                                                            "Delete?".into_any_element()
+                                                            t(lang, MsgKey::SidebarChatDeleteConfirm)
+                                                                .into_owned()
+                                                                .into_any_element()
                                                         } else {
                                                             Icon::new(VersyxIcon::Trash)
                                                                 .size(px(10.5))
@@ -2587,6 +2783,7 @@ pub(crate) fn render_thread_dropdown_overlay(
                                 .child(
                                     div()
                                         .id("thr-dd-copy")
+                                        .whitespace_nowrap()
                                         .px(px(7.))
                                         .py(px(3.))
                                         .rounded(px(theme::RADIUS_SM))
@@ -2604,11 +2801,14 @@ pub(crate) fn render_thread_dropdown_overlay(
                                             this.copy_visible_agent_conversation(cx);
                                         }))
                                         .child(Icon::new(IconName::Copy).size(px(11.)))
-                                        .child("Copy Thread"),
+                                        .child(
+                                            t(lang, MsgKey::SidebarChatCopyThread).into_owned(),
+                                        ),
                                 )
                                 .child(
                                     div()
                                         .id("thr-dd-new")
+                                        .whitespace_nowrap()
                                         .px(px(8.))
                                         .py(px(3.))
                                         .rounded(px(theme::RADIUS_SM))
@@ -2627,7 +2827,9 @@ pub(crate) fn render_thread_dropdown_overlay(
                                             this.create_new_thread(window, cx);
                                         }))
                                         .child(Icon::new(IconName::Plus).size(px(11.)))
-                                        .child("New thread"),
+                                        .child(
+                                            t(lang, MsgKey::SidebarChatNewThread).into_owned(),
+                                        ),
                                 ),
                         ),
                 ),
@@ -2638,13 +2840,14 @@ pub(crate) fn render_composer_settings_popover(
     wb: &VersyxDeskWorkbench,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
+    let lang = wb.resolved_language;
     let mode = wb.agent_autonomy_mode;
     let grid_on = wb.agent_grid_overlay;
     let uia_on = wb.agent_ui_automation;
     let max_steps = wb.agent_max_steps;
 
     let mode_btn = |ix: usize,
-                    label: &'static str,
+                    label: String,
                     target: AutonomyMode,
                     cx: &mut Context<VersyxDeskWorkbench>| {
         let active = mode == target;
@@ -2656,6 +2859,8 @@ pub(crate) fn render_composer_settings_popover(
         div()
             .id(("comp-set-mode", ix))
             .flex_1()
+            .min_w_0()
+            .px(px(4.))
             .py(px(4.))
             .rounded(px(theme::RADIUS_SM))
             .bg(if active { bg } else { theme::bg_input() })
@@ -2683,7 +2888,7 @@ pub(crate) fn render_composer_settings_popover(
                 this.agent_autonomy_mode = target;
                 cx.notify();
             }))
-            .child(label)
+            .child(div().min_w_0().truncate().child(label))
     };
 
     div()
@@ -2736,7 +2941,9 @@ pub(crate) fn render_composer_settings_popover(
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(9.5))
                                 .text_color(theme::text_dim())
-                                .child("AUTONOMY MODE"),
+                                .child(
+                                    t(lang, MsgKey::SidebarChatSettingsAutonomy).into_owned(),
+                                ),
                         )
                         .child(
                             div()
@@ -2744,9 +2951,24 @@ pub(crate) fn render_composer_settings_popover(
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
-                                .child(mode_btn(0, "Auto", AutonomyMode::Autonomous, cx))
-                                .child(mode_btn(1, "Confirm", AutonomyMode::Confirm, cx))
-                                .child(mode_btn(2, "Ask", AutonomyMode::Ask, cx)),
+                                .child(mode_btn(
+                                    0,
+                                    t(lang, MsgKey::SidebarChatModeAuto).into_owned(),
+                                    AutonomyMode::Autonomous,
+                                    cx,
+                                ))
+                                .child(mode_btn(
+                                    1,
+                                    t(lang, MsgKey::SidebarChatModeConfirm).into_owned(),
+                                    AutonomyMode::Confirm,
+                                    cx,
+                                ))
+                                .child(mode_btn(
+                                    2,
+                                    t(lang, MsgKey::SidebarChatModeAsk).into_owned(),
+                                    AutonomyMode::Ask,
+                                    cx,
+                                )),
                         ),
                 )
                 .child(
@@ -2760,6 +2982,7 @@ pub(crate) fn render_composer_settings_popover(
                             div()
                                 .id("comp-set-grid")
                                 .flex_1()
+                                .min_w_0()
                                 .py(px(5.))
                                 .px(px(8.))
                                 .rounded(px(theme::RADIUS_SM))
@@ -2773,6 +2996,7 @@ pub(crate) fn render_composer_settings_popover(
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(4.))
                                 .text_size(px(theme::TEXT_XS))
                                 .text_color(if grid_on {
                                     theme::text_white()
@@ -2785,9 +3009,15 @@ pub(crate) fn render_composer_settings_popover(
                                     this.agent_grid_overlay = !this.agent_grid_overlay;
                                     cx.notify();
                                 }))
-                                .child("Grid")
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(t(lang, MsgKey::SidebarChatSettingsGrid).into_owned()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(10.))
                                         .text_color(if grid_on {
@@ -2795,13 +3025,24 @@ pub(crate) fn render_composer_settings_popover(
                                         } else {
                                             theme::text_dim()
                                         })
-                                        .child(if grid_on { "ON" } else { "OFF" }),
+                                        .child(
+                                            t(
+                                                lang,
+                                                if grid_on {
+                                                    MsgKey::CommonOn
+                                                } else {
+                                                    MsgKey::CommonOff
+                                                },
+                                            )
+                                            .into_owned(),
+                                        ),
                                 ),
                         )
                         .child(
                             div()
                                 .id("comp-set-uia")
                                 .flex_1()
+                                .min_w_0()
                                 .py(px(5.))
                                 .px(px(8.))
                                 .rounded(px(theme::RADIUS_SM))
@@ -2815,6 +3056,7 @@ pub(crate) fn render_composer_settings_popover(
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(4.))
                                 .text_size(px(theme::TEXT_XS))
                                 .text_color(if uia_on {
                                     theme::text_white()
@@ -2826,9 +3068,17 @@ pub(crate) fn render_composer_settings_popover(
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_agent_ui_automation(cx);
                                 }))
-                                .child("UI Tree")
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(
+                                            t(lang, MsgKey::SidebarChatSettingsUiTree).into_owned(),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(10.))
                                         .text_color(if uia_on {
@@ -2836,7 +3086,17 @@ pub(crate) fn render_composer_settings_popover(
                                         } else {
                                             theme::text_dim()
                                         })
-                                        .child(if uia_on { "ON" } else { "OFF" }),
+                                        .child(
+                                            t(
+                                                lang,
+                                                if uia_on {
+                                                    MsgKey::CommonOn
+                                                } else {
+                                                    MsgKey::CommonOff
+                                                },
+                                            )
+                                            .into_owned(),
+                                        ),
                                 ),
                         ),
                 )
@@ -2849,9 +3109,11 @@ pub(crate) fn render_composer_settings_popover(
                         .gap(px(6.))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(theme::TEXT_XS))
                                 .text_color(theme::text_secondary())
-                                .child("Max Steps"),
+                                .child(t(lang, MsgKey::SidebarChatSettingsMaxSteps).into_owned()),
                         )
                         .child(
                             div()
@@ -2921,7 +3183,9 @@ pub(crate) fn render_composer_settings_popover(
                                     );
                                 }))
                                 .child(Icon::new(IconName::Plus).size(px(11.5)))
-                                .child("Save draft as Playbook"),
+                                .child(
+                                    t(lang, MsgKey::SidebarChatSettingsSaveDraft).into_owned(),
+                                ),
                         ),
                 ),
                 ),

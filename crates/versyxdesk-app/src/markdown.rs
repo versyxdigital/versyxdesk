@@ -1,4 +1,4 @@
-use crate::state::VersyxDeskWorkbench;
+use crate::state::{VersyxDeskWorkbench, current_ui_language};
 use crate::theme;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Element, ElementId, FontWeight,
@@ -21,6 +21,7 @@ use std::hash::{Hash as _, Hasher as _};
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+use versyxdesk_core::i18n::{MsgKey, t};
 
 /// Delegates to `versyxdesk_core::updater::sanitize_external_url` so only canonical
 /// `http://` or `https://` URLs without raw quotes, backslashes, userinfo, or control
@@ -289,11 +290,12 @@ fn cached_inline_code_style() -> StyleRefinement {
 #[derive(IntoElement)]
 struct CodeBlockCopyActions {
     raw_code: String,
-    lang: String,
+    lang: Option<String>,
 }
 
 impl RenderOnce for CodeBlockCopyActions {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let ui_lang = current_ui_language(cx);
         let copied_state = window.use_keyed_state("md-code-copied", cx, |_, _| None::<Instant>);
         let copied = copied_state
             .read(cx)
@@ -301,6 +303,18 @@ impl RenderOnce for CodeBlockCopyActions {
 
         let copied_state_click = copied_state.clone();
         let raw_code = self.raw_code;
+        let lang_badge = self
+            .lang
+            .unwrap_or_else(|| t(ui_lang, MsgKey::MdCodeFallback).into_owned());
+        let copy_label = t(
+            ui_lang,
+            if copied {
+                MsgKey::CommonCopied
+            } else {
+                MsgKey::CommonCopy
+            },
+        )
+        .into_owned();
 
         div()
             .flex()
@@ -317,7 +331,7 @@ impl RenderOnce for CodeBlockCopyActions {
                     .font_family(theme::MONO_FONT)
                     .text_size(px(10.5))
                     .text_color(theme::text_dim())
-                    .child(self.lang),
+                    .child(lang_badge),
             )
             .child(
                 div()
@@ -381,7 +395,7 @@ impl RenderOnce for CodeBlockCopyActions {
                             theme::text_muted()
                         }),
                     )
-                    .child(if copied { "Copied" } else { "Copy" }),
+                    .child(copy_label),
             )
     }
 }
@@ -597,8 +611,7 @@ pub fn render_markdown(scope_id: usize, source: &str, variant: MarkdownVariant) 
             let lang = code
                 .lang()
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "code".to_string());
+                .filter(|s| !s.is_empty());
             CodeBlockCopyActions {
                 raw_code: code.code().to_string(),
                 lang,
@@ -679,7 +692,18 @@ pub fn render_copy_response_button(
     raw_text: String,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let copied = wb.is_copied(&copy_tag);
+    let tip_text = t(
+        lang,
+        if copied {
+            MsgKey::MdCopiedExclaim
+        } else {
+            MsgKey::MdCopyResponse
+        },
+    )
+    .into_owned();
+    let copied_label = t(lang, MsgKey::CommonCopied).into_owned();
     div()
         .id(button_id)
         .h(px(24.))
@@ -698,9 +722,7 @@ pub fn render_copy_response_button(
             s.bg(theme::bg_hover())
                 .text_color(theme::text_primary())
         })
-        .tooltip(move |window, cx| {
-            Tooltip::new(if copied { "Copied!" } else { "Copy response" }).build(window, cx)
-        })
+        .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             GlobalState::suppress_text_selection(cx);
         })
@@ -720,13 +742,13 @@ pub fn render_copy_response_button(
                 theme::text_muted()
             }),
         )
-        .when(copied, |b| {
+        .when(copied, move |b| {
             b.child(
                 div()
                     .text_size(px(theme::TEXT_2XS))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::signal_live_text())
-                    .child("Copied"),
+                    .child(copied_label),
             )
         })
         .into_any_element()

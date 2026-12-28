@@ -51,7 +51,7 @@ fn font_fallbacks_for_locale(locale: Locale) -> FontFallbacks {
     FontFallbacks::from_fonts(families)
 }
 
-fn ui_font_for_locale(locale: Locale) -> Font {
+pub(crate) fn ui_font_for_locale(locale: Locale) -> Font {
     Font {
         family: UI_FONT.into(),
         features: FontFeatures::default(),
@@ -383,12 +383,17 @@ fn write_service_log_snapshot_in_dir_with_note(
     source_note: &str,
     content: &str,
     truncated: bool,
+    lang: ResolvedLanguage,
 ) -> Result<PathBuf, String> {
     let normalized_dir = tray::normalize_shell_path(base_dir);
     let snap_path = normalized_dir.join("service-host.log");
     let body = format_service_log_snapshot_with_note(source_path, source_note, content, truncated);
-    versyxdesk_core::store::config::atomic_write_bytes(&snap_path, body.as_bytes())
-        .map_err(|e| format!("Failed writing log snapshot: {e}"))?;
+    versyxdesk_core::store::config::atomic_write_bytes(&snap_path, body.as_bytes()).map_err(
+        |e| {
+            let err_s = e.to_string();
+            i18n::t_fmt(lang, MsgKey::HostCardErrLogSnapshotWrite, &[("error", &err_s)])
+        },
+    )?;
     Ok(snap_path)
 }
 
@@ -396,6 +401,7 @@ fn write_service_log_snapshot(
     source_path: &str,
     content: &str,
     truncated: bool,
+    lang: ResolvedLanguage,
 ) -> Result<PathBuf, String> {
     let base_dir = resolve_service_log_snapshot_dir();
     write_service_log_snapshot_in_dir_with_note(
@@ -404,10 +410,15 @@ fn write_service_log_snapshot(
         IPC_SNAPSHOT_SOURCE_NOTE,
         content,
         truncated,
+        lang,
     )
 }
 
-fn snapshot_direct_service_log_in_dir(log_path: &Path, base_dir: &Path) -> Result<PathBuf, String> {
+fn snapshot_direct_service_log_in_dir(
+    log_path: &Path,
+    base_dir: &Path,
+    lang: ResolvedLanguage,
+) -> Result<PathBuf, String> {
     let (content, truncated) = ipc::read_log_tail(log_path, ipc::DEFAULT_LOG_IPC_READ_BYTES)?;
     let source_path = log_path.to_string_lossy();
     write_service_log_snapshot_in_dir_with_note(
@@ -416,12 +427,13 @@ fn snapshot_direct_service_log_in_dir(log_path: &Path, base_dir: &Path) -> Resul
         DIRECT_SNAPSHOT_SOURCE_NOTE,
         &content,
         truncated,
+        lang,
     )
 }
 
-fn snapshot_direct_service_log(log_path: &Path) -> Result<PathBuf, String> {
+fn snapshot_direct_service_log(log_path: &Path, lang: ResolvedLanguage) -> Result<PathBuf, String> {
     let base_dir = resolve_service_log_snapshot_dir();
-    snapshot_direct_service_log_in_dir(log_path, &base_dir)
+    snapshot_direct_service_log_in_dir(log_path, &base_dir, lang)
 }
 
 /// Removes any stale user-local `service-host.log` snapshot (refusing symlinks/reparse points)
@@ -452,18 +464,28 @@ fn format_install_service_args(migrate_from: Option<&Path>) -> String {
     )
 }
 
+#[cfg(test)]
 fn classify_remote_log_open_error(svc_state: ServiceState, open_err: &std::io::Error) -> String {
+    classify_remote_log_open_error_localized(svc_state, open_err, ResolvedLanguage::ENGLISH)
+}
+
+fn classify_remote_log_open_error_localized(
+    svc_state: ServiceState,
+    open_err: &std::io::Error,
+    lang: ResolvedLanguage,
+) -> String {
     if matches!(
         svc_state,
         ServiceState::Stopped | ServiceState::StopPending | ServiceState::NotInstalled
     ) {
-        "Host service stopped — log requires Administrator access".to_string()
+        i18n::t(lang, MsgKey::HostCardErrLogStoppedAdmin).into_owned()
     } else if svc_state == ServiceState::StartPending {
-        "Host service is starting — try again shortly".to_string()
+        i18n::t(lang, MsgKey::HostCardErrLogStarting).into_owned()
     } else if open_err.kind() == std::io::ErrorKind::PermissionDenied {
-        "Log locked to SYSTEM/Admin — reinstall service or run as Admin".to_string()
+        i18n::t(lang, MsgKey::HostCardErrLogLockedSystem).into_owned()
     } else {
-        format!("Could not open host log: {open_err}")
+        let err_s = open_err.to_string();
+        i18n::t_fmt(lang, MsgKey::HostCardErrLogOpen, &[("error", &err_s)])
     }
 }
 
@@ -499,20 +521,21 @@ pub(crate) enum ServiceBusyOp {
 }
 
 impl ServiceBusyOp {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Installing => "Installing service...",
-            Self::Upgrading => "Upgrading service...",
-            Self::Starting => "Starting service...",
-            Self::Uninstalling => "Uninstalling...",
-        }
+    pub(crate) fn localized_label(self, lang: ResolvedLanguage) -> std::borrow::Cow<'static, str> {
+        let key = match self {
+            Self::Installing => MsgKey::HostServiceBusyInstalling,
+            Self::Upgrading => MsgKey::HostServiceBusyUpgrading,
+            Self::Starting => MsgKey::HostServiceBusyStarting,
+            Self::Uninstalling => MsgKey::HostServiceBusyUninstalling,
+        };
+        i18n::t(lang, key)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrivilegeInlineAction {
     None,
-    Busy(&'static str),
+    Busy(ServiceBusyOp),
     Install,
     Start,
 }
@@ -527,7 +550,7 @@ fn resolve_privilege_inline_action(
         return PrivilegeInlineAction::None;
     }
     if let Some(op) = busy {
-        return PrivilegeInlineAction::Busy(op.label());
+        return PrivilegeInlineAction::Busy(op);
     }
     if unreachable
         && matches!(
@@ -627,7 +650,8 @@ pub(crate) struct HostCardView {
     open_menu: Option<FooterMenu>,
     vdd_guide_expanded: bool,
     os_detected_locale: Locale,
-    resolved_language: ResolvedLanguage,
+    pub(crate) resolved_language: ResolvedLanguage,
+    pending_refresh_placeholders: bool,
     language_dropdown_open: bool,
     language_saving: bool,
     copied: Option<(CopiedField, Instant)>,
@@ -784,10 +808,12 @@ impl HostCardView {
         let update_prefs = update_ui::load_update_prefs(&launch_ctx.data_dir);
         let initial_fast_poll = initial_snapshot.require_approval_to_connect
             || !initial_snapshot.pending_knocks.is_empty();
+        let token_label_ph =
+            i18n::t(resolved_language, MsgKey::HostCardPhTokenLabel).into_owned();
+        let chat_ph = i18n::t(resolved_language, MsgKey::HostCardPhSupportChat).into_owned();
         let token_label_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Label (e.g. Alice · Support)"));
-        let chat_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Message connected support tech…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(token_label_ph));
+        let chat_input = cx.new(|cx| InputState::new(window, cx).placeholder(chat_ph));
         let chat_sub = cx.subscribe_in(&chat_input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { secondary: false, .. }) {
                 this.send_support_chat(window, cx);
@@ -855,14 +881,16 @@ impl HostCardView {
             vdd_guide_expanded: false,
             os_detected_locale,
             resolved_language,
+            pending_refresh_placeholders: false,
             language_dropdown_open: false,
             language_saving: false,
             copied: None,
             toast: if is_post_update {
                 Some(ToastMsg {
-                    text: format!(
-                        "Updated VersyxDesk Host to v{}",
-                        env!("CARGO_PKG_VERSION")
+                    text: i18n::t_fmt(
+                        resolved_language,
+                        MsgKey::HostCardToastUpdatedVersion,
+                        &[("version", env!("CARGO_PKG_VERSION"))],
                     ),
                     is_warn: false,
                     expires_at: Instant::now() + Duration::from_secs(4),
@@ -1003,12 +1031,18 @@ impl HostCardView {
         &mut self,
         field: CopiedField,
         value: String,
-        label: &str,
+        label_key: MsgKey,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.resolved_language;
         cx.write_to_clipboard(ClipboardItem::new_string(value));
         self.copied = Some((field, Instant::now() + Duration::from_millis(1600)));
-        self.show_toast(format!("Copied {label}"), false, cx);
+        let lbl = i18n::t(lang, label_key);
+        self.show_toast(
+            i18n::t_fmt(lang, MsgKey::HostCardToastCopied, &[("label", lbl.as_ref())]),
+            false,
+            cx,
+        );
     }
 
     fn copy_pairing_link(&mut self, cx: &mut Context<Self>) {
@@ -1017,12 +1051,20 @@ impl HostCardView {
                 self.copy_field(
                     CopiedField::PairingLink,
                     uri,
-                    "pairing link (includes token & TLS pin)",
+                    MsgKey::HostCardCopyFieldPairingLink,
                     cx,
                 );
             }
             Err(err) => {
-                self.show_toast(format!("Could not build pairing link: {err}"), true, cx);
+                self.show_toast(
+                    i18n::t_fmt(
+                        self.resolved_language,
+                        MsgKey::HostCardToastPairingLinkErr,
+                        &[("error", &err)],
+                    ),
+                    true,
+                    cx,
+                );
             }
         }
     }
@@ -1057,12 +1099,21 @@ impl HostCardView {
         if self.new_token_busy {
             return;
         }
+        let lang = self.resolved_language;
         if self.backend.is_unreachable() {
-            self.show_toast("Host service unavailable", true, cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::HostCardErrServiceUnavailable).into_owned(),
+                true,
+                cx,
+            );
             return;
         }
         if self.service_lacks_m10_access_ipc() {
-            self.show_toast("Upgrade the SYSTEM service to create scoped tokens", true, cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::HostCardToastUpgradeForTokens).into_owned(),
+                true,
+                cx,
+            );
             return;
         }
         let label = self.token_label_input.read(cx).value().trim().to_string();
@@ -1088,6 +1139,7 @@ impl HostCardView {
                     let _ = cx.update_window(win_handle, |_, window, cx| {
                         let _ = weak.update(cx, |this, cx| {
                             this.new_token_busy = false;
+                            let lang = this.resolved_language;
                             match res {
                                 Ok((created, uri)) => {
                                     cx.write_to_clipboard(ClipboardItem::new_string(uri));
@@ -1101,7 +1153,11 @@ impl HostCardView {
                                     this.new_token_open = false;
                                     this.sync_local_state(cx);
                                     this.show_toast(
-                                        format!("Created \"{}\" & copied pairing link", created.label),
+                                        i18n::t_fmt(
+                                            lang,
+                                            MsgKey::HostCardToastTokenCreatedLabel,
+                                            &[("label", created.label.as_str())],
+                                        ),
                                         false,
                                         cx,
                                     );
@@ -1132,18 +1188,18 @@ impl HostCardView {
                     let _ = cx.update_window(win_handle, |_, window, cx| {
                         let _ = weak.update(cx, |this, cx| {
                             this.new_token_busy = false;
+                            let lang = this.resolved_language;
                             match res {
                                 Ok(IpcResponse::PairingLink {
                                     snapshot,
                                     token_id,
                                     uri,
-                                    message,
                                     ..
                                 }) => {
                                     this.backend = HostBackend::RemoteIpc { unreachable: false };
                                     cx.write_to_clipboard(ClipboardItem::new_string(uri));
                                     this.copied_scoped_token = Some((
-                                        token_id,
+                                        token_id.clone(),
                                         Instant::now() + Duration::from_millis(2000),
                                     ));
                                     this.token_label_input.update(cx, |s, cx| {
@@ -1151,19 +1207,37 @@ impl HostCardView {
                                     });
                                     this.new_token_open = false;
                                     this.apply_snapshot(*snapshot, cx);
-                                    this.show_toast(
-                                        message.unwrap_or_else(|| {
-                                            "Created scoped token & copied pairing link".into()
-                                        }),
-                                        false,
-                                        cx,
-                                    );
+                                    let created_label = this
+                                        .snapshot
+                                        .scoped_tokens
+                                        .iter()
+                                        .find(|t| t.id == token_id)
+                                        .map(|t| t.label.as_str())
+                                        .filter(|l| !l.is_empty());
+                                    let toast = match created_label {
+                                        Some(lbl) => i18n::t_fmt(
+                                            this.resolved_language,
+                                            MsgKey::HostCardToastTokenCreatedLabel,
+                                            &[("label", lbl)],
+                                        ),
+                                        None => i18n::t(
+                                            this.resolved_language,
+                                            MsgKey::HostCardToastTokenCreatedGeneric,
+                                        )
+                                        .into_owned(),
+                                    };
+                                    this.show_toast(toast, false, cx);
                                 }
                                 Ok(IpcResponse::Error { message }) => {
                                     this.show_toast(message, true, cx);
                                 }
                                 Ok(_) => {
-                                    this.show_toast("Unexpected service response", true, cx);
+                                    this.show_toast(
+                                        i18n::t(lang, MsgKey::HostCardErrUnexpectedServiceResp)
+                                            .into_owned(),
+                                        true,
+                                        cx,
+                                    );
                                 }
                                 Err(err) => {
                                     this.backend = HostBackend::RemoteIpc { unreachable: true };
@@ -1180,7 +1254,9 @@ impl HostCardView {
 
     fn copy_scoped_token_link(&mut self, token_id: String, cx: &mut Context<Self>) {
         if self.backend.is_unreachable() {
-            self.show_toast("Host service unavailable", true, cx);
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::HostCardErrServiceUnavailable).into_owned();
+            self.show_toast(msg, true, cx);
             return;
         }
         match &self.backend {
@@ -1200,7 +1276,12 @@ impl HostCardView {
                                 token_id,
                                 Instant::now() + Duration::from_millis(1800),
                             ));
-                            this.show_toast("Copied scoped pairing link", false, cx);
+                            let msg = i18n::t(
+                                this.resolved_language,
+                                MsgKey::HostCardToastCopiedScopedLink,
+                            )
+                            .into_owned();
+                            this.show_toast(msg, false, cx);
                         }
                         Err(err) => this.show_toast(err, true, cx),
                     });
@@ -1233,10 +1314,22 @@ impl HostCardView {
                                 Instant::now() + Duration::from_millis(1800),
                             ));
                             this.apply_snapshot(*snapshot, cx);
-                            this.show_toast("Copied scoped pairing link", false, cx);
+                            let msg = i18n::t(
+                                this.resolved_language,
+                                MsgKey::HostCardToastCopiedScopedLink,
+                            )
+                            .into_owned();
+                            this.show_toast(msg, false, cx);
                         }
                         Ok(IpcResponse::Error { message }) => this.show_toast(message, true, cx),
-                        Ok(_) => this.show_toast("Unexpected service response", true, cx),
+                        Ok(_) => {
+                            let msg = i18n::t(
+                                this.resolved_language,
+                                MsgKey::HostCardErrUnexpectedServiceResp,
+                            )
+                            .into_owned();
+                            this.show_toast(msg, true, cx);
+                        }
                         Err(err) => {
                             this.backend = HostBackend::RemoteIpc { unreachable: true };
                             this.show_toast(err, true, cx);
@@ -1256,7 +1349,9 @@ impl HostCardView {
     ) {
         if self.backend.is_unreachable() {
             self.revoke_armed = None;
-            self.show_toast("Host service unavailable", true, cx);
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::HostCardErrServiceUnavailable).into_owned();
+            self.show_toast(msg, true, cx);
             return;
         }
         let now = Instant::now();
@@ -1284,15 +1379,16 @@ impl HostCardView {
                     let _ = weak.update(cx, |this, cx| match res {
                         Ok(revoked) => {
                             this.sync_local_state(cx);
-                            this.show_toast(
+                            let msg = i18n::t(
+                                this.resolved_language,
                                 if revoked {
-                                    "Revoked scoped access token"
+                                    MsgKey::HostCardToastTokenRevoked
                                 } else {
-                                    "Token already revoked"
+                                    MsgKey::HostCardToastTokenAlreadyRevoked
                                 },
-                                false,
-                                cx,
-                            );
+                            )
+                            .into_owned();
+                            this.show_toast(msg, false, cx);
                         }
                         Err(err) => this.show_toast(err, true, cx),
                     });
@@ -1312,22 +1408,25 @@ impl HostCardView {
 
     fn disconnect_single_client(&mut self, client_id: u64, cx: &mut Context<Self>) {
         if self.backend.is_unreachable() {
-            self.show_toast("Host service unavailable", true, cx);
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::HostCardErrServiceUnavailable).into_owned();
+            self.show_toast(msg, true, cx);
             return;
         }
         match &self.backend {
             HostBackend::Local(shared) => {
                 let disconnected = shared.disconnect_client(client_id);
                 self.sync_local_state(cx);
-                self.show_toast(
+                let msg = i18n::t(
+                    self.resolved_language,
                     if disconnected {
-                        "Disconnected client"
+                        MsgKey::HostCardToastClientDisconnected
                     } else {
-                        "Client already disconnected"
+                        MsgKey::HostCardToastClientAlreadyDisconnected
                     },
-                    false,
-                    cx,
-                );
+                )
+                .into_owned();
+                self.show_toast(msg, false, cx);
             }
             HostBackend::RemoteIpc { .. } => {
                 self.dispatch_remote_mutation(
@@ -1371,20 +1470,34 @@ impl HostCardView {
                     .collect()
             }
         };
-        let summary = audit::format_plain_audit_summary(&self.snapshot.host_name, &entries);
-        self.copy_field(CopiedField::AuditSummary, summary, "audit summary", cx);
+        let summary = audit::format_plain_audit_summary_localized(
+            &self.snapshot.host_name,
+            &entries,
+            self.resolved_language,
+        );
+        self.copy_field(
+            CopiedField::AuditSummary,
+            summary,
+            MsgKey::HostCardCopyFieldAuditSummary,
+            cx,
+        );
     }
 
     fn handle_clear_audit_click(&mut self, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         if self.backend.is_unreachable() {
             self.clear_audit_armed_until = None;
-            self.show_toast("Host service unavailable", true, cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::HostCardErrServiceUnavailable).into_owned(),
+                true,
+                cx,
+            );
             return;
         }
         if self.service_lacks_m8_audit_ipc() {
             self.clear_audit_armed_until = None;
             self.show_toast(
-                "Update the SYSTEM service to manage connection history",
+                i18n::t(lang, MsgKey::HostCardToastUpgradeForAudit).into_owned(),
                 true,
                 cx,
             );
@@ -1392,7 +1505,11 @@ impl HostCardView {
         }
         if !self.has_clearable_audit_entries() {
             self.clear_audit_armed_until = None;
-            self.show_toast("No completed history to clear", false, cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::HostCardToastNoHistoryToClear).into_owned(),
+                false,
+                cx,
+            );
             return;
         }
         let now = Instant::now();
@@ -1413,21 +1530,26 @@ impl HostCardView {
                         let _ = weak.update(cx, |this, cx| match res {
                             Ok(cleared) => {
                                 this.sync_local_state(cx);
-                                this.show_toast(
+                                let msg = i18n::t(
+                                    this.resolved_language,
                                     if cleared {
-                                        "Cleared connection history"
+                                        MsgKey::HostCardToastHistoryCleared
                                     } else {
-                                        "No completed history to clear"
+                                        MsgKey::HostCardToastNoHistoryToClear
                                     },
-                                    false,
-                                    cx,
-                                );
+                                )
+                                .into_owned();
+                                this.show_toast(msg, false, cx);
                             }
                             Err(err) => {
                                 tracing::warn!("Failed clearing audit history: {err}");
                                 this.sync_local_state(cx);
                                 this.show_toast(
-                                    format!("Failed clearing history: {err}"),
+                                    i18n::t_fmt(
+                                        this.resolved_language,
+                                        MsgKey::HostCardToastHistoryClearFailed,
+                                        &[("error", &err)],
+                                    ),
                                     true,
                                     cx,
                                 );
@@ -1522,11 +1644,9 @@ impl HostCardView {
 
     fn quit_or_close_card(&mut self, cx: &mut Context<Self>) {
         if self.is_installing_update() {
-            self.show_toast(
-                "Update in progress — please wait until installation finishes",
-                true,
-                cx,
-            );
+            let msg =
+                i18n::t(self.resolved_language, MsgKey::HostCardToastWaitInstallFinish).into_owned();
+            self.show_toast(msg, true, cx);
             return;
         }
         self.quitting.store(true, Ordering::SeqCst);
@@ -1538,51 +1658,61 @@ impl HostCardView {
     }
 
     fn update_tray_tooltip(&self) {
+        let lang = self.resolved_language;
         let has_clients = !self.snapshot.clients.is_empty();
         let has_knocks = !self.snapshot.pending_knocks.is_empty();
         let tip = if self.backend.is_unreachable() {
-            format!("VersyxDesk Host · {}", self.service_state.label())
+            let status_lbl = self.service_state.localized_label(lang);
+            tray::format_tray_tooltip(lang, tray::TrayTooltipKind::Status(status_lbl.as_ref()))
         } else if has_knocks {
-            format!(
-                "VersyxDesk Host · {} incoming connection request{} awaiting approval",
-                self.snapshot.pending_knocks.len(),
-                if self.snapshot.pending_knocks.len() == 1 {
-                    ""
-                } else {
-                    "s"
-                }
+            tray::format_tray_tooltip(
+                lang,
+                tray::TrayTooltipKind::PendingKnocks(self.snapshot.pending_knocks.len()),
             )
         } else if has_clients {
             if self.snapshot.clients.len() == 1 {
                 let c = &self.snapshot.clients[0];
-                format!(
-                    "VersyxDesk Host · Connected: {} ({})",
-                    c.client_name,
-                    peer_ip_display(&c.peer)
+                tray::format_tray_tooltip(
+                    lang,
+                    tray::TrayTooltipKind::ConnectedSingle {
+                        client_name: &c.client_name,
+                        ip: peer_ip_display(&c.peer),
+                    },
                 )
             } else {
-                format!(
-                    "VersyxDesk Host · {} clients connected",
-                    self.snapshot.clients.len()
+                tray::format_tray_tooltip(
+                    lang,
+                    tray::TrayTooltipKind::ConnectedMany(self.snapshot.clients.len()),
                 )
             }
         } else if self.snapshot.running_as_service {
-            format!(
-                "VersyxDesk Host (SYSTEM) · Ready ({})",
-                self.snapshot.connect_address()
-            )
+            let addr = self.snapshot.connect_address();
+            tray::format_tray_tooltip(lang, tray::TrayTooltipKind::ReadySystem(&addr))
         } else {
-            format!("VersyxDesk Host · Ready ({})", self.snapshot.connect_address())
+            let addr = self.snapshot.connect_address();
+            tray::format_tray_tooltip(lang, tray::TrayTooltipKind::Ready(&addr))
         };
         self.tray.update_status(&tip, has_clients);
+    }
+
+    fn refresh_localized_placeholders(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
+        let token_ph = i18n::t(lang, MsgKey::HostCardPhTokenLabel).into_owned();
+        let chat_ph = i18n::t(lang, MsgKey::HostCardPhSupportChat).into_owned();
+        self.token_label_input
+            .update(cx, |s, cx| s.set_placeholder(token_ph, window, cx));
+        self.chat_input
+            .update(cx, |s, cx| s.set_placeholder(chat_ph, window, cx));
     }
 
     fn sync_language_from_snapshot(&mut self, cx: &mut Context<Self>) -> bool {
         let next = i18n::resolve_runtime_language(self.snapshot.language, self.os_detected_locale);
         if next != self.resolved_language {
             self.resolved_language = next;
+            self.pending_refresh_placeholders = true;
             sync_gpui_locale(next);
             self.tray.set_language(next);
+            self.update_tray_tooltip();
             cx.refresh_windows();
             true
         } else {
@@ -1751,8 +1881,10 @@ impl HostCardView {
                     this.apply_snapshot(*snapshot, cx);
                     if let Some((txt, is_warn)) = fallback_toast {
                         this.show_toast(txt, is_warn, cx);
-                    } else if let Some(msg) = message {
-                        this.show_toast(msg, false, cx);
+                    } else if let Some((txt, is_warn)) =
+                        localize_ipc_mutation_toast(message.as_deref(), this.resolved_language)
+                    {
+                        this.show_toast(txt, is_warn, cx);
                     }
                 }
                 Ok(IpcResponse::Error { message }) => {
@@ -1761,7 +1893,12 @@ impl HostCardView {
                 }
                 Ok(IpcResponse::Log { .. } | IpcResponse::PairingLink { .. }) => {
                     this.dismiss_footer_menu();
-                    this.show_toast("Unexpected service response", true, cx);
+                    let msg = i18n::t(
+                        this.resolved_language,
+                        MsgKey::HostCardErrUnexpectedServiceResp,
+                    )
+                    .into_owned();
+                    this.show_toast(msg, true, cx);
                 }
                 Err(err) => {
                     this.backend = HostBackend::RemoteIpc { unreachable: true };
@@ -1774,15 +1911,16 @@ impl HostCardView {
     }
 
     fn toggle_permission(&mut self, kind: PermissionKind, cx: &mut Context<Self>) {
-        let (next, toast_text, is_warn) = match kind {
+        let lang = self.resolved_language;
+        let (next, toast_key, is_warn) = match kind {
             PermissionKind::Input => {
                 let next = !self.snapshot.allow_input;
                 (
                     next,
                     if next {
-                        "Remote input enabled"
+                        MsgKey::HostCardToastPermInputOn
                     } else {
-                        "Switched to view-only mode"
+                        MsgKey::HostCardToastPermInputOff
                     },
                     false,
                 )
@@ -1792,9 +1930,9 @@ impl HostCardView {
                 (
                     next,
                     if next {
-                        "Clipboard sync enabled"
+                        MsgKey::HostCardToastPermClipboardOn
                     } else {
-                        "Clipboard sync disabled"
+                        MsgKey::HostCardToastPermClipboardOff
                     },
                     false,
                 )
@@ -1804,9 +1942,9 @@ impl HostCardView {
                 (
                     next,
                     if next {
-                        "Incoming file transfers enabled"
+                        MsgKey::HostCardToastPermFilesOn
                     } else {
-                        "Incoming file transfers blocked"
+                        MsgKey::HostCardToastPermFilesOff
                     },
                     false,
                 )
@@ -1816,9 +1954,9 @@ impl HostCardView {
                 (
                     next,
                     if next {
-                        "System audio streaming allowed"
+                        MsgKey::HostCardToastPermAudioOn
                     } else {
-                        "System audio streaming blocked"
+                        MsgKey::HostCardToastPermAudioOff
                     },
                     false,
                 )
@@ -1828,9 +1966,9 @@ impl HostCardView {
                 (
                     next,
                     if next {
-                        "UI inspection enabled"
+                        MsgKey::HostCardToastPermUiaOn
                     } else {
-                        "UI inspection blocked"
+                        MsgKey::HostCardToastPermUiaOff
                     },
                     false,
                 )
@@ -1840,9 +1978,9 @@ impl HostCardView {
                 (
                     next,
                     if next {
-                        "Remote host updates enabled"
+                        MsgKey::HostCardToastPermRemoteUpdateOn
                     } else {
-                        "Remote host updates disabled"
+                        MsgKey::HostCardToastPermRemoteUpdateOff
                     },
                     false,
                 )
@@ -1852,9 +1990,9 @@ impl HostCardView {
                 (
                     next,
                     if next {
-                        "LAN discovery (mDNS) enabled"
+                        MsgKey::HostCardToastPermDiscoveryOn
                     } else {
-                        "LAN discovery (mDNS) disabled"
+                        MsgKey::HostCardToastPermDiscoveryOff
                     },
                     false,
                 )
@@ -1864,9 +2002,9 @@ impl HostCardView {
                 (
                     next,
                     if next {
-                        "Remote power actions enabled"
+                        MsgKey::HostCardToastPermPowerOn
                     } else {
-                        "Remote power actions disabled"
+                        MsgKey::HostCardToastPermPowerOff
                     },
                     false,
                 )
@@ -1876,9 +2014,9 @@ impl HostCardView {
                 (
                     next,
                     if next {
-                        "Dynamic display resize enabled"
+                        MsgKey::HostCardToastPermDisplayOn
                     } else {
-                        "Dynamic display resize disabled"
+                        MsgKey::HostCardToastPermDisplayOff
                     },
                     false,
                 )
@@ -1888,9 +2026,9 @@ impl HostCardView {
                 (
                     next,
                     if next {
-                        "Privacy Curtain Mode allowed"
+                        MsgKey::HostCardToastPermCurtainOn
                     } else {
-                        "Privacy Curtain Mode disabled"
+                        MsgKey::HostCardToastPermCurtainOff
                     },
                     false,
                 )
@@ -1900,9 +2038,9 @@ impl HostCardView {
                 (
                     next,
                     if next {
-                        "Knock to Connect approval enabled"
+                        MsgKey::HostCardToastPermKnockOn
                     } else {
-                        "Knock to Connect approval disabled"
+                        MsgKey::HostCardToastPermKnockOff
                     },
                     false,
                 )
@@ -1912,9 +2050,9 @@ impl HostCardView {
                 (
                     next,
                     if next {
-                        "Attended Support (laser & chat) enabled"
+                        MsgKey::HostCardToastPermSupportOn
                     } else {
-                        "Attended Support (laser & chat) disabled"
+                        MsgKey::HostCardToastPermSupportOff
                     },
                     false,
                 )
@@ -1924,9 +2062,9 @@ impl HostCardView {
                 (
                     next,
                     if next {
-                        "Integrated Remote Shell (ConPTY) enabled"
+                        MsgKey::HostCardToastPermShellOn
                     } else {
-                        "Integrated Remote Shell disabled (active shells terminated)"
+                        MsgKey::HostCardToastPermShellOff
                     },
                     !next,
                 )
@@ -1936,9 +2074,9 @@ impl HostCardView {
                 (
                     next,
                     if next {
-                        "Remote File Browser enabled"
+                        MsgKey::HostCardToastPermFileBrowserOn
                     } else {
-                        "Remote File Browser disabled (Transfers folder only)"
+                        MsgKey::HostCardToastPermFileBrowserOff
                     },
                     false,
                 )
@@ -1948,9 +2086,9 @@ impl HostCardView {
                 (
                     next,
                     if next {
-                        "QUIC UDP transport enabled"
+                        MsgKey::HostCardToastPermQuicOn
                     } else {
-                        "QUIC UDP transport disabled (TCP only)"
+                        MsgKey::HostCardToastPermQuicOff
                     },
                     false,
                 )
@@ -1960,14 +2098,15 @@ impl HostCardView {
                 (
                     next,
                     if next {
-                        "Screen streaming paused"
+                        MsgKey::HostCardToastPermPauseOn
                     } else {
-                        "Screen streaming resumed"
+                        MsgKey::HostCardToastPermPauseOff
                     },
                     next,
                 )
             }
         };
+        let toast_text = i18n::t(lang, toast_key).into_owned();
 
         match &self.backend {
             HostBackend::Local(shared) => {
@@ -1990,7 +2129,7 @@ impl HostCardView {
                                 tracing::warn!("Failed persisting allowRemoteUpdate={next}: {err}");
                                 let _ = weak.update(cx, |this, cx| {
                                     this.dismiss_footer_menu();
-                                    this.show_toast(format!("Failed saving setting: {err}"), true, cx);
+                                    this.show_toast(i18n::t_fmt(this.resolved_language, MsgKey::HostCardToastSaveSettingErr, &[("error", &err)]), true, cx);
                                 });
                             }
                         })
@@ -2010,7 +2149,7 @@ impl HostCardView {
                                 tracing::warn!("Failed persisting allowDiscovery={next}: {err}");
                                 let _ = weak.update(cx, |this, cx| {
                                     this.dismiss_footer_menu();
-                                    this.show_toast(format!("Failed saving setting: {err}"), true, cx);
+                                    this.show_toast(i18n::t_fmt(this.resolved_language, MsgKey::HostCardToastSaveSettingErr, &[("error", &err)]), true, cx);
                                 });
                             }
                         })
@@ -2030,7 +2169,7 @@ impl HostCardView {
                                 tracing::warn!("Failed persisting allowPowerActions={next}: {err}");
                                 let _ = weak.update(cx, |this, cx| {
                                     this.dismiss_footer_menu();
-                                    this.show_toast(format!("Failed saving setting: {err}"), true, cx);
+                                    this.show_toast(i18n::t_fmt(this.resolved_language, MsgKey::HostCardToastSaveSettingErr, &[("error", &err)]), true, cx);
                                 });
                             }
                         })
@@ -2051,7 +2190,7 @@ impl HostCardView {
                                 tracing::warn!("Failed persisting allowDisplayResize={next}: {err}");
                                 let _ = weak.update(cx, |this, cx| {
                                     this.dismiss_footer_menu();
-                                    this.show_toast(format!("Failed saving setting: {err}"), true, cx);
+                                    this.show_toast(i18n::t_fmt(this.resolved_language, MsgKey::HostCardToastSaveSettingErr, &[("error", &err)]), true, cx);
                                 });
                             }
                         })
@@ -2076,7 +2215,7 @@ impl HostCardView {
                                     );
                                     this.dismiss_footer_menu();
                                     this.show_toast(
-                                        format!("Failed saving setting: {err}"),
+                                        i18n::t_fmt(this.resolved_language, MsgKey::HostCardToastSaveSettingErr, &[("error", &err)]),
                                         true,
                                         cx,
                                     );
@@ -2102,7 +2241,7 @@ impl HostCardView {
                                 );
                                 let _ = weak.update(cx, |this, cx| {
                                     this.dismiss_footer_menu();
-                                    this.show_toast(format!("Failed saving setting: {err}"), true, cx);
+                                    this.show_toast(i18n::t_fmt(this.resolved_language, MsgKey::HostCardToastSaveSettingErr, &[("error", &err)]), true, cx);
                                 });
                             }
                         })
@@ -2140,7 +2279,7 @@ impl HostCardView {
                                     );
                                     this.dismiss_footer_menu();
                                     this.show_toast(
-                                        format!("Failed saving setting: {err}"),
+                                        i18n::t_fmt(this.resolved_language, MsgKey::HostCardToastSaveSettingErr, &[("error", &err)]),
                                         true,
                                         cx,
                                     );
@@ -2168,7 +2307,7 @@ impl HostCardView {
                                     );
                                     this.dismiss_footer_menu();
                                     this.show_toast(
-                                        format!("Failed saving setting: {err}"),
+                                        i18n::t_fmt(this.resolved_language, MsgKey::HostCardToastSaveSettingErr, &[("error", &err)]),
                                         true,
                                         cx,
                                     );
@@ -2193,7 +2332,7 @@ impl HostCardView {
                                     tracing::warn!("Failed persisting allowQuic={next}: {err}");
                                     this.dismiss_footer_menu();
                                     this.show_toast(
-                                        format!("Failed saving setting: {err}"),
+                                        i18n::t_fmt(this.resolved_language, MsgKey::HostCardToastSaveSettingErr, &[("error", &err)]),
                                         true,
                                         cx,
                                     );
@@ -2211,7 +2350,7 @@ impl HostCardView {
                 if kind == PermissionKind::Audio && self.service_lacks_audio_ipc() {
                     self.dismiss_footer_menu();
                     self.show_toast(
-                        "Update the SYSTEM service to toggle System audio",
+                        i18n::t(lang, MsgKey::HostCardToastUpgradeAudio).into_owned(),
                         true,
                         cx,
                     );
@@ -2220,7 +2359,7 @@ impl HostCardView {
                 if kind == PermissionKind::UiAutomation && self.service_lacks_ui_automation_ipc() {
                     self.dismiss_footer_menu();
                     self.show_toast(
-                        "Update the SYSTEM service to toggle UI inspection",
+                        i18n::t(lang, MsgKey::HostCardToastUpgradeUia).into_owned(),
                         true,
                         cx,
                     );
@@ -2231,7 +2370,7 @@ impl HostCardView {
                 {
                     self.dismiss_footer_menu();
                     self.show_toast(
-                        "Update the SYSTEM service to change this setting",
+                        i18n::t(lang, MsgKey::HostCardToastUpgradeSetting).into_owned(),
                         true,
                         cx,
                     );
@@ -2240,7 +2379,7 @@ impl HostCardView {
                 if kind == PermissionKind::PowerActions && self.service_lacks_m8_power_ipc() {
                     self.dismiss_footer_menu();
                     self.show_toast(
-                        "Update the SYSTEM service to toggle Remote power actions",
+                        i18n::t(lang, MsgKey::HostCardToastUpgradePower).into_owned(),
                         true,
                         cx,
                     );
@@ -2255,7 +2394,7 @@ impl HostCardView {
                 {
                     self.dismiss_footer_menu();
                     self.show_toast(
-                        "Update the SYSTEM service to change this setting",
+                        i18n::t(lang, MsgKey::HostCardToastUpgradeSetting).into_owned(),
                         true,
                         cx,
                     );
@@ -2266,7 +2405,7 @@ impl HostCardView {
                 {
                     self.dismiss_footer_menu();
                     self.show_toast(
-                        "Update the SYSTEM service to toggle Attended Support",
+                        i18n::t(lang, MsgKey::HostCardToastUpgradeSupport).into_owned(),
                         true,
                         cx,
                     );
@@ -2277,7 +2416,7 @@ impl HostCardView {
                 {
                     self.dismiss_footer_menu();
                     self.show_toast(
-                        "Update the SYSTEM service to change this setting",
+                        i18n::t(lang, MsgKey::HostCardToastUpgradeSetting).into_owned(),
                         true,
                         cx,
                     );
@@ -2286,7 +2425,7 @@ impl HostCardView {
                 if kind == PermissionKind::Quic && self.service_lacks_m16_ipc() {
                     self.dismiss_footer_menu();
                     self.show_toast(
-                        "Update the SYSTEM service to change this setting",
+                        i18n::t(lang, MsgKey::HostCardToastUpgradeSetting).into_owned(),
                         true,
                         cx,
                     );
@@ -2294,7 +2433,7 @@ impl HostCardView {
                 }
                 self.dispatch_remote_mutation(
                     IpcRequest::SetPermission { kind, value: next },
-                    Some((toast_text.to_string(), is_warn)),
+                    Some((toast_text, is_warn)),
                     false,
                     cx,
                 );
@@ -2454,7 +2593,12 @@ impl HostCardView {
                         Ok(_) => {
                             this.show_token = true;
                             this.sync_local_state(cx);
-                            this.show_toast("Generated new access token", false, cx);
+                            let msg = i18n::t(
+                                this.resolved_language,
+                                MsgKey::HostCardToastTokenRotated,
+                            )
+                            .into_owned();
+                            this.show_toast(msg, false, cx);
                         }
                         Err(err) => {
                             this.show_toast(err, true, cx);
@@ -2464,9 +2608,11 @@ impl HostCardView {
                 .detach();
             }
             HostBackend::RemoteIpc { .. } => {
+                let msg =
+                    i18n::t(self.resolved_language, MsgKey::HostCardToastTokenRotated).into_owned();
                 self.dispatch_remote_mutation(
                     IpcRequest::RotateToken,
-                    Some(("Generated new access token".to_string(), false)),
+                    Some((msg, false)),
                     true,
                     cx,
                 );
@@ -2484,16 +2630,26 @@ impl HostCardView {
                         .spawn(async move { shared_bg.disconnect_all_clients() })
                         .await;
                     let _ = weak.update(cx, |this, cx| {
-                        this.show_toast("Disconnected remote client(s)", false, cx);
+                        let msg = i18n::t(
+                            this.resolved_language,
+                            MsgKey::HostCardToastClientsDisconnected,
+                        )
+                        .into_owned();
+                        this.show_toast(msg, false, cx);
                         this.sync_local_state(cx);
                     });
                 })
                 .detach();
             }
             HostBackend::RemoteIpc { .. } => {
+                let msg = i18n::t(
+                    self.resolved_language,
+                    MsgKey::HostCardToastClientsDisconnected,
+                )
+                .into_owned();
                 self.dispatch_remote_mutation(
                     IpcRequest::DisconnectAll,
-                    Some(("Disconnected remote client(s)".to_string(), false)),
+                    Some((msg, false)),
                     false,
                     cx,
                 );
@@ -2504,19 +2660,28 @@ impl HostCardView {
     fn respond_knock(&mut self, knock_id: u64, approve: bool, cx: &mut Context<Self>) {
         // Owner just interacted with a knock, so a genuine follow-up knock can draw attention again.
         self.last_knock_attention_at = None;
-        let label = if approve {
-            "Approved incoming connection"
-        } else {
-            "Denied incoming connection"
-        };
         match &self.backend {
             HostBackend::Local(shared) => {
+                let lang = self.resolved_language;
                 let handled = shared.respond_to_pending_knock(knock_id, approve);
                 self.sync_local_state(cx);
                 if handled {
+                    let label = i18n::t(
+                        lang,
+                        if approve {
+                            MsgKey::HostCardToastKnockApproved
+                        } else {
+                            MsgKey::HostCardToastKnockDenied
+                        },
+                    )
+                    .into_owned();
                     self.show_toast(label, !approve, cx);
                 } else {
-                    self.show_toast("Connection request already expired", true, cx);
+                    self.show_toast(
+                        i18n::t(lang, MsgKey::HostCardToastKnockExpired).into_owned(),
+                        true,
+                        cx,
+                    );
                 }
             }
             HostBackend::RemoteIpc { .. } => {
@@ -2531,9 +2696,10 @@ impl HostCardView {
     }
 
     fn clear_annotations(&mut self, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         if self.service_lacks_attended_support_ipc() {
             self.show_toast(
-                "Update the SYSTEM service to clear annotations",
+                i18n::t(lang, MsgKey::HostCardToastUpgradeAnnotations).into_owned(),
                 true,
                 cx,
             );
@@ -2545,13 +2711,20 @@ impl HostCardView {
                     .clear_annotations_now(Some("Annotations cleared by host owner.".into()));
                 self.sync_local_state(cx);
                 if cleared {
-                    self.show_toast("Cleared on-screen annotations", false, cx);
+                    self.show_toast(
+                        i18n::t(lang, MsgKey::HostCardToastAnnotationsCleared).into_owned(),
+                        false,
+                        cx,
+                    );
                 }
             }
             HostBackend::RemoteIpc { .. } => {
                 self.dispatch_remote_mutation(
                     IpcRequest::ClearAnnotations,
-                    Some(("Cleared on-screen annotations".to_string(), false)),
+                    Some((
+                        i18n::t(lang, MsgKey::HostCardToastAnnotationsCleared).into_owned(),
+                        false,
+                    )),
                     false,
                     cx,
                 );
@@ -2588,21 +2761,33 @@ impl HostCardView {
     }
 
     fn clear_support_chat(&mut self, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         if self.service_lacks_attended_support_ipc() {
-            self.show_toast("Update the SYSTEM service to clear support chat", true, cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::HostCardToastUpgradeChatClear).into_owned(),
+                true,
+                cx,
+            );
             return;
         }
         match &self.backend {
             HostBackend::Local(shared) => {
                 if shared.clear_support_chat() {
                     self.sync_local_state(cx);
-                    self.show_toast("Cleared support chat", false, cx);
+                    self.show_toast(
+                        i18n::t(lang, MsgKey::HostCardToastChatCleared).into_owned(),
+                        false,
+                        cx,
+                    );
                 }
             }
             HostBackend::RemoteIpc { .. } => {
                 self.dispatch_remote_mutation(
                     IpcRequest::ClearSupportChat,
-                    Some(("Cleared support chat".to_string(), false)),
+                    Some((
+                        i18n::t(lang, MsgKey::HostCardToastChatCleared).into_owned(),
+                        false,
+                    )),
                     false,
                     cx,
                 );
@@ -2621,24 +2806,37 @@ impl HostCardView {
         if self.chat_sending {
             return;
         }
+        let lang = self.resolved_language;
         if self.backend.is_unreachable() {
-            self.show_toast("Host service unavailable", true, cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::HostCardErrServiceUnavailable).into_owned(),
+                true,
+                cx,
+            );
             return;
         }
         if self.service_lacks_attended_support_ipc() {
             self.show_toast(
-                "Update the SYSTEM service to v0.1.27+ to use Attended Support chat",
+                i18n::t(lang, MsgKey::HostCardToastUpgradeChatSend).into_owned(),
                 true,
                 cx,
             );
             return;
         }
         if !self.snapshot.allow_attended_support {
-            self.show_toast("Enable Attended Support in Settings to chat", true, cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::HostCardToastEnableSupportToChat).into_owned(),
+                true,
+                cx,
+            );
             return;
         }
         if !self.has_human_client() {
-            self.show_toast("Connect a human client before sending chat messages", true, cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::HostCardToastConnectHumanToChat).into_owned(),
+                true,
+                cx,
+            );
             return;
         }
         let raw = self.chat_input.read(cx).value().trim().to_string();
@@ -2680,7 +2878,12 @@ impl HostCardView {
                                 this.show_toast(message, true, cx);
                             }
                             Ok(IpcResponse::Log { .. } | IpcResponse::PairingLink { .. }) => {
-                                this.show_toast("Unexpected service response", true, cx);
+                                let msg = i18n::t(
+                                    this.resolved_language,
+                                    MsgKey::HostCardErrUnexpectedServiceResp,
+                                )
+                                .into_owned();
+                                this.show_toast(msg, true, cx);
                             }
                             Err(err) => {
                                 this.backend = HostBackend::RemoteIpc { unreachable: true };
@@ -2711,16 +2914,23 @@ impl HostCardView {
                     let _ = weak.update(cx, |this, cx| {
                         this.sync_local_state(cx);
                         if disabled {
-                            this.show_toast("Disabled Privacy Curtain", false, cx);
+                            let msg = i18n::t(
+                                this.resolved_language,
+                                MsgKey::HostCardToastCurtainDisabled,
+                            )
+                            .into_owned();
+                            this.show_toast(msg, false, cx);
                         }
                     });
                 })
                 .detach();
             }
             HostBackend::RemoteIpc { .. } => {
+                let msg = i18n::t(self.resolved_language, MsgKey::HostCardToastCurtainDisabled)
+                    .into_owned();
                 self.dispatch_remote_mutation(
                     IpcRequest::DisablePrivacyCurtain,
-                    Some(("Disabled Privacy Curtain".to_string(), false)),
+                    Some((msg, false)),
                     false,
                     cx,
                 );
@@ -2734,7 +2944,10 @@ impl HostCardView {
     pub(crate) fn trigger_install_service(&mut self, cx: &mut Context<Self>) {
         if self.service_busy.is_some() || self.is_installing_update() {
             if self.is_installing_update() {
-                self.show_toast("Wait for the active update to finish", true, cx);
+                let msg =
+                    i18n::t(self.resolved_language, MsgKey::HostCardToastWaitActiveUpdate)
+                        .into_owned();
+                self.show_toast(msg, true, cx);
             }
             return;
         }
@@ -2752,15 +2965,16 @@ impl HostCardView {
         } else {
             ServiceBusyOp::Installing
         });
-        self.show_toast(
+        let uac_msg = i18n::t(
+            self.resolved_language,
             if expect_card_version {
-                "Approve UAC prompt to upgrade SYSTEM service"
+                MsgKey::HostCardToastApproveUacUpgrade
             } else {
-                "Approve UAC prompt to install SYSTEM service"
+                MsgKey::HostCardToastApproveUacInstall
             },
-            false,
-            cx,
-        );
+        )
+        .into_owned();
+        self.show_toast(uac_msg, false, cx);
 
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -2769,23 +2983,28 @@ impl HostCardView {
                 .spawn(async move { service::launch_elevated_self_sync(args) })
                 .await;
             if let Err(err) = launch_res {
-                let msg = match err {
-                    service::ElevatedLaunchError::Cancelled => {
-                        if expect_card_version {
-                            "Service upgrade cancelled (UAC declined)".to_string()
-                        } else {
-                            "Service install cancelled (UAC declined)".to_string()
-                        }
-                    }
-                    service::ElevatedLaunchError::TimedOut => {
-                        "Elevated service installer timed out".to_string()
-                    }
-                    service::ElevatedLaunchError::Failed(detail) => {
-                        format!("Could not launch elevated installer: {detail}")
-                    }
-                };
                 let _ = weak.update(cx, |this, cx| {
                     this.service_busy = None;
+                    let lang = this.resolved_language;
+                    let msg = match err {
+                        service::ElevatedLaunchError::Cancelled => i18n::t(
+                            lang,
+                            if expect_card_version {
+                                MsgKey::HostCardToastSvcUpgradeCancelled
+                            } else {
+                                MsgKey::HostCardToastSvcInstallCancelled
+                            },
+                        )
+                        .into_owned(),
+                        service::ElevatedLaunchError::TimedOut => {
+                            i18n::t(lang, MsgKey::HostCardToastSvcInstallerTimedOut).into_owned()
+                        }
+                        service::ElevatedLaunchError::Failed(detail) => i18n::t_fmt(
+                            lang,
+                            MsgKey::HostCardToastSvcInstallerLaunchErr,
+                            &[("error", &detail)],
+                        ),
+                    };
                     this.show_toast(msg, true, cx);
                 });
                 return;
@@ -2830,18 +3049,20 @@ impl HostCardView {
                             this.tray.set_service_mode(true);
                             this.apply_snapshot(snap, cx);
                             this.ensure_ipc_poller(cx);
+                            let lang = this.resolved_language;
                             if expect_card_version {
                                 this.show_toast(
-                                    format!(
-                                        "SYSTEM service upgraded to v{}",
-                                        env!("CARGO_PKG_VERSION")
+                                    i18n::t_fmt(
+                                        lang,
+                                        MsgKey::HostCardToastSvcUpgradedVer,
+                                        &[("version", env!("CARGO_PKG_VERSION"))],
                                     ),
                                     false,
                                     cx,
                                 );
                             } else {
                                 this.show_toast(
-                                    "SYSTEM service active — UAC & Lock Screen enabled",
+                                    i18n::t(lang, MsgKey::HostCardToastSvcActiveUac).into_owned(),
                                     false,
                                     cx,
                                 );
@@ -2859,16 +3080,29 @@ impl HostCardView {
             let _ = weak.update(cx, |this, cx| {
                 this.service_busy = None;
                 this.service_state = final_st;
+                let lang = this.resolved_language;
                 if handed_off {
                     this.backend = HostBackend::RemoteIpc { unreachable: true };
                     this.tray.set_service_mode(true);
                     this.ensure_ipc_poller(cx);
-                    this.show_toast("Service installed — waiting for worker...", true, cx);
+                    this.show_toast(
+                        i18n::t(lang, MsgKey::HostCardToastSvcWaitingWorker).into_owned(),
+                        true,
+                        cx,
+                    );
                 } else if expect_card_version {
                     this.refresh_remote_now(cx);
-                    this.show_toast("Service upgrade timed out waiting for worker", true, cx);
+                    this.show_toast(
+                        i18n::t(lang, MsgKey::HostCardToastSvcUpgradeTimedOut).into_owned(),
+                        true,
+                        cx,
+                    );
                 } else {
-                    this.show_toast("Service install cancelled or timed out", true, cx);
+                    this.show_toast(
+                        i18n::t(lang, MsgKey::HostCardToastSvcInstallTimedOut).into_owned(),
+                        true,
+                        cx,
+                    );
                 }
             });
         })
@@ -2878,12 +3112,17 @@ impl HostCardView {
     fn trigger_start_service(&mut self, cx: &mut Context<Self>) {
         if self.service_busy.is_some() || self.is_installing_update() {
             if self.is_installing_update() {
-                self.show_toast("Wait for the active update to finish", true, cx);
+                let msg =
+                    i18n::t(self.resolved_language, MsgKey::HostCardToastWaitActiveUpdate)
+                        .into_owned();
+                self.show_toast(msg, true, cx);
             }
             return;
         }
         self.service_busy = Some(ServiceBusyOp::Starting);
-        self.show_toast("Approve UAC prompt to start SYSTEM service", false, cx);
+        let start_msg =
+            i18n::t(self.resolved_language, MsgKey::HostCardToastApproveUacStart).into_owned();
+        self.show_toast(start_msg, false, cx);
 
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -2892,19 +3131,22 @@ impl HostCardView {
                 .spawn(async { service::launch_elevated_self_sync("--start-service".to_string()) })
                 .await;
             if let Err(err) = launch_res {
-                let msg = match err {
-                    service::ElevatedLaunchError::Cancelled => {
-                        "Service start cancelled (UAC declined)".to_string()
-                    }
-                    service::ElevatedLaunchError::TimedOut => {
-                        "Elevated service starter timed out".to_string()
-                    }
-                    service::ElevatedLaunchError::Failed(detail) => {
-                        format!("Could not launch elevated service starter: {detail}")
-                    }
-                };
                 let _ = weak.update(cx, |this, cx| {
                     this.service_busy = None;
+                    let lang = this.resolved_language;
+                    let msg = match err {
+                        service::ElevatedLaunchError::Cancelled => {
+                            i18n::t(lang, MsgKey::HostCardToastSvcStartCancelled).into_owned()
+                        }
+                        service::ElevatedLaunchError::TimedOut => {
+                            i18n::t(lang, MsgKey::HostCardToastSvcStarterTimedOut).into_owned()
+                        }
+                        service::ElevatedLaunchError::Failed(detail) => i18n::t_fmt(
+                            lang,
+                            MsgKey::HostCardToastSvcStarterLaunchErr,
+                            &[("error", &detail)],
+                        ),
+                    };
                     this.show_toast(msg, true, cx);
                 });
                 return;
@@ -2925,7 +3167,10 @@ impl HostCardView {
                         this.service_state = ServiceState::Running;
                         this.backend = HostBackend::RemoteIpc { unreachable: false };
                         this.apply_snapshot(snap, cx);
-                        this.show_toast("SYSTEM service running", false, cx);
+                        let msg =
+                            i18n::t(this.resolved_language, MsgKey::HostCardToastSvcRunning)
+                                .into_owned();
+                        this.show_toast(msg, false, cx);
                     });
                     return;
                 }
@@ -2946,12 +3191,17 @@ impl HostCardView {
     fn trigger_uninstall_service(&mut self, cx: &mut Context<Self>) {
         if self.service_busy.is_some() || self.is_installing_update() {
             if self.is_installing_update() {
-                self.show_toast("Wait for the active update to finish", true, cx);
+                let msg =
+                    i18n::t(self.resolved_language, MsgKey::HostCardToastWaitActiveUpdate)
+                        .into_owned();
+                self.show_toast(msg, true, cx);
             }
             return;
         }
         self.service_busy = Some(ServiceBusyOp::Uninstalling);
-        self.show_toast("Approve UAC prompt to uninstall SYSTEM service", true, cx);
+        let uninstall_msg =
+            i18n::t(self.resolved_language, MsgKey::HostCardToastApproveUacUninstall).into_owned();
+        self.show_toast(uninstall_msg, true, cx);
 
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -2962,19 +3212,22 @@ impl HostCardView {
                 })
                 .await;
             if let Err(err) = launch_res {
-                let msg = match err {
-                    service::ElevatedLaunchError::Cancelled => {
-                        "Service uninstall cancelled (UAC declined)".to_string()
-                    }
-                    service::ElevatedLaunchError::TimedOut => {
-                        "Elevated service uninstaller timed out".to_string()
-                    }
-                    service::ElevatedLaunchError::Failed(detail) => {
-                        format!("Could not launch elevated uninstaller: {detail}")
-                    }
-                };
                 let _ = weak.update(cx, |this, cx| {
                     this.service_busy = None;
+                    let lang = this.resolved_language;
+                    let msg = match err {
+                        service::ElevatedLaunchError::Cancelled => {
+                            i18n::t(lang, MsgKey::HostCardToastSvcUninstallCancelled).into_owned()
+                        }
+                        service::ElevatedLaunchError::TimedOut => {
+                            i18n::t(lang, MsgKey::HostCardToastSvcUninstallerTimedOut).into_owned()
+                        }
+                        service::ElevatedLaunchError::Failed(detail) => i18n::t_fmt(
+                            lang,
+                            MsgKey::HostCardToastSvcUninstallerLaunchErr,
+                            &[("error", &detail)],
+                        ),
+                    };
                     this.show_toast(msg, true, cx);
                 });
                 return;
@@ -2996,7 +3249,10 @@ impl HostCardView {
                         this.backend = HostBackend::RemoteIpc { unreachable: true };
                         this.snapshot.clients.clear();
                         this.update_tray_tooltip();
-                        this.show_toast("SYSTEM service uninstalled", false, cx);
+                        let msg =
+                            i18n::t(this.resolved_language, MsgKey::HostCardToastSvcUninstalled)
+                                .into_owned();
+                        this.show_toast(msg, false, cx);
                     });
                     return;
                 }
@@ -3016,15 +3272,21 @@ impl HostCardView {
 
     fn open_transfers_folder(&mut self, cx: &mut Context<Self>) {
         let dir = PathBuf::from(&self.snapshot.transfers_dir);
+        let lang = self.resolved_language;
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
                     if let Err(err) = std::fs::create_dir_all(&dir) {
-                        return Err(format!("Could not create transfers folder: {err}"));
+                        let err_s = err.to_string();
+                        return Err(i18n::t_fmt(
+                            lang,
+                            MsgKey::HostCardErrTransfersCreate,
+                            &[("error", &err_s)],
+                        ));
                     }
-                    tray::open_directory_sync(&dir)
+                    tray::open_directory_sync_localized(&dir, lang)
                 })
                 .await;
             if let Err(err) = res {
@@ -3044,6 +3306,7 @@ impl HostCardView {
 
         let log_path = PathBuf::from(&self.snapshot.log_path);
         let is_remote = self.backend.is_remote();
+        let lang = self.resolved_language;
         let weak = cx.entity().downgrade();
 
         cx.spawn(async move |_, cx| {
@@ -3063,11 +3326,16 @@ impl HostCardView {
                                     path,
                                     truncated,
                                 }) => {
-                                    let res = write_service_log_snapshot(&path, &content, truncated)
-                                        .and_then(|snap_path| {
-                                            tray::open_log_file_sync(&snap_path)?;
-                                            Ok(Some("Opened SYSTEM host log snapshot".to_string()))
-                                        });
+                                    let res = write_service_log_snapshot(
+                                        &path, &content, truncated, lang,
+                                    )
+                                    .and_then(|snap_path| {
+                                        tray::open_log_file_sync_localized(&snap_path, lang)?;
+                                        Ok(Some(
+                                            i18n::t(lang, MsgKey::HostCardToastOpenedLogSnapshot)
+                                                .into_owned(),
+                                        ))
+                                    });
                                     return (res, Some(ServiceState::Running));
                                 }
                                 Ok(IpcResponse::Error { message }) => {
@@ -3076,8 +3344,11 @@ impl HostCardView {
                                 Ok(IpcResponse::State { .. }
                                 | IpcResponse::PairingLink { .. }) => {
                                     return (
-                                        Err("Unexpected service response reading host log"
-                                            .to_string()),
+                                        Err(i18n::t(
+                                            lang,
+                                            MsgKey::HostCardErrLogUnexpectedResp,
+                                        )
+                                        .into_owned()),
                                         Some(ServiceState::Running),
                                     );
                                 }
@@ -3092,24 +3363,33 @@ impl HostCardView {
                                         match std::fs::File::open(&log_path) {
                                             Ok(f) => {
                                                 drop(f);
-                                                let res = snapshot_direct_service_log(&log_path)
-                                                    .and_then(|snap_path| {
-                                                        tray::open_log_file_sync(&snap_path)?;
-                                                        Ok(Some(
-                                                            "Opened SYSTEM host log snapshot"
-                                                                .to_string(),
-                                                        ))
-                                                    })
-                                                    .or_else(|_| {
-                                                        tray::open_log_file_sync(&log_path)
-                                                            .map(|()| None)
-                                                    });
+                                                let res = snapshot_direct_service_log(
+                                                    &log_path, lang,
+                                                )
+                                                .and_then(|snap_path| {
+                                                    tray::open_log_file_sync_localized(
+                                                        &snap_path, lang,
+                                                    )?;
+                                                    Ok(Some(
+                                                        i18n::t(
+                                                            lang,
+                                                            MsgKey::HostCardToastOpenedLogSnapshot,
+                                                        )
+                                                        .into_owned(),
+                                                    ))
+                                                })
+                                                .or_else(|_| {
+                                                    tray::open_log_file_sync_localized(
+                                                        &log_path, lang,
+                                                    )
+                                                    .map(|()| None)
+                                                });
                                                 return (res, Some(svc_state));
                                             }
                                             Err(open_err) => {
                                                 return (
-                                                    Err(classify_remote_log_open_error(
-                                                        svc_state, &open_err,
+                                                    Err(classify_remote_log_open_error_localized(
+                                                        svc_state, &open_err, lang,
                                                     )),
                                                     Some(svc_state),
                                                 );
@@ -3122,12 +3402,13 @@ impl HostCardView {
                                             | ServiceState::StopPending
                                             | ServiceState::NotInstalled
                                     ) {
-                                        "Host service stopped — log requires Administrator access"
-                                            .to_string()
+                                        i18n::t(lang, MsgKey::HostCardErrLogStoppedAdmin)
+                                            .into_owned()
                                     } else if svc_state == ServiceState::StartPending {
-                                        "Host service is starting — try again shortly".to_string()
+                                        i18n::t(lang, MsgKey::HostCardErrLogStarting).into_owned()
                                     } else {
-                                        "Host log path is unavailable".to_string()
+                                        i18n::t(lang, MsgKey::HostCardErrLogPathUnavailable)
+                                            .into_owned()
                                     };
                                     return (Err(msg), Some(svc_state));
                                 }
@@ -3135,13 +3416,17 @@ impl HostCardView {
                         }
 
                         if log_path.as_os_str().is_empty() {
-                            return (Err("Host log path is unavailable".to_string()), None);
+                            return (
+                                Err(i18n::t(lang, MsgKey::HostCardErrLogPathUnavailable)
+                                    .into_owned()),
+                                None,
+                            );
                         }
 
                         let res = match std::fs::File::open(&log_path) {
                             Ok(f) => {
                                 drop(f);
-                                tray::open_log_file_sync(&log_path).map(|()| None)
+                                tray::open_log_file_sync_localized(&log_path, lang).map(|()| None)
                             }
                             Err(open_err) if open_err.kind() == std::io::ErrorKind::NotFound => {
                                 if let Some(parent) = log_path.parent()
@@ -3153,13 +3438,28 @@ impl HostCardView {
                                     .create(true)
                                     .append(true)
                                     .open(&log_path)
-                                    .map_err(|e| format!("Could not create host log: {e}"))
+                                    .map_err(|e| {
+                                        let err_s = e.to_string();
+                                        i18n::t_fmt(
+                                            lang,
+                                            MsgKey::HostCardErrLogCreate,
+                                            &[("error", &err_s)],
+                                        )
+                                    })
                                     .and_then(|f| {
                                         drop(f);
-                                        tray::open_log_file_sync(&log_path).map(|()| None)
+                                        tray::open_log_file_sync_localized(&log_path, lang)
+                                            .map(|()| None)
                                     })
                             }
-                            Err(open_err) => Err(format!("Could not open host log: {open_err}")),
+                            Err(open_err) => {
+                                let err_s = open_err.to_string();
+                                Err(i18n::t_fmt(
+                                    lang,
+                                    MsgKey::HostCardErrLogOpen,
+                                    &[("error", &err_s)],
+                                ))
+                            }
                         };
                         (res, None)
                     })
@@ -3203,6 +3503,7 @@ impl HostCardView {
             return;
         }
         self.licenses_opening = true;
+        let lang = self.resolved_language;
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let res: Result<String, String> = cx
@@ -3212,8 +3513,8 @@ impl HostCardView {
                     let path = versyxdesk_core::licenses::export_licenses_bundle_atomic(Some(
                         &base_dir,
                     ))?;
-                    tray::open_log_file_sync(&path)?;
-                    Ok("Opened VersyxDesk open-source licenses".to_string())
+                    tray::open_log_file_sync_localized(&path, lang)?;
+                    Ok(i18n::t(lang, MsgKey::HostCardToastOpenedLicenses).into_owned())
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
@@ -3231,9 +3532,14 @@ impl HostCardView {
         if self.log_clearing || self.log_opening {
             return;
         }
+        let lang = self.resolved_language;
         if self.backend.is_unreachable() {
             self.clear_log_armed_until = None;
-            self.show_toast("Host service unavailable", true, cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::HostCardErrServiceUnavailable).into_owned(),
+                true,
+                cx,
+            );
             return;
         }
         let now = Instant::now();
@@ -3266,11 +3572,24 @@ impl HostCardView {
                         .await;
                     let _ = weak.update(cx, |this, cx| {
                         this.log_clearing = false;
+                        let lang = this.resolved_language;
                         match res {
-                            Ok(()) => this.show_toast("Cleared host log", false, cx),
+                            Ok(()) => this.show_toast(
+                                i18n::t(lang, MsgKey::HostCardToastLogCleared).into_owned(),
+                                false,
+                                cx,
+                            ),
                             Err(err) => {
                                 tracing::warn!("Failed clearing host log: {err}");
-                                this.show_toast(format!("Failed clearing host log: {err}"), true, cx);
+                                this.show_toast(
+                                    i18n::t_fmt(
+                                        lang,
+                                        MsgKey::HostCardToastLogClearErr,
+                                        &[("error", &err)],
+                                    ),
+                                    true,
+                                    cx,
+                                );
                             }
                         }
                     });
@@ -3280,25 +3599,27 @@ impl HostCardView {
             HostBackend::RemoteIpc { .. } => {
                 cx.spawn(async move |_, cx| {
                     let (res, observed_svc_state): (
-                        Result<(HostSnapshot, String), String>,
+                        Result<HostSnapshot, String>,
                         Option<ServiceState>,
                     ) = cx
                         .background_executor()
                         .spawn(async move {
                             let outcome = match ipc::send_ipc_request(&IpcRequest::ClearLog) {
-                                Ok(IpcResponse::State { snapshot, message }) => {
+                                Ok(IpcResponse::State { snapshot, .. }) => {
                                     remove_stale_service_log_snapshot();
-                                    Ok((*snapshot, message.unwrap_or_else(|| "Cleared host log".into())))
+                                    Ok(*snapshot)
                                 }
                                 Ok(IpcResponse::Error { message }) => {
                                     if message.contains("unknown variant") {
-                                        Err("Update the SYSTEM service to clear the host log".into())
+                                        Err(i18n::t(lang, MsgKey::HostCardErrLogClearUpgrade)
+                                            .into_owned())
                                     } else {
                                         Err(message)
                                     }
                                 }
                                 Ok(IpcResponse::Log { .. } | IpcResponse::PairingLink { .. }) => {
-                                    Err("Unexpected service response clearing host log".into())
+                                    Err(i18n::t(lang, MsgKey::HostCardErrLogClearUnexpected)
+                                        .into_owned())
                                 }
                                 Err(err) => {
                                     let svc_state = service::query_service_state();
@@ -3308,11 +3629,17 @@ impl HostCardView {
                                             | ServiceState::StopPending
                                             | ServiceState::NotInstalled
                                     ) {
-                                        "Host service stopped — start service to clear host log".into()
+                                        i18n::t(lang, MsgKey::HostCardErrLogClearStopped)
+                                            .into_owned()
                                     } else if err.contains("unknown variant") {
-                                        "Update the SYSTEM service to clear the host log".into()
+                                        i18n::t(lang, MsgKey::HostCardErrLogClearUpgrade)
+                                            .into_owned()
                                     } else {
-                                        format!("Could not clear host log: {err}")
+                                        i18n::t_fmt(
+                                            lang,
+                                            MsgKey::HostCardErrLogClearFailed,
+                                            &[("error", &err)],
+                                        )
                                     };
                                     return (Err(msg), Some(svc_state));
                                 }
@@ -3332,9 +3659,14 @@ impl HostCardView {
                             }
                         }
                         match res {
-                            Ok((snap, msg)) => {
+                            Ok(snap) => {
                                 this.snapshot = snap;
                                 this.snapshot_at = Instant::now();
+                                let msg = i18n::t(
+                                    this.resolved_language,
+                                    MsgKey::HostCardToastLogCleared,
+                                )
+                                .into_owned();
                                 this.show_toast(msg, false, cx);
                             }
                             Err(err) => this.show_toast(err, true, cx),
@@ -3625,6 +3957,7 @@ impl HostCardView {
         let effective_ver = self.effective_version();
         let cached_etag = self.update_etag.clone();
         let cached_release = self.update_cached_release.clone();
+        let lang = self.resolved_language;
         let weak = cx.entity().downgrade();
 
         cx.spawn(async move |_, cx| {
@@ -3639,7 +3972,14 @@ impl HostCardView {
                     .await
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("Update check task failed: {e}")));
+                .unwrap_or_else(|e| {
+                    let err_s = e.to_string();
+                    Err(i18n::t_fmt(
+                        lang,
+                        MsgKey::HostCardErrUpdateCheckTask,
+                        &[("error", &err_s)],
+                    ))
+                });
 
             let _ = weak.update(cx, |this, cx| {
                 if this.update_check_generation != check_gen {
@@ -3711,7 +4051,12 @@ impl HostCardView {
         if let HostBackend::Local(ref shared) = self.backend
             && shared.remote_update_in_progress.load(Ordering::Acquire)
         {
-            self.show_toast("A remote host update is already in progress", true, cx);
+            let msg = i18n::t(
+                self.resolved_language,
+                MsgKey::HostCardToastRemoteUpdateInProgress,
+            )
+            .into_owned();
+            self.show_toast(msg, true, cx);
             return;
         }
 
@@ -3804,8 +4149,13 @@ impl HostCardView {
                     }
                     Err(join_err) if join_err.is_cancelled() => {}
                     Err(join_err) => {
+                        let err_s = join_err.to_string();
                         this.update_state = HostUpdateState::Error {
-                            message: format!("Update download task failed: {join_err}"),
+                            message: i18n::t_fmt(
+                                this.resolved_language,
+                                MsgKey::HostCardErrUpdateDownloadTask,
+                                &[("error", &err_s)],
+                            ),
                             release: Some(release_for_done),
                         };
                     }
@@ -3882,7 +4232,8 @@ impl HostCardView {
 
         self.update_state = HostUpdateState::Installing {
             release: release.clone(),
-            stage_label: "Restarting Host Card…".to_string(),
+            stage_label: i18n::t(self.resolved_language, MsgKey::HostCardStageRestartingCard)
+                .into_owned(),
         };
         self.sync_tray_update_status();
         cx.notify();
@@ -3909,7 +4260,11 @@ impl HostCardView {
                 }
                 Err(err) => {
                     this.update_state = HostUpdateState::Error {
-                        message: format!("Failed restarting Host Card: {err}"),
+                        message: i18n::t_fmt(
+                            this.resolved_language,
+                            MsgKey::HostCardErrRestartCardFailed,
+                            &[("error", &err)],
+                        ),
                         release: Some(release),
                     };
                     this.sync_tray_update_status();
@@ -3931,7 +4286,11 @@ impl HostCardView {
         self.update_overlay_open = false;
         self.sync_tray_update_status();
         self.show_toast(
-            format!("Skipped v{version} — check again anytime from Help or version"),
+            i18n::t_fmt(
+                self.resolved_language,
+                MsgKey::HostCardToastSkippedUpdate,
+                &[("version", version.as_str())],
+            ),
             false,
             cx,
         );
@@ -3976,11 +4335,18 @@ impl HostCardView {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| match res {
-                Ok(()) => this.show_toast(
-                    format!("Saved verified EXE to {}", dest_path.display()),
-                    false,
-                    cx,
-                ),
+                Ok(()) => {
+                    let path_s = dest_path.display().to_string();
+                    this.show_toast(
+                        i18n::t_fmt(
+                            this.resolved_language,
+                            MsgKey::HostCardToastSavedVerifiedExe,
+                            &[("path", path_s.as_str())],
+                        ),
+                        false,
+                        cx,
+                    );
+                }
                 Err(err) => this.show_toast(err, true, cx),
             });
         })
@@ -3988,8 +4354,13 @@ impl HostCardView {
     }
 
     pub(crate) fn install_staged_update(&mut self, cx: &mut Context<Self>) {
+        let lang = self.resolved_language;
         if self.service_busy.is_some() {
-            self.show_toast("Wait for the active service operation to finish", true, cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::HostCardToastWaitServiceOp).into_owned(),
+                true,
+                cx,
+            );
             return;
         }
         let HostUpdateState::ReadyToInstall { release, staged } = &self.update_state else {
@@ -4010,7 +4381,7 @@ impl HostCardView {
             ) {
                 self.update_state = HostUpdateState::Installing {
                     release: release.clone(),
-                    stage_label: "Updating Host Card…".to_string(),
+                    stage_label: i18n::t(lang, MsgKey::HostCardStageUpdatingCard).into_owned(),
                 };
                 self.sync_tray_update_status();
                 cx.notify();
@@ -4027,7 +4398,12 @@ impl HostCardView {
                         .spawn(async move {
                             let install_exe = service::service_install_exe_path();
                             let current_exe = std::env::current_exe().map_err(|e| {
-                                format!("Failed resolving current executable path: {e}")
+                                let err_s = e.to_string();
+                                i18n::t_fmt(
+                                    lang,
+                                    MsgKey::HostCardErrResolveCurrentExe,
+                                    &[("error", &err_s)],
+                                )
                             })?;
                             if update_ui::paths_refer_to_same_file(&current_exe, &install_exe) {
                                 updater::relaunch_executable_after_update(
@@ -4060,11 +4436,12 @@ impl HostCardView {
                             this.running_from_install_exe = Some(false);
                             this.update_state = HostUpdateState::ReadyToInstall { release, staged };
                             this.sync_tray_update_status();
-                            this.show_toast(
-                                "In-place Host Card swap unavailable here — save the verified EXE instead",
-                                true,
-                                cx,
-                            );
+                            let msg = i18n::t(
+                                this.resolved_language,
+                                MsgKey::HostCardToastCardSwapUnavailable,
+                            )
+                            .into_owned();
+                            this.show_toast(msg, true, cx);
                         }
                         Ok(ServicePostUpdateOutcome::StayOpenUpdated) => {
                             this.update_cached_release = None;
@@ -4077,7 +4454,11 @@ impl HostCardView {
                         }
                         Err(err) => {
                             this.update_state = HostUpdateState::Error {
-                                message: format!("Host Card update failed: {err}"),
+                                message: i18n::t_fmt(
+                                    this.resolved_language,
+                                    MsgKey::HostCardErrCardUpdateFailed,
+                                    &[("error", &err)],
+                                ),
                                 release: Some(release),
                             };
                             this.sync_tray_update_status();
@@ -4109,7 +4490,7 @@ impl HostCardView {
             let snapshot_host_version = self.snapshot.host_version.clone();
             self.update_state = HostUpdateState::Installing {
                 release: release.clone(),
-                stage_label: "Approve UAC prompt to update SYSTEM service…".to_string(),
+                stage_label: i18n::t(lang, MsgKey::HostCardStageApproveUacUpdate).into_owned(),
             };
             self.sync_tray_update_status();
             cx.notify();
@@ -4121,8 +4502,11 @@ impl HostCardView {
                     .spawn(async move {
                         let install_exe = service::service_install_exe_path();
                         let current_exe = std::env::current_exe().map_err(|e| {
-                            service::ElevatedLaunchError::Failed(format!(
-                                "Failed resolving current executable path: {e}"
+                            let err_s = e.to_string();
+                            service::ElevatedLaunchError::Failed(i18n::t_fmt(
+                                lang,
+                                MsgKey::HostCardErrResolveCurrentExe,
+                                &[("error", &err_s)],
                             ))
                         })?;
                         let running_from_install_exe =
@@ -4152,18 +4536,22 @@ impl HostCardView {
                         let _ = weak.update(cx, |this, cx| {
                             this.update_state = HostUpdateState::ReadyToInstall { release, staged };
                             this.sync_tray_update_status();
-                            this.show_toast(
-                                "Service update cancelled (UAC declined)",
-                                true,
-                                cx,
-                            );
+                            let msg = i18n::t(
+                                this.resolved_language,
+                                MsgKey::HostCardToastSvcUpdateCancelled,
+                            )
+                            .into_owned();
+                            this.show_toast(msg, true, cx);
                         });
                     }
                     Err(service::ElevatedLaunchError::TimedOut) => {
                         let _ = weak.update(cx, |this, cx| {
                             this.update_state = HostUpdateState::Error {
-                                message: "Elevated service updater timed out waiting for completion"
-                                    .to_string(),
+                                message: i18n::t(
+                                    this.resolved_language,
+                                    MsgKey::HostCardErrSvcUpdaterTimedOut,
+                                )
+                                .into_owned(),
                                 release: Some(release),
                             };
                             this.sync_tray_update_status();
@@ -4189,7 +4577,11 @@ impl HostCardView {
                         let Ok(relaunch_args) = weak.update(cx, |this, cx| {
                             this.update_state = HostUpdateState::Installing {
                                 release: release.clone(),
-                                stage_label: "Finalizing updated Host Card…".to_string(),
+                                stage_label: i18n::t(
+                                    this.resolved_language,
+                                    MsgKey::HostCardStageFinalizingCard,
+                                )
+                                .into_owned(),
                             };
                             cx.notify();
                             update_ui::build_relaunch_args(
@@ -4241,7 +4633,11 @@ impl HostCardView {
                                 this.sync_tray_update_status();
                                 this.refresh_remote_now(cx);
                                 this.show_toast(
-                                    format!("SYSTEM service updated to v{}", release.version),
+                                    i18n::t_fmt(
+                                        this.resolved_language,
+                                        MsgKey::HostCardToastSvcUpdatedVer,
+                                        &[("version", release.version.as_str())],
+                                    ),
                                     false,
                                     cx,
                                 );
@@ -4250,9 +4646,10 @@ impl HostCardView {
                                 this.update_cached_release = None;
                                 this.refresh_remote_now(cx);
                                 this.update_state = HostUpdateState::Error {
-                                    message: format!(
-                                        "SYSTEM service updated to v{}, but Host Card restart failed: {err}",
-                                        release.version
+                                    message: i18n::t_fmt(
+                                        this.resolved_language,
+                                        MsgKey::HostCardErrSvcUpdatedCardRestartFailed,
+                                        &[("version", release.version.as_str()), ("error", &err)],
                                     ),
                                     release: None,
                                 };
@@ -4264,7 +4661,11 @@ impl HostCardView {
                     Ok((code, ..)) => {
                         let _ = weak.update(cx, |this, cx| {
                             this.update_state = HostUpdateState::Error {
-                                message: service::update_exit::describe(code).to_string(),
+                                message: service::update_exit::localized_describe(
+                                    code,
+                                    this.resolved_language,
+                                )
+                                .into_owned(),
                                 release: Some(release),
                             };
                             this.sync_tray_update_status();
@@ -4285,13 +4686,17 @@ impl HostCardView {
         let Some(mut update_guard) =
             crate::RemoteUpdateInFlightGuard::try_acquire(shared.remote_update_in_progress.clone())
         else {
-            self.show_toast("A remote host update is already in progress", true, cx);
+            self.show_toast(
+                i18n::t(lang, MsgKey::HostCardToastRemoteUpdateInProgress).into_owned(),
+                true,
+                cx,
+            );
             return;
         };
 
         self.update_state = HostUpdateState::Installing {
             release: release.clone(),
-            stage_label: "Verifying staged package…".to_string(),
+            stage_label: i18n::t(lang, MsgKey::HostCardStageVerifyingPackage).into_owned(),
         };
         self.sync_tray_update_status();
         cx.notify();
@@ -4318,7 +4723,11 @@ impl HostCardView {
             let Ok(relaunch_args) = weak.update(cx, |this, cx| {
                 this.update_state = HostUpdateState::Installing {
                     release: release.clone(),
-                    stage_label: "Replacing executable and restarting…".to_string(),
+                    stage_label: i18n::t(
+                        this.resolved_language,
+                        MsgKey::HostCardStageReplacingAndRestarting,
+                    )
+                    .into_owned(),
                 };
                 cx.notify();
                 update_ui::build_relaunch_args(
@@ -4367,11 +4776,21 @@ impl HostCardView {
             TrayAction::CopyPairingLink => self.copy_pairing_link(cx),
             TrayAction::CopyAddress => {
                 let addr = self.snapshot.connect_address();
-                self.copy_field(CopiedField::Address, addr, "host address", cx);
+                self.copy_field(
+                    CopiedField::Address,
+                    addr,
+                    MsgKey::HostCardCopyFieldHostAddress,
+                    cx,
+                );
             }
             TrayAction::CopyToken => {
                 let tok = self.snapshot.access_token.clone();
-                self.copy_field(CopiedField::Token, tok, "access token", cx);
+                self.copy_field(
+                    CopiedField::Token,
+                    tok,
+                    MsgKey::HostCardCopyFieldAccessToken,
+                    cx,
+                );
             }
             TrayAction::OpenTransfers => self.open_transfers_folder(cx),
             TrayAction::DisconnectAll => self.disconnect_all(cx),
@@ -4454,6 +4873,7 @@ impl HostCardView {
 
 impl Render for HostCardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.resolved_language;
         let unreachable = self.backend.is_unreachable();
         let is_service = self.is_service_mode();
         let has_update_dot = self.has_visible_update_indicator();
@@ -4482,6 +4902,15 @@ impl Render for HostCardView {
             self.chat_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
+        if self.pending_refresh_placeholders {
+            self.pending_refresh_placeholders = false;
+            let entity = cx.entity();
+            window.defer(cx, move |window, cx| {
+                entity.update(cx, |this, cx| {
+                    this.refresh_localized_placeholders(window, cx);
+                });
+            });
+        }
 
         let allow_input = self.snapshot.allow_input;
         let allow_clipboard = self.snapshot.allow_clipboard;
@@ -4495,7 +4924,7 @@ impl Render for HostCardView {
         let copied_fp = matches!(self.copied, Some((CopiedField::Fingerprint, _)));
         let copied_link = matches!(self.copied, Some((CopiedField::PairingLink, _)));
 
-        let display_summary = format_display_summary(&self.snapshot.monitors);
+        let display_summary = format_display_summary_localized(&self.snapshot.monitors, lang);
         let inline_banner = update_ui::render_inline_banner(self, cx);
         let compact_y = inline_banner.is_some();
         let sec_py = if compact_y { px(5.) } else { px(6.5) };
@@ -4659,7 +5088,9 @@ impl Render for HostCardView {
                                 div()
                                     .id("host-tab-overview")
                                     .flex_1()
+                                    .min_w_0()
                                     .h_full()
+                                    .px(px(4.))
                                     .rounded(px(RADIUS_XS))
                                     .bg(if active {
                                         bg_elevated()
@@ -4692,7 +5123,12 @@ impl Render for HostCardView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_active_tab(HostCardTab::Overview, cx);
                                     }))
-                                    .child("Overview")
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(i18n::t(lang, MsgKey::HostCardTabOverview).into_owned()),
+                                    )
                             })
                             .child({
                                 let active = self.active_tab == HostCardTab::Chat;
@@ -4701,7 +5137,9 @@ impl Render for HostCardView {
                                 div()
                                     .id("host-tab-chat")
                                     .flex_1()
+                                    .min_w_0()
                                     .h_full()
+                                    .px(px(4.))
                                     .rounded(px(RADIUS_XS))
                                     .bg(if active {
                                         bg_elevated()
@@ -4735,10 +5173,16 @@ impl Render for HostCardView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_active_tab(HostCardTab::Chat, cx);
                                     }))
-                                    .child("Chat")
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(i18n::t(lang, MsgKey::HostCardTabChat).into_owned()),
+                                    )
                                     .when(unread > 0 && !unreachable, |el| {
                                         el.child(
                                             div()
+                                                .flex_none()
                                                 .px(px(4.))
                                                 .rounded(px(RADIUS_XS))
                                                 .bg(amber_bg())
@@ -4754,6 +5198,7 @@ impl Render for HostCardView {
                                     .when(unread == 0 && chat_count > 0, |el| {
                                         el.child(
                                             div()
+                                                .flex_none()
                                                 .px(px(4.))
                                                 .rounded(px(RADIUS_XS))
                                                 .bg(if active { bg_card() } else { bg_elevated() })
@@ -4773,7 +5218,9 @@ impl Render for HostCardView {
                                 div()
                                     .id("host-tab-access")
                                     .flex_1()
+                                    .min_w_0()
                                     .h_full()
+                                    .px(px(4.))
                                     .rounded(px(RADIUS_XS))
                                     .bg(if active {
                                         bg_elevated()
@@ -4784,7 +5231,7 @@ impl Render for HostCardView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .gap(px(5.))
+                                    .gap(px(4.))
                                     .cursor_pointer()
                                     .text_size(px(11.5))
                                     .font_weight(if active {
@@ -4807,10 +5254,16 @@ impl Render for HostCardView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_active_tab(HostCardTab::Access, cx);
                                     }))
-                                    .child("Access")
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(i18n::t(lang, MsgKey::HostCardTabAccess).into_owned()),
+                                    )
                                     .when(scoped_count > 0, |el| {
                                         el.child(
                                             div()
+                                                .flex_none()
                                                 .px(px(4.))
                                                 .rounded(px(RADIUS_XS))
                                                 .bg(if active { bg_card() } else { bg_elevated() })
@@ -4830,7 +5283,9 @@ impl Render for HostCardView {
                                 div()
                                     .id("host-tab-activity")
                                     .flex_1()
+                                    .min_w_0()
                                     .h_full()
+                                    .px(px(4.))
                                     .rounded(px(RADIUS_XS))
                                     .bg(if active {
                                         bg_elevated()
@@ -4841,7 +5296,7 @@ impl Render for HostCardView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .gap(px(5.))
+                                    .gap(px(4.))
                                     .cursor_pointer()
                                     .text_size(px(11.5))
                                     .font_weight(if active {
@@ -4865,12 +5320,18 @@ impl Render for HostCardView {
                                         this.set_active_tab(HostCardTab::Activity, cx);
                                     }))
                                     .when(has_active_audit && !unreachable, |el| {
-                                        el.child(div().size(px(5.)).rounded_full().bg(live_dot()))
+                                        el.child(div().flex_none().size(px(5.)).rounded_full().bg(live_dot()))
                                     })
-                                    .child("Activity")
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(i18n::t(lang, MsgKey::HostCardTabActivity).into_owned()),
+                                    )
                                     .when(activity_count > 0, |el| {
                                         el.child(
                                             div()
+                                                .flex_none()
                                                 .px(px(4.))
                                                 .rounded(px(RADIUS_XS))
                                                 .bg(if active { bg_card() } else { bg_elevated() })
@@ -4977,7 +5438,7 @@ impl Render for HostCardView {
                                                                             )
                                                                             .text_color(amber_text())
                                                                             .child(
-                                                                                "Annotations Active",
+                                                                                i18n::t(lang, MsgKey::HostCardBannerAnnotationsTitle).into_owned(),
                                                                             ),
                                                                     )
                                                                     .child(
@@ -4989,7 +5450,7 @@ impl Render for HostCardView {
                                                                                 text_secondary(),
                                                                             )
                                                                             .child(
-                                                                                "Click-through support overlay shown on screen",
+                                                                                i18n::t(lang, MsgKey::HostCardBannerAnnotationsSub).into_owned(),
                                                                             ),
                                                                     ),
                                                             )
@@ -5020,10 +5481,11 @@ impl Render for HostCardView {
                                                                             );
                                                                         },
                                                                     ))
+                                                                    .whitespace_nowrap()
                                                                     .text_size(px(11.))
                                                                     .font_weight(FontWeight::MEDIUM)
                                                                     .text_color(text_white())
-                                                                    .child("Clear"),
+                                                                    .child(i18n::t(lang, MsgKey::CommonClear).into_owned()),
                                                             ),
                                                     ),
                                             )
@@ -5070,9 +5532,9 @@ impl Render for HostCardView {
                                                                             )
                                                                             .text_color(amber_text())
                                                                             .child(if locked {
-                                                                                "Privacy Curtain Active · Input Locked"
+                                                                                i18n::t(lang, MsgKey::HostCardBannerCurtainLocked).into_owned()
                                                                             } else {
-                                                                                "Privacy Curtain Active"
+                                                                                i18n::t(lang, MsgKey::HostCardBannerCurtainActive).into_owned()
                                                                             }),
                                                                     )
                                                                     .child(
@@ -5084,7 +5546,7 @@ impl Render for HostCardView {
                                                                                 text_secondary(),
                                                                             )
                                                                             .child(
-                                                                                "Ctrl+Alt+Del or Ctrl+Alt+Esc unlocks locally",
+                                                                                i18n::t(lang, MsgKey::HostCardBannerCurtainSub).into_owned(),
                                                                             ),
                                                                     ),
                                                             )
@@ -5115,10 +5577,11 @@ impl Render for HostCardView {
                                                                             );
                                                                         },
                                                                     ))
+                                                                    .whitespace_nowrap()
                                                                     .text_size(px(11.))
                                                                     .font_weight(FontWeight::MEDIUM)
                                                                     .text_color(text_white())
-                                                                    .child("Disable"),
+                                                                    .child(i18n::t(lang, MsgKey::HostCardBtnDisable).into_owned()),
                                                             ),
                                                     ),
                                             )
@@ -5144,6 +5607,7 @@ impl Render for HostCardView {
                                                             .remaining_secs
                                                             .saturating_sub(delta_secs)
                                                             .max(1);
+                                                        let rem_s = rem.to_string();
                                                         div()
                                                             .w_full()
                                                             .p(px(10.))
@@ -5163,21 +5627,28 @@ impl Render for HostCardView {
                                                                     .gap(px(8.))
                                                                     .child(
                                                                         div()
+                                                                            .min_w_0()
+                                                                            .truncate()
                                                                             .text_size(px(10.))
                                                                             .font_weight(
                                                                                 FontWeight::SEMIBOLD,
                                                                             )
                                                                             .text_color(amber_text())
                                                                             .child(
-                                                                                "INCOMING CONNECTION",
+                                                                                i18n::t(lang, MsgKey::HostCardKnockTitle).into_owned(),
                                                                             ),
                                                                     )
                                                                     .child(
                                                                         div()
+                                                                            .flex_none()
                                                                             .font_family(MONO_FONT)
                                                                             .text_size(px(10.5))
                                                                             .text_color(amber_text())
-                                                                            .child(format!("{rem}s")),
+                                                                            .child(i18n::t_fmt(
+                                                                                lang,
+                                                                                MsgKey::HostCardKnockRemSecs,
+                                                                                &[("sec", &rem_s)],
+                                                                            )),
                                                                     ),
                                                             )
                                                             .child(
@@ -5208,7 +5679,7 @@ impl Render for HostCardView {
                                                                                 format!(
                                                                                     "{} · {}: {}",
                                                                                     peer_ip_display(&k.peer),
-                                                                                    r.short_badge(),
+                                                                                    localized_token_role_short(r, lang),
                                                                                     lbl
                                                                                 )
                                                                             }
@@ -5218,7 +5689,7 @@ impl Render for HostCardView {
                                                                                 format!(
                                                                                     "{} · {}",
                                                                                     peer_ip_display(&k.peer),
-                                                                                    r.label()
+                                                                                    audit::localized_token_role_label(r, lang)
                                                                                 )
                                                                             }
                                                                             _ => peer_ip_display(&k.peer)
@@ -5248,7 +5719,9 @@ impl Render for HostCardView {
                                                                                 kid,
                                                                             ))
                                                                             .flex_1()
+                                                                            .min_w_0()
                                                                             .h(px(26.))
+                                                                            .px(px(6.))
                                                                             .rounded(px(RADIUS_SM))
                                                                             .bg(live_bg())
                                                                             .border_1()
@@ -5281,7 +5754,12 @@ impl Render for HostCardView {
                                                                                 FontWeight::SEMIBOLD,
                                                                             )
                                                                             .text_color(live_text())
-                                                                            .child("Approve"),
+                                                                            .child(
+                                                                                div()
+                                                                                    .min_w_0()
+                                                                                    .truncate()
+                                                                                    .child(i18n::t(lang, MsgKey::CommonApprove).into_owned()),
+                                                                            ),
                                                                     )
                                                                     .child(
                                                                         div()
@@ -5290,7 +5768,9 @@ impl Render for HostCardView {
                                                                                 kid,
                                                                             ))
                                                                             .flex_1()
+                                                                            .min_w_0()
                                                                             .h(px(26.))
+                                                                            .px(px(6.))
                                                                             .rounded(px(RADIUS_SM))
                                                                             .bg(rose_bg())
                                                                             .border_1()
@@ -5321,7 +5801,12 @@ impl Render for HostCardView {
                                                                                 FontWeight::MEDIUM,
                                                                             )
                                                                             .text_color(rose_text())
-                                                                            .child("Deny"),
+                                                                            .child(
+                                                                                div()
+                                                                                    .min_w_0()
+                                                                                    .truncate()
+                                                                                    .child(i18n::t(lang, MsgKey::CommonDeny).into_owned()),
+                                                                            ),
                                                                     ),
                                                             )
                                                     })),
@@ -5344,7 +5829,9 @@ impl Render for HostCardView {
                                                     .items_center()
                                                     .justify_between()
                                                     .gap(px(8.))
-                                                    .child(section_eyebrow("CONNECTION"))
+                                                    .child(section_eyebrow(
+                                                        i18n::t(lang, MsgKey::HostCardSecConnection).into_owned(),
+                                                    ))
                                                     .child(
                                                         div()
                                                             .id("copy-pairing-link-btn")
@@ -5393,6 +5880,7 @@ impl Render for HostCardView {
                                                             })
                                                             .child(
                                                                 div()
+                                                                    .whitespace_nowrap()
                                                                     .text_size(px(11.))
                                                                     .font_weight(FontWeight::MEDIUM)
                                                                     .text_color(if copied_link {
@@ -5401,9 +5889,9 @@ impl Render for HostCardView {
                                                                         text_primary()
                                                                     })
                                                                     .child(if copied_link {
-                                                                        "Copied link"
+                                                                        i18n::t(lang, MsgKey::HostCardCopiedLink).into_owned()
                                                                     } else {
-                                                                        "Copy pairing link"
+                                                                        i18n::t(lang, MsgKey::HostCardCopyPairingLink).into_owned()
                                                                     }),
                                                             ),
                                                     ),
@@ -5419,7 +5907,7 @@ impl Render for HostCardView {
                                                         div()
                                                             .text_size(px(11.5))
                                                             .text_color(text_secondary())
-                                                            .child("Host address"),
+                                                            .child(i18n::t(lang, MsgKey::HostCardFieldHostAddress).into_owned()),
                                                     )
                                                     .child(
                                                         div()
@@ -5460,7 +5948,7 @@ impl Render for HostCardView {
                                                                     this.copy_field(
                                                                         CopiedField::Address,
                                                                         a,
-                                                                        "host address",
+                                                                        MsgKey::HostCardCopyFieldHostAddress,
                                                                         cx,
                                                                     );
                                                                 }),
@@ -5478,7 +5966,7 @@ impl Render for HostCardView {
                                                         div()
                                                             .text_size(px(11.5))
                                                             .text_color(text_secondary())
-                                                            .child("Access token"),
+                                                            .child(i18n::t(lang, MsgKey::HostCardFieldAccessToken).into_owned()),
                                                     )
                                                     .child(
                                                         div()
@@ -5548,7 +6036,7 @@ impl Render for HostCardView {
                                                                                 this.copy_field(
                                                                                     CopiedField::Token,
                                                                                     t,
-                                                                                    "access token",
+                                                                                    MsgKey::HostCardCopyFieldAccessToken,
                                                                                     cx,
                                                                                 );
                                                                             },
@@ -5587,9 +6075,13 @@ impl Render for HostCardView {
                                                     .flex()
                                                     .items_center()
                                                     .justify_between()
-                                                    .child(section_eyebrow("SESSION PERMISSIONS"))
+                                                    .gap(px(8.))
+                                                    .child(section_eyebrow(
+                                                        i18n::t(lang, MsgKey::HostCardSecPermissions).into_owned(),
+                                                    ))
                                                     .child(
                                                         div()
+                                                            .flex_none()
                                                             .text_size(px(11.))
                                                             .text_color(if unreachable {
                                                                 amber_text()
@@ -5597,20 +6089,20 @@ impl Render for HostCardView {
                                                                 text_muted()
                                                             })
                                                             .child(if unreachable {
-                                                                "Service offline"
+                                                                i18n::t(lang, MsgKey::HostCardPermServiceOffline).into_owned()
                                                             } else {
-                                                                "Live controls"
+                                                                i18n::t(lang, MsgKey::HostCardPermLiveControls).into_owned()
                                                             }),
                                                     ),
                                             )
                                             .child(perm_row(
                                                 "perm-input",
                                                 IconName::SquareTerminal,
-                                                "Remote input",
+                                                i18n::t(lang, MsgKey::HostCardPermInput).into_owned(),
                                                 if allow_input {
-                                                    "Allowed"
+                                                    i18n::t(lang, MsgKey::HostCardPermStatusAllowed).into_owned()
                                                 } else {
-                                                    "View-only"
+                                                    i18n::t(lang, MsgKey::HostCardPermStatusViewOnly).into_owned()
                                                 },
                                                 allow_input,
                                                 false,
@@ -5625,11 +6117,11 @@ impl Render for HostCardView {
                                             .child(perm_row(
                                                 "perm-clip",
                                                 HostIcon::Clipboard,
-                                                "Clipboard",
+                                                i18n::t(lang, MsgKey::HostCardPermClipboard).into_owned(),
                                                 if allow_clipboard {
-                                                    "Synced"
+                                                    i18n::t(lang, MsgKey::HostCardPermStatusSynced).into_owned()
                                                 } else {
-                                                    "Blocked"
+                                                    i18n::t(lang, MsgKey::HostCardPermStatusBlocked).into_owned()
                                                 },
                                                 allow_clipboard,
                                                 false,
@@ -5644,11 +6136,11 @@ impl Render for HostCardView {
                                             .child(perm_row(
                                                 "perm-files",
                                                 HostIcon::FileUp,
-                                                "File transfer",
+                                                i18n::t(lang, MsgKey::HostCardPermFiles).into_owned(),
                                                 if allow_files {
-                                                    "Allowed"
+                                                    i18n::t(lang, MsgKey::HostCardPermStatusAllowed).into_owned()
                                                 } else {
-                                                    "Blocked"
+                                                    i18n::t(lang, MsgKey::HostCardPermStatusBlocked).into_owned()
                                                 },
                                                 allow_files,
                                                 false,
@@ -5665,16 +6157,16 @@ impl Render for HostCardView {
                                                     self.service_lacks_audio_ipc();
                                                 let (audio_status, audio_active, audio_warn) =
                                                     if audio_ipc_unsupported {
-                                                        ("Update service", false, true)
+                                                        (i18n::t(lang, MsgKey::HostCardPermStatusUpdateService).into_owned(), false, true)
                                                     } else if allow_audio {
-                                                        ("Allowed", true, false)
+                                                        (i18n::t(lang, MsgKey::HostCardPermStatusAllowed).into_owned(), true, false)
                                                     } else {
-                                                        ("Blocked", false, false)
+                                                        (i18n::t(lang, MsgKey::HostCardPermStatusBlocked).into_owned(), false, false)
                                                     };
                                                 perm_row(
                                                     "perm-audio",
                                                     HostIcon::Volume2,
-                                                    "System audio",
+                                                    i18n::t(lang, MsgKey::HostCardPermAudio).into_owned(),
                                                     audio_status,
                                                     audio_active,
                                                     audio_warn,
@@ -5692,16 +6184,16 @@ impl Render for HostCardView {
                                                     self.service_lacks_ui_automation_ipc();
                                                 let (uia_status, uia_active, uia_warn) =
                                                     if uia_ipc_unsupported {
-                                                        ("Update service", false, true)
+                                                        (i18n::t(lang, MsgKey::HostCardPermStatusUpdateService).into_owned(), false, true)
                                                     } else if allow_ui_automation {
-                                                        ("Allowed", true, false)
+                                                        (i18n::t(lang, MsgKey::HostCardPermStatusAllowed).into_owned(), true, false)
                                                     } else {
-                                                        ("Blocked", false, false)
+                                                        (i18n::t(lang, MsgKey::HostCardPermStatusBlocked).into_owned(), false, false)
                                                     };
                                                 perm_row(
                                                     "perm-uia",
                                                     HostIcon::ScanSearch,
-                                                    "UI inspection",
+                                                    i18n::t(lang, MsgKey::HostCardPermUia).into_owned(),
                                                     uia_status,
                                                     uia_active,
                                                     uia_warn,
@@ -5717,11 +6209,11 @@ impl Render for HostCardView {
                                             .child(perm_row(
                                                 "perm-screen",
                                                 HostIcon::Monitor,
-                                                "Screen capture",
+                                                i18n::t(lang, MsgKey::HostCardPermScreen).into_owned(),
                                                 if pause_screen {
-                                                    "Paused"
+                                                    i18n::t(lang, MsgKey::HostCardPermStatusPaused).into_owned()
                                                 } else {
-                                                    "Streaming"
+                                                    i18n::t(lang, MsgKey::HostCardPermStatusStreaming).into_owned()
                                                 },
                                                 !pause_screen,
                                                 pause_screen,
@@ -5747,7 +6239,9 @@ impl Render for HostCardView {
                                             .child(
                                                 div()
                                                     .pb(px(1.))
-                                                    .child(section_eyebrow("HOST DETAILS")),
+                                                    .child(section_eyebrow(
+                                                        i18n::t(lang, MsgKey::HostCardSecDetails).into_owned(),
+                                                    )),
                                             )
                                             // Privilege row (with inline Install/Start link when standalone or stopped)
                                             .child(self.render_privilege_row(
@@ -5768,7 +6262,7 @@ impl Render for HostCardView {
                                                             .flex_none()
                                                             .text_size(px(12.))
                                                             .text_color(text_muted())
-                                                            .child("Display"),
+                                                            .child(i18n::t(lang, MsgKey::HostCardFieldDisplay).into_owned()),
                                                     )
                                                     .child(
                                                         div()
@@ -5792,7 +6286,7 @@ impl Render for HostCardView {
                                                             .flex_none()
                                                             .text_size(px(12.))
                                                             .text_color(text_muted())
-                                                            .child("TLS SHA-256"),
+                                                            .child(i18n::t(lang, MsgKey::HostCardFieldTlsSha256).into_owned()),
                                                     )
                                                     .child(
                                                         div()
@@ -5824,7 +6318,7 @@ impl Render for HostCardView {
                                                                     this.copy_field(
                                                                         CopiedField::Fingerprint,
                                                                         fp,
-                                                                        "TLS fingerprint",
+                                                                        MsgKey::HostCardCopyFieldTlsFingerprint,
                                                                         cx,
                                                                     );
                                                                 }),
@@ -5842,6 +6336,7 @@ impl Render for HostCardView {
                                                         div()
                                                             .id("open-transfers-btn")
                                                             .flex_1()
+                                                            .min_w_0()
                                                             .h(px(30.))
                                                             .px(px(10.))
                                                             .rounded(px(RADIUS_SM))
@@ -5865,21 +6360,24 @@ impl Render for HostCardView {
                                                             .child(
                                                                 Icon::new(IconName::FolderOpen)
                                                                     .size(px(13.))
+                                                                    .flex_none()
                                                                     .text_color(text_secondary()),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .whitespace_nowrap()
+                                                                    .min_w_0()
+                                                                    .truncate()
                                                                     .text_size(px(12.))
                                                                     .font_weight(FontWeight::MEDIUM)
                                                                     .text_color(text_primary())
-                                                                    .child("Transfers folder"),
+                                                                    .child(i18n::t(lang, MsgKey::HostCardBtnTransfersFolder).into_owned()),
                                                             ),
                                                     )
                                                     .child(
                                                         div()
                                                             .id("open-log-btn")
                                                             .flex_1()
+                                                            .min_w_0()
                                                             .h(px(30.))
                                                             .px(px(10.))
                                                             .rounded(px(RADIUS_SM))
@@ -5903,15 +6401,17 @@ impl Render for HostCardView {
                                                             .child(
                                                                 Icon::new(HostIcon::FileText)
                                                                     .size(px(13.))
+                                                                    .flex_none()
                                                                     .text_color(text_secondary()),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .whitespace_nowrap()
+                                                                    .min_w_0()
+                                                                    .truncate()
                                                                     .text_size(px(12.))
                                                                     .font_weight(FontWeight::MEDIUM)
                                                                     .text_color(text_primary())
-                                                                    .child("Host log"),
+                                                                    .child(i18n::t(lang, MsgKey::HostCardBtnHostLog).into_owned()),
                                                             ),
                                                     )
                                                     .child(
@@ -5977,7 +6477,7 @@ impl Render for HostCardView {
                                                                             FontWeight::MEDIUM,
                                                                         )
                                                                         .text_color(rose_text())
-                                                                        .child("Clear?"),
+                                                                        .child(i18n::t(lang, MsgKey::HostCardBtnClearConfirm).into_owned()),
                                                                 )
                                                             }),
                                                     ),
@@ -6007,6 +6507,7 @@ impl Render for HostCardView {
                                 .id("disconnect-all-btn")
                                 .w_full()
                                 .h(px(32.))
+                                .px(px(10.))
                                 .rounded(px(RADIUS_SM))
                                 .bg(rose_bg())
                                 .border_1()
@@ -6023,20 +6524,26 @@ impl Render for HostCardView {
                                 .child(
                                     Icon::new(HostIcon::Unplug)
                                         .size(px(13.5))
+                                        .flex_none()
                                         .text_color(rose_text()),
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rose_text())
                                         .child(if self.snapshot.clients.len() > 1 {
-                                            format!(
-                                                "Disconnect all ({})",
-                                                self.snapshot.clients.len()
+                                            i18n::t_plural(
+                                                lang,
+                                                MsgKey::HostCardBtnDisconnectAll,
+                                                self.snapshot.clients.len() as u64,
+                                                &[],
                                             )
                                         } else {
-                                            "Disconnect client".to_string()
+                                            i18n::t(lang, MsgKey::HostCardBtnDisconnectClient)
+                                                .into_owned()
                                         }),
                                 ),
                         )
@@ -6070,7 +6577,12 @@ impl Render for HostCardView {
                                             .size(px(12.))
                                             .text_color(text_dim()),
                                     )
-                                    .child(div().text_size(px(12.)).child("Hide to tray")),
+                                    .child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .text_size(px(12.))
+                                            .child(i18n::t(lang, MsgKey::HostCardBtnHideToTray).into_owned()),
+                                    ),
                             )
                             .child(
                                 div()
@@ -6219,6 +6731,7 @@ impl HostCardView {
         unreachable: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.resolved_language;
         let attended_ipc_unsupported = self.service_lacks_attended_support_ipc();
         let allowed = !attended_ipc_unsupported && self.snapshot.allow_attended_support;
         let has_client = self.has_human_client();
@@ -6261,7 +6774,7 @@ impl HostCardView {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(text_white())
-                                    .child("Attended Support Chat"),
+                                    .child(i18n::t(lang, MsgKey::HostCardChatTitle).into_owned()),
                             )
                             .child(
                                 div()
@@ -6274,13 +6787,13 @@ impl HostCardView {
                                         text_dim()
                                     })
                                     .child(if attended_ipc_unsupported {
-                                        "Update SYSTEM service to v0.1.27+ to enable Host Chat"
+                                        i18n::t(lang, MsgKey::HostCardChatSubUpgrade).into_owned()
                                     } else if !allowed {
-                                        "Disabled in Settings · ephemeral, never written to disk"
+                                        i18n::t(lang, MsgKey::HostCardChatSubDisabled).into_owned()
                                     } else if has_client {
-                                        "Live session · messages stay in RAM only"
+                                        i18n::t(lang, MsgKey::HostCardChatSubLive).into_owned()
                                     } else {
-                                        "Waiting for a connected human client · RAM only"
+                                        i18n::t(lang, MsgKey::HostCardChatSubWaiting).into_owned()
                                     }),
                             ),
                     )
@@ -6307,9 +6820,10 @@ impl HostCardView {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.clear_support_chat(cx);
                                 }))
+                                .whitespace_nowrap()
                                 .text_size(px(11.))
                                 .text_color(text_secondary())
-                                .child("Clear"),
+                                .child(i18n::t(lang, MsgKey::CommonClear).into_owned()),
                         )
                     }),
             )
@@ -6343,14 +6857,16 @@ impl HostCardView {
                                             .text_size(px(12.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(amber_text())
-                                            .child("SYSTEM service update required"),
+                                            .text_center()
+                                            .child(i18n::t(lang, MsgKey::HostCardChatEmptyUpgradeTitle).into_owned()),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.))
                                             .text_color(text_dim())
+                                            .text_center()
                                             .child(
-                                                "Update VersyxDeskHost to v0.1.27+ for Attended Support chat & annotations.",
+                                                i18n::t(lang, MsgKey::HostCardChatEmptyUpgradeDesc).into_owned(),
                                             ),
                                     )
                                     .into_any_element()
@@ -6368,14 +6884,16 @@ impl HostCardView {
                                             .text_size(px(12.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(text_secondary())
-                                            .child("No chat messages yet"),
+                                            .text_center()
+                                            .child(i18n::t(lang, MsgKey::HostCardChatEmptyTitle).into_owned()),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.))
                                             .text_color(text_dim())
+                                            .text_center()
                                             .child(
-                                                "Chat with the connected VersyxDesk operator here.",
+                                                i18n::t(lang, MsgKey::HostCardChatEmptyDesc).into_owned(),
                                             ),
                                     )
                                     .into_any_element()
@@ -6445,7 +6963,7 @@ impl HostCardView {
                                                                         amber_text()
                                                                     })
                                                                     .child(if is_host {
-                                                                        "You (Host)".to_string()
+                                                                        i18n::t(lang, MsgKey::HostCardChatSenderYouHost).into_owned()
                                                                     } else {
                                                                         m.sender_name
                                                                     }),
@@ -6519,6 +7037,7 @@ impl HostCardView {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .whitespace_nowrap()
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if can_send { text_white() } else { text_dim() })
@@ -6529,7 +7048,7 @@ impl HostCardView {
                                         this.send_support_chat(window, cx);
                                     }))
                             })
-                            .child("Send"),
+                            .child(i18n::t(lang, MsgKey::CommonSend).into_owned()),
                     ),
             )
     }
@@ -6540,6 +7059,7 @@ impl HostCardView {
         unreachable: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.resolved_language;
         let entries = &self.snapshot.recent_sessions;
         let lacks_audit_ipc = self.service_lacks_m8_audit_ipc();
         let can_copy = !lacks_audit_ipc && !entries.is_empty();
@@ -6551,16 +7071,17 @@ impl HostCardView {
         let copied_audit = matches!(self.copied, Some((CopiedField::AuditSummary, _)));
 
         let subtitle = if lacks_audit_ipc {
-            "Requires SYSTEM service v0.1.16+".to_string()
+            i18n::t(lang, MsgKey::HostCardActivitySubUpgrade).into_owned()
         } else if unreachable {
-            "Service offline · last snapshot".to_string()
+            i18n::t(lang, MsgKey::HostCardActivitySubOffline).into_owned()
         } else if entries.is_empty() {
-            "Persisted locally · latest 50 sessions".to_string()
+            i18n::t(lang, MsgKey::HostCardActivitySubEmpty).into_owned()
         } else {
-            let n = entries.len();
-            format!(
-                "Showing {n} recent {} · persisted locally",
-                if n == 1 { "event" } else { "events" }
+            i18n::t_plural(
+                lang,
+                MsgKey::HostCardActivitySubCount,
+                entries.len() as u64,
+                &[],
             )
         };
 
@@ -6591,7 +7112,9 @@ impl HostCardView {
                             .flex()
                             .flex_col()
                             .gap(px(1.))
-                            .child(section_eyebrow("SESSION ACTIVITY"))
+                            .child(section_eyebrow(
+                                i18n::t(lang, MsgKey::HostCardActivityHeader).into_owned(),
+                            ))
                             .child(
                                 div()
                                     .w_full()
@@ -6659,6 +7182,7 @@ impl HostCardView {
                                     )
                                     .child(
                                         div()
+                                            .whitespace_nowrap()
                                             .text_size(px(11.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(if copied_audit {
@@ -6668,7 +7192,11 @@ impl HostCardView {
                                             } else {
                                                 text_dim()
                                             })
-                                            .child(if copied_audit { "Copied" } else { "Copy" }),
+                                            .child(if copied_audit {
+                                                i18n::t(lang, MsgKey::CommonCopied).into_owned()
+                                            } else {
+                                                i18n::t(lang, MsgKey::CommonCopy).into_owned()
+                                            }),
                                     ),
                             )
                             // Two-click Clear History button
@@ -6715,6 +7243,7 @@ impl HostCardView {
                                     )
                                     .child(
                                         div()
+                                            .whitespace_nowrap()
                                             .text_size(px(11.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(if clear_armed {
@@ -6725,9 +7254,9 @@ impl HostCardView {
                                                 text_dim()
                                             })
                                             .child(if clear_armed {
-                                                "Confirm?"
+                                                i18n::t(lang, MsgKey::CommonConfirmQuestion).into_owned()
                                             } else {
-                                                "Clear"
+                                                i18n::t(lang, MsgKey::CommonClear).into_owned()
                                             }),
                                     ),
                             ),
@@ -6772,13 +7301,13 @@ impl HostCardView {
                                                         .text_size(px(12.))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(amber_text())
-                                                        .child("Service update required"),
+                                                        .child(i18n::t(lang, MsgKey::HostCardActivityUpgradeTitle).into_owned()),
                                                 )
                                                 .child(
                                                     div()
                                                         .text_size(px(11.5))
                                                         .text_color(text_secondary())
-                                                        .child("The running SYSTEM service predates v0.1.16 and does not expose session history yet."),
+                                                        .child(i18n::t(lang, MsgKey::HostCardActivityUpgradeDesc).into_owned()),
                                                 )
                                                 .child({
                                                     let has_mismatch =
@@ -6790,12 +7319,12 @@ impl HostCardView {
                                                         if self.service_busy
                                                             == Some(ServiceBusyOp::Upgrading)
                                                         {
-                                                            "Upgrading…"
+                                                            i18n::t(lang, MsgKey::HostCardActivityBtnUpgrading).into_owned()
                                                         } else {
-                                                            "Upgrade service"
+                                                            i18n::t(lang, MsgKey::HostUpdateBannerUpgradeService).into_owned()
                                                         }
                                                     } else {
-                                                        "Open updates"
+                                                        i18n::t(lang, MsgKey::HostCardActivityBtnOpenUpdates).into_owned()
                                                     };
                                                     div()
                                                         .mt(px(2.))
@@ -6831,6 +7360,7 @@ impl HostCardView {
                                                                             },
                                                                         ))
                                                                 })
+                                                                .whitespace_nowrap()
                                                                 .text_size(px(11.))
                                                                 .font_weight(FontWeight::MEDIUM)
                                                                 .text_color(if busy_disabled {
@@ -6867,20 +7397,21 @@ impl HostCardView {
                                                         .text_size(px(12.5))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(text_primary())
-                                                        .child("No recent remote sessions yet"),
+                                                        .text_center()
+                                                        .child(i18n::t(lang, MsgKey::HostCardActivityEmptyTitle).into_owned()),
                                                 )
                                                 .child(
                                                     div()
                                                         .text_size(px(11.5))
                                                         .text_color(text_muted())
                                                         .text_center()
-                                                        .child("Connections, file transfers, remote power actions, and failed login attempts will appear here."),
+                                                        .child(i18n::t(lang, MsgKey::HostCardActivityEmptyDesc).into_owned()),
                                                 ),
                                         )
                                     })
                                     .when(!lacks_audit_ipc && !entries.is_empty(), |col| {
                                         col.children(entries.iter().map(|entry| {
-                                            render_audit_entry_card(entry, delta_secs, unreachable)
+                                            render_audit_entry_card(entry, delta_secs, unreachable, lang)
                                         }))
                                     }),
                             ),
@@ -6894,6 +7425,7 @@ impl HostCardView {
         unreachable: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.resolved_language;
         let lacks_access_ipc = self.service_lacks_m10_access_ipc();
         let tokens: Vec<ScopedTokenDto> = if unreachable {
             Vec::new()
@@ -6910,15 +7442,16 @@ impl HostCardView {
             .copied
             .is_some_and(|(f, _)| f == CopiedField::PairingLink);
         let subtitle = if unreachable {
-            "Host service unavailable".to_string()
+            i18n::t(lang, MsgKey::HostCardAccessSubOffline).into_owned()
         } else if lacks_access_ipc {
-            "Upgrade SYSTEM service to v0.1.22+ for scoped tokens".to_string()
+            i18n::t(lang, MsgKey::HostCardAccessSubUpgrade).into_owned()
         } else {
-            format!(
-                "{} / {} scoped token{} · DPAPI protected",
-                tokens.len(),
-                MAX_SCOPED_TOKENS,
-                if tokens.len() == 1 { "" } else { "s" }
+            let max_s = MAX_SCOPED_TOKENS.to_string();
+            i18n::t_plural(
+                lang,
+                MsgKey::HostCardAccessSubCount,
+                tokens.len() as u64,
+                &[("max", &max_s)],
             )
         };
 
@@ -6949,7 +7482,9 @@ impl HostCardView {
                             .flex()
                             .flex_col()
                             .gap(px(1.))
-                            .child(section_eyebrow("SCOPED ACCESS & GUEST LINKS"))
+                            .child(section_eyebrow(
+                                i18n::t(lang, MsgKey::HostCardAccessHeader).into_owned(),
+                            ))
                             .child(
                                 div()
                                     .w_full()
@@ -6994,6 +7529,7 @@ impl HostCardView {
                                         cx.notify();
                                     }))
                             })
+                            .whitespace_nowrap()
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if can_create {
@@ -7002,9 +7538,9 @@ impl HostCardView {
                                 text_dim()
                             })
                             .child(if self.new_token_open {
-                                "Cancel"
+                                i18n::t(lang, MsgKey::CommonCancel).into_owned()
                             } else {
-                                "+ New Link"
+                                i18n::t(lang, MsgKey::HostCardAccessBtnNewLink).into_owned()
                             }),
                     ),
             )
@@ -7047,13 +7583,13 @@ impl HostCardView {
                                                         .text_size(px(12.))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(amber_text())
-                                                        .child("Service upgrade required"),
+                                                        .child(i18n::t(lang, MsgKey::HostCardAccessUpgradeTitle).into_owned()),
                                                 )
                                                 .child(
                                                     div()
                                                         .text_size(px(11.5))
                                                         .text_color(text_secondary())
-                                                        .child("Upgrade the SYSTEM service to v0.1.22+ to manage scoped tokens and expiring guest links."),
+                                                        .child(i18n::t(lang, MsgKey::HostCardAccessUpgradeDesc).into_owned()),
                                                 ),
                                         )
                                     })
@@ -7080,7 +7616,7 @@ impl HostCardView {
                                                         .text_size(px(11.5))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(text_white())
-                                                        .child("Create Scoped Token / Guest Link"),
+                                                        .child(i18n::t(lang, MsgKey::HostCardAccessCreateTitle).into_owned()),
                                                 )
                                                 .child(
                                                     <Input as gpui::Styled>::h(
@@ -7100,7 +7636,7 @@ impl HostCardView {
                                                             div()
                                                                 .text_size(px(10.5))
                                                                 .text_color(text_muted())
-                                                                .child("Access preset"),
+                                                                .child(i18n::t(lang, MsgKey::HostCardAccessPresetLabel).into_owned()),
                                                         )
                                                         .child(
                                                             div()
@@ -7109,16 +7645,18 @@ impl HostCardView {
                                                                 .items_center()
                                                                 .gap(px(4.))
                                                                 .children([
-                                                                    (TokenRole::ViewOnly, "View-Only"),
-                                                                    (TokenRole::SupportGuest, "Support"),
-                                                                    (TokenRole::AiAgent, "AI Agent"),
-                                                                    (TokenRole::Custom, "Custom"),
-                                                                ].into_iter().enumerate().map(|(ix, (r, lbl))| {
+                                                                    (TokenRole::ViewOnly, MsgKey::CommonTokenRoleViewOnly),
+                                                                    (TokenRole::SupportGuest, MsgKey::HostCardAccessPresetSupport),
+                                                                    (TokenRole::AiAgent, MsgKey::CommonTokenRoleAiAgent),
+                                                                    (TokenRole::Custom, MsgKey::CommonTokenRoleCustom),
+                                                                ].into_iter().enumerate().map(|(ix, (r, key))| {
                                                                     let sel = role == r;
                                                                     div()
                                                                         .id(("tok-role-pill", ix))
                                                                         .flex_1()
+                                                                        .min_w_0()
                                                                         .h(px(23.))
+                                                                        .px(px(3.))
                                                                         .rounded(px(RADIUS_XS))
                                                                         .bg(if sel { bg_selected() } else { bg_field() })
                                                                         .border_1()
@@ -7134,7 +7672,12 @@ impl HostCardView {
                                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                                             this.set_new_token_role(r, cx);
                                                                         }))
-                                                                        .child(lbl)
+                                                                        .child(
+                                                                            div()
+                                                                                .min_w_0()
+                                                                                .truncate()
+                                                                                .child(i18n::t(lang, key).into_owned()),
+                                                                        )
                                                                 })),
                                                         ),
                                                 )
@@ -7149,7 +7692,7 @@ impl HostCardView {
                                                             div()
                                                                 .text_size(px(10.5))
                                                                 .text_color(text_muted())
-                                                                .child("Expires after"),
+                                                                .child(i18n::t(lang, MsgKey::HostCardAccessExpiresLabel).into_owned()),
                                                         )
                                                         .child(
                                                             div()
@@ -7158,17 +7701,19 @@ impl HostCardView {
                                                                 .items_center()
                                                                 .gap(px(4.))
                                                                 .children([
-                                                                    (Some(15u64), "15m"),
-                                                                    (Some(60), "1h"),
-                                                                    (Some(240), "4h"),
-                                                                    (Some(1440), "24h"),
-                                                                    (None, "Never"),
+                                                                    (Some(15u64), i18n::t_fmt(lang, MsgKey::HostCardAccessDurMins, &[("n", "15")])),
+                                                                    (Some(60), i18n::t_fmt(lang, MsgKey::HostCardAccessDurHours, &[("n", "1")])),
+                                                                    (Some(240), i18n::t_fmt(lang, MsgKey::HostCardAccessDurHours, &[("n", "4")])),
+                                                                    (Some(1440), i18n::t_fmt(lang, MsgKey::HostCardAccessDurHours, &[("n", "24")])),
+                                                                    (None, i18n::t(lang, MsgKey::HostCardAccessExpiresNever).into_owned()),
                                                                 ].into_iter().enumerate().map(|(ix, (mins, lbl))| {
                                                                     let sel = ttl == mins;
                                                                     div()
                                                                         .id(("tok-ttl-pill", ix))
                                                                         .flex_1()
+                                                                        .min_w_0()
                                                                         .h(px(23.))
+                                                                        .px(px(3.))
                                                                         .rounded(px(RADIUS_XS))
                                                                         .bg(if sel { bg_selected() } else { bg_field() })
                                                                         .border_1()
@@ -7185,7 +7730,7 @@ impl HostCardView {
                                                                             this.new_token_ttl_minutes = mins;
                                                                             cx.notify();
                                                                         }))
-                                                                        .child(lbl)
+                                                                        .child(div().min_w_0().truncate().child(lbl))
                                                                 })),
                                                         ),
                                                 )
@@ -7198,7 +7743,7 @@ impl HostCardView {
                                                         .gap(px(6.))
                                                         .child(access_mini_toggle(
                                                             "tok-single-use",
-                                                            "Single-use",
+                                                            i18n::t(lang, MsgKey::HostCardAccessOptSingleUse).into_owned(),
                                                             single_use,
                                                             cx.listener(|this, _, _, cx| {
                                                                 this.new_token_single_use = !this.new_token_single_use;
@@ -7207,7 +7752,7 @@ impl HostCardView {
                                                         ))
                                                         .child(access_mini_toggle(
                                                             "tok-req-knock",
-                                                            "Require Knock",
+                                                            i18n::t(lang, MsgKey::HostCardAccessOptRequireKnock).into_owned(),
                                                             perms.require_approval,
                                                             cx.listener(|this, _, _, cx| {
                                                                 this.new_token_perms.require_approval = !this.new_token_perms.require_approval;
@@ -7234,9 +7779,9 @@ impl HostCardView {
                                                                     .flex()
                                                                     .items_center()
                                                                     .gap(px(4.))
-                                                                    .child(access_mini_toggle("cp-in", "Input", perms.allow_input, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_input = !this.new_token_perms.allow_input; cx.notify(); })))
-                                                                    .child(access_mini_toggle("cp-cb", "Clipboard", perms.allow_clipboard, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_clipboard = !this.new_token_perms.allow_clipboard; cx.notify(); })))
-                                                                    .child(access_mini_toggle("cp-fl", "Files", perms.allow_files, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_files = !this.new_token_perms.allow_files; cx.notify(); }))),
+                                                                    .child(access_mini_toggle("cp-in", i18n::t(lang, MsgKey::HostCardCapInput).into_owned(), perms.allow_input, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_input = !this.new_token_perms.allow_input; cx.notify(); })))
+                                                                    .child(access_mini_toggle("cp-cb", i18n::t(lang, MsgKey::HostCardPermClipboard).into_owned(), perms.allow_clipboard, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_clipboard = !this.new_token_perms.allow_clipboard; cx.notify(); })))
+                                                                    .child(access_mini_toggle("cp-fl", i18n::t(lang, MsgKey::HostCardCapFiles).into_owned(), perms.allow_files, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_files = !this.new_token_perms.allow_files; cx.notify(); }))),
                                                             )
                                                             .child(
                                                                 div()
@@ -7244,9 +7789,9 @@ impl HostCardView {
                                                                     .flex()
                                                                     .items_center()
                                                                     .gap(px(4.))
-                                                                    .child(access_mini_toggle("cp-au", "Audio", perms.allow_audio, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_audio = !this.new_token_perms.allow_audio; cx.notify(); })))
-                                                                    .child(access_mini_toggle("cp-ui", "UI Auto", perms.allow_ui_automation, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_ui_automation = !this.new_token_perms.allow_ui_automation; cx.notify(); })))
-                                                                    .child(access_mini_toggle("cp-dr", "Display", perms.allow_display_resize, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_display_resize = !this.new_token_perms.allow_display_resize; cx.notify(); }))),
+                                                                    .child(access_mini_toggle("cp-au", i18n::t(lang, MsgKey::HostCardCapAudio).into_owned(), perms.allow_audio, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_audio = !this.new_token_perms.allow_audio; cx.notify(); })))
+                                                                    .child(access_mini_toggle("cp-ui", i18n::t(lang, MsgKey::HostCardCapUia).into_owned(), perms.allow_ui_automation, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_ui_automation = !this.new_token_perms.allow_ui_automation; cx.notify(); })))
+                                                                    .child(access_mini_toggle("cp-dr", i18n::t(lang, MsgKey::HostCardFieldDisplay).into_owned(), perms.allow_display_resize, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_display_resize = !this.new_token_perms.allow_display_resize; cx.notify(); }))),
                                                             )
                                                             .child(
                                                                 div()
@@ -7254,8 +7799,8 @@ impl HostCardView {
                                                                     .flex()
                                                                     .items_center()
                                                                     .gap(px(4.))
-                                                                    .child(access_mini_toggle("cp-pc", "Curtain", perms.allow_privacy_curtain, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_privacy_curtain = !this.new_token_perms.allow_privacy_curtain; cx.notify(); })))
-                                                                    .child(access_mini_toggle("cp-pw", "Power", perms.allow_power_actions, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_power_actions = !this.new_token_perms.allow_power_actions; cx.notify(); }))),
+                                                                    .child(access_mini_toggle("cp-pc", i18n::t(lang, MsgKey::HostCardCapCurtain).into_owned(), perms.allow_privacy_curtain, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_privacy_curtain = !this.new_token_perms.allow_privacy_curtain; cx.notify(); })))
+                                                                    .child(access_mini_toggle("cp-pw", i18n::t(lang, MsgKey::HostCardCapPower).into_owned(), perms.allow_power_actions, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_power_actions = !this.new_token_perms.allow_power_actions; cx.notify(); }))),
                                                             ),
                                                     )
                                                 })
@@ -7265,6 +7810,7 @@ impl HostCardView {
                                                         .id("tok-create-submit")
                                                         .w_full()
                                                         .h(px(28.))
+                                                        .px(px(8.))
                                                         .rounded(px(RADIUS_SM))
                                                         .bg(if busy { bg_elevated() } else { live_bg() })
                                                         .border_1()
@@ -7287,11 +7833,16 @@ impl HostCardView {
                                                         .text_size(px(11.5))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(if busy { text_dim() } else { live_text() })
-                                                        .child(if busy {
-                                                            "Creating…"
-                                                        } else {
-                                                            "Create & Copy Pairing Link"
-                                                        }),
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .child(if busy {
+                                                                    i18n::t(lang, MsgKey::HostCardAccessBtnCreating).into_owned()
+                                                                } else {
+                                                                    i18n::t(lang, MsgKey::HostCardAccessBtnCreateCopy).into_owned()
+                                                                }),
+                                                        ),
                                                 ),
                                         )
                                     })
@@ -7303,13 +7854,15 @@ impl HostCardView {
                                                 .flex()
                                                 .flex_col()
                                                 .gap(px(5.))
-                                                .child(section_eyebrow("CONNECTED CLIENTS"))
+                                                .child(section_eyebrow(
+                                                    i18n::t(lang, MsgKey::HostCardAccessSecClients).into_owned(),
+                                                ))
                                                 .children(clients.into_iter().map(|c| {
                                                     let cid = c.id;
-                                                    let role_badge = match (&c.token_role, c.token_label.as_deref()) {
-                                                        (TokenRole::Owner, _) => "Owner".to_string(),
-                                                        (r, Some(lbl)) => format!("{} · {lbl}", r.short_badge()),
-                                                        (r, None) => r.label().to_string(),
+                                                    let role_badge = match (c.token_role, c.token_label.as_deref()) {
+                                                        (TokenRole::Owner, _) => i18n::t(lang, MsgKey::CommonTokenRoleOwner).into_owned(),
+                                                        (r, Some(lbl)) => format!("{} · {lbl}", localized_token_role_short(r, lang)),
+                                                        (r, None) => audit::localized_token_role_label(r, lang).into_owned(),
                                                     };
                                                     let elapsed = format_elapsed_secs(
                                                         c.connected_secs.saturating_add(delta_secs),
@@ -7384,10 +7937,11 @@ impl HostCardView {
                                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                                     this.disconnect_single_client(cid, cx);
                                                                 }))
+                                                                .whitespace_nowrap()
                                                                 .text_size(px(10.5))
                                                                 .font_weight(FontWeight::MEDIUM)
                                                                 .text_color(rose_text())
-                                                                .child("Kick"),
+                                                                .child(i18n::t(lang, MsgKey::HostCardAccessBtnKick).into_owned()),
                                                         )
                                                 })),
                                         )
@@ -7400,7 +7954,9 @@ impl HostCardView {
                                                 .flex()
                                                 .flex_col()
                                                 .gap(px(6.))
-                                                .child(section_eyebrow("ACTIVE SCOPED TOKENS"))
+                                                .child(section_eyebrow(
+                                                    i18n::t(lang, MsgKey::HostCardAccessSecTokens).into_owned(),
+                                                ))
                                                 .when(tokens.is_empty(), |list| {
                                                     list.child(
                                                         div()
@@ -7420,14 +7976,15 @@ impl HostCardView {
                                                                     .text_size(px(12.))
                                                                     .font_weight(FontWeight::MEDIUM)
                                                                     .text_color(text_primary())
-                                                                    .child("No guest or scoped tokens yet"),
+                                                                    .text_center()
+                                                                    .child(i18n::t(lang, MsgKey::HostCardAccessEmptyTitle).into_owned()),
                                                             )
                                                             .child(
                                                                 div()
                                                                     .text_size(px(11.))
                                                                     .text_color(text_muted())
                                                                     .text_center()
-                                                                    .child("Create View-Only, Support Guest, or AI Agent tokens with optional expiration and single-use limits."),
+                                                                    .child(i18n::t(lang, MsgKey::HostCardAccessEmptyDesc).into_owned()),
                                                             ),
                                                     )
                                                 })
@@ -7444,18 +8001,31 @@ impl HostCardView {
                                                         .as_ref()
                                                         .is_some_and(|(id, _)| id == &tok.id);
                                                     let ttl_label = match tok.expires_at.as_deref() {
-                                                        Some(iso) => format_scoped_token_expiry(iso),
-                                                        None => "Never expires".to_string(),
+                                                        Some(iso) => format_scoped_token_expiry_localized(iso, lang),
+                                                        None => i18n::t(lang, MsgKey::HostCardAccessNeverExpires).into_owned(),
                                                     };
                                                     let uses_label = match tok.max_uses {
-                                                        Some(max) => format!("{}/{} uses", tok.use_count, max),
-                                                        None if tok.use_count > 0 => format!("{} uses", tok.use_count),
-                                                        None => "Reusable".to_string(),
+                                                        Some(max) => {
+                                                            let used_s = tok.use_count.to_string();
+                                                            i18n::t_plural(
+                                                                lang,
+                                                                MsgKey::HostCardAccessUsesRatio,
+                                                                max as u64,
+                                                                &[("used", &used_s)],
+                                                            )
+                                                        }
+                                                        None if tok.use_count > 0 => i18n::t_plural(
+                                                            lang,
+                                                            MsgKey::HostCardAccessUsesCount,
+                                                            tok.use_count as u64,
+                                                            &[],
+                                                        ),
+                                                        None => i18n::t(lang, MsgKey::HostCardAccessReusable).into_owned(),
                                                     };
                                                     let is_exhausted = tok
                                                         .max_uses
                                                         .is_some_and(|m| tok.use_count >= m);
-                                                    let cap_summary = summarize_token_caps(&tok.permissions);
+                                                    let cap_summary = summarize_token_caps_localized(&tok.permissions, lang);
                                                     div()
                                                         .w_full()
                                                         .p(px(9.))
@@ -7497,10 +8067,11 @@ impl HostCardView {
                                                                         .bg(bg_elevated())
                                                                         .border_1()
                                                                         .border_color(border_hairline())
+                                                                        .whitespace_nowrap()
                                                                         .text_size(px(10.))
                                                                         .font_weight(FontWeight::MEDIUM)
                                                                         .text_color(text_secondary())
-                                                                        .child(tok.role.label()),
+                                                                        .child(audit::localized_token_role_label(tok.role, lang).into_owned()),
                                                                 ),
                                                         )
                                                         // Row 2: Masked preview + expiry + uses
@@ -7536,7 +8107,12 @@ impl HostCardView {
                                                                             text_dim()
                                                                         })
                                                                         .child(if active_c > 0 {
-                                                                            format!("{active_c} live · {cap_summary}")
+                                                                            i18n::t_plural(
+                                                                                lang,
+                                                                                MsgKey::HostCardAccessLiveCaps,
+                                                                                active_c as u64,
+                                                                                &[("caps", &cap_summary)],
+                                                                            )
                                                                         } else {
                                                                             cap_summary
                                                                         }),
@@ -7557,10 +8133,11 @@ impl HostCardView {
                                                                                 .border_color(border_subtle())
                                                                                 .flex()
                                                                                 .items_center()
+                                                                                .whitespace_nowrap()
                                                                                 .text_size(px(10.5))
                                                                                 .font_weight(FontWeight::MEDIUM)
                                                                                 .text_color(text_dim())
-                                                                                .child("Used")
+                                                                                .child(i18n::t(lang, MsgKey::HostCardAccessUsed).into_owned())
                                                                                 .into_any_element()
                                                                         } else {
                                                                             div()
@@ -7579,10 +8156,15 @@ impl HostCardView {
                                                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                                                     this.copy_scoped_token_link(tid_copy.clone(), cx);
                                                                                 }))
+                                                                                .whitespace_nowrap()
                                                                                 .text_size(px(10.5))
                                                                                 .font_weight(FontWeight::MEDIUM)
                                                                                 .text_color(if is_copied { live_text() } else { text_primary() })
-                                                                                .child(if is_copied { "Copied" } else { "Copy Link" })
+                                                                                .child(if is_copied {
+                                                                                    i18n::t(lang, MsgKey::CommonCopied).into_owned()
+                                                                                } else {
+                                                                                    i18n::t(lang, MsgKey::HostCardAccessBtnCopyLink).into_owned()
+                                                                                })
                                                                                 .into_any_element()
                                                                         })
                                                                         .child(
@@ -7601,10 +8183,15 @@ impl HostCardView {
                                                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                                                     this.handle_revoke_scoped_token(tid_rev.clone(), active_c, cx);
                                                                                 }))
+                                                                                .whitespace_nowrap()
                                                                                 .text_size(px(10.5))
                                                                                 .font_weight(FontWeight::MEDIUM)
                                                                                 .text_color(if is_armed { rose_text() } else { text_secondary() })
-                                                                                .child(if is_armed { "Confirm?" } else { "Revoke" }),
+                                                                                .child(if is_armed {
+                                                                                    i18n::t(lang, MsgKey::CommonConfirmQuestion).into_owned()
+                                                                                } else {
+                                                                                    i18n::t(lang, MsgKey::HostCardAccessBtnRevoke).into_owned()
+                                                                                }),
                                                                         ),
                                                                 ),
                                                         )
@@ -7633,10 +8220,12 @@ impl HostCardView {
                                                     .gap(px(2.))
                                                     .child(
                                                         div()
+                                                            .w_full()
+                                                            .truncate()
                                                             .text_size(px(11.))
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(text_primary())
-                                                            .child("Primary Owner Token"),
+                                                            .child(i18n::t(lang, MsgKey::HostCardAccessPrimaryTitle).into_owned()),
                                                     )
                                                     .child(
                                                         div()
@@ -7670,9 +8259,14 @@ impl HostCardView {
                                                             .on_click(cx.listener(|this, _, _, cx| {
                                                                 this.copy_pairing_link(cx);
                                                             }))
+                                                            .whitespace_nowrap()
                                                             .text_size(px(10.5))
                                                             .text_color(if copied_link { live_text() } else { text_secondary() })
-                                                            .child(if copied_link { "Copied" } else { "Copy Link" }),
+                                                            .child(if copied_link {
+                                                                i18n::t(lang, MsgKey::CommonCopied).into_owned()
+                                                            } else {
+                                                                i18n::t(lang, MsgKey::HostCardAccessBtnCopyLink).into_owned()
+                                                            }),
                                                     )
                                                     .child(
                                                         div()
@@ -7690,9 +8284,10 @@ impl HostCardView {
                                                             .on_click(cx.listener(|this, _, _, cx| {
                                                                 this.rotate_token(cx);
                                                             }))
+                                                            .whitespace_nowrap()
                                                             .text_size(px(10.5))
                                                             .text_color(text_secondary())
-                                                            .child("Rotate"),
+                                                            .child(i18n::t(lang, MsgKey::HostCardAccessBtnRotate).into_owned()),
                                                     ),
                                             ),
                                     ),
@@ -7710,6 +8305,7 @@ impl HostCardView {
         on_secure_desktop: bool,
         compact_y: bool,
     ) -> impl IntoElement {
+        let lang = self.resolved_language;
         let hero_py = if compact_y { px(6.) } else { px(8.) };
 
         if let Some(client) = primary_client {
@@ -7722,14 +8318,26 @@ impl HostCardView {
                 .to_string();
             let elapsed = format_elapsed_secs(client.connected_secs.saturating_add(delta_secs));
             let extra = if self.snapshot.clients.len() > 1 {
-                format!("  +{} more", self.snapshot.clients.len() - 1)
+                let extra_s = (self.snapshot.clients.len() - 1).to_string();
+                format!(
+                    "  {}",
+                    i18n::t_fmt(lang, MsgKey::HostAuditSummaryMore, &[("count", &extra_s)])
+                )
             } else {
                 String::new()
             };
             let (status_dot, status_color, status_label) = if on_secure_desktop {
-                (amber_text(), amber_text(), "Secure Desktop")
+                (
+                    amber_text(),
+                    amber_text(),
+                    i18n::t(lang, MsgKey::HostCardHeroStatusSecureDesktop).into_owned(),
+                )
             } else {
-                (live_dot(), live_text(), "Connected")
+                (
+                    live_dot(),
+                    live_text(),
+                    i18n::t(lang, MsgKey::CommonConnected).into_owned(),
+                )
             };
 
             div()
@@ -7816,6 +8424,7 @@ impl HostCardView {
                                 .child(div().size(px(6.)).rounded_full().bg(status_dot))
                                 .child(
                                     div()
+                                        .whitespace_nowrap()
                                         .text_size(px(12.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(status_color)
@@ -7831,15 +8440,27 @@ impl HostCardView {
                         ),
                 )
         } else {
-            let subtitle = format_idle_subtitle(is_service, unreachable, self.snapshot.fps);
+            let subtitle = format_idle_subtitle_localized(is_service, unreachable, self.snapshot.fps, lang);
             let (status_dot, status_color, status_label) = if unreachable {
                 if self.service_state == ServiceState::NotInstalled {
-                    (rose_text(), rose_text(), self.service_state.label())
+                    (
+                        rose_text(),
+                        rose_text(),
+                        self.service_state.localized_label(lang).into_owned(),
+                    )
                 } else {
-                    (amber_text(), amber_text(), self.service_state.label())
+                    (
+                        amber_text(),
+                        amber_text(),
+                        self.service_state.localized_label(lang).into_owned(),
+                    )
                 }
             } else {
-                (live_dot(), live_text(), "Ready")
+                (
+                    live_dot(),
+                    live_text(),
+                    i18n::t(lang, MsgKey::CommonReady).into_owned(),
+                )
             };
 
             div()
@@ -7911,6 +8532,7 @@ impl HostCardView {
                                 .child(div().size(px(6.)).rounded_full().bg(status_dot))
                                 .child(
                                     div()
+                                        .whitespace_nowrap()
                                         .text_size(px(12.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(status_color)
@@ -7928,10 +8550,11 @@ impl HostCardView {
                                     } else {
                                         text_dim()
                                     })
-                                    .child(format_transport_security_label(
+                                    .child(format_transport_security_label_localized(
                                         self.snapshot.allow_quic,
                                         self.snapshot.quic_active,
                                         m16_supported,
+                                        lang,
                                     )),
                             )
                         }),
@@ -7945,6 +8568,7 @@ impl HostCardView {
         unreachable: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.resolved_language;
         let action = resolve_privilege_inline_action(
             is_service,
             unreachable,
@@ -7964,7 +8588,7 @@ impl HostCardView {
                     .flex_none()
                     .text_size(px(12.))
                     .text_color(text_muted())
-                    .child("Privilege"),
+                    .child(i18n::t(lang, MsgKey::HostCardFieldPrivilege).into_owned()),
             )
             .child(if is_service && !unreachable {
                 div()
@@ -7973,13 +8597,13 @@ impl HostCardView {
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(live_text())
-                    .child("SYSTEM · UAC & Lock Screen")
+                    .child(i18n::t(lang, MsgKey::HostCardPrivSystem).into_owned())
                     .into_any_element()
             } else {
                 let state_text = if unreachable {
-                    self.service_state.label()
+                    self.service_state.localized_label(lang).into_owned()
                 } else {
-                    "User session"
+                    i18n::t(lang, MsgKey::HostCardPrivUserSession).into_owned()
                 };
                 let state_color = if unreachable {
                     amber_text()
@@ -8001,11 +8625,14 @@ impl HostCardView {
                     )
                     .when(action != PrivilegeInlineAction::None, |row| {
                         let (action_label, action_color, clickable, is_start) = match action {
-                            PrivilegeInlineAction::Busy(label) => {
-                                (label, amber_text(), false, false)
-                            }
+                            PrivilegeInlineAction::Busy(op) => (
+                                op.localized_label(lang).into_owned(),
+                                amber_text(),
+                                false,
+                                false,
+                            ),
                             PrivilegeInlineAction::Start => (
-                                "Start service →",
+                                i18n::t(lang, MsgKey::HostCardPrivStartService).into_owned(),
                                 if installing_update {
                                     text_dim()
                                 } else {
@@ -8015,7 +8642,7 @@ impl HostCardView {
                                 true,
                             ),
                             PrivilegeInlineAction::Install => (
-                                "Install service →",
+                                i18n::t(lang, MsgKey::HostCardPrivInstallService).into_owned(),
                                 if installing_update {
                                     text_dim()
                                 } else {
@@ -8024,7 +8651,7 @@ impl HostCardView {
                                 !installing_update,
                                 false,
                             ),
-                            PrivilegeInlineAction::None => ("", text_dim(), false, false),
+                            PrivilegeInlineAction::None => (String::new(), text_dim(), false, false),
                         };
                         row.child(div().text_size(px(11.)).text_color(text_dim()).child("·"))
                             .child(
@@ -8034,6 +8661,7 @@ impl HostCardView {
                                     .px(px(5.))
                                     .py(px(1.))
                                     .rounded(px(RADIUS_SM))
+                                    .whitespace_nowrap()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(action_color)
@@ -8138,35 +8766,63 @@ impl HostCardView {
         let lang_upgrade_hint =
             i18n::t(resolved_lang, MsgKey::LangPickerHostServiceUpgradeHint).into_owned();
         let headless_info = self.snapshot.headless_display.as_ref();
-        let vdd_badge: (&str, Hsla, Hsla) = if m9_ipc_unsupported || unreachable {
-            ("—", bg_field(), text_dim())
+        let vdd_badge: (String, Hsla, Hsla) = if m9_ipc_unsupported || unreachable {
+            ("—".to_string(), bg_field(), text_dim())
         } else if let Some(h) = headless_info {
             if h.virtual_monitor_active {
-                ("VDD Active", live_bg(), live_text())
+                (
+                    i18n::t(resolved_lang, MsgKey::HostCardVddBadgeActive).into_owned(),
+                    live_bg(),
+                    live_text(),
+                )
             } else if h.vdd_detected {
-                ("VDD Ready", bg_field(), text_secondary())
+                (
+                    i18n::t(resolved_lang, MsgKey::HostCardVddBadgeReady).into_owned(),
+                    bg_field(),
+                    text_secondary(),
+                )
             } else if h.has_physical_monitor {
-                ("Physical", bg_field(), text_dim())
+                (
+                    i18n::t(resolved_lang, MsgKey::HostCardVddBadgePhysical).into_owned(),
+                    bg_field(),
+                    text_dim(),
+                )
             } else {
-                ("Headless", amber_bg(), amber_text())
+                (
+                    i18n::t(resolved_lang, MsgKey::HostCardVddBadgeHeadless).into_owned(),
+                    amber_bg(),
+                    amber_text(),
+                )
             }
         } else {
-            ("Physical", bg_field(), text_dim())
+            (
+                i18n::t(resolved_lang, MsgKey::HostCardVddBadgePhysical).into_owned(),
+                bg_field(),
+                text_dim(),
+            )
         };
         let vdd_subtitle = if let Some(h) = headless_info {
             if let Some(ref name) = h.vdd_name {
                 if h.virtual_monitor_active {
-                    format!("{name} · active")
+                    i18n::t_fmt(
+                        resolved_lang,
+                        MsgKey::HostCardVddSubActive,
+                        &[("name", name)],
+                    )
                 } else {
-                    format!("{name} · installed")
+                    i18n::t_fmt(
+                        resolved_lang,
+                        MsgKey::HostCardVddSubInstalled,
+                        &[("name", name)],
+                    )
                 }
             } else if !h.has_physical_monitor {
-                "No physical monitor · Click for VDD guide".to_string()
+                i18n::t(resolved_lang, MsgKey::HostCardVddSubHeadless).into_owned()
             } else {
-                "Physical GPU · Click for headless VDD setup".to_string()
+                i18n::t(resolved_lang, MsgKey::HostCardVddSubPhysical).into_owned()
             }
         } else {
-            "Click for headless Virtual Display guide".to_string()
+            i18n::t(resolved_lang, MsgKey::HostCardVddSubDefault).into_owned()
         };
         let vdd_guide_expanded = self.vdd_guide_expanded;
         let busy = self.service_busy;
@@ -8509,10 +9165,13 @@ impl HostCardView {
                     }))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(text_primary())
-                            .child("Auto-check updates"),
+                            .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsAutoCheck).into_owned()),
                     )
                     .child(toggle_switch(auto_check, false, false)),
             )
@@ -8552,14 +9211,16 @@ impl HostCardView {
                                     } else {
                                         text_primary()
                                     })
-                                    .child("Allow remote updates"),
+                                    .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsRemoteUpdates).into_owned()),
                             )
                             .when(m4_ipc_unsupported, |c| {
                                 c.child(
                                     div()
+                                        .w_full()
+                                        .truncate()
                                         .text_size(px(10.5))
                                         .text_color(amber_text())
-                                        .child("Update SYSTEM service"),
+                                        .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsUpdateService).into_owned()),
                                 )
                             })
                             .when(
@@ -8569,9 +9230,11 @@ impl HostCardView {
                                 |c| {
                                     c.child(
                                         div()
+                                            .w_full()
+                                            .truncate()
                                             .text_size(px(10.5))
                                             .text_color(text_dim())
-                                            .child("Requires service or portable EXE"),
+                                            .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsRemoteUpdatesReq).into_owned()),
                                     )
                                 },
                             ),
@@ -8618,7 +9281,7 @@ impl HostCardView {
                                     } else {
                                         text_primary()
                                     })
-                                    .child("Remote power actions"),
+                                    .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsPower).into_owned()),
                             )
                             .child(
                                 div()
@@ -8631,13 +9294,13 @@ impl HostCardView {
                                         text_dim()
                                     })
                                     .child(if m8_power_ipc_unsupported {
-                                        "Update SYSTEM service"
+                                        i18n::t(resolved_lang, MsgKey::HostCardSettingsUpdateService).into_owned()
                                     } else if !is_service
                                         && !self.snapshot.shutdown_privilege_available
                                     {
-                                        "Lock only · install service for Sleep/Restart"
+                                        i18n::t(resolved_lang, MsgKey::HostCardSettingsPowerLockOnly).into_owned()
                                     } else {
-                                        "Lock, Sleep & Restart (opt-in)"
+                                        i18n::t(resolved_lang, MsgKey::HostCardSettingsPowerSub).into_owned()
                                     }),
                             ),
                     )
@@ -8683,7 +9346,7 @@ impl HostCardView {
                                     } else {
                                         text_primary()
                                     })
-                                    .child("Dynamic display resize"),
+                                    .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsDisplayResize).into_owned()),
                             )
                             .child(
                                 div()
@@ -8696,9 +9359,9 @@ impl HostCardView {
                                         text_dim()
                                     })
                                     .child(if m9_ipc_unsupported {
-                                        "Update SYSTEM service"
+                                        i18n::t(resolved_lang, MsgKey::HostCardSettingsUpdateService).into_owned()
                                     } else {
-                                        "Resolution & DPI matching (opt-in)"
+                                        i18n::t(resolved_lang, MsgKey::HostCardSettingsDisplayResizeSub).into_owned()
                                     }),
                             ),
                     )
@@ -8744,7 +9407,7 @@ impl HostCardView {
                                     } else {
                                         text_primary()
                                     })
-                                    .child("Privacy Curtain"),
+                                    .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsCurtain).into_owned()),
                             )
                             .child(
                                 div()
@@ -8757,9 +9420,9 @@ impl HostCardView {
                                         text_dim()
                                     })
                                     .child(if m9_ipc_unsupported {
-                                        "Update SYSTEM service"
+                                        i18n::t(resolved_lang, MsgKey::HostCardSettingsUpdateService).into_owned()
                                     } else {
-                                        "Blank screen + local input lock (opt-in)"
+                                        i18n::t(resolved_lang, MsgKey::HostCardSettingsCurtainSub).into_owned()
                                     }),
                             ),
                     )
@@ -8805,7 +9468,7 @@ impl HostCardView {
                                     } else {
                                         text_primary()
                                     })
-                                    .child("Knock to Connect"),
+                                    .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsKnock).into_owned()),
                             )
                             .child(
                                 div()
@@ -8818,9 +9481,9 @@ impl HostCardView {
                                         text_dim()
                                     })
                                     .child(if m9_ipc_unsupported {
-                                        "Update SYSTEM service"
+                                        i18n::t(resolved_lang, MsgKey::HostCardSettingsUpdateService).into_owned()
                                     } else {
-                                        "Require Approve/Deny to connect (opt-in)"
+                                        i18n::t(resolved_lang, MsgKey::HostCardSettingsKnockSub).into_owned()
                                     }),
                             ),
                     )
@@ -8864,7 +9527,7 @@ impl HostCardView {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(text_primary())
-                                    .child("Attended Support"),
+                                    .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsSupport).into_owned()),
                             )
                             .child(
                                 div()
@@ -8877,9 +9540,9 @@ impl HostCardView {
                                         text_dim()
                                     })
                                     .child(if attended_ipc_unsupported {
-                                        "Update SYSTEM service"
+                                        i18n::t(resolved_lang, MsgKey::HostCardSettingsUpdateService).into_owned()
                                     } else {
-                                        "Laser pointer, annotations & host chat"
+                                        i18n::t(resolved_lang, MsgKey::HostCardSettingsSupportSub).into_owned()
                                     }),
                             ),
                     )
@@ -8925,7 +9588,7 @@ impl HostCardView {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if disabled { text_dim() } else { text_primary() })
-                                    .child("Remote shell (ConPTY)"),
+                                    .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsShell).into_owned()),
                             )
                             .child(
                                 div()
@@ -8940,11 +9603,16 @@ impl HostCardView {
                                         text_dim()
                                     })
                                     .child(if m15_ipc_unsupported {
-                                        "Update SYSTEM service".to_string()
+                                        i18n::t(resolved_lang, MsgKey::HostCardSettingsUpdateService).into_owned()
                                     } else if active_shells > 0 {
-                                        format!("{active_shells} active · Owner only (opt-in)")
+                                        i18n::t_plural(
+                                            resolved_lang,
+                                            MsgKey::HostCardSettingsShellActive,
+                                            active_shells as u64,
+                                            &[],
+                                        )
                                     } else {
-                                        "PowerShell & CMD · Owner only (opt-in)".to_string()
+                                        i18n::t(resolved_lang, MsgKey::HostCardSettingsShellSub).into_owned()
                                     }),
                             ),
                     )
@@ -8989,7 +9657,7 @@ impl HostCardView {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if disabled { text_dim() } else { text_primary() })
-                                    .child("Remote file browser"),
+                                    .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsFileBrowser).into_owned()),
                             )
                             .child(
                                 div()
@@ -9002,9 +9670,9 @@ impl HostCardView {
                                         text_dim()
                                     })
                                     .child(if m15_ipc_unsupported {
-                                        "Update SYSTEM service"
+                                        i18n::t(resolved_lang, MsgKey::HostCardSettingsUpdateService).into_owned()
                                     } else {
-                                        "Browse host folders · Owner only (opt-in)"
+                                        i18n::t(resolved_lang, MsgKey::HostCardSettingsFileBrowserSub).into_owned()
                                     }),
                             ),
                     )
@@ -9021,24 +9689,35 @@ impl HostCardView {
                 let quic_active = self.snapshot.quic_active;
                 let disabled = unreachable || m16_ipc_unsupported;
                 let (subtitle, sub_color) = if m16_ipc_unsupported {
-                    ("Update SYSTEM service".to_string(), amber_text())
-                } else if allow_quic && quic_active && !unreachable {
                     (
-                        format!(
-                            "Active on UDP {} · automatic TCP fallback",
-                            self.snapshot.listen_port
+                        i18n::t(resolved_lang, MsgKey::HostCardSettingsUpdateService).into_owned(),
+                        amber_text(),
+                    )
+                } else if allow_quic && quic_active && !unreachable {
+                    let port_s = self.snapshot.listen_port.to_string();
+                    (
+                        i18n::t_fmt(
+                            resolved_lang,
+                            MsgKey::HostCardSettingsQuicActive,
+                            &[("port", &port_s)],
                         ),
                         live_text(),
                     )
                 } else if allow_quic && !unreachable {
                     (
-                        "Enabled · UDP port unavailable (TCP only)".to_string(),
+                        i18n::t(resolved_lang, MsgKey::HostCardSettingsQuicUdpBusy).into_owned(),
                         amber_text(),
                     )
                 } else if allow_quic {
-                    ("Enabled · service offline".to_string(), text_dim())
+                    (
+                        i18n::t(resolved_lang, MsgKey::HostCardSettingsQuicOffline).into_owned(),
+                        text_dim(),
+                    )
                 } else {
-                    ("Disabled · TCP TLS 1.3 only".to_string(), text_dim())
+                    (
+                        i18n::t(resolved_lang, MsgKey::HostCardSettingsQuicDisabled).into_owned(),
+                        text_dim(),
+                    )
                 };
                 div()
                     .id("settings-allow-quic")
@@ -9070,7 +9749,7 @@ impl HostCardView {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if disabled { text_dim() } else { text_primary() })
-                                    .child("QUIC UDP transport"),
+                                    .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsQuic).into_owned()),
                             )
                             .child(
                                 div()
@@ -9118,7 +9797,7 @@ impl HostCardView {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(text_primary())
-                                    .child("Headless / Virtual Display"),
+                                    .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsVdd).into_owned()),
                             )
                             .child(
                                 div()
@@ -9136,6 +9815,7 @@ impl HostCardView {
                             .py(px(2.))
                             .rounded(px(RADIUS_XS))
                             .bg(vdd_badge.1)
+                            .whitespace_nowrap()
                             .font_family(MONO_FONT)
                             .text_size(px(9.5))
                             .text_color(vdd_badge.2)
@@ -9143,7 +9823,6 @@ impl HostCardView {
                     ),
             )
             .when(vdd_guide_expanded, |col| {
-                const VDD_GUIDE_TEXT: &str = "Headless Windows Virtual Display Setup:\n1. Install a signed Windows Indirect Display Driver (e.g. Virtual Display Driver / MikeTheTech VDD or Parsec VDD).\n2. Enable 1 virtual monitor in Windows Display Settings (or the VDD companion tool).\n3. Enable \"Dynamic display resize\" above so VersyxDesk can match your client window resolution on demand and restore on disconnect.";
                 col.child(
                     div()
                         .mx(px(4.))
@@ -9161,7 +9840,7 @@ impl HostCardView {
                                 .w_full()
                                 .text_size(px(10.5))
                                 .text_color(text_secondary())
-                                .child("For monitorless PCs, install a Windows Virtual Display Driver (MikeTheTech VDD or Parsec VDD). VersyxDesk detects active virtual monitors automatically and matches resolution when Dynamic display resize is enabled."),
+                                .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsVddGuideBody).into_owned()),
                         )
                         .child(
                             div()
@@ -9182,12 +9861,28 @@ impl HostCardView {
                                 .cursor_pointer()
                                 .hover(|s| s.bg(bg_hover()).text_color(text_white()))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        VDD_GUIDE_TEXT.to_string(),
-                                    ));
-                                    this.show_toast("Copied Virtual Display setup guide", false, cx);
+                                    let guide_text = i18n::t(
+                                        this.resolved_language,
+                                        MsgKey::HostCardSettingsVddGuideClipboard,
+                                    )
+                                    .into_owned();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(guide_text));
+                                    this.show_toast(
+                                        i18n::t(
+                                            this.resolved_language,
+                                            MsgKey::HostCardToastCopiedVddGuide,
+                                        )
+                                        .into_owned(),
+                                        false,
+                                        cx,
+                                    );
                                 }))
-                                .child("Copy setup guide"),
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsVddCopyGuide).into_owned()),
+                                ),
                         ),
                 )
             })
@@ -9227,14 +9922,16 @@ impl HostCardView {
                                     } else {
                                         text_primary()
                                     })
-                                    .child("LAN discovery (mDNS)"),
+                                    .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsDiscovery).into_owned()),
                             )
                             .when(m4_ipc_unsupported, |c| {
                                 c.child(
                                     div()
+                                        .w_full()
+                                        .truncate()
                                         .text_size(px(10.5))
                                         .text_color(amber_text())
-                                        .child("Update SYSTEM service"),
+                                        .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsUpdateService).into_owned()),
                                 )
                             })
                             .when(
@@ -9244,9 +9941,11 @@ impl HostCardView {
                                 |c| {
                                     c.child(
                                         div()
+                                            .w_full()
+                                            .truncate()
                                             .text_size(px(10.5))
                                             .text_color(text_dim())
-                                            .child("Inactive on loopback bind"),
+                                            .child(i18n::t(resolved_lang, MsgKey::HostCardSettingsDiscoveryLoopback).into_owned()),
                                     )
                                 },
                             ),
@@ -9265,8 +9964,10 @@ impl HostCardView {
                     Some(ServiceBusyOp::Installing | ServiceBusyOp::Upgrading)
                 );
                 let label = match busy {
-                    Some(op @ (ServiceBusyOp::Installing | ServiceBusyOp::Upgrading)) => op.label(),
-                    _ => "Install SYSTEM service…",
+                    Some(op @ (ServiceBusyOp::Installing | ServiceBusyOp::Upgrading)) => {
+                        op.localized_label(resolved_lang).into_owned()
+                    }
+                    _ => i18n::t(resolved_lang, MsgKey::HostCardSettingsInstallService).into_owned(),
                 };
                 col.child(
                     div()
@@ -9300,6 +10001,7 @@ impl HostCardView {
                         )
                         .child(
                             div()
+                                .min_w_0()
                                 .truncate()
                                 .text_size(px(12.))
                                 .font_weight(FontWeight::MEDIUM)
@@ -9317,9 +10019,9 @@ impl HostCardView {
             .when(can_start, |col| {
                 let row_busy = busy == Some(ServiceBusyOp::Starting);
                 let label = if row_busy {
-                    ServiceBusyOp::Starting.label()
+                    ServiceBusyOp::Starting.localized_label(resolved_lang).into_owned()
                 } else {
-                    "Start SYSTEM service"
+                    i18n::t(resolved_lang, MsgKey::HostCardSettingsStartService).into_owned()
                 };
                 col.child(
                     div()
@@ -9353,6 +10055,7 @@ impl HostCardView {
                         )
                         .child(
                             div()
+                                .min_w_0()
                                 .truncate()
                                 .text_size(px(12.))
                                 .font_weight(FontWeight::MEDIUM)
@@ -9370,9 +10073,9 @@ impl HostCardView {
             .when(can_uninstall, |col| {
                 let row_busy = busy == Some(ServiceBusyOp::Uninstalling);
                 let label = if row_busy {
-                    ServiceBusyOp::Uninstalling.label()
+                    ServiceBusyOp::Uninstalling.localized_label(resolved_lang).into_owned()
                 } else {
-                    "Uninstall SYSTEM service…"
+                    i18n::t(resolved_lang, MsgKey::HostCardSettingsUninstallService).into_owned()
                 };
                 col.child(
                     div()
@@ -9413,6 +10116,7 @@ impl HostCardView {
                         )
                         .child(
                             div()
+                                .min_w_0()
                                 .truncate()
                                 .text_size(px(12.))
                                 .font_weight(FontWeight::MEDIUM)
@@ -9457,13 +10161,14 @@ impl HostCardView {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .truncate()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .child(if is_service {
-                                "Close Host Card"
+                                i18n::t(resolved_lang, MsgKey::HostCardSettingsCloseCard).into_owned()
                             } else {
-                                "Quit VersyxDesk Host"
+                                i18n::t(resolved_lang, MsgKey::HostTrayQuit).into_owned()
                             }),
                     ),
             ),
@@ -9477,9 +10182,10 @@ impl HostCardView {
         unreachable: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.resolved_language;
         let (update_icon, update_label, update_label_color, badge_pill, is_emerald_pill): (
             AnyElement,
-            &'static str,
+            String,
             Hsla,
             Option<String>,
             bool,
@@ -9490,7 +10196,7 @@ impl HostCardView {
                     .text_color(text_muted())
                     .flex_none()
                     .into_any_element(),
-                "Checking for updates…",
+                i18n::t(lang, MsgKey::HostCardHelpChecking).into_owned(),
                 text_secondary(),
                 None,
                 false,
@@ -9504,7 +10210,7 @@ impl HostCardView {
                         .text_color(live_text())
                         .flex_none()
                         .into_any_element(),
-                    "Update available",
+                    i18n::t(lang, MsgKey::HostUpdateTitleAvailable).into_owned(),
                     text_white(),
                     Some(format!("v{}", release.version)),
                     true,
@@ -9516,7 +10222,7 @@ impl HostCardView {
                     .text_color(text_secondary())
                     .flex_none()
                     .into_any_element(),
-                "Downloading update…",
+                i18n::t(lang, MsgKey::HostCardHelpDownloading).into_owned(),
                 text_primary(),
                 Some(format!("v{}", release.version)),
                 false,
@@ -9527,7 +10233,7 @@ impl HostCardView {
                     .text_color(live_text())
                     .flex_none()
                     .into_any_element(),
-                "Install update",
+                i18n::t(lang, MsgKey::HostCardHelpInstall).into_owned(),
                 text_white(),
                 Some(format!("v{}", release.version)),
                 true,
@@ -9538,7 +10244,7 @@ impl HostCardView {
                     .text_color(text_secondary())
                     .flex_none()
                     .into_any_element(),
-                "Installing update…",
+                i18n::t(lang, MsgKey::HostCardHelpInstalling).into_owned(),
                 text_primary(),
                 Some(format!("v{}", release.version)),
                 false,
@@ -9549,7 +10255,7 @@ impl HostCardView {
                     .text_color(text_secondary())
                     .flex_none()
                     .into_any_element(),
-                "Check for updates",
+                i18n::t(lang, MsgKey::HostCardHelpCheck).into_owned(),
                 text_primary(),
                 None,
                 false,
@@ -9558,26 +10264,46 @@ impl HostCardView {
 
         let (footer_status, footer_status_color): (String, Hsla) =
             if let Some(mismatch) = self.service_version_mismatch() {
-                (mismatch.banner_label(), amber_text())
+                (mismatch.banner_label_localized(lang), amber_text())
             } else {
                 match &self.update_state {
                     HostUpdateState::Idle => (
                         if is_service && !unreachable {
-                            "SYSTEM service".to_string()
+                            i18n::t(lang, MsgKey::HostUpdateModeService).into_owned()
                         } else if unreachable {
-                            self.service_state.label().to_string()
+                            self.service_state.localized_label(lang).into_owned()
                         } else {
-                            "Standalone".to_string()
+                            i18n::t(lang, MsgKey::HostUpdateModeStandalone).into_owned()
                         },
                         text_dim(),
                     ),
-                    HostUpdateState::Checking => ("Checking…".to_string(), text_muted()),
-                    HostUpdateState::UpToDate { .. } => ("Up to date".to_string(), text_dim()),
+                    HostUpdateState::Checking => (
+                        i18n::t(lang, MsgKey::HostCardHelpStatusChecking).into_owned(),
+                        text_muted(),
+                    ),
+                    HostUpdateState::UpToDate { .. } => (
+                        i18n::t(lang, MsgKey::HostCardHelpStatusUpToDate).into_owned(),
+                        text_dim(),
+                    ),
                     HostUpdateState::Available { release } => {
                         if self.update_prefs.is_version_skipped(&release.version) {
-                            (format!("v{} skipped", release.version), text_dim())
+                            (
+                                i18n::t_fmt(
+                                    lang,
+                                    MsgKey::HostCardHelpStatusSkipped,
+                                    &[("version", &release.version)],
+                                ),
+                                text_dim(),
+                            )
                         } else {
-                            (format!("v{} available", release.version), live_text())
+                            (
+                                i18n::t_fmt(
+                                    lang,
+                                    MsgKey::HostCardHelpStatusAvailable,
+                                    &[("version", &release.version)],
+                                ),
+                                live_text(),
+                            )
                         }
                     }
                     HostUpdateState::Downloading { progress, .. } => {
@@ -9586,24 +10312,39 @@ impl HostCardView {
                                 let pct = ((progress.downloaded_bytes as f64 / total as f64)
                                     * 100.0)
                                     .clamp(0.0, 100.0);
-                                format!("Downloading {pct:.0}%")
+                                let pct_s = format!("{pct:.0}");
+                                i18n::t_fmt(
+                                    lang,
+                                    MsgKey::HostCardHelpStatusDownloadingPct,
+                                    &[("pct", &pct_s)],
+                                )
                             }
-                            _ => "Downloading…".to_string(),
+                            _ => i18n::t(lang, MsgKey::HostCardHelpStatusDownloading).into_owned(),
                         };
                         (pct_str, text_secondary())
                     }
-                    HostUpdateState::ReadyToInstall { release, .. } => {
-                        (format!("v{} ready", release.version), live_text())
-                    }
-                    HostUpdateState::Installing { .. } => {
-                        ("Installing…".to_string(), text_secondary())
-                    }
+                    HostUpdateState::ReadyToInstall { release, .. } => (
+                        i18n::t_fmt(
+                            lang,
+                            MsgKey::HostCardHelpStatusReady,
+                            &[("version", &release.version)],
+                        ),
+                        live_text(),
+                    ),
+                    HostUpdateState::Installing { .. } => (
+                        i18n::t(lang, MsgKey::HostUpdateInstallingBtn).into_owned(),
+                        text_secondary(),
+                    ),
                     HostUpdateState::Error {
                         release: Some(_), ..
-                    } => ("Update failed".to_string(), rose_text()),
-                    HostUpdateState::Error { release: None, .. } => {
-                        ("Check failed".to_string(), rose_text())
-                    }
+                    } => (
+                        i18n::t(lang, MsgKey::HostCardHelpStatusUpdateFailed).into_owned(),
+                        rose_text(),
+                    ),
+                    HostUpdateState::Error { release: None, .. } => (
+                        i18n::t(lang, MsgKey::HostCardHelpStatusCheckFailed).into_owned(),
+                        rose_text(),
+                    ),
                 }
             };
 
@@ -9711,11 +10452,12 @@ impl HostCardView {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .truncate()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(text_primary())
-                            .child("GitHub Releases"),
+                            .child(i18n::t(lang, MsgKey::HostCardHelpGithubReleases).into_owned()),
                     ),
             )
             // Row 3: Open Source Licenses (embedded Apache-2.0, NOTICE & third-party notices)
@@ -9743,11 +10485,12 @@ impl HostCardView {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .truncate()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(text_primary())
-                            .child("Open Source Licenses"),
+                            .child(i18n::t(lang, MsgKey::HostCardHelpLicenses).into_owned()),
                     ),
             )
             .child(popover_divider())
@@ -9802,10 +10545,54 @@ fn audit_tag_pill(
         .child(text)
 }
 
+fn localize_ipc_mutation_toast(
+    message: Option<&str>,
+    lang: ResolvedLanguage,
+) -> Option<(String, bool)> {
+    let msg = message?;
+    let mapped = match msg {
+        "Revoked scoped access token" => Some((MsgKey::HostCardToastTokenRevoked, false)),
+        "Scoped access token already revoked or expired" => {
+            Some((MsgKey::HostCardToastTokenAlreadyRevoked, false))
+        }
+        "Disconnected client" => Some((MsgKey::HostCardToastClientDisconnected, false)),
+        "Client already disconnected" => {
+            Some((MsgKey::HostCardToastClientAlreadyDisconnected, false))
+        }
+        "Cleared connection history" => Some((MsgKey::HostCardToastHistoryCleared, false)),
+        "No completed history to clear" => Some((MsgKey::HostCardToastNoHistoryToClear, false)),
+        "Approved incoming connection" => Some((MsgKey::HostCardToastKnockApproved, false)),
+        "Denied incoming connection" => Some((MsgKey::HostCardToastKnockDenied, true)),
+        "Connection request already expired or cancelled" => {
+            Some((MsgKey::HostCardToastKnockExpired, true))
+        }
+        _ => None,
+    };
+    Some(match mapped {
+        Some((key, is_warn)) => (i18n::t(lang, key).into_owned(), is_warn),
+        None => (msg.to_string(), false),
+    })
+}
+
+fn localized_token_role_short(
+    role: TokenRole,
+    lang: ResolvedLanguage,
+) -> std::borrow::Cow<'static, str> {
+    let key = match role {
+        TokenRole::Owner => MsgKey::CommonTokenRoleOwner,
+        TokenRole::SupportGuest => MsgKey::HostCardAccessPresetSupport,
+        TokenRole::AiAgent => MsgKey::CommonTokenRoleAiAgent,
+        TokenRole::ViewOnly => MsgKey::CommonTokenRoleViewOnly,
+        TokenRole::Custom => MsgKey::CommonTokenRoleCustom,
+    };
+    i18n::t(lang, key)
+}
+
 fn render_audit_entry_card(
     entry: &SessionAuditEntry,
     delta_secs: u64,
     unreachable: bool,
+    lang: ResolvedLanguage,
 ) -> impl IntoElement {
     let is_live = entry.outcome == SessionAuditOutcome::Active && !unreachable;
     let (dot_color, card_border, badge_bg, badge_border, badge_fg) = match entry.outcome {
@@ -9861,19 +10648,19 @@ fn render_audit_entry_card(
     };
 
     let outcome_label = if entry.outcome == SessionAuditOutcome::Active && unreachable {
-        "Offline"
+        i18n::t(lang, MsgKey::CommonOffline).into_owned()
     } else {
-        entry.outcome.label(entry.locked_out)
+        entry.outcome.localized_label(entry.locked_out, lang).into_owned()
     };
 
     let right_metric = if entry.outcome == SessionAuditOutcome::AuthRejected {
         let attempts = entry.attempt_count.max(1);
-        format!("{attempts} attempt{}", if attempts == 1 { "" } else { "s" })
+        i18n::t_plural(lang, MsgKey::HostCardAuditAttempts, attempts as u64, &[])
     } else if matches!(
         entry.outcome,
         SessionAuditOutcome::ApprovalDenied | SessionAuditOutcome::ApprovalTimedOut
     ) {
-        "Knock".to_string()
+        i18n::t(lang, MsgKey::HostCardCapKnock).into_owned()
     } else if is_live {
         format_elapsed_secs(entry.duration_secs.saturating_add(delta_secs))
     } else {
@@ -9893,7 +10680,7 @@ fn render_audit_entry_card(
         text_secondary()
     };
 
-    let ts_label = audit::format_audit_timestamp(entry.display_timestamp_iso());
+    let ts_label = audit::format_audit_timestamp_localized(entry.display_timestamp_iso(), lang);
     let has_token_tag = entry
         .token_role
         .is_some_and(|r| r != TokenRole::Owner)
@@ -9912,8 +10699,10 @@ fn render_audit_entry_card(
     if has_tags {
         if has_token_tag {
             let token_tag_text = match (entry.token_role, entry.token_label.as_deref()) {
-                (Some(r), Some(lbl)) if !lbl.is_empty() => format!("{}: {lbl}", r.short_badge()),
-                (Some(r), _) => r.label().to_string(),
+                (Some(r), Some(lbl)) if !lbl.is_empty() => {
+                    format!("{}: {lbl}", localized_token_role_short(r, lang))
+                }
+                (Some(r), _) => audit::localized_token_role_label(r, lang).into_owned(),
                 (None, Some(lbl)) => lbl.to_string(),
                 (None, None) => String::new(),
             };
@@ -9949,9 +10738,11 @@ fn render_audit_entry_card(
             .saturating_sub(MAX_INLINE_FILES)
             .saturating_add(entry.extra_files_received as usize);
         if hidden_recv > 0 {
+            let cnt_s = hidden_recv.to_string();
+            let more = i18n::t_fmt(lang, MsgKey::HostAuditSummaryMore, &[("count", &cnt_s)]);
             tags.push(
                 audit_tag_pill(
-                    format!("↓ +{hidden_recv} more"),
+                    format!("↓ {more}"),
                     bg_field(),
                     border_subtle(),
                     text_muted(),
@@ -9962,7 +10753,10 @@ fn render_audit_entry_card(
         if entry.bytes_received > 0 {
             tags.push(
                 audit_tag_pill(
-                    format!("↓ {}", audit::format_audit_bytes(entry.bytes_received)),
+                    format!(
+                        "↓ {}",
+                        audit::format_audit_bytes_localized(entry.bytes_received, lang)
+                    ),
                     bg_elevated(),
                     border_subtle(),
                     text_dim(),
@@ -9988,9 +10782,11 @@ fn render_audit_entry_card(
             .saturating_sub(MAX_INLINE_FILES)
             .saturating_add(entry.extra_files_sent as usize);
         if hidden_sent > 0 {
+            let cnt_s = hidden_sent.to_string();
+            let more = i18n::t_fmt(lang, MsgKey::HostAuditSummaryMore, &[("count", &cnt_s)]);
             tags.push(
                 audit_tag_pill(
-                    format!("↑ +{hidden_sent} more"),
+                    format!("↑ {more}"),
                     bg_field(),
                     border_subtle(),
                     text_muted(),
@@ -10001,7 +10797,10 @@ fn render_audit_entry_card(
         if entry.bytes_sent > 0 {
             tags.push(
                 audit_tag_pill(
-                    format!("↑ {}", audit::format_audit_bytes(entry.bytes_sent)),
+                    format!(
+                        "↑ {}",
+                        audit::format_audit_bytes_localized(entry.bytes_sent, lang)
+                    ),
                     bg_elevated(),
                     border_subtle(),
                     text_dim(),
@@ -10027,9 +10826,11 @@ fn render_audit_entry_card(
             .saturating_sub(MAX_INLINE_POWER)
             .saturating_add(entry.extra_power_actions as usize);
         if hidden_power > 0 {
+            let cnt_s = hidden_power.to_string();
+            let more = i18n::t_fmt(lang, MsgKey::HostAuditSummaryMore, &[("count", &cnt_s)]);
             tags.push(
                 audit_tag_pill(
-                    format!("⚡ +{hidden_power} more"),
+                    format!("⚡ {more}"),
                     amber_bg(),
                     amber_border(),
                     amber_text(),
@@ -10056,9 +10857,11 @@ fn render_audit_entry_card(
             .saturating_sub(MAX_INLINE_SHELLS)
             .saturating_add(entry.extra_shell_sessions as usize);
         if hidden_shells > 0 {
+            let cnt_s = hidden_shells.to_string();
+            let more = i18n::t_fmt(lang, MsgKey::HostAuditSummaryMore, &[("count", &cnt_s)]);
             tags.push(
                 audit_tag_pill(
-                    format!(">_ +{hidden_shells} more"),
+                    format!(">_ {more}"),
                     bg_elevated(),
                     border_subtle(),
                     text_muted(),
@@ -10117,6 +10920,7 @@ fn render_audit_entry_card(
                         .child(
                             div()
                                 .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(6.))
                                 .py(px(1.5))
                                 .rounded(px(RADIUS_XS))
@@ -10173,13 +10977,14 @@ fn render_audit_entry_card(
 
 fn access_mini_toggle(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     checked: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
         .flex_1()
+        .min_w_0()
         .h(px(23.))
         .px(px(6.))
         .rounded(px(RADIUS_XS))
@@ -10221,94 +11026,138 @@ fn access_mini_toggle(
                     FontWeight::MEDIUM
                 })
                 .text_color(if checked { live_text() } else { text_muted() })
-                .child(label),
+                .child(label.into()),
         )
 }
 
-fn format_scoped_token_expiry(iso: &str) -> String {
+fn format_scoped_token_expiry_localized(iso: &str, lang: ResolvedLanguage) -> String {
     let Ok(exp) = chrono::DateTime::parse_from_rfc3339(iso) else {
-        return "Timed".into();
+        return i18n::t(lang, MsgKey::HostCardExpiryTimed).into_owned();
     };
     let secs = (exp.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds();
     if secs <= 0 {
-        return "Expired".into();
+        return i18n::t(lang, MsgKey::HostAuditOutcomeExpired).into_owned();
     }
     if secs < 60 {
-        return format!("{secs}s left");
+        let sec_s = secs.to_string();
+        return i18n::t_fmt(lang, MsgKey::HostCardExpirySecs, &[("sec", &sec_s)]);
     }
     let mins = (secs + 59) / 60;
     if mins < 60 {
-        return format!("{mins}m left");
+        let min_s = mins.to_string();
+        return i18n::t_fmt(lang, MsgKey::HostCardExpiryMins, &[("min", &min_s)]);
     }
     let hours = mins / 60;
     let rem_m = mins % 60;
     if hours < 24 {
+        let hr_s = hours.to_string();
         if rem_m == 0 {
-            format!("{hours}h left")
+            i18n::t_fmt(lang, MsgKey::HostCardExpiryHours, &[("hr", &hr_s)])
         } else {
-            format!("{hours}h {rem_m}m left")
+            let min_s = rem_m.to_string();
+            i18n::t_fmt(
+                lang,
+                MsgKey::HostCardExpiryHoursMins,
+                &[("hr", &hr_s), ("min", &min_s)],
+            )
         }
     } else {
         let days = hours / 24;
-        format!("{days}d left")
+        let days_s = days.to_string();
+        i18n::t_fmt(lang, MsgKey::HostCardExpiryDays, &[("days", &days_s)])
     }
 }
 
-fn summarize_token_caps(p: &TokenPermissions) -> String {
-    let mut caps = Vec::new();
+fn summarize_token_caps_localized(p: &TokenPermissions, lang: ResolvedLanguage) -> String {
+    let mut caps: Vec<String> = Vec::new();
     if p.allow_input {
-        caps.push("Input");
+        caps.push(i18n::t(lang, MsgKey::HostCardCapInput).into_owned());
     }
     if p.allow_clipboard {
-        caps.push("Clipboard");
+        caps.push(i18n::t(lang, MsgKey::HostCardPermClipboard).into_owned());
     }
     if p.allow_files {
-        caps.push("Files");
+        caps.push(i18n::t(lang, MsgKey::HostCardCapFiles).into_owned());
     }
     if p.allow_audio {
-        caps.push("Audio");
+        caps.push(i18n::t(lang, MsgKey::HostCardCapAudio).into_owned());
     }
     if p.allow_ui_automation {
-        caps.push("UIA");
+        caps.push(i18n::t(lang, MsgKey::HostCardCapUiaShort).into_owned());
     }
     if p.allow_display_resize {
-        caps.push("Display");
+        caps.push(i18n::t(lang, MsgKey::HostCardFieldDisplay).into_owned());
     }
     if p.allow_privacy_curtain {
-        caps.push("Curtain");
+        caps.push(i18n::t(lang, MsgKey::HostCardCapCurtain).into_owned());
     }
     if p.allow_power_actions {
-        caps.push("Power");
+        caps.push(i18n::t(lang, MsgKey::HostCardCapPower).into_owned());
     }
     if p.require_approval {
-        caps.push("Knock");
+        caps.push(i18n::t(lang, MsgKey::HostCardCapKnock).into_owned());
     }
     if caps.is_empty() {
-        "View only".into()
+        i18n::t(lang, MsgKey::HostCardCapViewOnly).into_owned()
     } else {
         caps.join(" · ")
     }
 }
 
-fn format_display_summary(monitors: &[versyxdesk_core::types::MonitorInfo]) -> String {
+fn format_display_summary_localized(
+    monitors: &[versyxdesk_core::types::MonitorInfo],
+    lang: ResolvedLanguage,
+) -> String {
     match monitors {
-        [] => "Default display".to_string(),
-        [m] => format!("{} · {} × {}", m.name, m.width, m.height),
+        [] => i18n::t(lang, MsgKey::HostCardDisplayDefault).into_owned(),
+        [m] => {
+            let w_s = m.width.to_string();
+            let h_s = m.height.to_string();
+            i18n::t_fmt(
+                lang,
+                MsgKey::HostCardDisplaySingle,
+                &[("name", &m.name), ("width", &w_s), ("height", &h_s)],
+            )
+        }
         list => {
             let p = list.iter().find(|m| m.primary).unwrap_or(&list[0]);
-            format!("{} displays · {} × {}", list.len(), p.width, p.height)
+            let w_s = p.width.to_string();
+            let h_s = p.height.to_string();
+            i18n::t_plural(
+                lang,
+                MsgKey::HostCardDisplayMulti,
+                list.len() as u64,
+                &[("width", &w_s), ("height", &h_s)],
+            )
         }
     }
 }
 
-fn format_idle_subtitle(is_service: bool, unreachable: bool, fps: u32) -> String {
+#[cfg(test)]
+fn format_display_summary(monitors: &[versyxdesk_core::types::MonitorInfo]) -> String {
+    format_display_summary_localized(monitors, ResolvedLanguage::ENGLISH)
+}
+
+fn format_idle_subtitle_localized(
+    is_service: bool,
+    unreachable: bool,
+    fps: u32,
+    lang: ResolvedLanguage,
+) -> String {
     if unreachable {
-        "Windows service unavailable".to_string()
+        i18n::t(lang, MsgKey::HostCardHeroIdleOffline).into_owned()
     } else if is_service {
-        format!("SYSTEM service · {fps} FPS")
+        let fps_s = fps.to_string();
+        i18n::t_fmt(lang, MsgKey::HostCardHeroIdleService, &[("fps", &fps_s)])
     } else {
-        format!("Standalone · {fps} FPS")
+        let fps_s = fps.to_string();
+        i18n::t_fmt(lang, MsgKey::HostCardHeroIdleStandalone, &[("fps", &fps_s)])
     }
+}
+
+#[cfg(test)]
+fn format_idle_subtitle(is_service: bool, unreachable: bool, fps: u32) -> String {
+    format_idle_subtitle_localized(is_service, unreachable, fps, ResolvedLanguage::ENGLISH)
 }
 
 fn section_divider() -> impl IntoElement {
@@ -10326,12 +11175,14 @@ fn popover_divider() -> impl IntoElement {
         .bg(border_subtle())
 }
 
-fn section_eyebrow(label: &'static str) -> impl IntoElement {
+fn section_eyebrow(label: impl Into<SharedString>) -> impl IntoElement {
     div()
+        .min_w_0()
+        .truncate()
         .text_size(px(11.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(text_muted())
-        .child(label)
+        .child(label.into())
 }
 
 pub(crate) fn toggle_switch(checked: bool, warn_off: bool, disabled: bool) -> impl IntoElement {
@@ -10388,7 +11239,7 @@ fn perm_row(
     id: &'static str,
     icon: impl IconNamed,
     label: impl Into<SharedString>,
-    status: &'static str,
+    status: impl Into<SharedString>,
     active: bool,
     warn_off: bool,
     disabled: bool,
@@ -10465,10 +11316,11 @@ fn perm_row(
                 .gap(px(9.))
                 .child(
                     div()
+                        .whitespace_nowrap()
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(status_color)
-                        .child(status),
+                        .child(status.into()),
                 )
                 .child(toggle_switch(active, warn_off, disabled)),
         )
@@ -10515,15 +11367,24 @@ fn run_host_gui_inner(
     let hwnd_slot = Arc::new(AtomicIsize::new(0));
     let (tray_tx, tray_rx) = mpsc::unbounded_channel::<TrayAction>();
     let is_service = backend.is_remote() || initial.running_as_service;
-    let initial_tip = if is_service {
-        format!(
-            "VersyxDesk Host (SYSTEM) · Ready ({})",
-            initial.connect_address()
-        )
-    } else {
-        format!("VersyxDesk Host · Ready ({})", initial.connect_address())
-    };
-    let tray_handle = TrayHandle::spawn(tray_tx, hwnd_slot.clone(), initial_tip, is_service);
+    let startup_os_locale = i18n::detect_system_locale();
+    let startup_resolved = i18n::resolve_runtime_language(initial.language, startup_os_locale);
+    let initial_addr = initial.connect_address();
+    let initial_tip = tray::format_tray_tooltip(
+        startup_resolved,
+        if is_service {
+            tray::TrayTooltipKind::ReadySystem(&initial_addr)
+        } else {
+            tray::TrayTooltipKind::Ready(&initial_addr)
+        },
+    );
+    let tray_handle = TrayHandle::spawn(
+        tray_tx,
+        hwnd_slot.clone(),
+        initial_tip,
+        is_service,
+        startup_resolved,
+    );
     let tray_for_cleanup = tray_handle.clone();
 
     let quitting = Arc::new(AtomicBool::new(false));
@@ -10539,11 +11400,7 @@ fn run_host_gui_inner(
         .with_assets(HostAssets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
-            let startup_os_locale = i18n::detect_system_locale();
-            let startup_resolved =
-                i18n::resolve_runtime_language(initial.language, startup_os_locale);
             sync_gpui_locale(startup_resolved);
-            tray_handle.set_language(startup_resolved);
             register_versyx_fonts(cx);
 
             let bounds = Bounds::centered(None, size(px(CARD_WIDTH), px(CARD_HEIGHT)), cx);
@@ -10612,20 +11469,35 @@ fn run_host_gui_inner(
     tray_for_cleanup.shutdown();
 }
 
+fn format_transport_security_label_localized(
+    allow_quic: bool,
+    quic_active: bool,
+    m16_supported: bool,
+    lang: ResolvedLanguage,
+) -> String {
+    if !m16_supported {
+        "TLS 1.3".to_string()
+    } else if quic_active {
+        "TLS 1.3 · QUIC + TCP".to_string()
+    } else if allow_quic {
+        i18n::t(lang, MsgKey::HostCardHeroTransportUdpBusy).into_owned()
+    } else {
+        i18n::t(lang, MsgKey::HostCardHeroTransportTcpOnly).into_owned()
+    }
+}
+
+#[cfg(test)]
 fn format_transport_security_label(
     allow_quic: bool,
     quic_active: bool,
     m16_supported: bool,
-) -> &'static str {
-    if !m16_supported {
-        "TLS 1.3"
-    } else if quic_active {
-        "TLS 1.3 · QUIC + TCP"
-    } else if allow_quic {
-        "TLS 1.3 · UDP busy"
-    } else {
-        "TLS 1.3 · TCP only"
-    }
+) -> String {
+    format_transport_security_label_localized(
+        allow_quic,
+        quic_active,
+        m16_supported,
+        ResolvedLanguage::ENGLISH,
+    )
 }
 
 fn transport_pill_label(transport: ActiveTransportKind) -> &'static str {
@@ -10701,6 +11573,7 @@ mod tests {
             IPC_SNAPSHOT_SOURCE_NOTE,
             "first-entry\n",
             false,
+            super::ResolvedLanguage::ENGLISH,
         )
         .expect("write first snapshot");
         assert!(first.is_absolute());
@@ -10717,6 +11590,7 @@ mod tests {
             IPC_SNAPSHOT_SOURCE_NOTE,
             "second-entry\n",
             true,
+            super::ResolvedLanguage::ENGLISH,
         )
         .expect("overwrite snapshot atomically");
         let text = std::fs::read_to_string(&second).expect("read second");
@@ -10736,8 +11610,12 @@ mod tests {
         let fake_service_log = tmp_dir.join("host.log");
         std::fs::write(&fake_service_log, "direct-fallback-entry\n").expect("write source log");
         let snap_dir = tmp_dir.join("snap-out");
-        let direct_snap =
-            snapshot_direct_service_log_in_dir(&fake_service_log, &snap_dir).expect("direct snap");
+        let direct_snap = snapshot_direct_service_log_in_dir(
+            &fake_service_log,
+            &snap_dir,
+            super::ResolvedLanguage::ENGLISH,
+        )
+        .expect("direct snap");
         let direct_text = std::fs::read_to_string(&direct_snap).expect("read direct snap");
         assert!(direct_text.contains("direct-fallback-entry"));
         assert!(direct_text.contains("Read from SYSTEM host log"));
@@ -10901,7 +11779,7 @@ mod tests {
             PrivilegeInlineAction::None
         );
 
-        // Active busy operations surface their exact status label without offering a clickable action.
+        // Active busy operations surface their typed busy variant without offering a clickable action.
         assert_eq!(
             resolve_privilege_inline_action(
                 false,
@@ -10909,7 +11787,7 @@ mod tests {
                 ServiceState::NotInstalled,
                 Some(ServiceBusyOp::Installing)
             ),
-            PrivilegeInlineAction::Busy("Installing service...")
+            PrivilegeInlineAction::Busy(ServiceBusyOp::Installing)
         );
         assert_eq!(
             resolve_privilege_inline_action(
@@ -10918,7 +11796,7 @@ mod tests {
                 ServiceState::Stopped,
                 Some(ServiceBusyOp::Starting)
             ),
-            PrivilegeInlineAction::Busy("Starting service...")
+            PrivilegeInlineAction::Busy(ServiceBusyOp::Starting)
         );
         assert_eq!(
             resolve_privilege_inline_action(
@@ -10927,9 +11805,14 @@ mod tests {
                 ServiceState::Stopped,
                 Some(ServiceBusyOp::Uninstalling)
             ),
-            PrivilegeInlineAction::Busy("Uninstalling...")
+            PrivilegeInlineAction::Busy(ServiceBusyOp::Uninstalling)
         );
-        assert_eq!(ServiceBusyOp::Upgrading.label(), "Upgrading service...");
+        assert_eq!(
+            ServiceBusyOp::Upgrading
+                .localized_label(super::ResolvedLanguage::ENGLISH)
+                .as_ref(),
+            "Upgrading service…"
+        );
     }
 
     #[test]
@@ -10990,5 +11873,122 @@ mod tests {
         );
         assert_eq!(host_language_badge(en), "en");
         assert_eq!(host_language_badge(ResolvedLanguage::pseudo()), "QA");
+    }
+
+    #[test]
+    fn host_card_localized_helpers_cover_plurals_and_pseudo_locale() {
+        use super::{
+            ResolvedLanguage, TokenPermissions, classify_remote_log_open_error_localized,
+            format_display_summary_localized, format_idle_subtitle_localized,
+            format_scoped_token_expiry_localized, format_transport_security_label_localized,
+            summarize_token_caps_localized,
+        };
+        let en = ResolvedLanguage::ENGLISH;
+        let pseudo = ResolvedLanguage::pseudo();
+
+        let m1 = MonitorInfo {
+            index: 0,
+            name: "Display 1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+            hdr: false,
+        };
+        let m2 = MonitorInfo {
+            index: 1,
+            name: "Display 2".into(),
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            primary: false,
+            hdr: false,
+        };
+        let multi_pseudo = format_display_summary_localized(&[m2, m1], pseudo);
+        assert!(multi_pseudo.contains("2"));
+        assert!(multi_pseudo.contains("1920"));
+        assert!(!multi_pseudo.contains('{'));
+
+        let idle_pseudo = format_idle_subtitle_localized(true, false, 60, pseudo);
+        assert!(idle_pseudo.contains("60"));
+        assert!(!idle_pseudo.contains('{'));
+
+        let udp_pseudo = format_transport_security_label_localized(true, false, true, pseudo);
+        assert!(udp_pseudo.starts_with('['));
+        assert!(!udp_pseudo.contains('{'));
+
+        let expired = format_scoped_token_expiry_localized("2020-01-01T00:00:00Z", en);
+        assert_eq!(expired, "Expired");
+        let timed = format_scoped_token_expiry_localized("not-a-date", pseudo);
+        assert!(timed.starts_with('['));
+
+        let mut perms = TokenPermissions {
+            allow_input: false,
+            allow_clipboard: false,
+            allow_files: false,
+            allow_audio: false,
+            allow_ui_automation: false,
+            allow_display_resize: false,
+            allow_privacy_curtain: false,
+            allow_power_actions: false,
+            require_approval: false,
+            ..Default::default()
+        };
+        assert_eq!(summarize_token_caps_localized(&perms, en), "View only");
+
+        perms.allow_input = true;
+        perms.allow_files = true;
+        perms.require_approval = true;
+        assert_eq!(
+            summarize_token_caps_localized(&perms, en),
+            "Input · Files · Knock"
+        );
+        let caps_pseudo = summarize_token_caps_localized(&perms, pseudo);
+        assert!(caps_pseudo.contains(" · "));
+        assert!(!caps_pseudo.contains('{'));
+
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        let log_err = classify_remote_log_open_error_localized(ServiceState::Running, &denied, pseudo);
+        assert!(log_err.starts_with('['));
+        assert!(!log_err.contains('{'));
+
+        // Remote IPC mutation outcome localization preserves warn flags and localizes under pseudo-locale.
+        use super::localize_ipc_mutation_toast;
+        let (denied_txt, denied_warn) =
+            localize_ipc_mutation_toast(Some("Denied incoming connection"), pseudo).unwrap();
+        assert!(denied_txt.starts_with('['));
+        assert!(denied_warn);
+        let (exp_txt, exp_warn) = localize_ipc_mutation_toast(
+            Some("Connection request already expired or cancelled"),
+            pseudo,
+        )
+        .unwrap();
+        assert!(exp_txt.starts_with('['));
+        assert!(exp_warn);
+        let (rev_txt, rev_warn) =
+            localize_ipc_mutation_toast(Some("Revoked scoped access token"), pseudo).unwrap();
+        assert!(rev_txt.starts_with('['));
+        assert!(!rev_warn);
+        assert!(localize_ipc_mutation_toast(None, pseudo).is_none());
+
+        // Structured service update exit codes localize across all variants without placeholder leaks.
+        for code in [
+            crate::service::update_exit::SUCCESS,
+            crate::service::update_exit::NOT_ADMIN,
+            crate::service::update_exit::INVALID_REQUEST,
+            crate::service::update_exit::VERIFICATION_FAILED,
+            crate::service::update_exit::SWAP_FAILED,
+            crate::service::update_exit::HEALTH_CHECK_ROLLED_BACK,
+            crate::service::update_exit::ROLLBACK_FAILED,
+            99,
+        ] {
+            let en_desc = crate::service::update_exit::localized_describe(code, en);
+            assert_eq!(en_desc.as_ref(), crate::service::update_exit::describe(code));
+            let pseudo_desc = crate::service::update_exit::localized_describe(code, pseudo);
+            assert!(pseudo_desc.starts_with('['));
+            assert!(!pseudo_desc.contains('{'));
+        }
     }
 }

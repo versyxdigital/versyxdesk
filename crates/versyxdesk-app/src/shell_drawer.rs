@@ -24,6 +24,7 @@ use versyxdesk_core::desktop::native_proto::{
 use versyxdesk_core::desktop::terminal_emu::{
     CellStyle, TermRenderedRow, TerminalEmulator,
 };
+use versyxdesk_core::i18n::{MsgKey, ResolvedLanguage, format_integer, t, t_fmt, t_plural};
 use versyxdesk_core::types::{HostProtocol, SessionInfo};
 
 pub const SHELL_DRAWER_COMPACT_HEIGHT: f32 = 264.0;
@@ -52,20 +53,23 @@ impl ShellTabStatus {
         matches!(self, Self::Opening | Self::Running)
     }
 
-    pub fn summary(&self) -> String {
+    pub fn localized_summary(&self, lang: ResolvedLanguage) -> String {
         match self {
-            Self::Opening => "Starting ConPTY shell…".to_string(),
-            Self::Running => "Live".to_string(),
+            Self::Opening => t(lang, MsgKey::ShellStatusOpening).into_owned(),
+            Self::Running => t(lang, MsgKey::CommonLive).into_owned(),
             Self::Exited { exit_code, reason } => {
                 if let Some(r) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     r.to_string()
                 } else if let Some(code) = exit_code {
-                    format!("Shell exited (code {code})")
+                    let code_str = code.to_string();
+                    t_fmt(lang, MsgKey::ShellStatusExitedCode, &[("code", code_str.as_str())])
                 } else {
-                    "Shell exited".to_string()
+                    t(lang, MsgKey::ShellStatusExited).into_owned()
                 }
             }
-            Self::Disconnected(reason) => format!("Disconnected: {reason}"),
+            Self::Disconnected(reason) => {
+                t_fmt(lang, MsgKey::ShellStatusDisconnected, &[("reason", reason.as_str())])
+            }
             Self::Error(msg) => msg.clone(),
         }
     }
@@ -416,6 +420,7 @@ pub fn render_shell_drawer(
         return None;
     }
 
+    let lang = wb.resolved_language;
     let drawer_h = shell_drawer_height(wb.shell_drawer_expanded, stage_h);
     let shell_state = wb.remote_shells.get(&info.id);
     let tabs: Vec<&RemoteShellTab> = shell_state.map(|s| s.tabs.iter().collect()).unwrap_or_default();
@@ -512,10 +517,11 @@ pub fn render_shell_drawer(
                                     )
                                     .child(
                                         div()
+                                            .whitespace_nowrap()
                                             .text_size(px(theme::TEXT_XS))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::text_primary())
-                                            .child("Shell"),
+                                            .child(t(lang, MsgKey::ShellTitle).into_owned()),
                                     ),
                             )
                             .children(tabs.iter().map(|tab| {
@@ -571,6 +577,7 @@ pub fn render_shell_drawer(
                                     )
                                     .child(
                                         div()
+                                            .whitespace_nowrap()
                                             .font_family(theme::MONO_FONT)
                                             .text_size(px(theme::TEXT_2XS))
                                             .font_weight(if is_active {
@@ -609,10 +616,13 @@ pub fn render_shell_drawer(
                             }))
                             // + PowerShell / + CMD launch buttons
                             .when(can_open_more, |row| {
+                                let ps_tip = t(lang, MsgKey::ShellNewPsTip).into_owned();
+                                let cmd_tip = t(lang, MsgKey::ShellNewCmdTip).into_owned();
                                 row.child(
                                     div()
                                         .id("shell-new-ps")
                                         .flex_none()
+                                        .whitespace_nowrap()
                                         .h(px(22.))
                                         .px(px(6.))
                                         .rounded(px(theme::RADIUS_SM))
@@ -630,8 +640,8 @@ pub fn render_shell_drawer(
                                             s.bg(theme::bg_hover())
                                                 .text_color(theme::text_white())
                                         })
-                                        .tooltip(|window, cx| {
-                                            Tooltip::new("Open PowerShell tab").build(window, cx)
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(ps_tip.clone()).build(window, cx)
                                         })
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_remote_shell_tab(
@@ -647,6 +657,7 @@ pub fn render_shell_drawer(
                                     div()
                                         .id("shell-new-cmd")
                                         .flex_none()
+                                        .whitespace_nowrap()
                                         .h(px(22.))
                                         .px(px(6.))
                                         .rounded(px(theme::RADIUS_SM))
@@ -664,9 +675,8 @@ pub fn render_shell_drawer(
                                             s.bg(theme::bg_hover())
                                                 .text_color(theme::text_white())
                                         })
-                                        .tooltip(|window, cx| {
-                                            Tooltip::new("Open Command Prompt tab")
-                                                .build(window, cx)
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(cmd_tip.clone()).build(window, cx)
                                         })
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_remote_shell_tab(
@@ -705,8 +715,8 @@ pub fn render_shell_drawer(
                                     active_tab.is_some_and(|t| t.status == ShellTabStatus::Running);
                                 row.child(shell_hdr_btn(
                                     "shell-copy",
-                                    "Copy",
-                                    "Copy terminal text (Ctrl+Shift+C)",
+                                    t(lang, MsgKey::CommonCopy).into_owned(),
+                                    t(lang, MsgKey::ShellCopyTip).into_owned(),
                                     cx.listener(|this, _, _, cx| {
                                         this.copy_active_shell_output(cx);
                                     }),
@@ -714,8 +724,8 @@ pub fn render_shell_drawer(
                                 .when(is_running, |r| {
                                     r.child(shell_hdr_btn(
                                         "shell-paste",
-                                        "Paste",
-                                        "Paste clipboard into shell (Ctrl+Shift+V)",
+                                        t(lang, MsgKey::CommonPaste).into_owned(),
+                                        t(lang, MsgKey::ShellPasteTip).into_owned(),
                                         cx.listener(|this, _, _, cx| {
                                             this.paste_into_active_shell(cx);
                                         }),
@@ -723,8 +733,8 @@ pub fn render_shell_drawer(
                                 })
                                 .child(shell_hdr_btn(
                                     "shell-clear",
-                                    "Clear",
-                                    "Clear terminal screen & scrollback",
+                                    t(lang, MsgKey::CommonClear).into_owned(),
+                                    t(lang, MsgKey::ShellClearTip).into_owned(),
                                     cx.listener(|this, _, window, cx| {
                                         this.clear_active_shell_screen(window, cx);
                                     }),
@@ -733,6 +743,7 @@ pub fn render_shell_drawer(
                             .child(
                                 div()
                                     .id("shell-expand-toggle")
+                                    .flex_none()
                                     .size(px(22.))
                                     .rounded(px(theme::RADIUS_XS))
                                     .flex()
@@ -745,14 +756,17 @@ pub fn render_shell_drawer(
                                             .text_color(theme::text_white())
                                     })
                                     .tooltip({
-                                        let exp = wb.shell_drawer_expanded;
-                                        move |window, cx| {
-                                            Tooltip::new(if exp {
-                                                "Compact height"
+                                        let exp_tip = t(
+                                            lang,
+                                            if wb.shell_drawer_expanded {
+                                                MsgKey::ShellCompactHeightTip
                                             } else {
-                                                "Expand height"
-                                            })
-                                            .build(window, cx)
+                                                MsgKey::ShellExpandHeightTip
+                                            },
+                                        )
+                                        .into_owned();
+                                        move |window, cx| {
+                                            Tooltip::new(exp_tip.clone()).build(window, cx)
                                         }
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -771,6 +785,7 @@ pub fn render_shell_drawer(
                             .child(
                                 div()
                                     .id("shell-drawer-close")
+                                    .flex_none()
                                     .size(px(22.))
                                     .rounded(px(theme::RADIUS_XS))
                                     .flex()
@@ -782,8 +797,12 @@ pub fn render_shell_drawer(
                                         s.bg(theme::bg_hover())
                                             .text_color(theme::text_white())
                                     })
-                                    .tooltip(|window, cx| {
-                                        Tooltip::new("Hide shell drawer (Ctrl+`)").build(window, cx)
+                                    .tooltip({
+                                        let hide_tip =
+                                            t(lang, MsgKey::ShellHideDrawerTip).into_owned();
+                                        move |window, cx| {
+                                            Tooltip::new(hide_tip.clone()).build(window, cx)
+                                        }
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_remote_shell_drawer(window, cx);
@@ -796,32 +815,36 @@ pub fn render_shell_drawer(
             .child(
                 if !info.connected && active_tab.is_none() {
                     render_shell_notice(
-                        "Session Disconnected",
-                        "Reconnect to the remote Windows host before launching a remote shell.",
+                        lang,
+                        t(lang, MsgKey::CommonSessionDisconnected).into_owned(),
+                        t(lang, MsgKey::ShellDisconnectedBody).into_owned(),
                         false,
                         None,
                         cx,
                     )
                 } else if info.connected && !info.remote_shell_supported && active_tab.is_none() {
                     render_shell_notice(
-                        "Host Upgrade Required",
-                        "Integrated ConPTY Remote Shell requires VersyxDesk-Host v0.1.28 or later.",
+                        lang,
+                        t(lang, MsgKey::CommonHostUpgradeRequired).into_owned(),
+                        t(lang, MsgKey::ShellUpgradeBody).into_owned(),
                         false,
                         None,
                         cx,
                     )
                 } else if info.connected && !is_owner {
                     render_shell_notice(
-                        "Primary Owner Token Required",
-                        "Integrated Remote Shell is restricted to the primary Owner access token and is never exposed to guest or AI tokens.",
+                        lang,
+                        t(lang, MsgKey::CommonOwnerTokenRequired).into_owned(),
+                        t(lang, MsgKey::ShellOwnerOnlyBody).into_owned(),
                         false,
                         None,
                         cx,
                     )
                 } else if !info.remote_shell_allowed && active_tab.is_none() {
                     render_shell_notice(
-                        "Remote Shell Disabled on Host",
-                        "Integrated Remote Shell is strictly opt-in. Open the Host Card on the remote Windows PC → Settings → enable \"Allow remote shell\".",
+                        lang,
+                        t(lang, MsgKey::ShellDisabledTitle).into_owned(),
+                        t(lang, MsgKey::ShellDisabledBody).into_owned(),
                         false,
                         None,
                         cx,
@@ -949,9 +972,11 @@ pub fn render_shell_drawer(
                         )
                         // Floating "Jump to bottom" pill when viewing scrollback
                         .when(tab_scroll_offset > 0, |surf| {
+                            let lines_str = format_integer(lang.locale, tab_scroll_offset as u64);
                             surf.child(
                                 div()
                                     .id("shell-jump-bottom")
+                                    .whitespace_nowrap()
                                     .absolute()
                                     .right(px(12.))
                                     .bottom(px(if show_status_bar { 36. } else { 10. }))
@@ -970,7 +995,11 @@ pub fn render_shell_drawer(
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.jump_active_shell_to_bottom(window, cx);
                                     }))
-                                    .child(format!("↓ Live output (+{tab_scroll_offset})")),
+                                    .child(t_fmt(
+                                        lang,
+                                        MsgKey::ShellJumpBottom,
+                                        &[("lines", lines_str.as_str())],
+                                    )),
                             )
                         })
                         // Bottom status strip for exited/disconnected/error tabs or lag notice
@@ -982,11 +1011,9 @@ pub fn render_shell_drawer(
                             let msg = if let Some(err) = banner_err {
                                 err
                             } else if !tab_status.is_live() {
-                                tab_status.summary()
+                                tab_status.localized_summary(lang)
                             } else {
-                                format!(
-                                    "Output stream truncated ({tab_lagged} high-rate chunk(s) skipped)"
-                                )
+                                t_plural(lang, MsgKey::ShellLagTruncated, tab_lagged, &[])
                             };
                             surf.child(
                                 div()
@@ -1028,6 +1055,7 @@ pub fn render_shell_drawer(
                                             div()
                                                 .id(("shell-restart", tab_id as usize))
                                                 .flex_none()
+                                                .whitespace_nowrap()
                                                 .px(px(8.))
                                                 .py(px(2.))
                                                 .rounded(px(theme::RADIUS_SM))
@@ -1044,7 +1072,7 @@ pub fn render_shell_drawer(
                                                         tab_id, window, cx,
                                                     );
                                                 }))
-                                                .child("Restart"),
+                                                .child(t(lang, MsgKey::CommonRestart).into_owned()),
                                         )
                                     }),
                             )
@@ -1052,8 +1080,9 @@ pub fn render_shell_drawer(
                         .into_any_element()
                 } else {
                     render_shell_notice(
-                        "Integrated Remote Shell Ready",
-                        "Launch an interactive Windows ConPTY shell over the active Versyx Native TLS 1.3 tunnel without disturbing the GUI desktop.",
+                        lang,
+                        t(lang, MsgKey::ShellReadyTitle).into_owned(),
+                        t(lang, MsgKey::ShellReadyBody).into_owned(),
                         true,
                         banner_err,
                         cx,
@@ -1066,8 +1095,8 @@ pub fn render_shell_drawer(
 
 fn shell_hdr_btn(
     id: &'static str,
-    label: &'static str,
-    tip: &'static str,
+    label: String,
+    tip: String,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     div()
@@ -1078,20 +1107,22 @@ fn shell_hdr_btn(
         .flex()
         .items_center()
         .justify_center()
+        .whitespace_nowrap()
         .text_size(px(theme::TEXT_2XS))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme::text_secondary())
         .cursor_pointer()
         .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
-        .tooltip(move |window, cx| Tooltip::new(SharedString::from(tip)).build(window, cx))
+        .tooltip(move |window, cx| Tooltip::new(SharedString::from(tip.clone())).build(window, cx))
         .on_click(on_click)
         .child(label)
         .into_any_element()
 }
 
 fn render_shell_notice(
-    title: &'static str,
-    body: &'static str,
+    lang: ResolvedLanguage,
+    title: String,
+    body: String,
     show_launch_buttons: bool,
     error_banner: Option<String>,
     cx: &mut Context<VersyxDeskWorkbench>,
@@ -1142,7 +1173,9 @@ fn render_shell_notice(
                 div()
                     .pt(px(4.))
                     .flex()
+                    .flex_wrap()
                     .items_center()
+                    .justify_center()
                     .gap(px(8.))
                     .child(
                         div()
@@ -1169,7 +1202,7 @@ fn render_shell_notice(
                                     cx,
                                 );
                             }))
-                            .child("Launch PowerShell"),
+                            .child(t(lang, MsgKey::ShellLaunchPs).into_owned()),
                     )
                     .child(
                         div()
@@ -1196,7 +1229,7 @@ fn render_shell_notice(
                                     cx,
                                 );
                             }))
-                            .child("Launch CMD"),
+                            .child(t(lang, MsgKey::ShellLaunchCmd).into_owned()),
                     ),
             )
         })
@@ -1345,5 +1378,57 @@ mod tests {
         let (_, ch2, bottom2) = support_chat_drawer_layout(1000.0, 900.0, true, false);
         assert_eq!(ch2, 360.0);
         assert!(bottom2 >= SHELL_DRAWER_COMPACT_HEIGHT + 20.0);
+    }
+
+    #[test]
+    fn shell_tab_status_localized_summary_covers_all_states_and_pseudo_locale() {
+        let en = ResolvedLanguage::ENGLISH;
+        let pseudo = ResolvedLanguage::pseudo();
+
+        assert_eq!(ShellTabStatus::Opening.localized_summary(en), "Starting ConPTY shell…");
+        assert!(ShellTabStatus::Opening.localized_summary(pseudo).starts_with('['));
+        assert_eq!(ShellTabStatus::Running.localized_summary(en), "Live");
+        assert_eq!(
+            ShellTabStatus::Exited {
+                exit_code: Some(1),
+                reason: None,
+            }
+            .localized_summary(en),
+            "Shell exited (code 1)"
+        );
+        assert!(
+            ShellTabStatus::Exited {
+                exit_code: Some(42),
+                reason: None,
+            }
+            .localized_summary(pseudo)
+            .contains("42")
+        );
+        assert_eq!(
+            ShellTabStatus::Exited {
+                exit_code: None,
+                reason: None,
+            }
+            .localized_summary(en),
+            "Shell exited"
+        );
+        assert_eq!(
+            ShellTabStatus::Exited {
+                exit_code: Some(0),
+                reason: Some("closed by host".into()),
+            }
+            .localized_summary(pseudo),
+            "closed by host"
+        );
+        assert_eq!(
+            ShellTabStatus::Disconnected("reset".into()).localized_summary(en),
+            "Disconnected: reset"
+        );
+        assert!(
+            ShellTabStatus::Disconnected("reset".into())
+                .localized_summary(pseudo)
+                .contains("reset")
+        );
+        assert_eq!(ShellTabStatus::Error("denied".into()).localized_summary(en), "denied");
     }
 }

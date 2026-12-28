@@ -29,6 +29,7 @@ use gpui::{
 };
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName};
+use versyxdesk_core::i18n::{self, MsgKey};
 use versyxdesk_core::types::{ControlMode, SessionInfo};
 
 pub fn render_titlebar(
@@ -39,6 +40,7 @@ pub fn render_titlebar(
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let is_maximized = window.is_maximized();
     let is_fullscreen = window.is_fullscreen();
     let chrome_focused = wb.chrome_focus.is_focused(window);
@@ -59,6 +61,7 @@ pub fn render_titlebar(
             info,
             is_connecting,
             wb.active_session_quic_loss_delta(&info.id),
+            lang,
         )
     });
     let bg_alert = if active_info.is_none() {
@@ -127,6 +130,7 @@ pub fn render_titlebar(
                 // Brand cube (+ optional wordmark)
                 .child({
                     let focused = focus_target == Some(&ChromeFocusTarget::Brand);
+                    let brand_tip = i18n::t(lang, MsgKey::ChromeBrandHomeTip).into_owned();
                     div()
                         .id("tb-brand")
                         .flex_none()
@@ -144,8 +148,8 @@ pub fn render_titlebar(
                         })
                         .hover(|s| s.bg(theme::chrome_hover_bg()))
                         .active(|s| s.bg(theme::chrome_pressed_bg()))
-                        .tooltip(|window, cx| {
-                            Tooltip::new("VersyxDesk Home (Mission Control)").build(window, cx)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(brand_tip.clone()).build(window, cx)
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.active_session.is_some() {
@@ -190,41 +194,68 @@ pub fn render_titlebar(
                                 rgba(0x00000000).into()
                             },
                             rgba(0x00000000).into(),
-                            format!("Connection healthy on {host_name} ({}) — open diagnostics", h.full_label),
+                            i18n::t_fmt(
+                                lang,
+                                MsgKey::ChromeHealthTipConnected,
+                                &[
+                                    ("host", host_name.as_str()),
+                                    ("status", h.full_label.as_str()),
+                                ],
+                            ),
                         ),
-                        ConnectionHealthState::Degraded { reason } => (
-                            Icon::new(IconName::TriangleAlert)
-                                .size(px(14.))
-                                .text_color(theme::chrome_status_warning())
-                                .into_any_element(),
-                            theme::chrome_status_warning(),
-                            if conn_open {
-                                theme::chrome_selection_bg()
-                            } else {
-                                theme::chrome_status_warning_bg()
-                            },
-                            theme::chrome_status_warning_border(),
-                            format!("Connection degraded on {host_name}: {reason} — open diagnostics"),
-                        ),
+                        ConnectionHealthState::Degraded { reason } => {
+                            let reason_lbl = reason.localized_label(lang);
+                            (
+                                Icon::new(IconName::TriangleAlert)
+                                    .size(px(14.))
+                                    .text_color(theme::chrome_status_warning())
+                                    .into_any_element(),
+                                theme::chrome_status_warning(),
+                                if conn_open {
+                                    theme::chrome_selection_bg()
+                                } else {
+                                    theme::chrome_status_warning_bg()
+                                },
+                                theme::chrome_status_warning_border(),
+                                i18n::t_fmt(
+                                    lang,
+                                    MsgKey::ChromeHealthTipDegraded,
+                                    &[
+                                        ("host", host_name.as_str()),
+                                        ("reason", reason_lbl.as_ref()),
+                                    ],
+                                ),
+                            )
+                        }
                         ConnectionHealthState::Reconnecting {
                             attempt,
                             max_attempts,
-                        } => (
-                            Icon::new(IconName::TriangleAlert)
-                                .size(px(14.))
-                                .text_color(theme::chrome_status_stop())
-                                .into_any_element(),
-                            theme::chrome_status_stop(),
-                            if conn_open {
-                                theme::chrome_selection_bg()
-                            } else {
-                                theme::chrome_status_stop_bg()
-                            },
-                            theme::chrome_status_stop_border(),
-                            format!(
-                                "Reconnecting to {host_name} (attempt {attempt}/{max_attempts}) — open details"
-                            ),
-                        ),
+                        } => {
+                            let att = attempt.to_string();
+                            let max = max_attempts.to_string();
+                            (
+                                Icon::new(IconName::TriangleAlert)
+                                    .size(px(14.))
+                                    .text_color(theme::chrome_status_stop())
+                                    .into_any_element(),
+                                theme::chrome_status_stop(),
+                                if conn_open {
+                                    theme::chrome_selection_bg()
+                                } else {
+                                    theme::chrome_status_stop_bg()
+                                },
+                                theme::chrome_status_stop_border(),
+                                i18n::t_fmt(
+                                    lang,
+                                    MsgKey::ChromeHealthTipReconnecting,
+                                    &[
+                                        ("host", host_name.as_str()),
+                                        ("attempt", att.as_str()),
+                                        ("max", max.as_str()),
+                                    ],
+                                ),
+                            )
+                        }
                         ConnectionHealthState::Connecting => (
                             Icon::new(IconName::LoaderCircle)
                                 .size(px(14.))
@@ -237,7 +268,11 @@ pub fn render_titlebar(
                                 rgba(0x00000000).into()
                             },
                             rgba(0x00000000).into(),
-                            format!("Connecting to {host_name}…"),
+                            i18n::t_fmt(
+                                lang,
+                                MsgKey::ChromeHealthTipConnecting,
+                                &[("host", host_name.as_str())],
+                            ),
                         ),
                         ConnectionHealthState::Offline => (
                             Icon::new(VersyxIcon::WifiOff)
@@ -251,7 +286,11 @@ pub fn render_titlebar(
                                 theme::chrome_status_stop_bg()
                             },
                             theme::chrome_status_stop_border(),
-                            format!("Disconnected from {host_name} — open details to reconnect"),
+                            i18n::t_fmt(
+                                lang,
+                                MsgKey::ChromeHealthTipOffline,
+                                &[("host", host_name.as_str())],
+                            ),
                         ),
                     };
 
@@ -262,7 +301,7 @@ pub fn render_titlebar(
                             .flex_none()
                             .h(px(CTRL_HEIGHT))
                             .min_w(px(CTRL_MIN_WIDTH))
-                            .when(!layout.show_status_transport, |el| el.max_w(px(100.)))
+                            .when(!layout.show_status_transport, |el| el.max_w(px(96.)))
                             .px(px(8.))
                             .rounded(px(theme::RADIUS_SM))
                             .bg(bg_rest)
@@ -346,7 +385,12 @@ pub fn render_titlebar(
                             theme::chrome_status_warning(),
                         )
                     };
-                    let alert_host = alert.host_name.clone();
+                    let alert_tip = i18n::t_fmt(
+                        lang,
+                        MsgKey::ChromeHomeBgAlertTip,
+                        &[("host", alert.host_name.as_str())],
+                    );
+                    let takeover_short = i18n::t(lang, MsgKey::ChromeTakeoverShort).into_owned();
                     left.child(
                         div()
                             .id("tb-home-bg-alert")
@@ -362,10 +406,7 @@ pub fn render_titlebar(
                             .items_center()
                             .gap(px(6.))
                             .tooltip(move |window, cx| {
-                                Tooltip::new(format!(
-                                    "Background activity on {alert_host} — click to open"
-                                ))
-                                .build(window, cx)
+                                Tooltip::new(alert_tip.clone()).build(window, cx)
                             })
                             .child(div().flex_none().size(px(6.)).rounded_full().bg(dot_col))
                             .child(
@@ -411,7 +452,7 @@ pub fn render_titlebar(
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.take_over_session(&takeover_sid, cx);
                                         }))
-                                        .child("Take over"),
+                                        .child(takeover_short),
                                 )
                             }),
                     )
@@ -454,11 +495,17 @@ pub fn render_titlebar(
                         let focused = focus_target == Some(&ChromeFocusTarget::ModeDropdown);
                         let (bg_col, fg_col) = mode_dropdown_colors(current_mode, mode_open);
                         let anchor_x = client_w * 0.42;
+                        let mode_lbl = control_mode_label(current_mode, lang);
+                        let mode_tip = i18n::t_fmt(
+                            lang,
+                            MsgKey::ChromeModeDropdownTip,
+                            &[("mode", mode_lbl.as_ref())],
+                        );
                         div()
                             .id("tb-mode-dropdown")
                             .flex_none()
                             .h(px(CTRL_HEIGHT))
-                            .max_w(px(124.))
+                            .max_w(px(118.))
                             .px(px(10.))
                             .rounded(px(theme::RADIUS_SM))
                             .bg(bg_col)
@@ -482,11 +529,7 @@ pub fn render_titlebar(
                             })
                             .active(|s| s.bg(theme::chrome_pressed_bg()))
                             .tooltip(move |window, cx| {
-                                Tooltip::new(format!(
-                                    "Control mode: {} — select policy",
-                                    control_mode_label(current_mode)
-                                ))
-                                .build(window, cx)
+                                Tooltip::new(mode_tip.clone()).build(window, cx)
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.toggle_chrome_popover(
@@ -517,7 +560,7 @@ pub fn render_titlebar(
                                     .text_size(px(12.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(fg_col)
-                                    .child(control_mode_label(current_mode)),
+                                    .child(mode_lbl.into_owned()),
                             )
                             .child(
                                 div()
@@ -576,18 +619,31 @@ pub fn render_titlebar(
                             let compact = layout.takeover_style == TakeoverDisplayStyle::Compact;
                             let is_pending = matches!(takeover_st, Some(TakeoverUiState::Pending { .. }));
                             let is_failed = matches!(takeover_st, Some(TakeoverUiState::Failed { .. }));
-                            let btn_text = if is_pending {
-                                "Stopping…"
-                            } else if is_failed {
-                                "Retry takeover"
-                            } else {
-                                "Take over · Esc"
-                            };
-                            let tip_host = host_name.clone();
-                            let owner_display = owner_lbl.clone().unwrap_or_else(|| "Agent".into());
-                            let tip_owner = owner_display.clone();
+                            let btn_text = i18n::t(
+                                lang,
+                                if is_pending {
+                                    MsgKey::ChromeTakeoverStopping
+                                } else if is_failed {
+                                    MsgKey::ChromeTakeoverRetry
+                                } else {
+                                    MsgKey::ChromeTakeoverEsc
+                                },
+                            )
+                            .into_owned();
+                            let owner_display = owner_lbl.clone().unwrap_or_else(|| {
+                                i18n::t(lang, MsgKey::ChromePanelAgent).into_owned()
+                            });
+                            let owner_tip = i18n::t_fmt(
+                                lang,
+                                MsgKey::ChromeOwnerHoldsInputTip,
+                                &[
+                                    ("owner", owner_display.as_str()),
+                                    ("host", host_name.as_str()),
+                                ],
+                            );
 
                             row.when_some(owner_lbl.clone(), |r, owner| {
+                                let tip = owner_tip.clone();
                                 r.child(
                                     div()
                                         .id("tb-input-owner")
@@ -602,11 +658,9 @@ pub fn render_titlebar(
                                         .flex()
                                         .items_center()
                                         .gap(px(5.))
+                                        .overflow_hidden()
                                         .tooltip(move |window, cx| {
-                                            Tooltip::new(format!(
-                                                "{tip_owner} currently holds remote input on {tip_host}"
-                                            ))
-                                            .build(window, cx)
+                                            Tooltip::new(tip.clone()).build(window, cx)
                                         })
                                         .child(
                                             div()
@@ -628,13 +682,28 @@ pub fn render_titlebar(
                             })
                             .child({
                                 let tip_label = if is_pending {
-                                    format!("Returning control on {host_name}…")
+                                    i18n::t_fmt(
+                                        lang,
+                                        MsgKey::ChromeTakeoverTipPending,
+                                        &[("host", host_name.as_str())],
+                                    )
                                 } else if let Some(TakeoverUiState::Failed { ref message }) =
                                     takeover_st
                                 {
-                                    format!("Takeover retry needed on {host_name}: {message}")
+                                    i18n::t_fmt(
+                                        lang,
+                                        MsgKey::ChromeTakeoverTipFailed,
+                                        &[
+                                            ("host", host_name.as_str()),
+                                            ("message", message.as_str()),
+                                        ],
+                                    )
                                 } else {
-                                    format!("Take over remote input on {host_name} (Esc)")
+                                    i18n::t_fmt(
+                                        lang,
+                                        MsgKey::ChromeTakeoverTipActive,
+                                        &[("host", host_name.as_str())],
+                                    )
                                 };
                                 div()
                                     .id("tb-takeover")
@@ -706,117 +775,178 @@ pub fn render_titlebar(
                             let host_rec = host_name.clone();
 
                             match rec_phase {
-                                Some(RecordingUiPhase::Starting) => row.child(
-                                    div()
-                                        .id("tb-recording-starting")
-                                        .flex_none()
-                                        .h(px(CTRL_HEIGHT))
-                                        .px(px(9.))
-                                        .rounded(px(theme::RADIUS_SM))
-                                        .bg(theme::chrome_status_warning_bg())
-                                        .border_1()
-                                        .border_color(theme::chrome_status_warning_border())
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(format!(
-                                                "Starting video recording on {host_rec}…"
-                                            ))
-                                            .build(window, cx)
-                                        })
-                                        .child(
-                                            Icon::new(IconName::LoaderCircle)
-                                                .size(px(12.))
-                                                .text_color(theme::chrome_status_warning()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme::chrome_status_warning())
-                                                .child(if compact { "REC…" } else { "Starting…" }),
-                                        ),
-                                ),
-                                Some(RecordingUiPhase::Finishing) => row.child(
-                                    div()
-                                        .id("tb-recording-finishing")
-                                        .flex_none()
-                                        .h(px(CTRL_HEIGHT))
-                                        .px(px(9.))
-                                        .rounded(px(theme::RADIUS_SM))
-                                        .bg(theme::chrome_selection_bg())
-                                        .border_1()
-                                        .border_color(theme::chrome_divider())
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(format!(
-                                                "Finalizing recording file for {host_rec}…"
-                                            ))
-                                            .build(window, cx)
-                                        })
-                                        .child(
-                                            Icon::new(IconName::LoaderCircle)
-                                                .size(px(12.))
-                                                .text_color(theme::chrome_text_secondary()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme::chrome_text_primary())
-                                                .child("Finishing…"),
-                                        ),
-                                ),
+                                Some(RecordingUiPhase::Starting) => {
+                                    let tip = i18n::t_fmt(
+                                        lang,
+                                        MsgKey::ChromeRecStartingTip,
+                                        &[("host", host_rec.as_str())],
+                                    );
+                                    let lbl = i18n::t(
+                                        lang,
+                                        if compact {
+                                            MsgKey::ChromeRecEllipsis
+                                        } else {
+                                            MsgKey::CommonStarting
+                                        },
+                                    )
+                                    .into_owned();
+                                    row.child(
+                                        div()
+                                            .id("tb-recording-starting")
+                                            .flex_none()
+                                            .h(px(CTRL_HEIGHT))
+                                            .when(compact, |el| el.max_w(px(72.)))
+                                            .px(px(9.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(theme::chrome_status_warning_bg())
+                                            .border_1()
+                                            .border_color(theme::chrome_status_warning_border())
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .overflow_hidden()
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(tip.clone()).build(window, cx)
+                                            })
+                                            .child(
+                                                Icon::new(IconName::LoaderCircle)
+                                                    .size(px(12.))
+                                                    .text_color(theme::chrome_status_warning()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(12.))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::chrome_status_warning())
+                                                    .child(lbl),
+                                            ),
+                                    )
+                                }
+                                Some(RecordingUiPhase::Finishing) => {
+                                    let tip = i18n::t_fmt(
+                                        lang,
+                                        MsgKey::ChromeRecFinishingTip,
+                                        &[("host", host_rec.as_str())],
+                                    );
+                                    let lbl = i18n::t(
+                                        lang,
+                                        if compact {
+                                            MsgKey::ChromeRecEllipsis
+                                        } else {
+                                            MsgKey::CommonFinishing
+                                        },
+                                    )
+                                    .into_owned();
+                                    row.child(
+                                        div()
+                                            .id("tb-recording-finishing")
+                                            .flex_none()
+                                            .h(px(CTRL_HEIGHT))
+                                            .when(compact, |el| el.max_w(px(72.)))
+                                            .px(px(9.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(theme::chrome_selection_bg())
+                                            .border_1()
+                                            .border_color(theme::chrome_divider())
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .overflow_hidden()
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(tip.clone()).build(window, cx)
+                                            })
+                                            .child(
+                                                Icon::new(IconName::LoaderCircle)
+                                                    .size(px(12.))
+                                                    .text_color(theme::chrome_text_secondary()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(12.))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::chrome_text_primary())
+                                                    .child(lbl),
+                                            ),
+                                    )
+                                }
                                 Some(RecordingUiPhase::Failed {
                                     host_name: err_host,
                                     reason,
-                                }) => row.child(
-                                    div()
-                                        .id("tb-recording-failed")
-                                        .flex_none()
-                                        .h(px(CTRL_HEIGHT))
-                                        .px(px(9.))
-                                        .rounded(px(theme::RADIUS_SM))
-                                        .bg(theme::chrome_status_warning_bg())
-                                        .border_1()
-                                        .border_color(theme::chrome_status_warning_border())
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rgba(0xffd28b36)))
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(format!(
-                                                "Recording failed on {err_host}: {reason} (click to dismiss)"
-                                            ))
-                                            .build(window, cx)
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.dismiss_recording_error(&sid_err, cx);
-                                        }))
-                                        .child(
-                                            Icon::new(IconName::TriangleAlert)
-                                                .size(px(13.))
-                                                .text_color(theme::chrome_status_warning()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme::chrome_status_warning())
-                                                .child("Rec failed"),
-                                        ),
-                                ),
+                                }) => {
+                                    let tip = i18n::t_fmt(
+                                        lang,
+                                        MsgKey::ChromeRecFailedTip,
+                                        &[
+                                            ("host", err_host.as_str()),
+                                            ("reason", reason.as_str()),
+                                        ],
+                                    );
+                                    let lbl = i18n::t(
+                                        lang,
+                                        if compact {
+                                            MsgKey::ChromeRecShort
+                                        } else {
+                                            MsgKey::ChromeRecFailed
+                                        },
+                                    )
+                                    .into_owned();
+                                    row.child(
+                                        div()
+                                            .id("tb-recording-failed")
+                                            .flex_none()
+                                            .h(px(CTRL_HEIGHT))
+                                            .when(compact, |el| el.max_w(px(72.)))
+                                            .px(px(9.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(theme::chrome_status_warning_bg())
+                                            .border_1()
+                                            .border_color(theme::chrome_status_warning_border())
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .overflow_hidden()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgba(0xffd28b36)))
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(tip.clone()).build(window, cx)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dismiss_recording_error(&sid_err, cx);
+                                            }))
+                                            .child(
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .size(px(13.))
+                                                    .text_color(theme::chrome_status_warning()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(12.))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::chrome_status_warning())
+                                                    .child(lbl),
+                                            ),
+                                    )
+                                }
                                 None => {
                                     let dur_hms = rec_status
                                         .map(|r| format_recording_hms(r.duration_ms))
                                         .unwrap_or_else(|| "00:00:00".to_string());
-                                    let tip_dur = dur_hms.clone();
+                                    let rec_tip = i18n::t_fmt(
+                                        lang,
+                                        MsgKey::ChromeRecActiveTip,
+                                        &[
+                                            ("host", host_rec.as_str()),
+                                            ("duration", dur_hms.as_str()),
+                                        ],
+                                    );
                                     let display = if compact {
-                                        "REC".to_string()
+                                        i18n::t(lang, MsgKey::ChromeRecShort).into_owned()
                                     } else {
                                         dur_hms
                                     };
@@ -827,6 +957,7 @@ pub fn render_titlebar(
                                             .h(px(CTRL_HEIGHT))
                                             // Reserve fixed tabular width when showing HH:MM:SS so digits never shift neighbors.
                                             .when(!compact, |d| d.min_w(px(88.)))
+                                            .when(compact, |d| d.max_w(px(72.)).overflow_hidden())
                                             .px(px(9.))
                                             .rounded(px(theme::RADIUS_SM))
                                             .bg(if rec_open {
@@ -848,10 +979,7 @@ pub fn render_titlebar(
                                             .hover(|s| s.bg(rgba(0xff928a36)))
                                             .active(|s| s.bg(rgba(0xff928a4c)))
                                             .tooltip(move |window, cx| {
-                                                Tooltip::new(format!(
-                                                    "Recording on {host_rec} ({tip_dur}) — click for recording controls & Stop"
-                                                ))
-                                                .build(window, cx)
+                                                Tooltip::new(rec_tip.clone()).build(window, cx)
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.toggle_chrome_popover(
@@ -871,6 +999,7 @@ pub fn render_titlebar(
                                             )
                                             .child(
                                                 div()
+                                                    .when(compact, |el| el.min_w_0().truncate())
                                                     .font_family(theme::MONO_FONT)
                                                     .text_size(px(11.5))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -885,6 +1014,13 @@ pub fn render_titlebar(
                     // 4. Pending Co-Pilot / MCP Approvals indicator (direct route to review)
                     .when(layout.show_approvals_in_bar && pending_count > 0, |row| {
                         let jump_sid = sid_str.to_string();
+                        let pending_tip = i18n::t(lang, MsgKey::ChromePendingApprovalsTip).into_owned();
+                        let pending_lbl = i18n::t_plural(
+                            lang,
+                            MsgKey::ChromePendingApprovals,
+                            pending_count as u64,
+                            &[],
+                        );
                         row.child(
                             div()
                                 .id("tb-pending-approvals")
@@ -900,9 +1036,8 @@ pub fn render_titlebar(
                                 .gap(px(5.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgba(0xffd28b36)))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Review pending Co-Pilot / MCP approval actions")
-                                        .build(window, cx)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(pending_tip.clone()).build(window, cx)
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.jump_to_session(&jump_sid, true, window, cx);
@@ -920,12 +1055,14 @@ pub fn render_titlebar(
                                         .text_size(px(11.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::chrome_status_warning())
-                                        .child(format!("{pending_count} Pending")),
+                                        .child(pending_lbl),
                                 ),
                         )
                     })
                     // 5. Privacy Curtain active live indicator (1-click disable)
                     .when(layout.show_curtain_in_bar, |row| {
+                        let curtain_tip = i18n::t(lang, MsgKey::ChromeCurtainActiveTip).into_owned();
+                        let curtain_lbl = i18n::t(lang, MsgKey::ChromeCurtainShort).into_owned();
                         row.child(
                             div()
                                 .id("tb-privacy-curtain")
@@ -941,9 +1078,8 @@ pub fn render_titlebar(
                                 .gap(px(5.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgba(0xffd28b36)))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Privacy Curtain active — click to disable")
-                                        .build(window, cx)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(curtain_tip.clone()).build(window, cx)
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.set_privacy_curtain_enabled(false, cx);
@@ -961,7 +1097,7 @@ pub fn render_titlebar(
                                         .text_size(px(11.))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::chrome_status_warning())
-                                        .child("Curtain"),
+                                        .child(curtain_lbl),
                                 ),
                         )
                     }),
@@ -992,6 +1128,8 @@ pub fn render_titlebar(
                 .when(layout.show_input_in_bar, |r| {
                     let focused = focus_target == Some(&ChromeFocusTarget::Input);
                     let anchor_x = (right_edge_x - 210.0).max(OUTER_INSET);
+                    let input_tip = i18n::t(lang, MsgKey::ChromeInputTip).into_owned();
+                    let input_lbl = i18n::t(lang, MsgKey::ChromeInputLabel).into_owned();
                     r.child(
                         div()
                             .id("tb-input-menu")
@@ -1021,9 +1159,8 @@ pub fn render_titlebar(
                                 }
                             })
                             .active(|s| s.bg(theme::chrome_pressed_bg()))
-                            .tooltip(|window, cx| {
-                                Tooltip::new("Input actions (Win, Run, Ctrl+Alt+Del, Clipboard)")
-                                    .build(window, cx)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(input_tip.clone()).build(window, cx)
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.toggle_chrome_popover(
@@ -1053,7 +1190,7 @@ pub fn render_titlebar(
                                         } else {
                                             theme::chrome_text_primary()
                                         })
-                                        .child("Input"),
+                                        .child(input_lbl),
                                 )
                                 .child(
                                     Icon::new(IconName::ChevronDown)
@@ -1066,7 +1203,12 @@ pub fn render_titlebar(
                 // Scaling & Display ▾
                 .when(layout.show_scale_in_bar, |r| {
                     let focused = focus_target == Some(&ChromeFocusTarget::Scaling);
-                    let scale_lbl = scale_mode_label(wb.scale_mode);
+                    let scale_lbl = scale_mode_label(wb.scale_mode, lang);
+                    let scale_tip = i18n::t_fmt(
+                        lang,
+                        MsgKey::ChromeScaleTip,
+                        &[("scale", scale_lbl.as_ref())],
+                    );
                     let anchor_x = (right_edge_x - 140.0).max(OUTER_INSET);
                     r.child(
                         div()
@@ -1098,10 +1240,7 @@ pub fn render_titlebar(
                             })
                             .active(|s| s.bg(theme::chrome_pressed_bg()))
                             .tooltip(move |window, cx| {
-                                Tooltip::new(format!(
-                                    "Scaling ({scale_lbl}) & remote display monitors"
-                                ))
-                                .build(window, cx)
+                                Tooltip::new(scale_tip.clone()).build(window, cx)
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.toggle_chrome_popover(
@@ -1131,7 +1270,7 @@ pub fn render_titlebar(
                                         } else {
                                             theme::chrome_text_primary()
                                         })
-                                        .child(scale_lbl),
+                                        .child(scale_lbl.into_owned()),
                                 )
                                 .child(
                                     Icon::new(IconName::ChevronDown)
@@ -1149,6 +1288,7 @@ pub fn render_titlebar(
                     |r| {
                         let focused = focus_target == Some(&ChromeFocusTarget::More);
                         let anchor_x = (right_edge_x - 80.0).max(OUTER_INSET);
+                        let more_tip = i18n::t(lang, MsgKey::ChromeMoreTip).into_owned();
                         r.child(
                             div()
                                 .id("tb-more-menu")
@@ -1176,9 +1316,8 @@ pub fn render_titlebar(
                                     }
                                 })
                                 .active(|s| s.bg(theme::chrome_pressed_bg()))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("More actions (Capture, Overlays & overflow)")
-                                        .build(window, cx)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(more_tip.clone()).build(window, cx)
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.toggle_chrome_popover(
@@ -1230,6 +1369,7 @@ pub fn render_titlebar(
                 .when(layout.palette_style != PaletteButtonStyle::InMore, |r| {
                     let focused = focus_target == Some(&ChromeFocusTarget::CommandPalette);
                     let full_pill = layout.palette_style == PaletteButtonStyle::FullPill;
+                    let pal_tip = i18n::t(lang, MsgKey::ChromePaletteTip).into_owned();
                     r.child(
                         div()
                             .id("tb-command-palette")
@@ -1260,8 +1400,8 @@ pub fn render_titlebar(
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::chrome_hover_bg()))
                             .active(|s| s.bg(theme::chrome_pressed_bg()))
-                            .tooltip(|window, cx| {
-                                Tooltip::new("Command Palette (Ctrl + K)").build(window, cx)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(pal_tip.clone()).build(window, cx)
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_command_palette(window, cx);
@@ -1288,6 +1428,7 @@ pub fn render_titlebar(
                 })
                 // Vault Quick Lock (when non-DPAPI vault lock is configured)
                 .when(layout.show_vault_lock_in_bar, |r| {
+                    let lock_tip = i18n::t(lang, MsgKey::ChromeVaultLockTip).into_owned();
                     r.child(
                         div()
                             .id("tb-lock-vault")
@@ -1300,8 +1441,8 @@ pub fn render_titlebar(
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::chrome_hover_bg()))
                             .active(|s| s.bg(theme::chrome_pressed_bg()))
-                            .tooltip(|window, cx| {
-                                Tooltip::new("Lock Security Vault").build(window, cx)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(lock_tip.clone()).build(window, cx)
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.lock_vault_now(window, cx);
@@ -1318,6 +1459,7 @@ pub fn render_titlebar(
                     let focused = focus_target == Some(&ChromeFocusTarget::Help);
                     let show_update_dot = wb.has_visible_update_indicator();
                     let anchor_x = right_edge_x;
+                    let help_tip = i18n::t(lang, MsgKey::ChromeHelpTip).into_owned();
                     r.child(
                         div()
                             .id("tb-help")
@@ -1345,9 +1487,8 @@ pub fn render_titlebar(
                                 }
                             })
                             .active(|s| s.bg(theme::chrome_pressed_bg()))
-                            .tooltip(|window, cx| {
-                                Tooltip::new("Help Guides, Shortcuts, MCP Setup & Updates")
-                                    .build(window, cx)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(help_tip.clone()).build(window, cx)
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.toggle_chrome_popover(
@@ -1449,16 +1590,21 @@ fn render_mode_segment(
         ),
         ControlMode::Watch => (theme::chrome_selection_bg(), theme::chrome_text_selected()),
     };
+    let lang = eval_ctx.lang;
     let tip = av
         .disabled_reason
         .clone()
-        .unwrap_or_else(|| match mode {
-            ControlMode::Human => "Human mode — normal keyboard & mouse input".into(),
-            ControlMode::Copilot => "Co-Pilot mode — review and approve AI actions".into(),
-            ControlMode::Autonomous => {
-                "Auto mode — autonomous AI policy (does not start a run by itself)".into()
-            }
-            ControlMode::Watch => "Watch mode — view-only, remote input disabled".into(),
+        .unwrap_or_else(|| {
+            i18n::t(
+                lang,
+                match mode {
+                    ControlMode::Human => MsgKey::ChromeModeTipHuman,
+                    ControlMode::Copilot => MsgKey::ChromeModeTipCopilot,
+                    ControlMode::Autonomous => MsgKey::ChromeModeTipAuto,
+                    ControlMode::Watch => MsgKey::ChromeModeTipWatch,
+                },
+            )
+            .into_owned()
         });
 
     div()
@@ -1515,7 +1661,7 @@ fn render_mode_segment(
         .when(mode == ControlMode::Watch, |el| {
             el.child(Icon::new(IconName::Eye).size(px(13.)))
         })
-        .child(control_mode_label(mode))
+        .child(control_mode_label(mode, lang).into_owned())
         .into_any_element()
 }
 

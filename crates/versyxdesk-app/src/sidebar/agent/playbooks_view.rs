@@ -14,6 +14,8 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName};
 use versyxdesk_core::desktop::coop::sanitize_single_line_text;
 use versyxdesk_core::fleet::MAX_FLEET_TARGETS;
+use versyxdesk_core::i18n::{self, MsgKey};
+use versyxdesk_core::playbooks::localize_builtin_playbook_display;
 use versyxdesk_core::recorder::RecordedStepKind;
 use versyxdesk_core::types::{
     FleetDispatchRun, FleetDispatchStatus, FleetTargetState, Playbook, PlaybookKind, SessionInfo,
@@ -43,6 +45,7 @@ pub fn render_playbooks_view(
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let active_host_id = active_info.map(|i| i.host_id.as_str());
     let saved_active_host_id = wb.active_saved_host_id();
     let visible = filter_visible_playbooks(&wb.playbooks, wb.playbooks_scope, active_host_id);
@@ -57,13 +60,15 @@ pub fn render_playbooks_view(
     let has_session = active_info.is_some();
 
     let scope_pill = |id: &'static str,
-                      label: &'static str,
+                      label: String,
                       target: PlaybookScopeFilter,
                       current: PlaybookScopeFilter,
                       cx: &mut Context<VersyxDeskWorkbench>| {
         let active = current == target;
         div()
             .id(id)
+            .flex_none()
+            .whitespace_nowrap()
             .px(px(6.))
             .py(px(1.5))
             .rounded(px(theme::RADIUS_XS))
@@ -129,6 +134,7 @@ pub fn render_playbooks_view(
                 .px(px(12.))
                 .py(px(8.))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(6.))
@@ -143,7 +149,7 @@ pub fn render_playbooks_view(
                                 .text_size(px(theme::TEXT_2XS))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::text_secondary())
-                                .child("PLAYBOOKS"),
+                                .child(i18n::t(lang, MsgKey::SidebarPbHeader)),
                         )
                         .child(
                             div()
@@ -155,33 +161,46 @@ pub fn render_playbooks_view(
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(10.))
                                 .text_color(theme::text_muted())
-                                .child(format!("{visible_count}")),
+                                .child(i18n::format_integer(lang.locale, visible_count as u64)),
                         ),
                 )
                 .child(
                     div()
-                        .flex_none()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(4.))
                         .child(scope_pill(
                             "pb-scope-host",
-                            "Host",
+                            i18n::t(lang, MsgKey::SidebarPbScopeHost).into_owned(),
                             PlaybookScopeFilter::ThisHost,
                             wb.playbooks_scope,
                             cx,
                         ))
                         .child(scope_pill(
                             "pb-scope-all",
-                            "All",
+                            i18n::t(lang, MsgKey::SidebarActivityFilterAll).into_owned(),
                             PlaybookScopeFilter::All,
                             wb.playbooks_scope,
                             cx,
                         ))
                         .when(has_session, |row| {
+                            let rec_tip = i18n::t(lang, MsgKey::SidebarPbRecTip).into_owned();
+                            let rec_label = if is_recording {
+                                let count_str = i18n::format_integer(lang.locale, rec_step_count as u64);
+                                i18n::t_fmt(
+                                    lang,
+                                    MsgKey::SidebarPbRecStop,
+                                    &[("count", &count_str)],
+                                )
+                            } else {
+                                i18n::t(lang, MsgKey::SidebarPbRecStart).into_owned()
+                            };
                             row.child(
                                 div()
                                     .id("pb-rec-btn")
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .px(px(6.))
                                     .py(px(2.))
                                     .rounded(px(theme::RADIUS_XS))
@@ -215,11 +234,8 @@ pub fn render_playbooks_view(
                                                 .text_color(theme::text_white())
                                         }
                                     })
-                                    .tooltip(|window, cx| {
-                                        Tooltip::new(
-                                            "Record manual clicks, typing & hotkeys into a reusable Playbook",
-                                        )
-                                        .build(window, cx)
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(rec_tip.clone()).build(window, cx)
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if this.is_recording_active_session() {
@@ -230,20 +246,20 @@ pub fn render_playbooks_view(
                                     }))
                                     .child(
                                         div()
+                                            .flex_none()
                                             .size(px(5.5))
                                             .rounded_full()
                                             .bg(theme::rose_400()),
                                     )
-                                    .child(if is_recording {
-                                        format!("Stop ({rec_step_count})")
-                                    } else {
-                                        "Rec".to_string()
-                                    }),
+                                    .child(rec_label),
                             )
                         })
-                        .child(
+                        .child({
+                            let fleet_tip = i18n::t(lang, MsgKey::SidebarPbFleetTip).into_owned();
                             div()
                                 .id("pb-fleet-hdr")
+                                .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(6.))
                                 .py(px(2.))
                                 .rounded(px(theme::RADIUS_XS))
@@ -268,11 +284,8 @@ pub fn render_playbooks_view(
                                 .hover(|s| {
                                     s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
                                 })
-                                .tooltip(|window, cx| {
-                                    Tooltip::new(
-                                        "Run a Playbook concurrently across multiple Windows PCs",
-                                    )
-                                    .build(window, cx)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(fleet_tip.clone()).build(window, cx)
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     if this.fleet_drawer.is_some() {
@@ -281,11 +294,13 @@ pub fn render_playbooks_view(
                                         this.open_fleet_dispatch(None, window, cx);
                                     }
                                 }))
-                                .child("Fleet"),
-                        )
+                                .child(i18n::t(lang, MsgKey::SidebarPbFleetBtn))
+                        })
                         .child(
                             div()
                                 .id("pb-new-btn")
+                                .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(6.))
                                 .py(px(2.))
                                 .rounded(px(theme::RADIUS_XS))
@@ -306,7 +321,7 @@ pub fn render_playbooks_view(
                                     this.open_new_playbook_editor(None, None, window, cx);
                                 }))
                                 .child(Icon::new(IconName::Plus).size(px(10.)))
-                                .child("New"),
+                                .child(i18n::t(lang, MsgKey::SidebarPbNewBtn)),
                         ),
                 ),
         )
@@ -384,6 +399,7 @@ fn render_playbook_recording_review_card(
     rec: &PlaybookRecordingState,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
+    let lang = wb.resolved_language;
     let step_count = rec.recorder.steps.len();
     let has_saved_host = wb.hosts.iter().any(|h| h.id == rec.host_id);
     let is_host_scoped = rec.host_scoped && has_saved_host;
@@ -391,7 +407,7 @@ fn render_playbook_recording_review_card(
     let pending_snaps = rec.pending_uia_snaps;
     let err_msg = rec.error.clone();
     let template_collisions = rec.recorder.literal_template_collisions();
-    let step_word = if step_count == 1 { "STEP" } else { "STEPS" };
+    let review_title = i18n::t_plural(lang, MsgKey::SidebarPbReviewTitle, step_count as u64, &[]);
 
     div()
         .w_full()
@@ -428,7 +444,7 @@ fn render_playbook_recording_review_card(
                                 .text_size(px(theme::TEXT_2XS))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::text_white())
-                                .child(format!("REVIEW RECORDING · {step_count} {step_word}")),
+                                .child(review_title),
                         ),
                 )
                 .child(
@@ -466,6 +482,7 @@ fn render_playbook_recording_review_card(
                         .child(
                             div()
                                 .id("pb-rec-scope-global")
+                                .whitespace_nowrap()
                                 .px(px(6.))
                                 .py(px(2.))
                                 .rounded(px(theme::RADIUS_XS))
@@ -487,11 +504,12 @@ fn render_playbook_recording_review_card(
                                         cx.notify();
                                     }
                                 }))
-                                .child("Global"),
+                                .child(i18n::t(lang, MsgKey::SidebarPbScopeGlobal)),
                         )
                         .child(
                             div()
                                 .id("pb-rec-scope-host")
+                                .whitespace_nowrap()
                                 .px(px(6.))
                                 .py(px(2.))
                                 .rounded(px(theme::RADIUS_XS))
@@ -516,12 +534,13 @@ fn render_playbook_recording_review_card(
                                         }
                                     }))
                                 })
-                                .child("This Host"),
+                                .child(i18n::t(lang, MsgKey::SidebarChatScopeThisHost)),
                         ),
                 )
                 .child(
                     div()
                         .id("pb-rec-pause-submit")
+                        .whitespace_nowrap()
                         .px(px(6.))
                         .py(px(2.))
                         .rounded(px(theme::RADIUS_XS))
@@ -543,11 +562,14 @@ fn render_playbook_recording_review_card(
                                 cx.notify();
                             }
                         }))
-                        .child(if pause_before_submit {
-                            "Pause before Enter: On"
-                        } else {
-                            "Pause before Enter: Off"
-                        }),
+                        .child(i18n::t(
+                            lang,
+                            if pause_before_submit {
+                                MsgKey::SidebarPbPauseSubmitOn
+                            } else {
+                                MsgKey::SidebarPbPauseSubmitOff
+                            },
+                        )),
                 ),
         )
         .child(
@@ -670,7 +692,14 @@ fn render_playbook_recording_review_card(
                                                             step_id, cx,
                                                         );
                                                     }))
-                                                    .child(if use_sem { "UIA" } else { "XY" }),
+                                                    .child(i18n::t(
+                                                        lang,
+                                                        if use_sem {
+                                                            MsgKey::SidebarPbBadgeUia
+                                                        } else {
+                                                            MsgKey::SidebarPbBadgeXy
+                                                        },
+                                                    )),
                                             )
                                         })
                                         .when(is_type, |r| {
@@ -800,9 +829,7 @@ fn render_playbook_recording_review_card(
                                                 .w_full()
                                                 .text_size(px(10.))
                                                 .text_color(theme::amber_300())
-                                                .child(
-                                                    "Password field detected — literal input wiped & locked as secret parameter.",
-                                                ),
+                                                .child(i18n::t(lang, MsgKey::SidebarPbRecPwdNotice)),
                                         )
                                     })
                                     .child(
@@ -828,6 +855,7 @@ fn render_playbook_recording_review_card(
                                                 div()
                                                     .id(("pb-rec-preq", step_id as usize))
                                                     .flex_none()
+                                                    .whitespace_nowrap()
                                                     .px(px(5.))
                                                     .py(px(2.))
                                                     .rounded(px(theme::RADIUS_XS))
@@ -850,12 +878,20 @@ fn render_playbook_recording_review_card(
                                                             );
                                                         },
                                                     ))
-                                                    .child(if param_req { "Req" } else { "Opt" }),
+                                                    .child(i18n::t(
+                                                        lang,
+                                                        if param_req {
+                                                            MsgKey::SidebarPbParamReqShort
+                                                        } else {
+                                                            MsgKey::SidebarPbParamOptShort
+                                                        },
+                                                    )),
                                             )
                                             .child(
                                                 div()
                                                     .id(("pb-rec-psec", step_id as usize))
                                                     .flex_none()
+                                                    .whitespace_nowrap()
                                                     .px(px(5.))
                                                     .py(px(2.))
                                                     .rounded(px(theme::RADIUS_XS))
@@ -878,11 +914,14 @@ fn render_playbook_recording_review_card(
                                                             );
                                                         },
                                                     ))
-                                                    .child(if param_secret {
-                                                        "Secret"
-                                                    } else {
-                                                        "Plain"
-                                                    }),
+                                                    .child(i18n::t(
+                                                        lang,
+                                                        if param_secret {
+                                                            MsgKey::SidebarPbParamSecret
+                                                        } else {
+                                                            MsgKey::SidebarPbParamPlain
+                                                        },
+                                                    )),
                                             ),
                                     )
                                     .when(!param_secret, |pcol| {
@@ -914,8 +953,10 @@ fn render_playbook_recording_review_card(
                     .border_color(theme::amber_border())
                     .text_size(px(10.))
                     .text_color(theme::amber_200())
-                    .child(format!(
-                        "Note: literal text or a UIA label also contains {names}, which will interpolate at run time."
+                    .child(i18n::t_fmt(
+                        lang,
+                        MsgKey::SidebarPbRecCollision,
+                        &[("names", &names)],
                     )),
             )
         })
@@ -933,6 +974,7 @@ fn render_playbook_recording_review_card(
                 .w_full()
                 .min_w_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(6.))
@@ -943,13 +985,16 @@ fn render_playbook_recording_review_card(
                         .truncate()
                         .text_size(px(10.))
                         .text_color(theme::text_dim())
-                        .child(if pending_snaps > 0 {
-                            "Resolving UI snaps…".to_string()
-                        } else if wb.playbook_sequence_running {
-                            "Sequence running…".to_string()
-                        } else {
-                            "Click+Type on inputs auto-merges".to_string()
-                        }),
+                        .child(i18n::t(
+                            lang,
+                            if pending_snaps > 0 {
+                                MsgKey::SidebarPbRecResolvingSnaps
+                            } else if wb.playbook_sequence_running {
+                                MsgKey::SidebarPbRecSeqRunning
+                            } else {
+                                MsgKey::SidebarPbRecMergeHint
+                            },
+                        )),
                 )
                 .child(
                     div()
@@ -961,6 +1006,7 @@ fn render_playbook_recording_review_card(
                             div()
                                 .id("pb-rec-discard")
                                 .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(9.))
                                 .py(px(4.))
                                 .rounded(px(theme::RADIUS_SM))
@@ -974,12 +1020,13 @@ fn render_playbook_recording_review_card(
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.cancel_playbook_recording(cx);
                                 }))
-                                .child("Discard"),
+                                .child(i18n::t(lang, MsgKey::SidebarPbDiscard)),
                         )
                         .child(
                             div()
                                 .id("pb-rec-save")
                                 .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(10.))
                                 .py(px(4.))
                                 .rounded(px(theme::RADIUS_SM))
@@ -1011,11 +1058,14 @@ fn render_playbook_recording_review_card(
                                             this.save_recorded_playbook(cx);
                                         }))
                                 })
-                                .child(if pending_snaps > 0 {
-                                    "Verifying UI…"
-                                } else {
-                                    "Save Playbook"
-                                }),
+                                .child(i18n::t(
+                                    lang,
+                                    if pending_snaps > 0 {
+                                        MsgKey::SidebarPbVerifyingUi
+                                    } else {
+                                        MsgKey::SidebarPbSavePlaybook
+                                    },
+                                )),
                         ),
                 ),
         )
@@ -1027,6 +1077,7 @@ fn render_playbook_editor_card(
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
+    let lang = wb.resolved_language;
     let is_editing = wb.playbook_editor_id.is_some();
     let is_seq = wb.playbook_editor_kind == PlaybookEditorKind::ActionSequence;
     let is_global = wb.playbook_editor_host_id.is_none();
@@ -1068,11 +1119,14 @@ fn render_playbook_editor_card(
                         .text_size(px(theme::TEXT_2XS))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::text_white())
-                        .child(if is_editing {
-                            "EDIT PLAYBOOK"
-                        } else {
-                            "NEW PLAYBOOK"
-                        }),
+                        .child(i18n::t(
+                            lang,
+                            if is_editing {
+                                MsgKey::SidebarPbEditTitle
+                            } else {
+                                MsgKey::SidebarPbNewTitle
+                            },
+                        )),
                 )
                 .child(
                     div()
@@ -1106,6 +1160,7 @@ fn render_playbook_editor_card(
                         .child(
                             div()
                                 .id("pb-ed-kind-prompt")
+                                .whitespace_nowrap()
                                 .px(px(7.))
                                 .py(px(2.5))
                                 .rounded(px(theme::RADIUS_XS))
@@ -1129,11 +1184,12 @@ fn render_playbook_editor_card(
                                         cx,
                                     );
                                 }))
-                                .child("AI Prompt"),
+                                .child(i18n::t(lang, MsgKey::SidebarPbKindPrompt)),
                         )
                         .child(
                             div()
                                 .id("pb-ed-kind-seq")
+                                .whitespace_nowrap()
                                 .px(px(7.))
                                 .py(px(2.5))
                                 .rounded(px(theme::RADIUS_XS))
@@ -1157,7 +1213,7 @@ fn render_playbook_editor_card(
                                         cx,
                                     );
                                 }))
-                                .child("Action Sequence"),
+                                .child(i18n::t(lang, MsgKey::SidebarPbKindSeq)),
                         ),
                 )
                 .child(
@@ -1169,6 +1225,7 @@ fn render_playbook_editor_card(
                         .child(
                             div()
                                 .id("pb-ed-scope-global")
+                                .whitespace_nowrap()
                                 .px(px(6.))
                                 .py(px(2.5))
                                 .rounded(px(theme::RADIUS_XS))
@@ -1188,12 +1245,13 @@ fn render_playbook_editor_card(
                                     this.playbook_editor_host_id = None;
                                     cx.notify();
                                 }))
-                                .child("Global"),
+                                .child(i18n::t(lang, MsgKey::SidebarPbScopeGlobal)),
                         )
                         .child({
                             let target_hid = saved_active_host_id.clone();
                             div()
                                 .id("pb-ed-scope-host")
+                                .whitespace_nowrap()
                                 .px(px(6.))
                                 .py(px(2.5))
                                 .rounded(px(theme::RADIUS_XS))
@@ -1218,7 +1276,7 @@ fn render_playbook_editor_card(
                                         },
                                     ))
                                 })
-                                .child("This Host")
+                                .child(i18n::t(lang, MsgKey::SidebarChatScopeThisHost))
                         })
                         .when_some(other_host_label, |row, lbl| {
                             row.child(
@@ -1231,7 +1289,11 @@ fn render_playbook_editor_card(
                                     .bg(theme::bg_selected())
                                     .text_size(px(10.))
                                     .text_color(theme::text_white())
-                                    .child(format!("Host: {lbl}")),
+                                    .child(i18n::t_fmt(
+                                        lang,
+                                        MsgKey::SidebarPbScopeOtherHost,
+                                        &[("host", &lbl)],
+                                    )),
                             )
                         }),
                 ),
@@ -1241,23 +1303,32 @@ fn render_playbook_editor_card(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap(px(4.))
                 .child(
                     div()
+                        .min_w_0()
                         .font_family(theme::MONO_FONT)
                         .text_size(px(10.))
                         .text_color(theme::text_dim())
-                        .child(if is_seq {
-                            "STEPS JSON ARRAY (supports {{param}})"
-                        } else {
-                            "PROMPT TEMPLATE (use {{param}} for variables)"
-                        }),
+                        .child(i18n::t_fmt(
+                            lang,
+                            if is_seq {
+                                MsgKey::SidebarPbStepsJsonLabel
+                            } else {
+                                MsgKey::SidebarPbPromptTmplLabel
+                            },
+                            &[("token", "{{param}}")],
+                        )),
                 )
                 .when(is_seq, |row| {
                     row.child(
                         div()
                             .id("pb-ed-pause-submit")
+                            .flex_none()
+                            .whitespace_nowrap()
                             .px(px(6.))
                             .py(px(1.5))
                             .rounded(px(theme::RADIUS_XS))
@@ -1278,11 +1349,14 @@ fn render_playbook_editor_card(
                                     !this.playbook_editor_pause_before_submit;
                                 cx.notify();
                             }))
-                            .child(if pause_before_submit {
-                                "Pause before Enter: On"
-                            } else {
-                                "Pause before Enter: Off"
-                            }),
+                            .child(i18n::t(
+                                lang,
+                                if pause_before_submit {
+                                    MsgKey::SidebarPbPauseSubmitOn
+                                } else {
+                                    MsgKey::SidebarPbPauseSubmitOff
+                                },
+                            )),
                     )
                 }),
         )
@@ -1303,7 +1377,7 @@ fn render_playbook_editor_card(
                             .font_family(theme::MONO_FONT)
                             .text_size(px(10.))
                             .text_color(theme::text_dim())
-                            .child("DETECTED PARAMETERS"),
+                            .child(i18n::t(lang, MsgKey::SidebarPbDetectedParams)),
                     )
                     .children(wb.playbook_editor_params.iter().enumerate().map(|(ix, p)| {
                         let req = p.required;
@@ -1345,6 +1419,7 @@ fn render_playbook_editor_card(
                                             .child(
                                                 div()
                                                     .id(("pb-p-req", ix))
+                                                    .whitespace_nowrap()
                                                     .px(px(5.))
                                                     .py(px(1.))
                                                     .rounded(px(theme::RADIUS_XS))
@@ -1368,11 +1443,19 @@ fn render_playbook_editor_card(
                                                             cx.notify();
                                                         }
                                                     }))
-                                                    .child(if req { "Required" } else { "Optional" }),
+                                                    .child(i18n::t(
+                                                        lang,
+                                                        if req {
+                                                            MsgKey::SidebarPbParamRequired
+                                                        } else {
+                                                            MsgKey::SidebarPbParamOptional
+                                                        },
+                                                    )),
                                             )
                                             .child(
                                                 div()
                                                     .id(("pb-p-sec", ix))
+                                                    .whitespace_nowrap()
                                                     .px(px(5.))
                                                     .py(px(1.))
                                                     .rounded(px(theme::RADIUS_XS))
@@ -1410,7 +1493,14 @@ fn render_playbook_editor_card(
                                                             }
                                                         },
                                                     ))
-                                                    .child(if sec { "Secret" } else { "Plain" }),
+                                                    .child(i18n::t(
+                                                        lang,
+                                                        if sec {
+                                                            MsgKey::SidebarPbParamSecret
+                                                        } else {
+                                                            MsgKey::SidebarPbParamPlain
+                                                        },
+                                                    )),
                                             ),
                                     ),
                             )
@@ -1423,12 +1513,14 @@ fn render_playbook_editor_card(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_end()
                 .gap(px(6.))
                 .child(
                     div()
                         .id("pb-ed-cancel")
+                        .whitespace_nowrap()
                         .px(px(10.))
                         .py(px(4.))
                         .rounded(px(theme::RADIUS_SM))
@@ -1440,11 +1532,12 @@ fn render_playbook_editor_card(
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.close_playbook_editor(cx);
                         }))
-                        .child("Cancel"),
+                        .child(i18n::t(lang, MsgKey::CommonCancel)),
                 )
                 .child(
                     div()
                         .id("pb-ed-save")
+                        .whitespace_nowrap()
                         .px(px(12.))
                         .py(px(4.))
                         .rounded(px(theme::RADIUS_SM))
@@ -1462,11 +1555,14 @@ fn render_playbook_editor_card(
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.save_playbook_editor(window, cx);
                         }))
-                        .child(if is_editing {
-                            "Save Changes"
-                        } else {
-                            "Save Playbook"
-                        }),
+                        .child(i18n::t(
+                            lang,
+                            if is_editing {
+                                MsgKey::SidebarPbSaveChanges
+                            } else {
+                                MsgKey::SidebarPbSavePlaybook
+                            },
+                        )),
                 ),
         )
 }
@@ -1477,6 +1573,8 @@ fn render_playbook_row(
     has_session: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
+    let lang = wb.resolved_language;
+    let display_pb = localize_builtin_playbook_display(pb, lang);
     let pb_key = stable_hash_id(&pb.id);
     let pb_for_run = pb.clone();
     let pb_id_fleet = pb.id.clone();
@@ -1485,22 +1583,37 @@ fn render_playbook_row(
     let pb_id_del = pb.id.clone();
 
     let (kind_label, kind_is_seq) = match &pb.kind {
-        PlaybookKind::Prompt { .. } => ("PROMPT".to_string(), false),
-        PlaybookKind::ActionSequence { steps, .. } => (format!("SEQ · {}", steps.len()), true),
-    };
-    let scope_label = if pb.builtin {
-        "STARTER"
-    } else if pb.host_id.is_some() {
-        "HOST"
-    } else {
-        "GLOBAL"
-    };
-    let subtitle = pb.description.clone().unwrap_or_else(|| match &pb.kind {
-        PlaybookKind::Prompt { prompt, .. } => prompt.clone(),
+        PlaybookKind::Prompt { .. } => (
+            i18n::t(lang, MsgKey::SidebarChatBadgePrompt).into_owned(),
+            false,
+        ),
         PlaybookKind::ActionSequence { steps, .. } => {
-            format!("{} deterministic desktop action step(s)", steps.len())
+            let count_str = i18n::format_integer(lang.locale, steps.len() as u64);
+            (
+                i18n::t_fmt(lang, MsgKey::SidebarPbKindSeqCount, &[("count", &count_str)]),
+                true,
+            )
         }
-    });
+    };
+    let scope_label = i18n::t(
+        lang,
+        if pb.builtin {
+            MsgKey::SidebarPbScopeStarter
+        } else if pb.host_id.is_some() {
+            MsgKey::SidebarPbScopeHostUpper
+        } else {
+            MsgKey::SidebarPbScopeGlobalUpper
+        },
+    );
+    let subtitle = display_pb
+        .description
+        .clone()
+        .unwrap_or_else(|| match &pb.kind {
+            PlaybookKind::Prompt { prompt, .. } => prompt.clone(),
+            PlaybookKind::ActionSequence { steps, .. } => {
+                i18n::t_plural(lang, MsgKey::SidebarPbSeqStepsSubtitle, steps.len() as u64, &[])
+            }
+        });
     let confirm_delete = wb
         .pending_delete_playbook
         .as_ref()
@@ -1511,13 +1624,19 @@ fn render_playbook_row(
         .filter(|r| r.playbook_id == pb.id);
 
     let has_params = !pb.params.is_empty();
-    let run_label = if kind_is_seq && wb.playbook_sequence_running {
-        "Running…"
-    } else if has_params {
-        "Fill & Run"
-    } else {
-        "Run"
-    };
+    let run_label = i18n::t(
+        lang,
+        if kind_is_seq && wb.playbook_sequence_running {
+            MsgKey::SidebarPbRunning
+        } else if has_params {
+            MsgKey::SidebarPbFillAndRun
+        } else {
+            MsgKey::SidebarPbRun
+        },
+    );
+    let fleet_tip = i18n::t(lang, MsgKey::SidebarPbRowFleetTip).into_owned();
+    let dup_tip = i18n::t(lang, MsgKey::SidebarPbRowDupTip).into_owned();
+    let edit_tip = i18n::t(lang, MsgKey::SidebarPbRowEditTip).into_owned();
 
     div()
         .w_full()
@@ -1563,7 +1682,7 @@ fn render_playbook_row(
                                         .text_size(px(theme::TEXT_SM))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::text_primary())
-                                        .child(pb.name.clone()),
+                                        .child(display_pb.name.clone()),
                                 )
                                 .child(
                                     div()
@@ -1612,6 +1731,7 @@ fn render_playbook_row(
                         .child(
                             div()
                                 .id(("pb-run", pb_key))
+                                .whitespace_nowrap()
                                 .px(px(7.))
                                 .py(px(3.))
                                 .rounded(px(theme::RADIUS_XS))
@@ -1646,6 +1766,7 @@ fn render_playbook_row(
                         .child(
                             div()
                                 .id(("pb-fleet", pb_key))
+                                .whitespace_nowrap()
                                 .px(px(6.))
                                 .py(px(3.))
                                 .rounded(px(theme::RADIUS_XS))
@@ -1659,18 +1780,18 @@ fn render_playbook_row(
                                 .hover(|s| {
                                     s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
                                 })
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Run this playbook across multiple Windows PCs")
-                                        .build(window, cx)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(fleet_tip.clone()).build(window, cx)
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_fleet_dispatch(Some(pb_id_fleet.clone()), window, cx);
                                 }))
-                                .child("Fleet"),
+                                .child(i18n::t(lang, MsgKey::SidebarPbFleetBtn)),
                         )
                         .child(
                             div()
                                 .id(("pb-dup", pb_key))
+                                .flex_none()
                                 .size(px(22.))
                                 .rounded(px(theme::RADIUS_XS))
                                 .flex()
@@ -1681,8 +1802,8 @@ fn render_playbook_row(
                                 .hover(|s| {
                                     s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
                                 })
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Duplicate & customize playbook").build(window, cx)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(dup_tip.clone()).build(window, cx)
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_edit_playbook_editor(&pb_for_dup, true, window, cx);
@@ -1694,6 +1815,7 @@ fn render_playbook_row(
                                 .child(
                                     div()
                                         .id(("pb-edit", pb_key))
+                                        .flex_none()
                                         .size(px(22.))
                                         .rounded(px(theme::RADIUS_XS))
                                         .flex()
@@ -1705,8 +1827,8 @@ fn render_playbook_row(
                                             s.bg(theme::bg_pill_hover())
                                                 .text_color(theme::text_white())
                                         })
-                                        .tooltip(|window, cx| {
-                                            Tooltip::new("Edit playbook").build(window, cx)
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(edit_tip.clone()).build(window, cx)
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.open_edit_playbook_editor(
@@ -1721,6 +1843,8 @@ fn render_playbook_row(
                                 .child(
                                     div()
                                         .id(("pb-del", pb_key))
+                                        .flex_none()
+                                        .whitespace_nowrap()
                                         .px(px(if confirm_delete { 5. } else { 4. }))
                                         .h(px(22.))
                                         .rounded(px(theme::RADIUS_XS))
@@ -1749,7 +1873,9 @@ fn render_playbook_row(
                                             );
                                         }))
                                         .child(if confirm_delete {
-                                            "Delete?".into_any_element()
+                                            i18n::t(lang, MsgKey::SidebarChatDeleteConfirm)
+                                                .into_owned()
+                                                .into_any_element()
                                         } else {
                                             Icon::new(IconName::Close)
                                                 .size(px(10.5))
@@ -1800,7 +1926,14 @@ fn render_playbook_row(
                     .flex_col()
                     .gap(px(6.))
                     .children(runner.fields.iter().map(|(param, input_ent)| {
-                        let lbl = param.label.as_deref().unwrap_or(&param.name);
+                        let lbl = pb
+                            .params
+                            .iter()
+                            .position(|p| p.name == param.name)
+                            .and_then(|ix| display_pb.params.get(ix))
+                            .and_then(|dp| dp.label.as_deref())
+                            .or(param.label.as_deref())
+                            .unwrap_or(&param.name);
                         let req_star = if param.required { " *" } else { "" };
                         let input_el = if param.secret {
                             theme::styled_secret_input(input_ent)
@@ -1823,12 +1956,14 @@ fn render_playbook_row(
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_end()
                             .gap(px(6.))
                             .child(
                                 div()
                                     .id(("pb-run-cancel", pb_key))
+                                    .whitespace_nowrap()
                                     .px(px(8.))
                                     .py(px(3.))
                                     .rounded(px(theme::RADIUS_SM))
@@ -1843,11 +1978,12 @@ fn render_playbook_row(
                                         this.playbook_runner = None;
                                         cx.notify();
                                     }))
-                                    .child("Cancel"),
+                                    .child(i18n::t(lang, MsgKey::CommonCancel)),
                             )
                             .child(
                                 div()
                                     .id(("pb-run-submit", pb_key))
+                                    .whitespace_nowrap()
                                     .px(px(10.))
                                     .py(px(3.))
                                     .rounded(px(theme::RADIUS_SM))
@@ -1860,7 +1996,7 @@ fn render_playbook_row(
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.submit_playbook_runner(cx);
                                     }))
-                                    .child("▶ Run Playbook"),
+                                    .child(i18n::t(lang, MsgKey::SidebarPbRunPlaybook)),
                             ),
                     ),
             )
@@ -1874,6 +2010,7 @@ pub fn render_fleet_dispatch_panel(
     id_prefix: &'static str,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
+    let lang = wb.resolved_language;
     let eligible_hosts = wb.fleet_eligible_hosts();
     let connected_host_ids: std::collections::HashSet<&str> = wb
         .sessions
@@ -1890,6 +2027,8 @@ pub fn render_fleet_dispatch_panel(
         .gap(px(8.))
         .when_some(wb.fleet_drawer.as_ref(), |col, drawer| {
             let selected_pb = wb.playbooks.iter().find(|p| p.id == drawer.playbook_id);
+            let selected_display_pb =
+                selected_pb.map(|pb| localize_builtin_playbook_display(pb, lang));
             let selected_count = drawer
                 .selected_host_ids
                 .iter()
@@ -1904,6 +2043,17 @@ pub fn render_fleet_dispatch_panel(
                         .any(|hid| hid.as_str() != scoped_hid)
                 });
             let hdr_key = stable_hash_id(&format!("{id_prefix}:fleet-drawer"));
+            let fleet_count_badge = format!(
+                "{}/{}",
+                i18n::format_integer(lang.locale, selected_count as u64),
+                i18n::format_integer(lang.locale, MAX_FLEET_TARGETS as u64)
+            );
+            let dispatch_btn_label = i18n::t_plural(
+                lang,
+                MsgKey::SidebarFleetDispatchBtn,
+                selected_count as u64,
+                &[],
+            );
 
             col.child(
                 div()
@@ -1932,14 +2082,18 @@ pub fn render_fleet_dispatch_panel(
                                     .gap(px(6.))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
                                             .font_family(theme::MONO_FONT)
                                             .text_size(px(theme::TEXT_2XS))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme::text_white())
-                                            .child("FLEET PLAYBOOK DISPATCH"),
+                                            .child(i18n::t(lang, MsgKey::SidebarFleetTitle)),
                                     )
                                     .child(
                                         div()
+                                            .flex_none()
                                             .px(px(5.))
                                             .py(px(0.5))
                                             .rounded(px(theme::RADIUS_XS))
@@ -1947,12 +2101,13 @@ pub fn render_fleet_dispatch_panel(
                                             .font_family(theme::MONO_FONT)
                                             .text_size(px(9.5))
                                             .text_color(theme::text_muted())
-                                            .child(format!("{selected_count}/{MAX_FLEET_TARGETS}")),
+                                            .child(fleet_count_badge),
                                     ),
                             )
                             .child(
                                 div()
                                     .id(("fl-close", hdr_key))
+                                    .flex_none()
                                     .size(px(20.))
                                     .rounded(px(theme::RADIUS_XS))
                                     .flex()
@@ -1980,7 +2135,7 @@ pub fn render_fleet_dispatch_panel(
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(10.))
                                     .text_color(theme::text_muted())
-                                    .child("1. SELECT PLAYBOOK"),
+                                    .child(i18n::t(lang, MsgKey::SidebarFleetStepPlaybook)),
                             )
                             .child(
                                 div()
@@ -1989,6 +2144,7 @@ pub fn render_fleet_dispatch_panel(
                                     .flex_wrap()
                                     .gap(px(4.))
                                     .children(wb.playbooks.iter().map(|pb| {
+                                        let disp_pb = localize_builtin_playbook_display(pb, lang);
                                         let is_sel = pb.id == drawer.playbook_id;
                                         let pb_id = pb.id.clone();
                                         let chip_key = stable_hash_id(&format!(
@@ -2034,14 +2190,17 @@ pub fn render_fleet_dispatch_panel(
                                                     cx,
                                                 );
                                             }))
-                                            .child(pb.name.clone())
+                                            .child(disp_pb.name)
                                             .when(is_seq, |chip| {
                                                 chip.child(
                                                     div()
                                                         .font_family(theme::MONO_FONT)
                                                         .text_size(px(9.))
                                                         .text_color(theme::amber_200())
-                                                        .child("SEQ"),
+                                                        .child(i18n::t(
+                                                            lang,
+                                                            MsgKey::SidebarChatBadgeSeq,
+                                                        )),
                                                 )
                                             })
                                     })),
@@ -2057,14 +2216,16 @@ pub fn render_fleet_dispatch_panel(
                                 div()
                                     .w_full()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(4.))
                                     .child(
                                         div()
                                             .font_family(theme::MONO_FONT)
                                             .text_size(px(10.))
                                             .text_color(theme::text_muted())
-                                            .child("2. TARGET HOSTS"),
+                                            .child(i18n::t(lang, MsgKey::SidebarFleetStepHosts)),
                                     )
                                     .child(
                                         div()
@@ -2074,6 +2235,7 @@ pub fn render_fleet_dispatch_panel(
                                             .child(
                                                 div()
                                                     .id(("fl-all", hdr_key))
+                                                    .whitespace_nowrap()
                                                     .text_size(px(10.))
                                                     .text_color(theme::text_secondary())
                                                     .cursor_pointer()
@@ -2081,11 +2243,15 @@ pub fn render_fleet_dispatch_panel(
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.select_all_fleet_hosts(cx);
                                                     }))
-                                                    .child("Select All"),
+                                                    .child(i18n::t(
+                                                        lang,
+                                                        MsgKey::SidebarFleetSelectAll,
+                                                    )),
                                             )
                                             .child(
                                                 div()
                                                     .id(("fl-none", hdr_key))
+                                                    .whitespace_nowrap()
                                                     .text_size(px(10.))
                                                     .text_color(theme::text_dim())
                                                     .cursor_pointer()
@@ -2093,7 +2259,7 @@ pub fn render_fleet_dispatch_panel(
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.clear_fleet_hosts(cx);
                                                     }))
-                                                    .child("Clear"),
+                                                    .child(i18n::t(lang, MsgKey::CommonClear)),
                                             ),
                                     ),
                             )
@@ -2181,7 +2347,7 @@ pub fn render_fleet_dispatch_panel(
                                 .bg(theme::amber_bg())
                                 .text_size(px(theme::TEXT_XS))
                                 .text_color(theme::amber_200())
-                                .child("Note: This playbook was originally scoped to a single host and will run across all selected targets."),
+                                .child(i18n::t(lang, MsgKey::SidebarFleetCrossHostWarn)),
                         )
                     })
                     .when(!drawer.fields.is_empty(), |card| {
@@ -2196,10 +2362,20 @@ pub fn render_fleet_dispatch_panel(
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(10.))
                                         .text_color(theme::text_muted())
-                                        .child("3. PARAMETERS"),
+                                        .child(i18n::t(lang, MsgKey::SidebarFleetStepParams)),
                                 )
                                 .children(drawer.fields.iter().map(|(param, input_ent)| {
-                                    let lbl = param.label.as_deref().unwrap_or(&param.name);
+                                    let lbl = selected_pb
+                                        .zip(selected_display_pb.as_ref())
+                                        .and_then(|(pb, dpb)| {
+                                            pb.params
+                                                .iter()
+                                                .position(|p| p.name == param.name)
+                                                .and_then(|ix| dpb.params.get(ix))
+                                        })
+                                        .and_then(|dp| dp.label.as_deref())
+                                        .or(param.label.as_deref())
+                                        .unwrap_or(&param.name);
                                     let req_star = if param.required { " *" } else { "" };
                                     let input_el = if param.secret {
                                         theme::styled_secret_input(input_ent)
@@ -2238,12 +2414,14 @@ pub fn render_fleet_dispatch_panel(
                         div()
                             .w_full()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_end()
                             .gap(px(6.))
                             .child(
                                 div()
                                     .id(("fl-cancel", hdr_key))
+                                    .whitespace_nowrap()
                                     .px(px(10.))
                                     .py(px(4.))
                                     .rounded(px(theme::RADIUS_SM))
@@ -2257,11 +2435,12 @@ pub fn render_fleet_dispatch_panel(
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.close_fleet_dispatch(cx);
                                     }))
-                                    .child("Cancel"),
+                                    .child(i18n::t(lang, MsgKey::CommonCancel)),
                             )
                             .child(
                                 div()
                                     .id(("fl-submit", hdr_key))
+                                    .whitespace_nowrap()
                                     .px(px(12.))
                                     .py(px(4.))
                                     .rounded(px(theme::RADIUS_SM))
@@ -2289,10 +2468,7 @@ pub fn render_fleet_dispatch_panel(
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.submit_fleet_dispatch(cx);
                                     }))
-                                    .child(format!(
-                                        "Dispatch to {selected_count} Host{}",
-                                        if selected_count == 1 { "" } else { "s" }
-                                    )),
+                                    .child(dispatch_btn_label),
                             ),
                     ),
             )
@@ -2300,21 +2476,41 @@ pub fn render_fleet_dispatch_panel(
         .children(recent_dispatches.into_iter().map(|dispatch| {
             let dkey = stable_hash_id(&format!("{id_prefix}:fl-run:{}", dispatch.dispatch_id));
             let is_running = dispatch.status == FleetDispatchStatus::Running;
-            let (st_label, st_bg, st_col) = match dispatch.status {
-                FleetDispatchStatus::Running => {
-                    ("RUNNING", theme::signal_live_bg(), theme::signal_live_text())
-                }
-                FleetDispatchStatus::Completed => {
-                    ("DONE", theme::signal_live_bg(), theme::signal_live_text())
-                }
-                FleetDispatchStatus::PartialFailure => {
-                    ("PARTIAL", theme::amber_bg(), theme::amber_200())
-                }
-                FleetDispatchStatus::Failed => ("FAILED", theme::rose_bg(), theme::rose_300()),
-                FleetDispatchStatus::Cancelled => {
-                    ("CANCELLED", theme::bg_white_06(), theme::text_muted())
-                }
+            let (st_key, st_bg, st_col) = match dispatch.status {
+                FleetDispatchStatus::Running => (
+                    MsgKey::SidebarFleetStatusRunning,
+                    theme::signal_live_bg(),
+                    theme::signal_live_text(),
+                ),
+                FleetDispatchStatus::Completed => (
+                    MsgKey::SidebarFleetStatusDone,
+                    theme::signal_live_bg(),
+                    theme::signal_live_text(),
+                ),
+                FleetDispatchStatus::PartialFailure => (
+                    MsgKey::SidebarFleetStatusPartial,
+                    theme::amber_bg(),
+                    theme::amber_200(),
+                ),
+                FleetDispatchStatus::Failed => (
+                    MsgKey::SidebarFleetStatusFailed,
+                    theme::rose_bg(),
+                    theme::rose_300(),
+                ),
+                FleetDispatchStatus::Cancelled => (
+                    MsgKey::SidebarFleetStatusCancelled,
+                    theme::bg_white_06(),
+                    theme::text_muted(),
+                ),
             };
+            let st_label = i18n::t(lang, st_key);
+            let dispatch_pb_name = wb
+                .playbooks
+                .iter()
+                .find(|p| p.id == dispatch.playbook_id)
+                .map(|p| localize_builtin_playbook_display(p, lang).name)
+                .unwrap_or_else(|| dispatch.playbook_name.clone());
+            let dismiss_tip = i18n::t(lang, MsgKey::SidebarFleetDismissTip).into_owned();
             let did_cancel = dispatch.dispatch_id.clone();
             let did_dismiss = dispatch.dispatch_id.clone();
 
@@ -2353,7 +2549,7 @@ pub fn render_fleet_dispatch_panel(
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(9.5))
                                         .text_color(theme::text_dim())
-                                        .child("FLEET"),
+                                        .child(i18n::t(lang, MsgKey::SidebarFleetBadge)),
                                 )
                                 .child(
                                     div()
@@ -2363,7 +2559,7 @@ pub fn render_fleet_dispatch_panel(
                                         .text_size(px(theme::TEXT_SM))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::text_white())
-                                        .child(dispatch.playbook_name.clone()),
+                                        .child(dispatch_pb_name),
                                 ),
                         )
                         .child(
@@ -2376,6 +2572,7 @@ pub fn render_fleet_dispatch_panel(
                                     row.child(
                                         div()
                                             .id(("fl-stop", dkey))
+                                            .whitespace_nowrap()
                                             .px(px(6.))
                                             .py(px(1.5))
                                             .rounded(px(theme::RADIUS_XS))
@@ -2392,11 +2589,12 @@ pub fn render_fleet_dispatch_panel(
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.cancel_fleet_dispatch(did_cancel.clone(), cx);
                                             }))
-                                            .child("Stop Fleet"),
+                                            .child(i18n::t(lang, MsgKey::SidebarFleetStop)),
                                     )
                                 })
                                 .child(
                                     div()
+                                        .whitespace_nowrap()
                                         .px(px(5.))
                                         .py(px(1.))
                                         .rounded(px(theme::RADIUS_XS))
@@ -2411,6 +2609,7 @@ pub fn render_fleet_dispatch_panel(
                                     row.child(
                                         div()
                                             .id(("fl-dismiss", dkey))
+                                            .flex_none()
                                             .size(px(18.))
                                             .rounded(px(theme::RADIUS_XS))
                                             .flex()
@@ -2422,9 +2621,8 @@ pub fn render_fleet_dispatch_panel(
                                                 s.bg(theme::bg_pill_hover())
                                                     .text_color(theme::text_white())
                                             })
-                                            .tooltip(|window, cx| {
-                                                Tooltip::new("Dismiss finished Fleet dispatch")
-                                                    .build(window, cx)
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(dismiss_tip.clone()).build(window, cx)
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.dismiss_fleet_dispatch(
@@ -2448,20 +2646,33 @@ pub fn render_fleet_dispatch_panel(
                                 "{id_prefix}:fl-t:{}:{}",
                                 dispatch.dispatch_id, t.host_id
                             ));
-                            let (dot_col, state_txt) = match t.state {
-                                FleetTargetState::Queued => (theme::text_dim(), "QUEUED"),
-                                FleetTargetState::Connecting => (theme::amber_400(), "CONNECTING"),
-                                FleetTargetState::Running => (theme::signal_live(), "RUNNING"),
+                            let (dot_col, state_key) = match t.state {
+                                FleetTargetState::Queued => {
+                                    (theme::text_dim(), MsgKey::SidebarBoardQueued)
+                                }
+                                FleetTargetState::Connecting => {
+                                    (theme::amber_400(), MsgKey::SidebarFleetStatusConnecting)
+                                }
+                                FleetTargetState::Running => {
+                                    (theme::signal_live(), MsgKey::SidebarFleetStatusRunning)
+                                }
                                 FleetTargetState::AwaitingApproval => {
-                                    (theme::amber_400(), "APPROVAL")
+                                    (theme::amber_400(), MsgKey::SidebarAgentStatusApproval)
                                 }
                                 FleetTargetState::PausedBeforeSubmit => {
-                                    (theme::amber_400(), "PAUSED")
+                                    (theme::amber_400(), MsgKey::SidebarAgentStatusPaused)
                                 }
-                                FleetTargetState::Completed => (theme::signal_live(), "DONE"),
-                                FleetTargetState::Failed => (theme::rose_400(), "FAILED"),
-                                FleetTargetState::Cancelled => (theme::text_dim(), "CANCELLED"),
+                                FleetTargetState::Completed => {
+                                    (theme::signal_live(), MsgKey::SidebarFleetStatusDone)
+                                }
+                                FleetTargetState::Failed => {
+                                    (theme::rose_400(), MsgKey::SidebarFleetStatusFailed)
+                                }
+                                FleetTargetState::Cancelled => {
+                                    (theme::text_dim(), MsgKey::SidebarFleetStatusCancelled)
+                                }
                             };
+                            let state_txt = i18n::t(lang, state_key);
                             let jump_sid = t
                                 .session_id
                                 .clone()
@@ -2523,6 +2734,7 @@ pub fn render_fleet_dispatch_panel(
                                         .gap(px(5.))
                                         .child(
                                             div()
+                                                .whitespace_nowrap()
                                                 .font_family(theme::MONO_FONT)
                                                 .text_size(px(9.5))
                                                 .text_color(dot_col)
@@ -2532,6 +2744,7 @@ pub fn render_fleet_dispatch_panel(
                                             row.child(
                                                 div()
                                                     .id(("fl-jump", tkey))
+                                                    .whitespace_nowrap()
                                                     .px(px(5.))
                                                     .py(px(1.))
                                                     .rounded(px(theme::RADIUS_XS))
@@ -2550,7 +2763,7 @@ pub fn render_fleet_dispatch_panel(
                                                             );
                                                         },
                                                     ))
-                                                    .child("Jump"),
+                                                    .child(i18n::t(lang, MsgKey::CommonJump)),
                                             )
                                         }),
                                 )

@@ -1,9 +1,10 @@
 use crate::assets::VersyxIcon;
-use crate::state::{NATIVE_TOKEN_PLACEHOLDER, VersyxDeskWorkbench, format_host_port};
+use crate::state::{VersyxDeskWorkbench, format_host_port};
 use crate::theme;
 use versyxdesk_core::desktop::discovery::{
     DiscoveredHost, DiscoverySource, format_short_fingerprint,
 };
+use versyxdesk_core::i18n::{MsgKey, ResolvedLanguage, t, t_fmt};
 use versyxdesk_core::types::{
     HostProtocol, NativeTransportMode, RdpMonitorLayoutPreset, RdpSecurity, SshAuthMethod,
 };
@@ -15,6 +16,7 @@ use gpui::{
 use gpui_component::checkbox::Checkbox;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, IconName};
+use std::borrow::Cow;
 
 pub fn render_host_modal(
     wb: &VersyxDeskWorkbench,
@@ -25,6 +27,7 @@ pub fn render_host_modal(
         return None;
     }
 
+    let lang = wb.resolved_language;
     let is_edit = wb.host_modal_edit_id.is_some();
     let is_rdp = wb.host_modal_protocol == HostProtocol::Rdp;
     let is_native = wb.host_modal_protocol == HostProtocol::Native;
@@ -91,8 +94,11 @@ pub fn render_host_modal(
                                     .flex()
                                     .items_center()
                                     .gap_3()
+                                    .min_w_0()
+                                    .flex_1()
                                     .child(
                                         div()
+                                            .flex_none()
                                             .size(px(32.))
                                             .rounded(px(theme::RADIUS_SM))
                                             .bg(theme::bg_app())
@@ -105,30 +111,46 @@ pub fn render_host_modal(
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .child(
                                                 div()
+                                                    .w_full()
+                                                    .truncate()
                                                     .text_size(px(theme::TEXT_LG))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::text_white())
-                                                    .child(if is_edit {
-                                                        "Edit Windows Target"
-                                                    } else {
-                                                        "Add Windows Target"
-                                                    }),
+                                                    .child(
+                                                        t(
+                                                            lang,
+                                                            if is_edit {
+                                                                MsgKey::ModalHostTitleEdit
+                                                            } else {
+                                                                MsgKey::ModalHostTitleAdd
+                                                            },
+                                                        )
+                                                        .into_owned(),
+                                                    ),
                                             )
                                             .child(
                                                 div()
+                                                    .w_full()
+                                                    .truncate()
                                                     .text_size(px(theme::TEXT_XS))
                                                     .text_color(theme::text_muted())
-                                                    .child("Versyx Native (DXGI), Direct RDP, or Direct VNC"),
+                                                    .child(
+                                                        t(lang, MsgKey::ModalHostSubtitle)
+                                                            .into_owned(),
+                                                    ),
                                             ),
                                     ),
                             )
                             .child(
                                 div()
                                     .id("hm-close")
+                                    .flex_none()
                                     .p(px(5.))
                                     .rounded(px(theme::RADIUS_SM))
                                     .cursor_pointer()
@@ -193,13 +215,15 @@ pub fn render_host_modal(
                                                 )
                                             })
                                             .child(field_group(
-                                                "Protocol",
+                                                t(lang, MsgKey::ModalHostFieldProtocol).into_owned(),
                                                 div()
                                                     .flex()
+                                                    .flex_wrap()
                                                     .gap_2()
                                                     .child(protocol_pill(
                                                         0,
-                                                        "Versyx Native",
+                                                        t(lang, MsgKey::ModalHostProtoNative)
+                                                            .into_owned(),
                                                         HostProtocol::Native,
                                                         wb.host_modal_protocol,
                                                         "4685",
@@ -207,7 +231,8 @@ pub fn render_host_modal(
                                                     ))
                                                     .child(protocol_pill(
                                                         1,
-                                                        "Direct RDP",
+                                                        t(lang, MsgKey::ModalHostProtoRdp)
+                                                            .into_owned(),
                                                         HostProtocol::Rdp,
                                                         wb.host_modal_protocol,
                                                         "3389",
@@ -215,7 +240,8 @@ pub fn render_host_modal(
                                                     ))
                                                     .child(protocol_pill(
                                                         2,
-                                                        "Direct VNC",
+                                                        t(lang, MsgKey::ModalHostProtoVnc)
+                                                            .into_owned(),
                                                         HostProtocol::Vnc,
                                                         wb.host_modal_protocol,
                                                         "5900",
@@ -231,11 +257,13 @@ pub fn render_host_modal(
                                                     .flex()
                                                     .gap_3()
                                                     .child(div().flex_1().min_w_0().child(field_group(
-                                                        "Display Name *",
+                                                        t(lang, MsgKey::ModalHostFieldDisplayName)
+                                                            .into_owned(),
                                                         theme::styled_input(&wb.host_modal_inputs.name),
                                                     )))
                                                     .child(div().flex_1().min_w_0().child(field_group(
-                                                        "Description",
+                                                        t(lang, MsgKey::ModalHostFieldDescription)
+                                                            .into_owned(),
                                                         theme::styled_input(
                                                             &wb.host_modal_inputs.description,
                                                         ),
@@ -243,7 +271,8 @@ pub fn render_host_modal(
                                             )
                                             .when(!is_sandbox, |col| {
                                                 col.child(field_group(
-                                                    "Tags (comma-separated, max 8)",
+                                                    t(lang, MsgKey::ModalHostFieldTags)
+                                                        .into_owned(),
                                                     theme::styled_input(&wb.host_modal_inputs.tags),
                                                 ))
                                             })
@@ -252,13 +281,15 @@ pub fn render_host_modal(
                                                     .flex()
                                                     .gap_3()
                                                     .child(div().flex_1().min_w_0().child(field_group(
-                                                        "Hostname / IP *",
+                                                        t(lang, MsgKey::ModalHostFieldHostname)
+                                                            .into_owned(),
                                                         theme::styled_input(
                                                             &wb.host_modal_inputs.hostname,
                                                         ),
                                                     )))
                                                     .child(div().w(px(110.)).flex_none().child(field_group(
-                                                        "Port",
+                                                        t(lang, MsgKey::ModalHostFieldPort)
+                                                            .into_owned(),
                                                         theme::styled_input(&wb.host_modal_inputs.port),
                                                     ))),
                                             )
@@ -268,18 +299,26 @@ pub fn render_host_modal(
                                                     .gap_3()
                                                     .when(is_rdp, |r| {
                                                         r.child(div().flex_1().min_w_0().child(field_group(
-                                                            "Windows Username",
+                                                            t(
+                                                                lang,
+                                                                MsgKey::ModalHostFieldWindowsUsername,
+                                                            )
+                                                            .into_owned(),
                                                             theme::styled_input(
                                                                 &wb.host_modal_inputs.username,
                                                             ),
                                                         )))
                                                     })
                                                     .child(div().flex_1().min_w_0().child(field_group(
-                                                        if is_native {
-                                                            "Host Access Token / Password"
-                                                        } else {
-                                                            "Password"
-                                                        },
+                                                        t(
+                                                            lang,
+                                                            if is_native {
+                                                                MsgKey::ModalHostFieldAccessToken
+                                                            } else {
+                                                                MsgKey::CommonPassword
+                                                            },
+                                                        )
+                                                        .into_owned(),
                                                         theme::styled_secret_input(
                                                             &wb.host_modal_inputs.password,
                                                         ),
@@ -287,7 +326,8 @@ pub fn render_host_modal(
                                                     .when(is_rdp, |r| {
                                                         r.child(div().w(px(136.)).flex_none().child(
                                                             field_group(
-                                                                "Domain",
+                                                                t(lang, MsgKey::ModalHostFieldDomain)
+                                                                    .into_owned(),
                                                                 theme::styled_input(
                                                                     &wb.host_modal_inputs.domain,
                                                                 ),
@@ -305,7 +345,13 @@ pub fn render_host_modal(
                                                         .child(
                                                             Checkbox::new("hm-native-audio")
                                                                 .checked(wb.host_modal_audio)
-                                                                .label("Stream system audio")
+                                                                .label(
+                                                                    t(
+                                                                        lang,
+                                                                        MsgKey::ModalHostStreamAudio,
+                                                                    )
+                                                                    .into_owned(),
+                                                                )
                                                                 .on_click(cx.listener(
                                                                     |this, v: &bool, _, cx| {
                                                                         this.host_modal_audio = *v;
@@ -315,7 +361,8 @@ pub fn render_host_modal(
                                                         ),
                                                 )
                                                 .child(field_group(
-                                                    "Transport (TLS 1.3)",
+                                                    t(lang, MsgKey::ModalHostFieldTransport)
+                                                        .into_owned(),
                                                     div()
                                                         .w_full()
                                                         .flex()
@@ -332,7 +379,9 @@ pub fn render_host_modal(
                                                                         0,
                                                                         native_transport_label(
                                                                             NativeTransportMode::Auto,
-                                                                        ),
+                                                                            lang,
+                                                                        )
+                                                                        .into_owned(),
                                                                         NativeTransportMode::Auto,
                                                                         wb.host_modal_transport_mode,
                                                                         cx,
@@ -341,7 +390,9 @@ pub fn render_host_modal(
                                                                         1,
                                                                         native_transport_label(
                                                                             NativeTransportMode::Quic,
-                                                                        ),
+                                                                            lang,
+                                                                        )
+                                                                        .into_owned(),
                                                                         NativeTransportMode::Quic,
                                                                         wb.host_modal_transport_mode,
                                                                         cx,
@@ -350,7 +401,9 @@ pub fn render_host_modal(
                                                                         2,
                                                                         native_transport_label(
                                                                             NativeTransportMode::Tcp,
-                                                                        ),
+                                                                            lang,
+                                                                        )
+                                                                        .into_owned(),
                                                                         NativeTransportMode::Tcp,
                                                                         wb.host_modal_transport_mode,
                                                                         cx,
@@ -367,42 +420,51 @@ pub fn render_host_modal(
                                                                         theme::text_dim()
                                                                     },
                                                                 )
-                                                                .child(if wb.host_modal_ssh_enabled {
-                                                                    "QUIC requires direct UDP; SSH jump-host tunnels use TCP."
-                                                                } else {
-                                                                    "Auto tries QUIC (UDP + TLS 1.3) first with instant fallback to TCP."
-                                                                }),
+                                                                .child(
+                                                                    t(
+                                                                        lang,
+                                                                        if wb.host_modal_ssh_enabled {
+                                                                            MsgKey::ModalHostTransportSshHint
+                                                                        } else {
+                                                                            MsgKey::ModalHostTransportAutoHint
+                                                                        },
+                                                                    )
+                                                                    .into_owned(),
+                                                                ),
                                                         ),
                                                 ))
                                             })
                                             .when(is_rdp, |col| {
                                                 col.child(field_group(
-                                                    "RDP Security Mode",
+                                                    t(lang, MsgKey::ModalHostFieldRdpSecurity)
+                                                        .into_owned(),
                                                     div().flex().flex_wrap().gap(px(6.)).children([
                                                         security_pill(
                                                             0,
-                                                            "Any",
+                                                            t(lang, MsgKey::ModalHostRdpSecurityAny)
+                                                                .into_owned()
+                                                                .into(),
                                                             RdpSecurity::Any,
                                                             wb.host_modal_security,
                                                             cx,
                                                         ),
                                                         security_pill(
                                                             1,
-                                                            "NLA",
+                                                            "NLA".into(),
                                                             RdpSecurity::Nla,
                                                             wb.host_modal_security,
                                                             cx,
                                                         ),
                                                         security_pill(
                                                             2,
-                                                            "TLS",
+                                                            "TLS".into(),
                                                             RdpSecurity::Tls,
                                                             wb.host_modal_security,
                                                             cx,
                                                         ),
                                                         security_pill(
                                                             3,
-                                                            "RDP",
+                                                            "RDP".into(),
                                                             RdpSecurity::Rdp,
                                                             wb.host_modal_security,
                                                             cx,
@@ -410,7 +472,8 @@ pub fn render_host_modal(
                                                     ]),
                                                 ))
                                                 .child(field_group(
-                                                    "Display Layout (Multi-Monitor)",
+                                                    t(lang, MsgKey::ModalHostFieldDisplayLayout)
+                                                        .into_owned(),
                                                     div()
                                                         .w_full()
                                                         .flex()
@@ -427,7 +490,9 @@ pub fn render_host_modal(
                                                                         0,
                                                                         rdp_layout_preset_label(
                                                                             RdpMonitorLayoutPreset::Single,
-                                                                        ),
+                                                                            lang,
+                                                                        )
+                                                                        .into_owned(),
                                                                         RdpMonitorLayoutPreset::Single,
                                                                         wb.host_modal_rdp_monitor_layout,
                                                                         cx,
@@ -436,7 +501,9 @@ pub fn render_host_modal(
                                                                         1,
                                                                         rdp_layout_preset_label(
                                                                             RdpMonitorLayoutPreset::MatchLocal,
-                                                                        ),
+                                                                            lang,
+                                                                        )
+                                                                        .into_owned(),
                                                                         RdpMonitorLayoutPreset::MatchLocal,
                                                                         wb.host_modal_rdp_monitor_layout,
                                                                         cx,
@@ -445,7 +512,9 @@ pub fn render_host_modal(
                                                                         2,
                                                                         rdp_layout_preset_label(
                                                                             RdpMonitorLayoutPreset::Dual1080p,
-                                                                        ),
+                                                                            lang,
+                                                                        )
+                                                                        .into_owned(),
                                                                         RdpMonitorLayoutPreset::Dual1080p,
                                                                         wb.host_modal_rdp_monitor_layout,
                                                                         cx,
@@ -454,7 +523,9 @@ pub fn render_host_modal(
                                                                         3,
                                                                         rdp_layout_preset_label(
                                                                             RdpMonitorLayoutPreset::Dual1440p,
-                                                                        ),
+                                                                            lang,
+                                                                        )
+                                                                        .into_owned(),
                                                                         RdpMonitorLayoutPreset::Dual1440p,
                                                                         wb.host_modal_rdp_monitor_layout,
                                                                         cx,
@@ -471,7 +542,13 @@ pub fn render_host_modal(
                                                                             theme::TEXT_2XS,
                                                                         ))
                                                                         .text_color(theme::text_dim())
-                                                                        .child("Supports Display Switcher, Side-by-Side, and Pop-Out Monitor Windows."),
+                                                                        .child(
+                                                                            t(
+                                                                                lang,
+                                                                                MsgKey::ModalHostRdpLayoutMultiHint,
+                                                                            )
+                                                                            .into_owned(),
+                                                                        ),
                                                                 )
                                                             },
                                                         ),
@@ -479,7 +556,8 @@ pub fn render_host_modal(
                                             })
                                             .when(!is_native, |col| {
                                                 col.child(field_group(
-                                                    "Display Resolution",
+                                                    t(lang, MsgKey::ModalHostFieldResolution)
+                                                        .into_owned(),
                                                     div()
                                                         .flex()
                                                         .flex_col()
@@ -540,7 +618,11 @@ pub fn render_host_modal(
                                                                 .child(
                                                                     div().flex_1().min_w_0().child(
                                                                         field_group(
-                                                                            "Width (px)",
+                                                                            t(
+                                                                                lang,
+                                                                                MsgKey::ModalHostFieldWidthPx,
+                                                                            )
+                                                                            .into_owned(),
                                                                             theme::styled_input(
                                                                                 &wb.host_modal_inputs.width,
                                                                             ),
@@ -550,7 +632,11 @@ pub fn render_host_modal(
                                                                 .child(
                                                                     div().flex_1().min_w_0().child(
                                                                         field_group(
-                                                                            "Height (px)",
+                                                                            t(
+                                                                                lang,
+                                                                                MsgKey::ModalHostFieldHeightPx,
+                                                                            )
+                                                                            .into_owned(),
                                                                             theme::styled_input(
                                                                                 &wb.host_modal_inputs.height,
                                                                             ),
@@ -560,7 +646,11 @@ pub fn render_host_modal(
                                                                 .child(
                                                                     div().w(px(100.)).flex_none().child(
                                                                         field_group(
-                                                                            "DPI",
+                                                                            t(
+                                                                                lang,
+                                                                                MsgKey::ModalHostFieldDpi,
+                                                                            )
+                                                                            .into_owned(),
                                                                             theme::styled_input(
                                                                                 &wb.host_modal_inputs.dpi,
                                                                             ),
@@ -579,7 +669,13 @@ pub fn render_host_modal(
                                                         .child(
                                                             Checkbox::new("hm-ignore-cert")
                                                                 .checked(wb.host_modal_ignore_cert)
-                                                                .label("Ignore Self-Signed Cert")
+                                                                .label(
+                                                                    t(
+                                                                        lang,
+                                                                        MsgKey::ModalHostRdpIgnoreCert,
+                                                                    )
+                                                                    .into_owned(),
+                                                                )
                                                                 .on_click(cx.listener(
                                                                     |this, v: &bool, _, cx| {
                                                                         this.host_modal_ignore_cert =
@@ -591,7 +687,13 @@ pub fn render_host_modal(
                                                         .child(
                                                             Checkbox::new("hm-wallpaper")
                                                                 .checked(wb.host_modal_wallpaper)
-                                                                .label("Wallpaper")
+                                                                .label(
+                                                                    t(
+                                                                        lang,
+                                                                        MsgKey::ModalHostRdpWallpaper,
+                                                                    )
+                                                                    .into_owned(),
+                                                                )
                                                                 .on_click(cx.listener(
                                                                     |this, v: &bool, _, cx| {
                                                                         this.host_modal_wallpaper =
@@ -605,7 +707,13 @@ pub fn render_host_modal(
                                                                 .checked(
                                                                     wb.host_modal_font_smoothing,
                                                                 )
-                                                                .label("ClearType")
+                                                                .label(
+                                                                    t(
+                                                                        lang,
+                                                                        MsgKey::ModalHostRdpClearType,
+                                                                    )
+                                                                    .into_owned(),
+                                                                )
                                                                 .on_click(cx.listener(
                                                                     |this, v: &bool, _, cx| {
                                                                         this.host_modal_font_smoothing = *v;
@@ -616,7 +724,13 @@ pub fn render_host_modal(
                                                         .child(
                                                             Checkbox::new("hm-audio")
                                                                 .checked(wb.host_modal_audio)
-                                                                .label("Audio")
+                                                                .label(
+                                                                    t(
+                                                                        lang,
+                                                                        MsgKey::ModalHostRdpAudio,
+                                                                    )
+                                                                    .into_owned(),
+                                                                )
                                                                 .on_click(cx.listener(
                                                                     |this, v: &bool, _, cx| {
                                                                         this.host_modal_audio = *v;
@@ -654,9 +768,14 @@ pub fn render_host_modal(
                                                                         .checked(
                                                                             wb.host_modal_rdp_drive_redirection,
                                                                         )
-                                                                        .label(
-                                                                            "Drive Redirection (\\\\tsclient\\VersyxDesk)",
-                                                                        )
+                                                                        .label(t_fmt(
+                                                                            lang,
+                                                                            MsgKey::ModalHostRdpDriveRedirection,
+                                                                            &[(
+                                                                                "share",
+                                                                                r"\\tsclient\VersyxDesk",
+                                                                            )],
+                                                                        ))
                                                                         .on_click(cx.listener(
                                                                             |this, v: &bool, _, cx| {
                                                                                 this.host_modal_rdp_drive_redirection = *v;
@@ -674,7 +793,13 @@ pub fn render_host_modal(
                                                                             .checked(
                                                                                 wb.host_modal_rdp_drive_read_only,
                                                                             )
-                                                                            .label("Read-Only")
+                                                                            .label(
+                                                                                t(
+                                                                                    lang,
+                                                                                    MsgKey::ModalHostRdpDriveReadOnly,
+                                                                                )
+                                                                                .into_owned(),
+                                                                            )
                                                                             .on_click(cx.listener(
                                                                                 |this,
                                                                                  v: &bool,
@@ -693,7 +818,11 @@ pub fn render_host_modal(
                                                             |box_col| {
                                                                 box_col
                                                                     .child(field_group(
-                                                                        "Shared Folder (Optional)",
+                                                                        t(
+                                                                            lang,
+                                                                            MsgKey::ModalHostRdpSharedFolder,
+                                                                        )
+                                                                        .into_owned(),
                                                                         div()
                                                                             .w_full()
                                                                             .min_w_0()
@@ -757,7 +886,13 @@ pub fn render_host_modal(
                                                                                             );
                                                                                         },
                                                                                     ))
-                                                                                    .child("Browse…"),
+                                                                                    .child(
+                                                                                        t(
+                                                                                            lang,
+                                                                                            MsgKey::CommonBrowseEllipsis,
+                                                                                        )
+                                                                                        .into_owned(),
+                                                                                    ),
                                                                             ),
                                                                     ))
                                                                     .child(
@@ -768,7 +903,13 @@ pub fn render_host_modal(
                                                                             .text_color(
                                                                                 theme::text_dim(),
                                                                             )
-                                                                            .child("Sandboxed single-folder share (opt-in, human-only; never exposes full drives or symlinks/junctions)."),
+                                                                            .child(
+                                                                                t(
+                                                                                    lang,
+                                                                                    MsgKey::ModalHostRdpDriveHint,
+                                                                                )
+                                                                                .into_owned(),
+                                                                            ),
                                                                     )
                                                             },
                                                         ),
@@ -787,6 +928,7 @@ pub fn render_host_modal(
                                                         .child(
                                                             div()
                                                                 .flex()
+                                                                .flex_wrap()
                                                                 .items_center()
                                                                 .justify_between()
                                                                 .gap_2()
@@ -795,7 +937,13 @@ pub fn render_host_modal(
                                                                         .text_size(px(theme::TEXT_XS))
                                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                                         .text_color(theme::text_secondary())
-                                                                        .child("Wake-on-LAN (Optional)"),
+                                                                        .child(
+                                                                            t(
+                                                                                lang,
+                                                                                MsgKey::ModalHostWolHeader,
+                                                                            )
+                                                                            .into_owned(),
+                                                                        ),
                                                                 )
                                                                 .when_some(live_mac_hint.clone(), |row, mac| {
                                                                     row.child(
@@ -823,8 +971,10 @@ pub fn render_host_modal(
                                                                                     );
                                                                                 },
                                                                             ))
-                                                                            .child(format!(
-                                                                                "Fill from live host ({mac})"
+                                                                            .child(t_fmt(
+                                                                                lang,
+                                                                                MsgKey::ModalHostWolFillLiveMac,
+                                                                                &[("mac", mac.as_str())],
                                                                             )),
                                                                     )
                                                                 }),
@@ -836,7 +986,11 @@ pub fn render_host_modal(
                                                                 .child(
                                                                     div().flex_1().min_w_0().child(
                                                                         field_group(
-                                                                            "MAC Address",
+                                                                            t(
+                                                                                lang,
+                                                                                MsgKey::ModalHostWolMacAddress,
+                                                                            )
+                                                                            .into_owned(),
                                                                             theme::styled_input(
                                                                                 &wb.host_modal_inputs.mac_address,
                                                                             ),
@@ -846,7 +1000,11 @@ pub fn render_host_modal(
                                                                 .child(
                                                                     div().flex_1().min_w_0().child(
                                                                         field_group(
-                                                                            "Broadcast IP (Optional)",
+                                                                            t(
+                                                                                lang,
+                                                                                MsgKey::ModalHostWolBroadcastIp,
+                                                                            )
+                                                                            .into_owned(),
                                                                             theme::styled_input(
                                                                                 &wb.host_modal_inputs.wol_broadcast,
                                                                             ),
@@ -858,7 +1016,10 @@ pub fn render_host_modal(
                                                             div()
                                                                 .text_size(px(theme::TEXT_2XS))
                                                                 .text_color(theme::text_dim())
-                                                                .child("Sends a local LAN Magic Packet (UDP 9 & 7). Requires NIC Wake-on-LAN enabled on the same subnet."),
+                                                                .child(
+                                                                    t(lang, MsgKey::ModalHostWolHint)
+                                                                        .into_owned(),
+                                                                ),
                                                         ),
                                                 )
                                             }),
@@ -875,6 +1036,7 @@ pub fn render_host_modal(
                             .border_color(theme::border_hairline())
                             .bg(theme::bg_composer())
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_end()
                             .gap_2()
@@ -895,7 +1057,7 @@ pub fn render_host_modal(
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_host_modal(window, cx);
                                     }))
-                                    .child("Cancel"),
+                                    .child(t(lang, MsgKey::CommonCancel).into_owned()),
                             )
                             .child(
                                 div()
@@ -920,11 +1082,17 @@ pub fn render_host_modal(
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.save_host_modal(window, cx);
                                     }))
-                                    .child(if is_edit {
-                                        "Save Changes"
-                                    } else {
-                                        "Save Windows Target"
-                                    }),
+                                    .child(
+                                        t(
+                                            lang,
+                                            if is_edit {
+                                                MsgKey::ModalHostSaveChanges
+                                            } else {
+                                                MsgKey::ModalHostSaveTarget
+                                            },
+                                        )
+                                        .into_owned(),
+                                    ),
                             ),
                     ),
             )
@@ -932,17 +1100,23 @@ pub fn render_host_modal(
     )
 }
 
-fn native_transport_label(mode: NativeTransportMode) -> &'static str {
-    match mode {
-        NativeTransportMode::Auto => "Auto (QUIC + TCP)",
-        NativeTransportMode::Quic => "QUIC Only",
-        NativeTransportMode::Tcp => "TCP Only",
-    }
+fn native_transport_label(
+    mode: NativeTransportMode,
+    lang: ResolvedLanguage,
+) -> Cow<'static, str> {
+    t(
+        lang,
+        match mode {
+            NativeTransportMode::Auto => MsgKey::ModalHostTransportAuto,
+            NativeTransportMode::Quic => MsgKey::ModalHostTransportQuic,
+            NativeTransportMode::Tcp => MsgKey::ModalHostTransportTcp,
+        },
+    )
 }
 
 fn native_transport_pill(
     ix: usize,
-    label: &'static str,
+    label: String,
     mode: NativeTransportMode,
     current: NativeTransportMode,
     cx: &mut Context<VersyxDeskWorkbench>,
@@ -950,11 +1124,11 @@ fn native_transport_pill(
     let active = mode == current;
     div()
         .id(("hm-transport", ix))
-        .flex_1()
+        .flex_auto()
         .min_w(px(120.))
-        .px(px(6.))
+        .max_w_full()
+        .px(px(8.))
         .h(px(30.))
-        .whitespace_nowrap()
         .rounded(px(theme::RADIUS_SM))
         .bg(if active {
             theme::bg_selected()
@@ -983,21 +1157,27 @@ fn native_transport_pill(
             this.host_modal_transport_mode = mode;
             cx.notify();
         }))
-        .child(label)
+        .child(div().min_w_0().truncate().child(label))
 }
 
-fn rdp_layout_preset_label(preset: RdpMonitorLayoutPreset) -> &'static str {
-    match preset {
-        RdpMonitorLayoutPreset::Single => "Single",
-        RdpMonitorLayoutPreset::MatchLocal => "Match Local",
-        RdpMonitorLayoutPreset::Dual1080p => "Dual 1080p",
-        RdpMonitorLayoutPreset::Dual1440p => "Dual 1440p",
-    }
+fn rdp_layout_preset_label(
+    preset: RdpMonitorLayoutPreset,
+    lang: ResolvedLanguage,
+) -> Cow<'static, str> {
+    t(
+        lang,
+        match preset {
+            RdpMonitorLayoutPreset::Single => MsgKey::ModalHostRdpLayoutSingle,
+            RdpMonitorLayoutPreset::MatchLocal => MsgKey::ModalHostRdpLayoutMatchLocal,
+            RdpMonitorLayoutPreset::Dual1080p => MsgKey::ModalHostRdpLayoutDual1080p,
+            RdpMonitorLayoutPreset::Dual1440p => MsgKey::ModalHostRdpLayoutDual1440p,
+        },
+    )
 }
 
 fn rdp_layout_pill(
     ix: usize,
-    label: &'static str,
+    label: String,
     preset: RdpMonitorLayoutPreset,
     current: RdpMonitorLayoutPreset,
     cx: &mut Context<VersyxDeskWorkbench>,
@@ -1005,11 +1185,11 @@ fn rdp_layout_pill(
     let active = preset == current;
     div()
         .id(("hm-rdp-layout", ix))
-        .flex_1()
+        .flex_auto()
         .min_w(px(88.))
+        .max_w_full()
         .h(px(30.))
         .px(px(8.))
-        .whitespace_nowrap()
         .rounded(px(theme::RADIUS_SM))
         .bg(if active {
             theme::bg_selected()
@@ -1038,12 +1218,12 @@ fn rdp_layout_pill(
             this.host_modal_rdp_monitor_layout = preset;
             cx.notify();
         }))
-        .child(label)
+        .child(div().min_w_0().truncate().child(label))
 }
 
 fn ssh_auth_pill(
     ix: usize,
-    label: &'static str,
+    label: String,
     method: SshAuthMethod,
     current: SshAuthMethod,
     cx: &mut Context<VersyxDeskWorkbench>,
@@ -1052,6 +1232,8 @@ fn ssh_auth_pill(
     div()
         .id(("hm-ssh-auth", ix))
         .flex_1()
+        .min_w_0()
+        .px(px(6.))
         .h(px(30.))
         .rounded(px(theme::RADIUS_SM))
         .bg(if active {
@@ -1081,13 +1263,14 @@ fn ssh_auth_pill(
             this.host_modal_ssh_auth_method = method;
             cx.notify();
         }))
-        .child(label)
+        .child(div().truncate().child(label))
 }
 
 fn render_ssh_tunnel_section(
     wb: &VersyxDeskWorkbench,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let expanded = wb.host_modal_ssh_expanded;
     let enabled = wb.host_modal_ssh_enabled;
     let is_key_auth = wb.host_modal_ssh_auth_method == SshAuthMethod::PrivateKey;
@@ -1131,6 +1314,7 @@ fn render_ssh_tunnel_section(
                         .flex()
                         .items_center()
                         .gap(px(7.))
+                        .flex_1()
                         .min_w_0()
                         .child(
                             Icon::new(VersyxIcon::ShieldCheck)
@@ -1150,7 +1334,7 @@ fn render_ssh_tunnel_section(
                                 .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_primary())
-                                .child("SSH Jump Host / Bastion (Optional)"),
+                                .child(t(lang, MsgKey::ModalHostSshHeader).into_owned()),
                         ),
                 )
                 .child(
@@ -1176,7 +1360,17 @@ fn render_ssh_tunnel_section(
                                 } else {
                                     theme::text_dim()
                                 })
-                                .child(if enabled { "ENABLED" } else { "DIRECT" }),
+                                .child(
+                                    t(
+                                        lang,
+                                        if enabled {
+                                            MsgKey::ModalHostSshBadgeEnabled
+                                        } else {
+                                            MsgKey::ModalHostSshBadgeDirect
+                                        },
+                                    )
+                                    .into_owned(),
+                                ),
                         )
                         .child(
                             Icon::new(if expanded {
@@ -1205,7 +1399,7 @@ fn render_ssh_tunnel_section(
                     .child(
                         Checkbox::new("hm-ssh-enabled")
                             .checked(enabled)
-                            .label("Tunnel connection through SSH jump host (direct-tcpip)")
+                            .label(t(lang, MsgKey::ModalHostSshEnableCheck).into_owned())
                             .on_click(cx.listener(|this, v: &bool, _, cx| {
                                 this.host_modal_ssh_enabled = *v;
                                 cx.notify();
@@ -1216,11 +1410,11 @@ fn render_ssh_tunnel_section(
                             .flex()
                             .gap_2()
                             .child(div().flex_1().min_w_0().child(field_group(
-                                "Jump Host / IP *",
+                                t(lang, MsgKey::ModalHostSshJumpHost).into_owned(),
                                 theme::styled_input(&wb.host_modal_inputs.ssh_jump_host),
                             )))
                             .child(div().w(px(96.)).flex_none().child(field_group(
-                                "SSH Port",
+                                t(lang, MsgKey::ModalHostSshPort).into_owned(),
                                 theme::styled_input(&wb.host_modal_inputs.ssh_jump_port),
                             ))),
                     )
@@ -1229,24 +1423,24 @@ fn render_ssh_tunnel_section(
                             .flex()
                             .gap_2()
                             .child(div().flex_1().min_w_0().child(field_group(
-                                "SSH Username *",
+                                t(lang, MsgKey::ModalHostSshUsername).into_owned(),
                                 theme::styled_input(&wb.host_modal_inputs.ssh_username),
                             )))
-                            .child(div().w(px(196.)).flex_none().child(field_group(
-                                "Authentication",
+                            .child(div().w(px(236.)).flex_none().child(field_group(
+                                t(lang, MsgKey::ModalHostSshAuth).into_owned(),
                                 div()
                                     .flex()
                                     .gap(px(5.))
                                     .child(ssh_auth_pill(
                                         0,
-                                        "Private Key",
+                                        t(lang, MsgKey::ModalHostSshAuthPrivateKey).into_owned(),
                                         SshAuthMethod::PrivateKey,
                                         wb.host_modal_ssh_auth_method,
                                         cx,
                                     ))
                                     .child(ssh_auth_pill(
                                         1,
-                                        "Password",
+                                        t(lang, MsgKey::CommonPassword).into_owned(),
                                         SshAuthMethod::Password,
                                         wb.host_modal_ssh_auth_method,
                                         cx,
@@ -1255,7 +1449,7 @@ fn render_ssh_tunnel_section(
                     )
                     .when(is_key_auth, |body| {
                         body.child(field_group(
-                            "Private Key File (OpenSSH / PEM)",
+                            t(lang, MsgKey::ModalHostSshPrivateKeyFile).into_owned(),
                             div()
                                 .w_full()
                                 .min_w_0()
@@ -1294,22 +1488,22 @@ fn render_ssh_tunnel_section(
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.browse_ssh_private_key_file(window, cx);
                                         }))
-                                        .child("Browse…"),
+                                        .child(t(lang, MsgKey::CommonBrowseEllipsis).into_owned()),
                                 ),
                         ))
                         .child(field_group(
-                            "Key Passphrase (Optional)",
+                            t(lang, MsgKey::ModalHostSshKeyPassphrase).into_owned(),
                             theme::styled_secret_input(&wb.host_modal_inputs.ssh_key_passphrase),
                         ))
                     })
                     .when(!is_key_auth, |body| {
                         body.child(field_group(
-                            "SSH Password",
+                            t(lang, MsgKey::ModalHostSshPassword).into_owned(),
                             theme::styled_secret_input(&wb.host_modal_inputs.ssh_password),
                         ))
                     })
                     .child(field_group(
-                        "Pinned Host Key SHA-256",
+                        t(lang, MsgKey::ModalHostSshPinnedKey).into_owned(),
                         div()
                             .w_full()
                             .min_w_0()
@@ -1349,7 +1543,17 @@ fn render_ssh_tunnel_section(
                                                 this.probe_and_pin_ssh_host_key(window, cx);
                                             }))
                                     })
-                                    .child(if probing { "Probing…" } else { "Probe & Pin" }),
+                                    .child(
+                                        t(
+                                            lang,
+                                            if probing {
+                                                MsgKey::CommonProbing
+                                            } else {
+                                                MsgKey::ModalHostSshProbePin
+                                            },
+                                        )
+                                        .into_owned(),
+                                    ),
                             ),
                     ))
                     .when_some(wb.host_modal_ssh_probe_status.as_ref(), |body, (ok, msg)| {
@@ -1383,7 +1587,11 @@ fn render_ssh_tunnel_section(
                     .child(
                         Checkbox::new("hm-ssh-known-hosts")
                             .checked(wb.host_modal_ssh_use_known_hosts)
-                            .label("Trust ~/.ssh/known_hosts when host key pin is blank")
+                            .label(t_fmt(
+                                lang,
+                                MsgKey::ModalHostSshKnownHosts,
+                                &[("path", "~/.ssh/known_hosts")],
+                            ))
                             .on_click(cx.listener(|this, v: &bool, _, cx| {
                                 this.host_modal_ssh_use_known_hosts = *v;
                                 cx.notify();
@@ -1393,13 +1601,16 @@ fn render_ssh_tunnel_section(
                         div()
                             .text_size(px(theme::TEXT_2XS))
                             .text_color(theme::text_dim())
-                            .child("Runs pure-Rust in-process SSH tunneling with zero local TCP ports. Unknown or mismatched host keys always fail closed."),
+                            .child(t(lang, MsgKey::ModalHostSshHint).into_owned()),
                     ),
             )
         })
 }
 
-fn field_group(label: &'static str, content: impl IntoElement) -> impl IntoElement {
+fn field_group(
+    label: impl Into<gpui::SharedString>,
+    content: impl IntoElement,
+) -> impl IntoElement {
     div()
         .w_full()
         .min_w_0()
@@ -1408,17 +1619,19 @@ fn field_group(label: &'static str, content: impl IntoElement) -> impl IntoEleme
         .gap(px(5.))
         .child(
             div()
+                .w_full()
+                .truncate()
                 .text_size(px(theme::TEXT_XS))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme::text_secondary())
-                .child(label),
+                .child(label.into()),
         )
         .child(content)
 }
 
 fn protocol_pill(
     ix: usize,
-    label: &'static str,
+    label: String,
     proto: HostProtocol,
     current: HostProtocol,
     default_port: &'static str,
@@ -1427,7 +1640,10 @@ fn protocol_pill(
     let active = proto == current;
     div()
         .id(("hm-proto", ix))
-        .flex_1()
+        .flex_auto()
+        .min_w(px(110.))
+        .max_w_full()
+        .px(px(8.))
         .h(px(32.))
         .rounded(px(theme::RADIUS_SM))
         .bg(if active {
@@ -1481,29 +1697,38 @@ fn protocol_pill(
                     .port
                     .update(cx, |s, cx| s.set_value(default_port.to_string(), window, cx));
             }
+            let lang = this.resolved_language;
             let placeholder =
                 if this.host_modal_edit_id.is_some() && !this.host_modal_require_new_password {
-                    if proto == HostProtocol::Native {
-                        "Leave blank to keep saved access token"
-                    } else {
-                        "Leave blank to keep saved password"
-                    }
+                    t(
+                        lang,
+                        if proto == HostProtocol::Native {
+                            MsgKey::ModalHostPlaceholderKeepToken
+                        } else {
+                            MsgKey::ModalHostPlaceholderKeepPassword
+                        },
+                    )
+                    .into_owned()
                 } else if proto == HostProtocol::Native {
-                    NATIVE_TOKEN_PLACEHOLDER
+                    t_fmt(
+                        lang,
+                        MsgKey::ModalHostPlaceholderNativeToken,
+                        &[("host_exe", "VersyxDesk-Host.exe")],
+                    )
                 } else {
-                    "Password"
+                    t(lang, MsgKey::CommonPassword).into_owned()
                 };
             this.host_modal_inputs
                 .password
                 .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
             cx.notify();
         }))
-        .child(label)
+        .child(div().truncate().child(label))
 }
 
 fn security_pill(
     ix: usize,
-    label: &'static str,
+    label: gpui::SharedString,
     sec: RdpSecurity,
     current: RdpSecurity,
     cx: &mut Context<VersyxDeskWorkbench>,
@@ -1542,10 +1767,10 @@ fn security_pill(
         .child(label)
 }
 
-fn discovery_source_label(source: DiscoverySource) -> &'static str {
+fn discovery_source_label(source: DiscoverySource, lang: ResolvedLanguage) -> Cow<'static, str> {
     match source {
-        DiscoverySource::Lan => "LAN",
-        DiscoverySource::Tailscale => "Tailscale",
+        DiscoverySource::Lan => t(lang, MsgKey::ModalHostSourceLan),
+        DiscoverySource::Tailscale => Cow::Borrowed("Tailscale"),
     }
 }
 
@@ -1571,6 +1796,7 @@ fn render_quick_pair_card(
     wb: &VersyxDeskWorkbench,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let pinned_short = wb
         .host_modal_pinned_cert
         .as_deref()
@@ -1592,6 +1818,7 @@ fn render_quick_pair_card(
                 .w_full()
                 .min_w_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
@@ -1609,10 +1836,15 @@ fn render_quick_pair_card(
                         )
                         .child(
                             div()
+                                .truncate()
                                 .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_primary())
-                                .child("Quick Pair (versyxdesk://)"),
+                                .child(t_fmt(
+                                    lang,
+                                    MsgKey::ModalHostQuickPairTitle,
+                                    &[("scheme", "versyxdesk://")],
+                                )),
                         ),
                 )
                 .child(
@@ -1620,7 +1852,7 @@ fn render_quick_pair_card(
                         .flex_none()
                         .text_size(px(theme::TEXT_2XS))
                         .text_color(theme::text_dim())
-                        .child("Copy link from Host Card"),
+                        .child(t(lang, MsgKey::ModalHostQuickPairHint).into_owned()),
                 ),
         )
         .child(
@@ -1665,7 +1897,7 @@ fn render_quick_pair_card(
                                 .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_primary())
-                                .child("Paste Link"),
+                                .child(t(lang, MsgKey::ModalHostQuickPairPaste).into_owned()),
                         ),
                 )
                 .child(
@@ -1700,7 +1932,7 @@ fn render_quick_pair_card(
                                 .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_white())
-                                .child("Apply"),
+                                .child(t(lang, MsgKey::CommonApply).into_owned()),
                         ),
                 ),
         )
@@ -1754,7 +1986,9 @@ fn render_quick_pair_card(
                                     .text_size(px(theme::TEXT_2XS))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::signal_live_text())
-                                    .child("TLS Pinned"),
+                                    .child(
+                                        t(lang, MsgKey::ModalHostQuickPairTlsPinned).into_owned(),
+                                    ),
                             )
                             .child(
                                 div()
@@ -1792,6 +2026,7 @@ fn render_nearby_hosts_card(
     wb: &VersyxDeskWorkbench,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let scanning = wb.host_discovery_scanning;
     let hosts = &wb.discovered_hosts;
 
@@ -1816,10 +2051,11 @@ fn render_nearby_hosts_card(
                 .gap(px(8.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .min_w_0()
                         .child(
                             div()
                                 .flex_none()
@@ -1833,10 +2069,11 @@ fn render_nearby_hosts_card(
                         )
                         .child(
                             div()
+                                .truncate()
                                 .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_primary())
-                                .child("Nearby Hosts (LAN & Tailscale)"),
+                                .child(t(lang, MsgKey::ModalHostNearbyTitle).into_owned()),
                         ),
                 )
                 .child(
@@ -1877,7 +2114,17 @@ fn render_nearby_hosts_card(
                                 } else {
                                     theme::text_secondary()
                                 })
-                                .child(if scanning { "Scanning…" } else { "Scan" }),
+                                .child(
+                                    t(
+                                        lang,
+                                        if scanning {
+                                            MsgKey::ModalHostNearbyScanning
+                                        } else {
+                                            MsgKey::ModalHostNearbyScan
+                                        },
+                                    )
+                                    .into_owned(),
+                                ),
                         ),
                 ),
         )
@@ -1891,7 +2138,7 @@ fn render_nearby_hosts_card(
                     .bg(theme::bg_input())
                     .text_size(px(theme::TEXT_2XS))
                     .text_color(theme::text_muted())
-                    .child("Scanning local network (mDNS) and Tailscale peers…"),
+                    .child(t(lang, MsgKey::ModalHostNearbyScanningHint).into_owned()),
             )
         })
         .when(!scanning && hosts.is_empty(), |card| {
@@ -1900,11 +2147,17 @@ fn render_nearby_hosts_card(
                     .w_full()
                     .text_size(px(theme::TEXT_2XS))
                     .text_color(theme::text_dim())
-                    .child(if wb.host_discovery_completed {
-                        "No nearby LAN or Tailscale hosts detected — click Scan to retry or paste a pairing link above."
-                    } else {
-                        "Click Scan to discover LAN mDNS and Tailscale hosts running VersyxDesk Host."
-                    }),
+                    .child(
+                        t(
+                            lang,
+                            if wb.host_discovery_completed {
+                                MsgKey::ModalHostNearbyEmptyDone
+                            } else {
+                                MsgKey::ModalHostNearbyEmptyIdle
+                            },
+                        )
+                        .into_owned(),
+                    ),
             )
         })
         .when(!hosts.is_empty(), |card| {
@@ -1917,7 +2170,9 @@ fn render_nearby_hosts_card(
                 .children(hosts.iter().enumerate().map(|(ix, host)| {
                     let host_click = host.clone();
                     let subtitle = discovered_host_subtitle(host);
-                    let source_lbl = discovery_source_label(host.source);
+                    let source_lbl = discovery_source_label(host.source, lang).into_owned();
+                    let ready_lbl = t(lang, MsgKey::CommonReady).into_owned();
+                    let offline_lbl = t(lang, MsgKey::CommonOffline).into_owned();
                     let is_ready = host.host_ready;
                     let is_online = host.online;
                     div()
@@ -2042,7 +2297,7 @@ fn render_nearby_hosts_card(
                                             .text_size(px(theme::TEXT_2XS))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(theme::signal_live_text())
-                                            .child("Ready"),
+                                            .child(ready_lbl),
                                     )
                                 })
                                 .when(!is_ready && !is_online, |r| {
@@ -2057,7 +2312,7 @@ fn render_nearby_hosts_card(
                                             .border_color(theme::border_subtle())
                                             .text_size(px(theme::TEXT_2XS))
                                             .text_color(theme::text_dim())
-                                            .child("Offline"),
+                                            .child(offline_lbl),
                                     )
                                 }),
                         )
@@ -2094,42 +2349,51 @@ mod tests {
         rdp_layout_preset_label,
     };
     use versyxdesk_core::desktop::discovery::{DiscoveredHost, DiscoverySource};
+    use versyxdesk_core::i18n::ResolvedLanguage;
     use versyxdesk_core::types::{NativeTransportMode, RdpMonitorLayoutPreset};
 
     #[test]
     fn m16_transport_and_rdp_layout_labels_format_cleanly() {
+        let en = ResolvedLanguage::ENGLISH;
         assert_eq!(
-            native_transport_label(NativeTransportMode::Auto),
+            native_transport_label(NativeTransportMode::Auto, en),
             "Auto (QUIC + TCP)"
         );
         assert_eq!(
-            native_transport_label(NativeTransportMode::Quic),
+            native_transport_label(NativeTransportMode::Quic, en),
             "QUIC Only"
         );
-        assert_eq!(native_transport_label(NativeTransportMode::Tcp), "TCP Only");
+        assert_eq!(
+            native_transport_label(NativeTransportMode::Tcp, en),
+            "TCP Only"
+        );
 
         assert_eq!(
-            rdp_layout_preset_label(RdpMonitorLayoutPreset::Single),
+            rdp_layout_preset_label(RdpMonitorLayoutPreset::Single, en),
             "Single"
         );
         assert_eq!(
-            rdp_layout_preset_label(RdpMonitorLayoutPreset::MatchLocal),
+            rdp_layout_preset_label(RdpMonitorLayoutPreset::MatchLocal, en),
             "Match Local"
         );
         assert_eq!(
-            rdp_layout_preset_label(RdpMonitorLayoutPreset::Dual1080p),
+            rdp_layout_preset_label(RdpMonitorLayoutPreset::Dual1080p, en),
             "Dual 1080p"
         );
         assert_eq!(
-            rdp_layout_preset_label(RdpMonitorLayoutPreset::Dual1440p),
+            rdp_layout_preset_label(RdpMonitorLayoutPreset::Dual1440p, en),
             "Dual 1440p"
         );
     }
 
     #[test]
     fn discovered_host_labels_and_subtitles_format_cleanly() {
-        assert_eq!(discovery_source_label(DiscoverySource::Lan), "LAN");
-        assert_eq!(discovery_source_label(DiscoverySource::Tailscale), "Tailscale");
+        let en = ResolvedLanguage::ENGLISH;
+        assert_eq!(discovery_source_label(DiscoverySource::Lan, en), "LAN");
+        assert_eq!(
+            discovery_source_label(DiscoverySource::Tailscale, en),
+            "Tailscale"
+        );
 
         let lan = DiscoveredHost {
             name: "STUDIO-PC".into(),

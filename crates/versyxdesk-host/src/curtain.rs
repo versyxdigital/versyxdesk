@@ -20,6 +20,28 @@
 
 use std::sync::{Arc, Mutex};
 use versyxdesk_core::desktop::native_proto::PrivacyCurtainStatusPayload;
+use versyxdesk_core::i18n::{self, Locale, MsgKey, ResolvedLanguage};
+
+/// Win32 `DEFAULT_CHARSET` (`1`) so GDI font rendering supports Latin, Polish, Cyrillic, and CJK.
+pub(crate) const CURTAIN_FONT_CHARSET: u8 = 1;
+
+/// Returns the locale-appropriate Windows GDI font face for the Privacy Curtain physical overlay.
+pub(crate) fn curtain_gdi_font_face(locale: Locale) -> &'static str {
+    match locale {
+        Locale::Ja => "Yu Gothic UI",
+        Locale::ZhCn => "Microsoft YaHei UI",
+        Locale::Ko => "Malgun Gothic",
+        _ => "Segoe UI",
+    }
+}
+
+/// Returns the localized `(title, subtitle)` text painted on the physical Privacy Curtain overlay.
+pub(crate) fn curtain_overlay_strings(lang: ResolvedLanguage) -> (String, String) {
+    (
+        i18n::t(lang, MsgKey::HostCurtainTitle).into_owned(),
+        i18n::t(lang, MsgKey::HostCurtainSubtitle).into_owned(),
+    )
+}
 
 /// Win32 `LLKHF_INJECTED` flag bit (`KBDLLHOOKSTRUCT::flags`).
 pub const LLKHF_INJECTED_BIT: u32 = 0x0000_0010;
@@ -266,6 +288,7 @@ struct CurtainInner {
     active: bool,
     local_input_locked: bool,
     generation: u64,
+    language: ResolvedLanguage,
     #[cfg(target_os = "windows")]
     session: Option<Arc<win_curtain::RunningCurtain>>,
 }
@@ -293,10 +316,42 @@ impl HostCurtainManager {
                 active: false,
                 local_input_locked: false,
                 generation: 0,
+                language: ResolvedLanguage::ENGLISH,
                 #[cfg(target_os = "windows")]
                 session: None,
             })),
         }
+    }
+
+    /// Updates the Privacy Curtain's active display language and posts a non-blocking repaint
+    /// command to any live overlay thread so changing Host Card language immediately updates the
+    /// physical blackout screen.
+    pub fn set_language(&self, language: ResolvedLanguage) {
+        let active_session = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.language == language {
+                return;
+            }
+            g.language = language;
+            #[cfg(target_os = "windows")]
+            {
+                if g.active {
+                    g.session.clone()
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                None::<()>
+            }
+        };
+        #[cfg(target_os = "windows")]
+        if let Some(session) = active_session {
+            session.post_set_language(language);
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = active_session;
     }
 
     pub fn snapshot(&self) -> CurtainStateSnapshot {
@@ -387,18 +442,17 @@ impl HostCurtainManager {
             }
 
             // Clean up any stale exited handle outside the lock before launching a new curtain.
-            let stale = {
+            let (stale_session, expected_gen, initial_language) = {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 g.active = false;
                 g.local_input_locked = false;
                 g.generation = g.generation.wrapping_add(1);
-                (g.session.take(), g.generation)
+                (g.session.take(), g.generation, g.language)
             };
-            if let Some(old) = stale.0 {
+            if let Some(old) = stale_session {
                 old.stop();
             }
 
-            let expected_gen = stale.1;
             let inner_cb = self.inner.clone();
             let auto_exit_cb: AutoExitCallback = Arc::new(move |reason: String| {
                 let (should_fire, _exited_session) = {
@@ -420,6 +474,7 @@ impl HostCurtainManager {
 
             let started = Arc::new(win_curtain::RunningCurtain::start(
                 lock_local_input,
+                initial_language,
                 auto_exit_cb,
             )?);
 
@@ -431,9 +486,14 @@ impl HostCurtainManager {
                 let snap = self.snapshot();
                 return Ok(snap);
             }
+            let latest_lang = g.language;
             g.active = true;
             g.local_input_locked = lock_local_input;
-            g.session = Some(started);
+            g.session = Some(started.clone());
+            drop(g);
+            if latest_lang != initial_language {
+                started.post_set_language(latest_lang);
+            }
             Ok(CurtainStateSnapshot {
                 active: true,
                 local_input_locked: lock_local_input,
@@ -528,22 +588,24 @@ impl Drop for HostCurtainManager {
 #[cfg(target_os = "windows")]
 mod win_curtain {
     use super::{
-        AutoExitCallback, CurtainHookDecision, LLKHF_INJECTED_BIT, LLKHF_LOWER_IL_INJECTED_BIT,
-        LocalInputFilterState, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_RCONTROL, VK_RMENU,
-        classify_keyboard_hook_event, classify_mouse_hook_event_stateful,
+        AutoExitCallback, CURTAIN_FONT_CHARSET, CurtainHookDecision, LLKHF_INJECTED_BIT,
+        LLKHF_LOWER_IL_INJECTED_BIT, LocalInputFilterState, VK_ESCAPE, VK_LCONTROL, VK_LMENU,
+        VK_RCONTROL, VK_RMENU, classify_keyboard_hook_event, classify_mouse_hook_event_stateful,
+        curtain_gdi_font_face, curtain_overlay_strings,
     };
     use std::cell::RefCell;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc as std_mpsc;
     use std::thread::JoinHandle;
+    use versyxdesk_core::i18n::{Locale, ResolvedLanguage};
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreateSolidBrush, DT_CENTER, DT_NOCLIP, DT_SINGLELINE,
-        DeleteObject, DrawTextW, EndPaint, EnumDisplayMonitors, FONT_CHARSET, FONT_CLIP_PRECISION,
-        FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, FW_SEMIBOLD, FillRect, GetMonitorInfoW,
-        HBRUSH, HDC, HFONT, HMONITOR, MONITORINFO, PAINTSTRUCT, SelectObject, SetBkMode,
-        SetTextColor, TRANSPARENT,
+        BeginPaint, CreateFontW, CreateSolidBrush, DT_CALCRECT, DT_CENTER, DT_NOPREFIX,
+        DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, EnumDisplayMonitors, FONT_CHARSET,
+        FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, FW_SEMIBOLD,
+        FillRect, GetMonitorInfoW, HBRUSH, HDC, HFONT, HMONITOR, InvalidateRect, MONITORINFO,
+        PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -573,6 +635,7 @@ mod win_curtain {
             lock_local_input: bool,
             reply: std_mpsc::SyncSender<Result<(), String>>,
         },
+        SetLanguage(ResolvedLanguage),
     }
 
     struct CurtainThreadState {
@@ -580,6 +643,7 @@ mod win_curtain {
         kbd_hook: Option<HHOOK>,
         mouse_hook: Option<HHOOK>,
         lock_local_input: bool,
+        language: ResolvedLanguage,
         filter: LocalInputFilterState,
         exit_reason: Option<String>,
         hinst: HINSTANCE,
@@ -587,6 +651,51 @@ mod win_curtain {
         bg_brush: HBRUSH,
         title_font: HFONT,
         sub_font: HFONT,
+    }
+
+    fn create_curtain_fonts(locale: Locale) -> (HFONT, HFONT) {
+        let face_w: Vec<u16> = curtain_gdi_font_face(locale)
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let face_ptr = PCWSTR(face_w.as_ptr());
+        let title_font = unsafe {
+            CreateFontW(
+                -22,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                FONT_CHARSET(CURTAIN_FONT_CHARSET),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                FONT_QUALITY(5), // CLEARTYPE_QUALITY
+                0,
+                face_ptr,
+            )
+        };
+        let sub_font = unsafe {
+            CreateFontW(
+                -14,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                FONT_CHARSET(CURTAIN_FONT_CHARSET),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                FONT_QUALITY(5),
+                0,
+                face_ptr,
+            )
+        };
+        (title_font, sub_font)
     }
 
     thread_local! {
@@ -604,6 +713,7 @@ mod win_curtain {
     impl RunningCurtain {
         pub fn start(
             lock_local_input: bool,
+            initial_language: ResolvedLanguage,
             on_auto_exit: AutoExitCallback,
         ) -> Result<Self, String> {
             let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<u32, String>>(1);
@@ -618,6 +728,7 @@ mod win_curtain {
                 .spawn(move || {
                     run_curtain_thread(
                         lock_local_input,
+                        initial_language,
                         cmd_rx,
                         ready_tx,
                         alive_bg,
@@ -670,6 +781,28 @@ mod win_curtain {
             reply_rx
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .map_err(|_| "Timed out updating Privacy Curtain input lock.".to_string())?
+        }
+
+        pub fn post_set_language(&self, language: ResolvedLanguage) {
+            if !self.is_alive() {
+                return;
+            }
+            if self
+                .cmd_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(CurtainCmd::SetLanguage(language))
+                .is_ok()
+            {
+                unsafe {
+                    let _ = PostThreadMessageW(
+                        self.thread_id,
+                        WM_CURTAIN_CMD,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
         }
 
         pub fn post_sync_geometry(&self) {
@@ -914,8 +1047,45 @@ mod win_curtain {
         })
     }
 
+    fn update_language_and_repaint(new_lang: ResolvedLanguage) {
+        let hwnds: Vec<HWND> = CURTAIN_TLS.with(|cell| {
+            let Ok(mut guard) = cell.try_borrow_mut() else {
+                return Vec::new();
+            };
+            let Some(st) = guard.as_mut() else {
+                return Vec::new();
+            };
+            if st.language == new_lang {
+                return Vec::new();
+            }
+            let prev_face = curtain_gdi_font_face(st.language.locale);
+            let next_face = curtain_gdi_font_face(new_lang.locale);
+            st.language = new_lang;
+            if prev_face != next_face {
+                let (new_title, new_sub) = create_curtain_fonts(new_lang.locale);
+                let old_title = std::mem::replace(&mut st.title_font, new_title);
+                let old_sub = std::mem::replace(&mut st.sub_font, new_sub);
+                unsafe {
+                    if !old_title.0.is_null() {
+                        let _ = DeleteObject(old_title.into());
+                    }
+                    if !old_sub.0.is_null() {
+                        let _ = DeleteObject(old_sub.into());
+                    }
+                }
+            }
+            st.windows.clone()
+        });
+        for hwnd in hwnds {
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+    }
+
     fn run_curtain_thread(
         lock_local_input: bool,
+        initial_language: ResolvedLanguage,
         cmd_rx: std_mpsc::Receiver<CurtainCmd>,
         ready_tx: std_mpsc::SyncSender<Result<u32, String>>,
         alive: Arc<AtomicBool>,
@@ -1026,45 +1196,10 @@ mod win_curtain {
             None
         };
 
-        // Cache GDI brush & fonts once for the lifetime of the curtain thread (zero per-WM_PAINT
-        // GDI object churn).
+        // Cache GDI brush & locale-appropriate Unicode fonts (`DEFAULT_CHARSET`) once for the
+        // lifetime of the curtain thread (zero per-WM_PAINT GDI object churn).
         let bg_brush = unsafe { CreateSolidBrush(COLORREF(0x000B_0909)) }; // #09090B (BGR)
-        let title_font = unsafe {
-            CreateFontW(
-                -22,
-                0,
-                0,
-                0,
-                FW_SEMIBOLD.0 as i32,
-                0,
-                0,
-                0,
-                FONT_CHARSET(0),
-                FONT_OUTPUT_PRECISION(0),
-                FONT_CLIP_PRECISION(0),
-                FONT_QUALITY(5), // CLEARTYPE_QUALITY
-                0,
-                w!("Segoe UI"),
-            )
-        };
-        let sub_font = unsafe {
-            CreateFontW(
-                -14,
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                FONT_CHARSET(0),
-                FONT_OUTPUT_PRECISION(0),
-                FONT_CLIP_PRECISION(0),
-                FONT_QUALITY(5),
-                0,
-                w!("Segoe UI"),
-            )
-        };
+        let (title_font, sub_font) = create_curtain_fonts(initial_language.locale);
 
         CURTAIN_TLS.with(|cell| {
             *cell.borrow_mut() = Some(CurtainThreadState {
@@ -1072,6 +1207,7 @@ mod win_curtain {
                 kbd_hook,
                 mouse_hook,
                 lock_local_input,
+                language: initial_language,
                 filter: LocalInputFilterState::new(),
                 exit_reason: None,
                 hinst,
@@ -1121,6 +1257,9 @@ mod win_curtain {
                                     reply,
                                 } => {
                                     let _ = reply.send(update_mouse_hook_for_lock(lock_local_input));
+                                }
+                                CurtainCmd::SetLanguage(new_lang) => {
+                                    update_language_and_repaint(new_lang);
                                 }
                             }
                         }
@@ -1285,14 +1424,20 @@ mod win_curtain {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
                 if !hdc.0.is_null() {
-                    let (bg_brush, title_font, sub_font) = CURTAIN_TLS.with(|cell| {
+                    let (bg_brush, title_font, sub_font, language) = CURTAIN_TLS.with(|cell| {
                         cell.try_borrow()
                             .ok()
                             .and_then(|g| {
-                                g.as_ref()
-                                    .map(|st| (st.bg_brush, st.title_font, st.sub_font))
+                                g.as_ref().map(|st| {
+                                    (st.bg_brush, st.title_font, st.sub_font, st.language)
+                                })
                             })
-                            .unwrap_or((HBRUSH::default(), HFONT::default(), HFONT::default()))
+                            .unwrap_or((
+                                HBRUSH::default(),
+                                HFONT::default(),
+                                HFONT::default(),
+                                ResolvedLanguage::ENGLISH,
+                            ))
                     });
 
                     let rc = ps.rcPaint;
@@ -1307,10 +1452,69 @@ mod win_curtain {
                         windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client_rc)
                     };
                     let center_y = (client_rc.top + client_rc.bottom) / 2;
+                    let margin = 32;
+                    let text_width = (client_rc.right - client_rc.left - margin * 2).max(160);
+                    let (title_text, sub_text) = curtain_overlay_strings(language);
+                    let mut title_w: Vec<u16> = title_text.encode_utf16().collect();
+                    let mut sub_w: Vec<u16> = sub_text.encode_utf16().collect();
 
                     unsafe {
                         SetBkMode(hdc, TRANSPARENT);
                     }
+
+                    let title_h = if !title_font.0.is_null() {
+                        let old = unsafe { SelectObject(hdc, title_font.into()) };
+                        let mut mrc = RECT {
+                            left: 0,
+                            top: 0,
+                            right: text_width,
+                            bottom: 0,
+                        };
+                        let measured = unsafe {
+                            DrawTextW(
+                                hdc,
+                                &mut title_w,
+                                &mut mrc,
+                                DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT,
+                            )
+                        };
+                        unsafe {
+                            let _ = SelectObject(hdc, old);
+                        }
+                        measured.max(mrc.bottom - mrc.top).max(28)
+                    } else {
+                        0
+                    };
+
+                    let sub_h = if !sub_font.0.is_null() {
+                        let old = unsafe { SelectObject(hdc, sub_font.into()) };
+                        let mut mrc = RECT {
+                            left: 0,
+                            top: 0,
+                            right: text_width,
+                            bottom: 0,
+                        };
+                        let measured = unsafe {
+                            DrawTextW(
+                                hdc,
+                                &mut sub_w,
+                                &mut mrc,
+                                DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT,
+                            )
+                        };
+                        unsafe {
+                            let _ = SelectObject(hdc, old);
+                        }
+                        measured.max(mrc.bottom - mrc.top).max(20)
+                    } else {
+                        0
+                    };
+
+                    let gap = 12;
+                    let total_h = title_h + gap + sub_h;
+                    let top_y = (center_y - total_h / 2).max(client_rc.top + 16);
+                    let left_x = client_rc.left + margin;
+                    let right_x = (client_rc.right - margin).max(left_x + 160);
 
                     if !title_font.0.is_null() {
                         let old = unsafe { SelectObject(hdc, title_font.into()) };
@@ -1318,19 +1522,17 @@ mod win_curtain {
                             SetTextColor(hdc, COLORREF(0x00E7_E4E4)); // #E4E4E7
                         }
                         let mut title_rc = RECT {
-                            left: client_rc.left + 24,
-                            top: center_y - 26,
-                            right: client_rc.right - 24,
-                            bottom: center_y + 2,
+                            left: left_x,
+                            top: top_y,
+                            right: right_x,
+                            bottom: top_y + title_h + 4,
                         };
-                        let mut title_w: Vec<u16> =
-                            "VersyxDesk Privacy Curtain Active".encode_utf16().collect();
                         unsafe {
                             let _ = DrawTextW(
                                 hdc,
                                 &mut title_w,
                                 &mut title_rc,
-                                DT_CENTER | DT_SINGLELINE | DT_NOCLIP,
+                                DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
                             );
                             let _ = SelectObject(hdc, old);
                         }
@@ -1342,21 +1544,17 @@ mod win_curtain {
                             SetTextColor(hdc, COLORREF(0x0098_8E8E)); // #8E8E98
                         }
                         let mut sub_rc = RECT {
-                            left: client_rc.left + 24,
-                            top: center_y + 10,
-                            right: client_rc.right - 24,
-                            bottom: center_y + 36,
+                            left: left_x,
+                            top: top_y + title_h + gap,
+                            right: right_x,
+                            bottom: top_y + title_h + gap + sub_h + 4,
                         };
-                        let mut sub_w: Vec<u16> =
-                            "Remote session in progress · Press Ctrl+Alt+Del or Ctrl+Alt+Esc to unlock locally"
-                                .encode_utf16()
-                                .collect();
                         unsafe {
                             let _ = DrawTextW(
                                 hdc,
                                 &mut sub_w,
                                 &mut sub_rc,
-                                DT_CENTER | DT_SINGLELINE | DT_NOCLIP,
+                                DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
                             );
                             let _ = SelectObject(hdc, old);
                         }
@@ -1627,6 +1825,34 @@ mod tests {
             classify_mouse_hook_event_stateful(WM_LBUTTONUP_U32, 0, 0, true, &mut st),
             CurtainHookDecision::PassThrough
         );
+    }
+
+    #[test]
+    fn curtain_gdi_font_face_charset_and_localized_overlay_strings_cover_all_scripts() {
+        assert_eq!(CURTAIN_FONT_CHARSET, 1, "must use DEFAULT_CHARSET");
+        assert_eq!(curtain_gdi_font_face(Locale::En), "Segoe UI");
+        assert_eq!(curtain_gdi_font_face(Locale::Pl), "Segoe UI");
+        assert_eq!(curtain_gdi_font_face(Locale::Ru), "Segoe UI");
+        assert_eq!(curtain_gdi_font_face(Locale::Uk), "Segoe UI");
+        assert_eq!(curtain_gdi_font_face(Locale::Ja), "Yu Gothic UI");
+        assert_eq!(curtain_gdi_font_face(Locale::ZhCn), "Microsoft YaHei UI");
+        assert_eq!(curtain_gdi_font_face(Locale::Ko), "Malgun Gothic");
+
+        let (en_title, en_sub) = curtain_overlay_strings(ResolvedLanguage::ENGLISH);
+        assert_eq!(en_title, "VersyxDesk Privacy Curtain Active");
+        assert!(en_sub.contains("Ctrl+Alt+Del"));
+        assert!(en_sub.contains("Ctrl+Alt+Esc"));
+
+        let (ps_title, ps_sub) = curtain_overlay_strings(ResolvedLanguage::pseudo());
+        assert!(ps_title.starts_with('[') && ps_title.ends_with(']'));
+        assert!(ps_sub.starts_with('[') && ps_sub.ends_with(']'));
+        assert_ne!(en_title, ps_title);
+        assert_ne!(en_sub, ps_sub);
+
+        // `set_language` before activation updates stored language cleanly without blocking.
+        let mgr = HostCurtainManager::new();
+        mgr.set_language(ResolvedLanguage::new(Locale::Ja));
+        mgr.set_language(ResolvedLanguage::pseudo());
     }
 
     #[cfg(target_os = "windows")]

@@ -21,12 +21,13 @@ use crate::topbar::layout::{
 use crate::topbar::{AudioUiTone, audio_topbar_button_presentation, audio_ui_status};
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
-    rgba,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px, rgba,
 };
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName};
 use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
+use versyxdesk_core::i18n::{self, MsgKey};
 use versyxdesk_core::types::{HostProtocol, SessionInfo};
 
 pub fn render_session_row(
@@ -36,6 +37,7 @@ pub fn render_session_row(
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let is_home = wb.active_session_id.is_none();
     let is_fullscreen = window.is_fullscreen();
     let chrome_focused = wb.chrome_focus.is_focused(window);
@@ -97,6 +99,8 @@ pub fn render_session_row(
                 // 1. Pinned Home tab
                 .child({
                     let focused = focus_target == Some(&ChromeFocusTarget::HomeTab);
+                    let home_tip = i18n::t(lang, MsgKey::ChromeHomeTip).into_owned();
+                    let home_lbl = i18n::t(lang, MsgKey::ChromeHomeLabel).into_owned();
                     div()
                         .id("sr-home")
                         .relative()
@@ -125,9 +129,8 @@ pub fn render_session_row(
                             }
                         })
                         .active(|s| s.bg(theme::chrome_pressed_bg()))
-                        .tooltip(|window, cx| {
-                            Tooltip::new("Home — saved targets & active sessions (keeps sessions alive)")
-                                .build(window, cx)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(home_tip.clone()).build(window, cx)
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.active_session.is_some() {
@@ -160,7 +163,7 @@ pub fn render_session_row(
                                     } else {
                                         theme::chrome_text_secondary()
                                     })
-                                    .child("Home"),
+                                    .child(home_lbl),
                             )
                         })
                         .when(is_home, |btn| {
@@ -194,6 +197,10 @@ pub fn render_session_row(
                 .when(!layout.hidden_session_ids.is_empty(), |strip| {
                     let hidden_n = layout.hidden_session_ids.len();
                     let focused = focus_target == Some(&ChromeFocusTarget::OverflowPicker);
+                    let more_tip =
+                        i18n::t_plural(lang, MsgKey::ChromeTabsMoreTip, hidden_n as u64, &[]);
+                    let more_lbl =
+                        i18n::t_plural(lang, MsgKey::ChromeTabsMore, hidden_n as u64, &[]);
                     let any_hidden_alert = layout.hidden_session_ids.iter().any(|hid| {
                         wb.sessions.iter().any(|s| {
                             s.id == *hid
@@ -241,11 +248,7 @@ pub fn render_session_row(
                             })
                             .active(|s| s.bg(theme::chrome_pressed_bg()))
                             .tooltip(move |window, cx| {
-                                Tooltip::new(format!(
-                                    "Show {hidden_n} hidden session{} (search & switch)",
-                                    if hidden_n == 1 { "" } else { "s" }
-                                ))
-                                .build(window, cx)
+                                Tooltip::new(more_tip.clone()).build(window, cx)
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.toggle_chrome_popover(
@@ -275,7 +278,7 @@ pub fn render_session_row(
                                     } else {
                                         theme::chrome_text_primary()
                                     })
-                                    .child(format!("{hidden_n} more")),
+                                    .child(more_lbl),
                             )
                             .child(
                                 Icon::new(IconName::ChevronDown)
@@ -287,6 +290,7 @@ pub fn render_session_row(
                 // 4. "+" New Session button immediately following the tabs / overflow group
                 .child({
                     let focused = focus_target == Some(&ChromeFocusTarget::NewSession);
+                    let new_tip = i18n::t(lang, MsgKey::ChromeTabsNewTip).into_owned();
                     div()
                         .id("sr-new-session")
                         .flex_none()
@@ -312,8 +316,8 @@ pub fn render_session_row(
                             }
                         })
                         .active(|s| s.bg(theme::chrome_pressed_bg()))
-                        .tooltip(|window, cx| {
-                            Tooltip::new("New session — connect to a Windows PC").build(window, cx)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(new_tip.clone()).build(window, cx)
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.toggle_chrome_popover(
@@ -406,6 +410,7 @@ fn render_session_tab(
         theme::chrome_status_positive()
     };
 
+    let lang = wb.resolved_language;
     let endpoint = wb
         .hosts
         .iter()
@@ -417,24 +422,38 @@ fn render_session_tab(
         tip_parts.push(endpoint);
     }
     if is_recording {
-        tip_parts.push("Recording".into());
+        tip_parts.push(i18n::t(lang, MsgKey::ChromeTabsTipRecording).into_owned());
     }
     if has_agent {
-        tip_parts.push("Agent active".into());
+        tip_parts.push(i18n::t(lang, MsgKey::ChromeTabsTipAgent).into_owned());
     }
     if has_approval {
-        tip_parts.push("Approval pending".into());
+        tip_parts.push(i18n::t(lang, MsgKey::ChromeTabsTipApproval).into_owned());
     }
     if unread > 0 {
-        tip_parts.push(format!("{unread} unread chat"));
+        tip_parts.push(i18n::t_plural(
+            lang,
+            MsgKey::ChromeTabsTipUnread,
+            unread as u64,
+            &[],
+        ));
     }
-    let tip_text = format!("{} · Right-click for options", tip_parts.join(" · "));
+    let summary = tip_parts.join(" · ");
+    let tip_text = i18n::t_fmt(
+        lang,
+        MsgKey::ChromeTabsTipFooter,
+        &[("summary", summary.as_str())],
+    );
+    let close_tip = i18n::t_fmt(
+        lang,
+        MsgKey::ChromeTabsDisconnectTip,
+        &[("host", sess.host_name.as_str())],
+    );
 
     let sid_down = sess.id.clone();
     let sid_open = sess.id.clone();
     let sid_ctx = sess.id.clone();
     let sid_close = sess.id.clone();
-    let host_close = sess.host_name.clone();
 
     div()
         .id(("sr-tab", ix))
@@ -570,7 +589,7 @@ fn render_session_tab(
                         .text_color(theme::chrome_status_stop())
                 })
                 .tooltip(move |window, cx| {
-                    Tooltip::new(format!("Disconnect {host_close}")).build(window, cx)
+                    Tooltip::new(close_tip.clone()).build(window, cx)
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
@@ -612,11 +631,12 @@ fn render_panel_button(
     focused: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     match panel {
         PanelItemKind::Audio => {
-            let audio_ui = audio_ui_status(active_info, wb.audio_muted, wb.audio_volume_percent);
+            let audio_ui = audio_ui_status(active_info, wb.audio_muted, wb.audio_volume_percent, lang);
             let (show_speaker, tip) =
-                audio_topbar_button_presentation(&audio_ui, wb.audio_volume_percent);
+                audio_topbar_button_presentation(&audio_ui, wb.audio_volume_percent, lang);
             let av = evaluate_command(ChromeCommandId::ToggleAudioMute, eval_ctx);
             let open_pop_on_click = audio_ui.tone == AudioUiTone::Warn || !av.enabled;
             let icon = if show_speaker {
@@ -724,17 +744,18 @@ fn render_panel_button(
             let unread = eval_ctx.support_chat_unread;
             let tip = av.disabled_reason.clone().unwrap_or_else(|| {
                 if active {
-                    "Close Host Support Chat".into()
+                    i18n::t(lang, MsgKey::ChromePanelChatCloseTip).into_owned()
                 } else if unread > 0 {
-                    format!("Open Host Support Chat ({unread} unread)")
+                    i18n::t_plural(lang, MsgKey::ChromePanelChatUnreadTip, unread as u64, &[])
                 } else {
-                    "Host Support Chat".into()
+                    i18n::t(lang, MsgKey::ChromePanelChatOpenTip).into_owned()
                 }
             });
             panel_toggle_btn(
                 "sr-panel-chat",
                 Icon::new(VersyxIcon::MessageSquare).size(px(15.)),
-                show_panel_labels.then_some("Chat"),
+                show_panel_labels
+                    .then(|| SharedString::from(i18n::t(lang, MsgKey::ChromePanelChat).into_owned())),
                 active,
                 av.enabled,
                 (unread > 0).then(|| (unread.min(99).to_string(), theme::chrome_status_warning())),
@@ -757,17 +778,18 @@ fn render_panel_button(
             let live_tabs = eval_ctx.shell_live_tabs;
             let tip = av.disabled_reason.clone().unwrap_or_else(|| {
                 if active {
-                    "Hide Integrated Remote Shell (Ctrl + `)".into()
+                    i18n::t(lang, MsgKey::ChromePanelShellCloseTip).into_owned()
                 } else if live_tabs > 0 {
-                    format!("Show Remote Shell ({live_tabs} live tab{}) (Ctrl + `)", if live_tabs == 1 { "" } else { "s" })
+                    i18n::t_plural(lang, MsgKey::ChromePanelShellLiveTip, live_tabs as u64, &[])
                 } else {
-                    "Integrated Remote Shell (Ctrl + `)".into()
+                    i18n::t(lang, MsgKey::ChromePanelShellOpenTip).into_owned()
                 }
             });
             panel_toggle_btn(
                 "sr-panel-shell",
                 Icon::new(IconName::SquareTerminal).size(px(15.)),
-                show_panel_labels.then_some("Shell"),
+                show_panel_labels
+                    .then(|| SharedString::from(i18n::t(lang, MsgKey::ChromePanelShell).into_owned())),
                 active,
                 av.enabled,
                 (live_tabs > 0)
@@ -789,16 +811,21 @@ fn render_panel_button(
             let av = evaluate_command(ChromeCommandId::ToggleFileBrowser, eval_ctx);
             let active = av.active;
             let tip = av.disabled_reason.clone().unwrap_or_else(|| {
-                if active {
-                    "Close Remote File Browser".into()
-                } else {
-                    "Remote File Browser".into()
-                }
+                i18n::t(
+                    lang,
+                    if active {
+                        MsgKey::ChromePanelFilesCloseTip
+                    } else {
+                        MsgKey::ChromePanelFilesOpenTip
+                    },
+                )
+                .into_owned()
             });
             panel_toggle_btn(
                 "sr-panel-files",
                 Icon::new(VersyxIcon::Folder).size(px(15.)),
-                show_panel_labels.then_some("Files"),
+                show_panel_labels
+                    .then(|| SharedString::from(i18n::t(lang, MsgKey::ChromePanelFiles).into_owned())),
                 active,
                 av.enabled,
                 None,
@@ -817,15 +844,20 @@ fn render_panel_button(
         }
         PanelItemKind::Agent => {
             let active = wb.show_sidebar;
-            let tip = if active {
-                "Hide Agent sidebar".to_string()
-            } else {
-                "Open Agent sidebar".to_string()
-            };
+            let tip = i18n::t(
+                lang,
+                if active {
+                    MsgKey::ChromePanelAgentCloseTip
+                } else {
+                    MsgKey::ChromePanelAgentOpenTip
+                },
+            )
+            .into_owned();
             panel_toggle_btn(
                 "sr-panel-agent",
                 Icon::new(IconName::Bot).size(px(15.)),
-                show_agent_label.then_some("Agent"),
+                show_agent_label
+                    .then(|| SharedString::from(i18n::t(lang, MsgKey::ChromePanelAgent).into_owned())),
                 active,
                 true,
                 None,
@@ -848,11 +880,15 @@ fn render_panel_button(
             } else {
                 VersyxIcon::Maximize2
             };
-            let tip = if is_fullscreen {
-                "Exit full screen (F11)".to_string()
-            } else {
-                "Enter full screen (F11)".to_string()
-            };
+            let tip = i18n::t(
+                lang,
+                if is_fullscreen {
+                    MsgKey::ChromePanelFullscreenExitTip
+                } else {
+                    MsgKey::ChromePanelFullscreenEnterTip
+                },
+            )
+            .into_owned();
             div()
                 .id("sr-panel-fullscreen")
                 .flex_none()
@@ -894,7 +930,7 @@ fn render_panel_button(
 fn panel_toggle_btn(
     id: &'static str,
     icon: Icon,
-    label: Option<&'static str>,
+    label: Option<SharedString>,
     active: bool,
     enabled: bool,
     badge: Option<(String, gpui::Hsla)>,

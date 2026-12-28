@@ -19,6 +19,7 @@ use gpui_component::{Icon, IconName};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
 use versyxdesk_core::desktop::coop::sanitize_single_line_text;
+use versyxdesk_core::i18n::{self, MsgKey, ResolvedLanguage, t, t_fmt, t_plural};
 use versyxdesk_core::types::{
     AgentRunState, AgentRunStatus, AgentStepRecord, AgentStepStatus, ConversationThread,
     DesktopAction, FleetDispatchStatus, McpApprovalMode, PendingApprovalKind, ProviderId,
@@ -64,52 +65,83 @@ pub fn distinct_step_output<'a>(
     Some(text)
 }
 
+#[cfg(test)]
 pub fn format_duration_ms(ms: u64) -> String {
+    format_duration_ms_localized(ms, ResolvedLanguage::ENGLISH)
+}
+
+pub fn format_duration_ms_localized(ms: u64, lang: ResolvedLanguage) -> String {
     if ms < 60_000 {
-        format!("{:.1}s", ms as f64 / 1000.0)
+        let sec_s = i18n::format_decimal(lang.locale, ms as f64 / 1000.0, 1);
+        t_fmt(lang, MsgKey::SidebarAgentDurSec, &[("sec", sec_s.as_str())])
     } else {
         let total_sec = (ms + 500) / 1000;
         let hours = total_sec / 3600;
         let mins = (total_sec % 3600) / 60;
         let rem_sec = total_sec % 60;
         if hours > 0 {
+            let hr_s = hours.to_string();
             if mins > 0 {
-                format!("{hours}h {mins}m")
+                let min_s = mins.to_string();
+                t_fmt(
+                    lang,
+                    MsgKey::SidebarAgentDurHourMin,
+                    &[("hr", hr_s.as_str()), ("min", min_s.as_str())],
+                )
             } else {
-                format!("{hours}h")
+                t_fmt(lang, MsgKey::SidebarAgentDurHour, &[("hr", hr_s.as_str())])
             }
-        } else if rem_sec > 0 {
-            format!("{mins}m {rem_sec}s")
         } else {
-            format!("{mins}m")
+            let min_s = mins.to_string();
+            if rem_sec > 0 {
+                let sec_s = rem_sec.to_string();
+                t_fmt(
+                    lang,
+                    MsgKey::SidebarAgentDurMinSec,
+                    &[("min", min_s.as_str()), ("sec", sec_s.as_str())],
+                )
+            } else {
+                t_fmt(lang, MsgKey::SidebarAgentDurMin, &[("min", min_s.as_str())])
+            }
         }
     }
 }
 
 /// Formats an RFC-3339 timestamp into local `HH:MM` (e.g. `13:17`).
+#[cfg(test)]
 pub fn format_time_hhmm(iso: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(iso)
         .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
         .unwrap_or_default()
 }
 
-/// Formats an RFC-3339 timestamp into a compact relative age (`now`, `4m`, `3h`, `2d`, `Dec 26`).
-pub fn format_relative_short(iso: &str) -> String {
+/// Locale-aware local short time (`HH:MM` / `h:mm AM|PM`) from an RFC-3339 timestamp.
+pub fn format_time_hhmm_localized(iso: &str, lang: ResolvedLanguage) -> String {
+    chrono::DateTime::parse_from_rfc3339(iso)
+        .map(|dt| i18n::format_time_hm(lang.locale, dt.with_timezone(&chrono::Local).time()))
+        .unwrap_or_default()
+}
+
+/// Formats an RFC-3339 timestamp into a compact relative age (`now`, `4m`, `3h`, `2d`, short date).
+pub fn format_relative_short_localized(iso: &str, lang: ResolvedLanguage) -> String {
     let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso) else {
         return String::new();
     };
     let now = chrono::Utc::now();
     let secs = (now - dt.with_timezone(&chrono::Utc)).num_seconds();
     if secs < 60 {
-        "now".to_string()
+        t(lang, MsgKey::SidebarAgentRelNow).into_owned()
     } else if secs < 3600 {
-        format!("{}m", secs / 60)
+        let n = (secs / 60).to_string();
+        t_fmt(lang, MsgKey::SidebarAgentRelMin, &[("n", n.as_str())])
     } else if secs < 86_400 {
-        format!("{}h", secs / 3600)
+        let n = (secs / 3600).to_string();
+        t_fmt(lang, MsgKey::SidebarAgentRelHour, &[("n", n.as_str())])
     } else if secs < 7 * 86_400 {
-        format!("{}d", secs / 86_400)
+        let n = (secs / 86_400).to_string();
+        t_fmt(lang, MsgKey::SidebarAgentRelDay, &[("n", n.as_str())])
     } else {
-        dt.with_timezone(&chrono::Local).format("%b %d").to_string()
+        i18n::format_date_short(lang.locale, dt.with_timezone(&chrono::Local).date_naive())
     }
 }
 
@@ -171,7 +203,7 @@ pub fn short_provider_badge_label(wb: &VersyxDeskWorkbench) -> String {
             let mut chars = cmd.chars();
             match chars.next() {
                 Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                None => "Harness".to_string(),
+                None => t(wb.resolved_language, MsgKey::SidebarAgentProviderHarness).into_owned(),
             }
         }
         ProviderId::Ollama => "Ollama".to_string(),
@@ -179,13 +211,18 @@ pub fn short_provider_badge_label(wb: &VersyxDeskWorkbench) -> String {
 }
 
 /// Concise model display tag for assistant turn headers (`Codex`, `claude-sonnet-4`, etc.).
+#[cfg(test)]
 pub fn short_model_display(model: &str) -> String {
+    short_model_display_localized(model, ResolvedLanguage::ENGLISH)
+}
+
+pub fn short_model_display_localized(model: &str, lang: ResolvedLanguage) -> String {
     let trimmed = model.trim();
     if let Some(rest) = trimmed.strip_prefix("harness:") {
         let mut chars = rest.chars();
         match chars.next() {
             Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-            None => "Harness".to_string(),
+            None => t(lang, MsgKey::SidebarAgentProviderHarness).into_owned(),
         }
     } else {
         sanitize_single_line_text(trimmed, 28)
@@ -194,7 +231,7 @@ pub fn short_model_display(model: &str) -> String {
 
 /// Formats a single agent run (prompt, final response or step outputs, and error if any) into clean
 /// Markdown suitable for pasting into docs, tickets, or external chat windows.
-pub fn format_run_markdown(run: &AgentRunState) -> String {
+pub fn format_run_markdown_localized(run: &AgentRunState, lang: ResolvedLanguage) -> String {
     let mut out = String::new();
     let goal = run.goal.trim();
     let agent_lbl = run
@@ -205,7 +242,7 @@ pub fn format_run_markdown(run: &AgentRunState) -> String {
     let model_short = run.model.strip_prefix("harness:").unwrap_or(&run.model);
 
     if !goal.is_empty() {
-        out.push_str("### User\n\n");
+        out.push_str(&format!("### {}\n\n", t(lang, MsgKey::SidebarAgentMdUser)));
         out.push_str(goal);
     }
 
@@ -215,10 +252,25 @@ pub fn format_run_markdown(run: &AgentRunState) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let header_name = match agent_lbl {
-        Some(lbl) if !model_short.is_empty() => format!("Assistant ({lbl} · {model_short})"),
-        Some(lbl) => format!("Assistant ({lbl})"),
-        None if !model_short.is_empty() => format!("Assistant ({model_short})"),
-        None => "Assistant".to_string(),
+        Some(lbl) if !model_short.is_empty() => {
+            let meta = format!("{lbl} · {model_short}");
+            t_fmt(
+                lang,
+                MsgKey::SidebarAgentMdAssistantMeta,
+                &[("meta", meta.as_str())],
+            )
+        }
+        Some(lbl) => t_fmt(
+            lang,
+            MsgKey::SidebarAgentMdAssistantMeta,
+            &[("meta", lbl.as_str())],
+        ),
+        None if !model_short.is_empty() => t_fmt(
+            lang,
+            MsgKey::SidebarAgentMdAssistantMeta,
+            &[("meta", model_short)],
+        ),
+        None => t(lang, MsgKey::SidebarAgentMdAssistant).into_owned(),
     };
 
     if let Some(summary) = summary {
@@ -252,7 +304,12 @@ pub fn format_run_markdown(run: &AgentRunState) -> String {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             {
-                fragments.push(format!("Step #{} error: {step_err}", step.step_number));
+                let num_s = step.step_number.to_string();
+                fragments.push(t_fmt(
+                    lang,
+                    MsgKey::SidebarAgentMdStepError,
+                    &[("num", num_s.as_str()), ("error", step_err)],
+                ));
             }
         }
         if !fragments.is_empty() {
@@ -273,7 +330,7 @@ pub fn format_run_markdown(run: &AgentRunState) -> String {
         if !out.is_empty() {
             out.push_str("\n\n");
         }
-        out.push_str("### Error\n\n");
+        out.push_str(&format!("### {}\n\n", t(lang, MsgKey::SidebarAgentMdError)));
         out.push_str(err);
     }
 
@@ -282,7 +339,15 @@ pub fn format_run_markdown(run: &AgentRunState) -> String {
 
 /// Formats multiple agent runs into a single chronological Markdown conversation transcript
 /// (`oldest -> newest`, matching natural reading order).
+#[cfg(test)]
 pub fn format_conversation_markdown(runs: &[&AgentRunState]) -> String {
+    format_conversation_markdown_localized(runs, ResolvedLanguage::ENGLISH)
+}
+
+pub fn format_conversation_markdown_localized(
+    runs: &[&AgentRunState],
+    lang: ResolvedLanguage,
+) -> String {
     if runs.is_empty() {
         return String::new();
     }
@@ -301,7 +366,7 @@ pub fn format_conversation_markdown(runs: &[&AgentRunState]) -> String {
 
     ordered
         .into_iter()
-        .map(format_run_markdown)
+        .map(|r| format_run_markdown_localized(r, lang))
         .filter(|s| !s.trim().is_empty())
         .collect::<Vec<_>>()
         .join("\n\n---\n\n")
@@ -309,7 +374,15 @@ pub fn format_conversation_markdown(runs: &[&AgentRunState]) -> String {
 
 /// Formats an entire chronological `ConversationThread` (including title, quoted replies,
 /// `@Agent` mentions, assistant identities, responses, and errors) into clean Markdown.
+#[cfg(test)]
 pub fn format_thread_markdown(thread: &ConversationThread) -> String {
+    format_thread_markdown_localized(thread, ResolvedLanguage::ENGLISH)
+}
+
+pub fn format_thread_markdown_localized(
+    thread: &ConversationThread,
+    lang: ResolvedLanguage,
+) -> String {
     if thread.messages.is_empty() {
         return String::new();
     }
@@ -324,9 +397,16 @@ pub fn format_thread_markdown(thread: &ConversationThread) -> String {
                 if let Some(ref target) = msg.target_agent_label
                     && !target.trim().is_empty()
                 {
-                    section.push_str(&format!("### User (→ @{})\n\n", target.trim()));
+                    section.push_str(&format!(
+                        "### {}\n\n",
+                        t_fmt(
+                            lang,
+                            MsgKey::SidebarAgentMdUserTarget,
+                            &[("target", target.trim())]
+                        )
+                    ));
                 } else {
-                    section.push_str("### User\n\n");
+                    section.push_str(&format!("### {}\n\n", t(lang, MsgKey::SidebarAgentMdUser)));
                 }
                 if let Some(ref quote) = msg.reply_quote_preview
                     && !quote.trim().is_empty()
@@ -347,10 +427,23 @@ pub fn format_thread_markdown(thread: &ConversationThread) -> String {
                     .map(|m| m.strip_prefix("harness:").unwrap_or(m).trim())
                     .filter(|s| !s.is_empty());
                 let hdr = match (lbl, model) {
-                    (Some(l), Some(m)) => format!("Assistant ({l} · {m})"),
-                    (Some(l), None) => format!("Assistant ({l})"),
-                    (None, Some(m)) => format!("Assistant ({m})"),
-                    (None, None) => "Assistant".to_string(),
+                    (Some(l), Some(m)) => {
+                        let meta = format!("{l} · {m}");
+                        t_fmt(
+                            lang,
+                            MsgKey::SidebarAgentMdAssistantMeta,
+                            &[("meta", meta.as_str())],
+                        )
+                    }
+                    (Some(l), None) => t_fmt(
+                        lang,
+                        MsgKey::SidebarAgentMdAssistantMeta,
+                        &[("meta", l.as_str())],
+                    ),
+                    (None, Some(m)) => {
+                        t_fmt(lang, MsgKey::SidebarAgentMdAssistantMeta, &[("meta", m)])
+                    }
+                    (None, None) => t(lang, MsgKey::SidebarAgentMdAssistant).into_owned(),
                 };
                 section.push_str(&format!("### {hdr}\n\n"));
                 let body = msg.content.trim();
@@ -367,11 +460,18 @@ pub fn format_thread_markdown(thread: &ConversationThread) -> String {
                     if !body.is_empty() {
                         section.push_str("\n\n");
                     }
-                    section.push_str(&format!("**Error:** {err}"));
+                    section.push_str(&t_fmt(
+                        lang,
+                        MsgKey::SidebarAgentMdErrorInline,
+                        &[("error", err)],
+                    ));
                 }
             }
             ThreadMessageRole::System => {
-                section.push_str("### System\n\n");
+                section.push_str(&format!(
+                    "### {}\n\n",
+                    t(lang, MsgKey::SidebarAgentMdSystem)
+                ));
                 section.push_str(msg.content.trim());
             }
         }
@@ -383,36 +483,58 @@ pub fn format_thread_markdown(thread: &ConversationThread) -> String {
 }
 
 /// Formats the concise live status badge for a running agent pill inside the Session Roster.
+#[cfg(test)]
 pub fn format_roster_agent_status(
     run: &AgentRunState,
     lease: Option<&SessionLeaseSnapshot>,
 ) -> String {
+    format_roster_agent_status_localized(run, lease, ResolvedLanguage::ENGLISH)
+}
+
+pub fn format_roster_agent_status_localized(
+    run: &AgentRunState,
+    lease: Option<&SessionLeaseSnapshot>,
+    lang: ResolvedLanguage,
+) -> String {
     if run.status == AgentRunStatus::AwaitingApproval {
-        return "APPROVAL".to_string();
+        return t(lang, MsgKey::SidebarAgentStatusApproval).into_owned();
     }
     if run.status == AgentRunStatus::Paused {
-        return "PAUSED".to_string();
+        return t(lang, MsgKey::SidebarAgentStatusPaused).into_owned();
     }
     if let Some(l) = lease {
         if l.active
             .as_ref()
             .is_some_and(|a| a.holder_id == run.run_id)
         {
-            return "LEASE".to_string();
+            return t(lang, MsgKey::SidebarAgentStatusLease).into_owned();
         }
         if let Some(pos) = l.waiters.iter().position(|w| w.holder_id == run.run_id) {
-            return format!("WAIT #{}", pos + 1);
+            let num_s = (pos + 1).to_string();
+            return t_fmt(lang, MsgKey::SidebarAgentStatusWait, &[("num", num_s.as_str())]);
         }
     }
-    "THINKING".to_string()
+    t(lang, MsgKey::SidebarAgentStatusThinking).into_owned()
 }
 
 /// Formats a compact sanitized scope tag for region- or window-scoped agent runs.
+#[cfg(test)]
 pub fn describe_run_scope_badge(run: &AgentRunState) -> Option<String> {
+    describe_run_scope_badge_localized(run, ResolvedLanguage::ENGLISH)
+}
+
+pub fn describe_run_scope_badge_localized(
+    run: &AgentRunState,
+    lang: ResolvedLanguage,
+) -> Option<String> {
     if let Some(ref rn) = run.workspace_region_name {
         let clean = sanitize_single_line_text(rn, 32);
         if !clean.is_empty() {
-            return Some(format!("Region: {clean}"));
+            return Some(t_fmt(
+                lang,
+                MsgKey::SidebarAgentScopeRegion,
+                &[("name", clean.as_str())],
+            ));
         }
     }
     if let Some(reg) = run.workspace_region {
@@ -428,7 +550,11 @@ pub fn describe_run_scope_badge(run: &AgentRunState) -> Option<String> {
             .map(|s| sanitize_single_line_text(s, 32))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("HWND 0x{:X}", tw.hwnd));
-        return Some(format!("Win: {win_lbl}"));
+        return Some(t_fmt(
+            lang,
+            MsgKey::SidebarAgentScopeWin,
+            &[("title", win_lbl.as_str())],
+        ));
     }
     None
 }
@@ -440,7 +566,9 @@ pub fn render_unified_approvals_card(
     id_prefix: &'static str,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
+    let lang = wb.resolved_language;
     let count = wb.all_pending_approvals.len();
+    let count_s = i18n::format_integer(lang.locale, count as u64);
     div()
         .w_full()
         .rounded(px(theme::RADIUS_MD))
@@ -460,25 +588,35 @@ pub fn render_unified_approvals_card(
                 .gap(px(6.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(div().size(px(6.5)).rounded_full().bg(theme::amber_400()))
+                        .child(div().flex_none().size(px(6.5)).rounded_full().bg(theme::amber_400()))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_2XS))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::amber_200())
-                                .child(format!("PENDING APPROVALS ({count})")),
+                                .child(t_fmt(
+                                    lang,
+                                    MsgKey::SidebarAgentApprovalsTitle,
+                                    &[("count", count_s.as_str())],
+                                )),
                         ),
                 )
                 .child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .font_family(theme::MONO_FONT)
                         .text_size(px(9.5))
                         .text_color(theme::text_muted())
-                        .child("ALL SESSIONS"),
+                        .child(t(lang, MsgKey::SidebarAgentApprovalsAllSessions).into_owned()),
                 ),
         )
         .child(
@@ -498,8 +636,10 @@ pub fn render_unified_approvals_card(
                         }
                     ));
                     let kind_badge = match item.kind {
-                        PendingApprovalKind::AgentStep => "CO-PILOT",
-                        PendingApprovalKind::McpCall => "MCP",
+                        PendingApprovalKind::AgentStep => {
+                            t(lang, MsgKey::ViewportGhostSourceCopilot).into_owned()
+                        }
+                        PendingApprovalKind::McpCall => "MCP".to_string(),
                     };
                     let host_name = sanitize_single_line_text(&item.host_name, 36);
                     let summary = sanitize_single_line_text(&item.action_summary, 200);
@@ -605,11 +745,20 @@ pub fn render_unified_approvals_card(
                                         ),
                                 )
                                 .when(!is_active_sess || can_focus_agent, |row| {
-                                    let btn_lbl = if is_active_sess { "Focus" } else { "Jump" };
+                                    let btn_lbl = t(
+                                        lang,
+                                        if is_active_sess {
+                                            MsgKey::ViewportSbsFocus
+                                        } else {
+                                            MsgKey::CommonJump
+                                        },
+                                    )
+                                    .into_owned();
                                     row.child(
                                         div()
                                             .id(("ua-jump", key))
                                             .flex_none()
+                                            .whitespace_nowrap()
                                             .px(px(6.))
                                             .py(px(2.))
                                             .rounded(px(theme::RADIUS_XS))
@@ -670,7 +819,7 @@ pub fn render_unified_approvals_card(
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.resolve_unified_approval(&item_approve, true, cx);
                                         }))
-                                        .child("Approve"),
+                                        .child(t(lang, MsgKey::CommonApprove).into_owned()),
                                 )
                                 .child(
                                     div()
@@ -693,7 +842,7 @@ pub fn render_unified_approvals_card(
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.resolve_unified_approval(&item_deny, false, cx);
                                         }))
-                                        .child("Deny"),
+                                        .child(t(lang, MsgKey::CommonDeny).into_owned()),
                                 ),
                         )
                 })),
@@ -707,20 +856,25 @@ pub fn render_agent_tab(
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let has_session = active_info.is_some();
     let is_connected = active_info.is_some_and(|i| i.connected);
     let host_upper = active_info
         .map(|i| sanitize_single_line_text(&i.host_name, 26).to_ascii_uppercase())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "NO SESSION".to_string());
+        .unwrap_or_else(|| t(lang, MsgKey::SidebarAgentNoSessionUpper).into_owned());
     let current_mcp_gate = active_info
         .map(|i| i.mcp_approval_mode)
         .unwrap_or(McpApprovalMode::Auto);
-    let mcp_gate_label = match current_mcp_gate {
-        McpApprovalMode::Auto => "MCP Auto",
-        McpApprovalMode::ConfirmSubmit => "MCP Submits",
-        McpApprovalMode::ConfirmAll => "MCP Confirm All",
-    };
+    let mcp_gate_label = t(
+        lang,
+        match current_mcp_gate {
+            McpApprovalMode::Auto => MsgKey::SidebarAgentMcpAuto,
+            McpApprovalMode::ConfirmSubmit => MsgKey::SidebarAgentMcpSubmits,
+            McpApprovalMode::ConfirmAll => MsgKey::SidebarAgentMcpConfirmAll,
+        },
+    )
+    .into_owned();
 
     let active_sid = active_info.map(|i| i.id.as_str());
     let session_live_runs: Vec<&AgentRunState> = match active_sid {
@@ -822,10 +976,13 @@ pub fn render_agent_tab(
                                 .child(host_upper),
                         )
                         .when(live_count > 1, |row| {
+                            let live_cnt_s = i18n::format_integer(lang.locale, live_count as u64);
+                            let board_tip = t(lang, MsgKey::SidebarAgentOpenBoardTip).into_owned();
                             row.child(
                                 div()
                                     .id("ag-ctx-live-team")
                                     .flex_none()
+                                    .whitespace_nowrap()
                                     .px(px(5.))
                                     .py(px(1.))
                                     .rounded(px(theme::RADIUS_XS))
@@ -838,13 +995,17 @@ pub fn render_agent_tab(
                                     .text_color(theme::signal_live_text())
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgba(0x22c55e33)))
-                                    .tooltip(|window, cx| {
-                                        Tooltip::new("Open Coordination Board").build(window, cx)
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(board_tip.clone()).build(window, cx)
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_agent_sub_view(AgentSubView::Board, cx);
                                     }))
-                                    .child(format!("{live_count} live")),
+                                    .child(t_fmt(
+                                        lang,
+                                        MsgKey::SidebarAgentLiveCount,
+                                        &[("count", live_cnt_s.as_str())],
+                                    )),
                             )
                         }),
                 )
@@ -914,15 +1075,24 @@ pub fn render_agent_tab(
                     .as_deref()
                     .map(|s| sanitize_single_line_text(s, 20))
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "Agent".to_string());
+                    .unwrap_or_else(|| t(lang, MsgKey::ViewportDefaultAgent).into_owned());
                 if r.status == AgentRunStatus::AwaitingApproval {
-                    format!("{lbl} awaiting approval")
+                    t_fmt(
+                        lang,
+                        MsgKey::SidebarAgentAwaitingApproval,
+                        &[("agent", lbl.as_str())],
+                    )
                 } else {
-                    format!("{lbl} running…")
+                    t_fmt(
+                        lang,
+                        MsgKey::SidebarAgentRunningSingle,
+                        &[("agent", lbl.as_str())],
+                    )
                 }
             } else {
-                format!("{live_count} agents running…")
+                t_plural(lang, MsgKey::SidebarAgentRunningMulti, live_count as u64, &[])
             };
+            let stop_tip = t(lang, MsgKey::SidebarAgentEmergencyStopTip).into_owned();
             root.child(
                 div()
                     .w_full()
@@ -992,12 +1162,14 @@ pub fn render_agent_tab(
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.set_agent_sub_view(AgentSubView::Activity, cx);
                                         }))
-                                        .child("Activity ›"),
+                                        .child(t(lang, MsgKey::SidebarAgentActivityLink).into_owned()),
                                 )
                             })
                             .child(
                                 div()
                                     .id("ag-safety-stop")
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .px(px(8.))
                                     .py(px(2.5))
                                     .rounded(px(theme::RADIUS_SM))
@@ -1011,19 +1183,25 @@ pub fn render_agent_tab(
                                     .hover(|s| {
                                         s.bg(rgba(0xef444440)).text_color(theme::text_white())
                                     })
-                                    .tooltip(|window, cx| {
-                                        Tooltip::new("Emergency Stop (Esc)").build(window, cx)
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(stop_tip.clone()).build(window, cx)
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(ref sid) = sid_stop {
                                             this.stop_agent_run_for_session(sid, true, cx);
                                         }
                                     }))
-                                    .child(if live_count > 1 {
-                                        "■ Stop All"
-                                    } else {
-                                        "■ Stop"
-                                    }),
+                                    .child(
+                                        t(
+                                            lang,
+                                            if live_count > 1 {
+                                                MsgKey::SidebarAgentStopAllIcon
+                                            } else {
+                                                MsgKey::SidebarAgentStopIcon
+                                            },
+                                        )
+                                        .into_owned(),
+                                    ),
                             ),
                     ),
             )
@@ -1083,7 +1261,7 @@ pub fn render_agent_tab(
                 .items_center()
                 .child(bottom_nav_tab(
                     0,
-                    "Chat",
+                    t(lang, MsgKey::SidebarAgentSubnavChat).into_owned(),
                     VersyxIcon::MessageSquare,
                     AgentSubView::Chat,
                     wb.agent_sub_view,
@@ -1092,7 +1270,7 @@ pub fn render_agent_tab(
                 ))
                 .child(bottom_nav_tab(
                     1,
-                    "Activity",
+                    t(lang, MsgKey::SidebarAgentSubnavActivity).into_owned(),
                     VersyxIcon::Activity,
                     AgentSubView::Activity,
                     wb.agent_sub_view,
@@ -1107,7 +1285,7 @@ pub fn render_agent_tab(
                 ))
                 .child(bottom_nav_tab(
                     2,
-                    "Board",
+                    t(lang, MsgKey::SidebarAgentSubnavBoard).into_owned(),
                     VersyxIcon::LayoutGrid,
                     AgentSubView::Board,
                     wb.agent_sub_view,
@@ -1122,7 +1300,7 @@ pub fn render_agent_tab(
                 ))
                 .child(bottom_nav_tab(
                     3,
-                    "Playbooks",
+                    t(lang, MsgKey::SidebarAgentSubnavPlaybooks).into_owned(),
                     VersyxIcon::BookOpen,
                     AgentSubView::Playbooks,
                     wb.agent_sub_view,
@@ -1170,24 +1348,24 @@ pub fn render_agent_tab(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(mcp_gate_option(
                         0,
-                        "MCP Auto",
-                        "Tools execute immediately without prompts",
+                        t(lang, MsgKey::SidebarAgentMcpAuto).into_owned(),
+                        t(lang, MsgKey::SidebarAgentMcpAutoDesc).into_owned(),
                         McpApprovalMode::Auto,
                         current_mcp_gate,
                         cx,
                     ))
                     .child(mcp_gate_option(
                         1,
-                        "Confirm Submits",
-                        "Pause before Enter keys and submit clicks",
+                        t(lang, MsgKey::SidebarAgentMcpConfirmSubmitsTitle).into_owned(),
+                        t(lang, MsgKey::SidebarAgentMcpConfirmSubmitsDesc).into_owned(),
                         McpApprovalMode::ConfirmSubmit,
                         current_mcp_gate,
                         cx,
                     ))
                     .child(mcp_gate_option(
                         2,
-                        "Confirm All",
-                        "Require approval for every input action",
+                        t(lang, MsgKey::SidebarAgentMcpConfirmAllTitle).into_owned(),
+                        t(lang, MsgKey::SidebarAgentMcpConfirmAllDesc).into_owned(),
                         McpApprovalMode::ConfirmAll,
                         current_mcp_gate,
                         cx,
@@ -1224,7 +1402,7 @@ enum BottomNavBadge {
 
 fn bottom_nav_tab(
     ix: usize,
-    label: &'static str,
+    label: String,
     icon: VersyxIcon,
     view: AgentSubView,
     current: AgentSubView,
@@ -1335,8 +1513,8 @@ fn bottom_nav_tab(
 
 fn mcp_gate_option(
     ix: usize,
-    title: &'static str,
-    subtitle: &'static str,
+    title: String,
+    subtitle: String,
     mode: McpApprovalMode,
     current: McpApprovalMode,
     cx: &mut Context<VersyxDeskWorkbench>,
@@ -2079,5 +2257,57 @@ mod tests {
         assert!(md.contains("### Assistant (Agent 1 · claude-sonnet-4)"));
         assert!(md.contains("**Error:** Rate limit exceeded"));
         assert!(!md.contains("\n\n\n\n"));
+
+        let pseudo = ResolvedLanguage::pseudo();
+        let md_pseudo = format_thread_markdown_localized(&err_thread, pseudo);
+        assert!(md_pseudo.contains("# Error Turn"));
+        assert!(md_pseudo.contains("Agent 1"));
+        assert!(md_pseudo.contains("claude-sonnet-4"));
+        assert!(md_pseudo.contains("Rate limit exceeded"));
+        assert!(md_pseudo.contains('[') && md_pseudo.contains(']'));
+        assert!(!md_pseudo.contains("### Assistant (Agent 1 · claude-sonnet-4)"));
+
+        let sample_run = AgentRunState {
+            run_id: "run-loc".into(),
+            session_id: "s1".into(),
+            goal: "Check updates".into(),
+            autonomy_mode: AutonomyMode::Ask,
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-4".into(),
+            status: AgentRunStatus::Completed,
+            max_steps: 4,
+            steps: Vec::new(),
+            started_at: "2026-12-26T13:17:00Z".into(),
+            ended_at: Some("2026-12-26T13:17:05Z".into()),
+            final_summary: Some("All up to date.".into()),
+            error: Some("Minor warning".into()),
+            pending_approval_step_id: None,
+            agent_label: Some("Agent 2".into()),
+            agent_color: None,
+            parent_run_id: None,
+            workspace_region: None,
+            workspace_region_name: None,
+            target_window: None,
+            stale_retries: 0,
+            thread_id: None,
+            user_message_id: None,
+            assistant_message_id: None,
+            reply_to_message_id: None,
+            tool_call_count: 0,
+        };
+        let run_md_en = format_run_markdown_localized(&sample_run, ResolvedLanguage::ENGLISH);
+        assert!(run_md_en.contains("### User"));
+        assert!(run_md_en.contains("Check updates"));
+        assert!(run_md_en.contains("All up to date."));
+        assert!(run_md_en.contains("### Error"));
+        let run_md_pseudo = format_run_markdown_localized(&sample_run, pseudo);
+        assert!(run_md_pseudo.contains("Check updates"));
+        assert!(run_md_pseudo.contains("All up to date."));
+        assert!(run_md_pseudo.contains("Minor warning"));
+        assert!(!run_md_pseudo.contains("### User\n"));
+        assert!(!run_md_pseudo.contains("### Error\n"));
+
+        let conv_pseudo = format_conversation_markdown_localized(&[&sample_run], pseudo);
+        assert_eq!(conv_pseudo, run_md_pseudo);
     }
 }

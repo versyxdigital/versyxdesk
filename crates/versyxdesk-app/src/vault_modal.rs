@@ -9,16 +9,29 @@ use gpui::{
 use gpui_component::checkbox::Checkbox;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Disableable as _, Icon, IconName};
+use versyxdesk_core::i18n::{MsgKey, ResolvedLanguage, format_integer, t, t_fmt, t_plural};
 use versyxdesk_core::store::backup::BackupImportMode;
 use versyxdesk_core::types::{VaultLockMode, WindowsHelloAvailability};
 
-const AUTO_LOCK_PRESETS: [(Option<u32>, &str); 5] = [
-    (None, "Off"),
-    (Some(5), "5 min"),
-    (Some(15), "15 min"),
-    (Some(30), "30 min"),
-    (Some(60), "60 min"),
-];
+const AUTO_LOCK_PRESET_MINUTES: [Option<u32>; 5] = [None, Some(5), Some(15), Some(30), Some(60)];
+
+fn localized_hello_availability(
+    avail: WindowsHelloAvailability,
+    lang: ResolvedLanguage,
+) -> String {
+    t(
+        lang,
+        match avail {
+            WindowsHelloAvailability::Available => MsgKey::ModalVaultHelloAvail,
+            WindowsHelloAvailability::DeviceNotPresent => MsgKey::ModalVaultHelloNoDevice,
+            WindowsHelloAvailability::NotConfiguredForUser => MsgKey::ModalVaultHelloNotConfigured,
+            WindowsHelloAvailability::DisabledByPolicy => MsgKey::ModalVaultHelloDisabledPolicy,
+            WindowsHelloAvailability::DeviceBusy => MsgKey::ModalVaultHelloBusy,
+            WindowsHelloAvailability::Unsupported => MsgKey::ModalVaultHelloUnsupported,
+        },
+    )
+    .into_owned()
+}
 
 /// Full-window `.occlude()` startup / manual lock screen rendered whenever `CONFIG_STORE` is locked.
 /// Keeps custom Windows 11 titlebar drag & caption controls live while hiding all hosts, sessions,
@@ -28,6 +41,7 @@ pub fn render_vault_lock_screen(
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let status = &wb.vault_status;
     let is_maximized = window.is_maximized();
     let show_hello = status.mode == VaultLockMode::WindowsHello
@@ -35,18 +49,18 @@ pub fn render_vault_lock_screen(
     let show_passphrase = status.mode == VaultLockMode::Passphrase;
     let busy = wb.vault_unlock_busy;
 
-    let subtitle = match status.mode {
-        VaultLockMode::WindowsHello => {
-            "Verify your identity with Windows Hello to unseal saved hosts and credentials."
-        }
-        VaultLockMode::Passphrase if status.allow_windows_hello_unlock => {
-            "Unlock with Windows Hello or enter your Master Passphrase to decrypt your vault."
-        }
-        VaultLockMode::Passphrase => {
-            "Enter your Master Passphrase to decrypt saved hosts, tokens, and API credentials."
-        }
-        VaultLockMode::DpapiOnly => "Unlocking security vault…",
-    };
+    let subtitle = t(
+        lang,
+        match status.mode {
+            VaultLockMode::WindowsHello => MsgKey::ModalVaultSubtitleHello,
+            VaultLockMode::Passphrase if status.allow_windows_hello_unlock => {
+                MsgKey::ModalVaultSubtitlePassphraseOrHello
+            }
+            VaultLockMode::Passphrase => MsgKey::ModalVaultSubtitlePassphrase,
+            VaultLockMode::DpapiOnly => MsgKey::ModalVaultSubtitleUnlocking,
+        },
+    )
+    .into_owned();
 
     div()
         .id("vault-lock-screen")
@@ -93,7 +107,7 @@ pub fn render_vault_lock_screen(
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_2XS))
                                 .text_color(theme::amber_200())
-                                .child("LOCKED"),
+                                .child(t(lang, MsgKey::ModalVaultBadgeLocked).into_owned()),
                         ),
                 )
                 .child(
@@ -182,7 +196,7 @@ pub fn render_vault_lock_screen(
                                                 .text_size(px(theme::TEXT_LG))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme::text_white())
-                                                .child("Security Vault Locked"),
+                                                .child(t(lang, MsgKey::ModalVaultLockTitle).into_owned()),
                                         )
                                         .child(
                                             div()
@@ -225,11 +239,17 @@ pub fn render_vault_lock_screen(
                                             .text_size(px(theme::TEXT_SM))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme::text_white())
-                                            .child(if busy {
-                                                "Verifying with Windows Hello…"
-                                            } else {
-                                                "Unlock with Windows Hello"
-                                            }),
+                                            .child(
+                                                t(
+                                                    lang,
+                                                    if busy {
+                                                        MsgKey::ModalVaultHelloVerifying
+                                                    } else {
+                                                        MsgKey::ModalVaultHelloUnlock
+                                                    },
+                                                )
+                                                .into_owned(),
+                                            ),
                                     ),
                             )
                         })
@@ -246,7 +266,10 @@ pub fn render_vault_lock_screen(
                                             .font_family(theme::MONO_FONT)
                                             .text_size(px(theme::TEXT_2XS))
                                             .text_color(theme::text_dim())
-                                            .child("OR PASSPHRASE"),
+                                            .child(
+                                                t(lang, MsgKey::ModalVaultOrPassphrase)
+                                                    .into_owned(),
+                                            ),
                                     )
                                     .child(div().flex_1().h(px(1.)).bg(theme::border_subtle())),
                             )
@@ -297,11 +320,17 @@ pub fn render_vault_lock_screen(
                                                     .text_size(px(theme::TEXT_SM))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(theme::text_white())
-                                                    .child(if busy {
-                                                        "Unlocking vault…"
-                                                    } else {
-                                                        "Unlock with Passphrase"
-                                                    }),
+                                                    .child(
+                                                        t(
+                                                            lang,
+                                                            if busy {
+                                                                MsgKey::ModalVaultUnlocking
+                                                            } else {
+                                                                MsgKey::ModalVaultUnlockPassphrase
+                                                            },
+                                                        )
+                                                        .into_owned(),
+                                                    ),
                                             ),
                                     ),
                             )
@@ -327,12 +356,14 @@ pub fn render_vault_lock_screen(
                                 .border_t_1()
                                 .border_color(theme::border_subtle())
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(6.))
                                 .text_size(px(theme::TEXT_2XS))
                                 .font_family(theme::MONO_FONT)
                                 .text_color(theme::text_dim())
-                                .child("LOCAL API / MCP: 423 LOCKED")
+                                .child(t(lang, MsgKey::ModalVaultLocalApiLocked).into_owned())
                                 .child(if status.mode == VaultLockMode::Passphrase {
                                     "ARGON2ID · XCHACHA20"
                                 } else {
@@ -379,10 +410,17 @@ pub fn render_vault_modal(
         return None;
     }
 
+    let lang = wb.resolved_language;
     let active_tab = wb.vault_modal_tab;
-    let tabs: [(VaultModalTab, &str); 2] = [
-        (VaultModalTab::VaultLock, "Vault & Lock"),
-        (VaultModalTab::BackupRestore, "Backup & Restore"),
+    let tabs: [(VaultModalTab, String); 2] = [
+        (
+            VaultModalTab::VaultLock,
+            t(lang, MsgKey::ModalVaultTabLock).into_owned(),
+        ),
+        (
+            VaultModalTab::BackupRestore,
+            t(lang, MsgKey::ModalVaultTabBackup).into_owned(),
+        ),
     ];
 
     let tab_body = match active_tab {
@@ -483,7 +521,10 @@ pub fn render_vault_modal(
                                                     .text_size(px(theme::TEXT_BASE))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(theme::text_white())
-                                                    .child("Security Vault & Backup"),
+                                                    .child(
+                                                        t(lang, MsgKey::ModalVaultDrawerTitle)
+                                                            .into_owned(),
+                                                    ),
                                             )
                                             .child(
                                                 div()
@@ -491,13 +532,17 @@ pub fn render_vault_modal(
                                                     .truncate()
                                                     .text_size(px(theme::TEXT_XS))
                                                     .text_color(theme::text_muted())
-                                                    .child("DPAPI encryption, startup lock, and encrypted .vxdbackup migration"),
+                                                    .child(
+                                                        t(lang, MsgKey::ModalVaultDrawerSubtitle)
+                                                            .into_owned(),
+                                                    ),
                                             ),
                                     ),
                             )
                             .child(
                                 div()
                                     .id("vault-drawer-close")
+                                    .flex_none()
                                     .p(px(5.))
                                     .rounded(px(theme::RADIUS_SM))
                                     .cursor_pointer()
@@ -591,6 +636,7 @@ fn render_vault_lock_tab(
     wb: &VersyxDeskWorkbench,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let status = &wb.vault_status;
     let draft_mode = wb.vault_draft_mode;
     let hello_avail = wb.vault_hello_availability;
@@ -599,11 +645,16 @@ fn render_vault_lock_tab(
         .unwrap_or(false);
     let busy = wb.vault_save_busy;
 
-    let active_mode_label = match status.mode {
-        VaultLockMode::DpapiOnly => "Windows DPAPI (Transparent)",
-        VaultLockMode::WindowsHello => "Windows Hello Lock",
-        VaultLockMode::Passphrase => "Master Passphrase (Argon2id)",
-    };
+    let active_mode_label = t(
+        lang,
+        match status.mode {
+            VaultLockMode::DpapiOnly => MsgKey::ModalVaultModeDpapiActive,
+            VaultLockMode::WindowsHello => MsgKey::ModalVaultModeHelloActive,
+            VaultLockMode::Passphrase => MsgKey::ModalVaultModePassphraseActive,
+        },
+    )
+    .into_owned();
+    let selected_badge = t(lang, MsgKey::ModalVaultBadgeSelected).into_owned();
 
     div()
         .w_full()
@@ -625,22 +676,27 @@ fn render_vault_lock_tab(
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(8.))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
                                 .child(
                                     div()
+                                        .flex_none()
                                         .size(px(7.))
                                         .rounded_full()
                                         .bg(theme::signal_live()),
                                 )
                                 .child(
                                     div()
+                                        .truncate()
                                         .text_size(px(theme::TEXT_SM))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme::text_white())
@@ -651,6 +707,7 @@ fn render_vault_lock_tab(
                             row.child(
                                 div()
                                     .id("vault-lock-now-btn")
+                                    .flex_none()
                                     .px(px(10.))
                                     .py(px(4.))
                                     .rounded(px(theme::RADIUS_SM))
@@ -674,7 +731,7 @@ fn render_vault_lock_tab(
                                         div()
                                             .text_size(px(theme::TEXT_XS))
                                             .text_color(theme::text_primary())
-                                            .child("Lock Now"),
+                                            .child(t(lang, MsgKey::ModalVaultLockNow).into_owned()),
                                     ),
                             )
                         }),
@@ -683,9 +740,11 @@ fn render_vault_lock_tab(
                     div()
                         .text_size(px(theme::TEXT_XS))
                         .text_color(theme::text_muted())
-                        .child(
-                            "Saved host tokens, RDP/VNC/SSH passwords, AI API keys, and OAuth tokens in config.json are encrypted at rest alongside owner-only Windows NTFS ACLs.",
-                        ),
+                        .child(t_fmt(
+                            lang,
+                            MsgKey::ModalVaultEncryptionDesc,
+                            &[("file", "config.json")],
+                        )),
                 )
                 .when(!status.unseal_warnings.is_empty(), |card| {
                     card.child(
@@ -704,7 +763,10 @@ fn render_vault_lock_tab(
                                     .text_size(px(theme::TEXT_XS))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::amber_200())
-                                    .child("Some credentials could not be unsealed on this Windows account:"),
+                                    .child(
+                                        t(lang, MsgKey::ModalVaultUnsealWarningsHeading)
+                                            .into_owned(),
+                                    ),
                             )
                             .children(status.unseal_warnings.iter().map(|w| {
                                 div()
@@ -727,12 +789,13 @@ fn render_vault_lock_tab(
                         .font_family(theme::MONO_FONT)
                         .text_size(px(theme::TEXT_2XS))
                         .text_color(theme::text_dim())
-                        .child("STARTUP & VAULT LOCK MODE"),
+                        .child(t(lang, MsgKey::ModalVaultSectionLockMode).into_owned()),
                 )
                 .child(render_mode_option(
                     "vault-mode-dpapi",
-                    "Windows DPAPI Only (Default)",
-                    "Secrets are transparently encrypted to your Windows account with zero startup prompt.",
+                    t(lang, MsgKey::ModalVaultOptDpapiTitle).into_owned(),
+                    t(lang, MsgKey::ModalVaultOptDpapiDesc).into_owned(),
+                    selected_badge.clone(),
                     draft_mode == VaultLockMode::DpapiOnly,
                     true,
                     None,
@@ -744,11 +807,12 @@ fn render_vault_lock_tab(
                 ))
                 .child(render_mode_option(
                     "vault-mode-hello",
-                    "Windows Hello Lock",
-                    "Keep secrets DPAPI-sealed on disk and require Windows Hello PIN or biometrics on launch.",
+                    t(lang, MsgKey::ModalVaultOptHelloTitle).into_owned(),
+                    t(lang, MsgKey::ModalVaultOptHelloDesc).into_owned(),
+                    selected_badge.clone(),
                     draft_mode == VaultLockMode::WindowsHello,
                     hello_ready || status.mode == VaultLockMode::WindowsHello,
-                    hello_avail.map(|a| a.label()),
+                    hello_avail.map(|a| localized_hello_availability(a, lang)),
                     cx.listener(|this, _, _, cx| {
                         this.vault_draft_mode = VaultLockMode::WindowsHello;
                         this.vault_config_error = None;
@@ -757,8 +821,9 @@ fn render_vault_lock_tab(
                 ))
                 .child(render_mode_option(
                     "vault-mode-passphrase",
-                    "Master Passphrase Vault (Argon2id + XChaCha20-Poly1305)",
-                    "Encrypt secrets with a passphrase-derived vault key — blocks even same-user offline reads.",
+                    t(lang, MsgKey::ModalVaultOptPassphraseTitle).into_owned(),
+                    t(lang, MsgKey::ModalVaultOptPassphraseDesc).into_owned(),
+                    selected_badge,
                     draft_mode == VaultLockMode::Passphrase,
                     true,
                     None,
@@ -788,11 +853,17 @@ fn render_vault_lock_tab(
                             .text_size(px(theme::TEXT_XS))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text_primary())
-                            .child(if rotating {
-                                "Change Master Passphrase (leave blank to keep current passphrase)"
-                            } else {
-                                "Create Master Passphrase (minimum 8 characters)"
-                            }),
+                            .child(
+                                t(
+                                    lang,
+                                    if rotating {
+                                        MsgKey::ModalVaultChangePassphrase
+                                    } else {
+                                        MsgKey::ModalVaultCreatePassphrase
+                                    },
+                                )
+                                .into_owned(),
+                            ),
                     )
                     .child(theme::styled_secret_input(&wb.vault_new_passphrase_input))
                     .child(theme::styled_secret_input(
@@ -802,7 +873,7 @@ fn render_vault_lock_tab(
                         Checkbox::new("vault-hello-quick-unlock")
                             .checked(wb.vault_draft_hello_quick_unlock)
                             .disabled(!hello_ready && !wb.vault_draft_hello_quick_unlock)
-                            .label("Allow quick unlock with Windows Hello")
+                            .label(t(lang, MsgKey::ModalVaultAllowHelloQuickUnlock).into_owned())
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.vault_draft_hello_quick_unlock = *checked;
                                 cx.notify();
@@ -828,16 +899,27 @@ fn render_vault_lock_tab(
                             .text_size(px(theme::TEXT_XS))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text_primary())
-                            .child("Idle Auto-Lock Timeout"),
+                            .child(t(lang, MsgKey::ModalVaultAutoLockHeading).into_owned()),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .gap(px(6.))
-                            .children(AUTO_LOCK_PRESETS.into_iter().enumerate().map(
-                                |(idx, (mins, label))| {
+                            .children(AUTO_LOCK_PRESET_MINUTES.into_iter().enumerate().map(
+                                |(idx, mins)| {
                                     let active = wb.vault_draft_auto_lock_minutes == mins;
+                                    let label = match mins {
+                                        None => t(lang, MsgKey::CommonOff).into_owned(),
+                                        Some(m) => {
+                                            let ms = format_integer(lang.locale, m as u64);
+                                            t_fmt(
+                                                lang,
+                                                MsgKey::ModalVaultAutoLockMinutes,
+                                                &[("minutes", ms.as_str())],
+                                            )
+                                        }
+                                    };
                                     div()
                                         .id(("vault-autolock", idx))
                                         .px(px(10.))
@@ -873,7 +955,7 @@ fn render_vault_lock_tab(
                     .child(
                         Checkbox::new("vault-disconnect-on-lock")
                             .checked(wb.vault_draft_disconnect_on_lock)
-                            .label("Disconnect active remote sessions when vault locks")
+                            .label(t(lang, MsgKey::ModalVaultDisconnectOnLock).into_owned())
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.vault_draft_disconnect_on_lock = *checked;
                                 cx.notify();
@@ -923,23 +1005,31 @@ fn render_vault_lock_tab(
                         .text_size(px(theme::TEXT_SM))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text_white())
-                        .child(if busy {
-                            "Applying encryption…"
-                        } else {
-                            "Save Vault Settings"
-                        }),
+                        .child(
+                            t(
+                                lang,
+                                if busy {
+                                    MsgKey::ModalVaultSaving
+                                } else {
+                                    MsgKey::ModalVaultSaveSettings
+                                },
+                            )
+                            .into_owned(),
+                        ),
                 ),
         )
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_mode_option(
     id: &'static str,
-    title: &'static str,
-    desc: &'static str,
+    title: String,
+    desc: String,
+    selected_badge: String,
     selected: bool,
     enabled: bool,
-    status_hint: Option<&'static str>,
+    status_hint: Option<String>,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
@@ -975,6 +1065,8 @@ fn render_mode_option(
                 .gap(px(8.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_size(px(theme::TEXT_SM))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if selected {
@@ -987,6 +1079,7 @@ fn render_mode_option(
                 .when(selected, |row| {
                     row.child(
                         div()
+                            .flex_none()
                             .px(px(6.))
                             .py(px(1.))
                             .rounded(px(theme::RADIUS_XS))
@@ -996,7 +1089,7 @@ fn render_mode_option(
                             .font_family(theme::MONO_FONT)
                             .text_size(px(theme::TEXT_2XS))
                             .text_color(theme::text_white())
-                            .child("SELECTED"),
+                            .child(selected_badge),
                     )
                 }),
         )
@@ -1025,6 +1118,7 @@ fn render_backup_restore_tab(
     wb: &VersyxDeskWorkbench,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let export_busy = wb.backup_export_busy;
     let import_busy = wb.backup_import_busy;
     let selected_file_label = wb
@@ -1032,7 +1126,7 @@ fn render_backup_restore_tab(
         .as_ref()
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "No .vxdbackup file selected".to_string());
+        .unwrap_or_else(|| t(lang, MsgKey::ModalVaultBackupNoFile).into_owned());
 
     div()
         .w_full()
@@ -1061,13 +1155,13 @@ fn render_backup_restore_tab(
                                 .text_size(px(theme::TEXT_SM))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text_white())
-                                .child("Export Encrypted .vxdbackup"),
+                                .child(t(lang, MsgKey::ModalVaultExportTitle).into_owned()),
                         )
                         .child(
                             div()
                                 .text_size(px(theme::TEXT_XS))
                                 .text_color(theme::text_muted())
-                                .child("Create a portable Argon2id + XChaCha20-Poly1305 archive to migrate hosts, regions, guardrails, and playbooks to another PC."),
+                                .child(t(lang, MsgKey::ModalVaultExportDesc).into_owned()),
                         ),
                 )
                 .child(
@@ -1079,7 +1173,7 @@ fn render_backup_restore_tab(
                         .child(
                             Checkbox::new("backup-exp-host-secrets")
                                 .checked(wb.backup_export_include_host_secrets)
-                                .label("Include host tokens & RDP/VNC/SSH passwords (uncheck for shareable template)")
+                                .label(t(lang, MsgKey::ModalVaultExportIncHosts).into_owned())
                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
                                     this.backup_export_include_host_secrets = *v;
                                     cx.notify();
@@ -1088,7 +1182,7 @@ fn render_backup_restore_tab(
                         .child(
                             Checkbox::new("backup-exp-ai-providers")
                                 .checked(wb.backup_export_include_ai_providers)
-                                .label("Include AI provider API keys & OAuth tokens (opt-in)")
+                                .label(t(lang, MsgKey::ModalVaultExportIncProviders).into_owned())
                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
                                     this.backup_export_include_ai_providers = *v;
                                     cx.notify();
@@ -1097,7 +1191,7 @@ fn render_backup_restore_tab(
                         .child(
                             Checkbox::new("backup-exp-playbooks")
                                 .checked(wb.backup_export_include_playbooks)
-                                .label("Include saved Playbooks (secret parameter defaults stay stripped)")
+                                .label(t(lang, MsgKey::ModalVaultExportIncPlaybooks).into_owned())
                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
                                     this.backup_export_include_playbooks = *v;
                                     cx.notify();
@@ -1106,7 +1200,7 @@ fn render_backup_restore_tab(
                         .child(
                             Checkbox::new("backup-exp-prefs")
                                 .checked(wb.backup_export_include_preferences)
-                                .label("Include Agent defaults & UI preferences")
+                                .label(t(lang, MsgKey::ModalVaultExportIncPrefs).into_owned())
                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
                                     this.backup_export_include_preferences = *v;
                                     cx.notify();
@@ -1160,11 +1254,17 @@ fn render_backup_restore_tab(
                                 .text_size(px(theme::TEXT_SM))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text_white())
-                                .child(if export_busy {
-                                    "Encrypting backup…"
-                                } else {
-                                    "Export .vxdbackup…"
-                                }),
+                                .child(
+                                    t(
+                                        lang,
+                                        if export_busy {
+                                            MsgKey::ModalVaultExportBusy
+                                        } else {
+                                            MsgKey::ModalVaultExportBtn
+                                        },
+                                    )
+                                    .into_owned(),
+                                ),
                         ),
                 ),
         )
@@ -1190,13 +1290,13 @@ fn render_backup_restore_tab(
                                 .text_size(px(theme::TEXT_SM))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text_white())
-                                .child("Restore from .vxdbackup"),
+                                .child(t(lang, MsgKey::ModalVaultRestoreTitle).into_owned()),
                         )
                         .child(
                             div()
                                 .text_size(px(theme::TEXT_XS))
                                 .text_color(theme::text_muted())
-                                .child("Decrypt and preview an archive before applying. Imported secrets are immediately re-sealed to this PC's Vault."),
+                                .child(t(lang, MsgKey::ModalVaultRestoreDesc).into_owned()),
                         ),
                 )
                 // File picker row
@@ -1254,7 +1354,7 @@ fn render_backup_restore_tab(
                                 .text_size(px(theme::TEXT_XS))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text_primary())
-                                .child("Choose File…"),
+                                .child(t(lang, MsgKey::ModalVaultChooseFile).into_owned()),
                         ),
                 )
                 .child(theme::styled_secret_input(
@@ -1278,6 +1378,60 @@ fn render_backup_restore_tab(
                 // Dry-run Preview Summary + Merge / Replace confirmation
                 .when_some(wb.backup_import_preview.as_ref(), |card, preview| {
                     let is_replace = wb.backup_import_mode == BackupImportMode::Replace;
+                    let hosts_str = t_plural(lang, MsgKey::LangUnitHost, preview.hosts_count as u64, &[]);
+                    let sec_count = format_integer(lang.locale, preview.hosts_with_secrets as u64);
+                    let with_secrets_str = t_fmt(
+                        lang,
+                        MsgKey::ModalVaultPreviewWithSecrets,
+                        &[("count", sec_count.as_str())],
+                    );
+                    let regions_str = t_plural(
+                        lang,
+                        MsgKey::ModalVaultPreviewRegions,
+                        preview.saved_regions_count as u64,
+                        &[],
+                    );
+                    let playbooks_str = t_plural(
+                        lang,
+                        MsgKey::ModalVaultPreviewPlaybooks,
+                        preview.playbooks_count as u64,
+                        &[],
+                    );
+                    let counts_summary = t_fmt(
+                        lang,
+                        MsgKey::ModalVaultPreviewCounts,
+                        &[
+                            ("hosts", hosts_str.as_str()),
+                            ("with_secrets", with_secrets_str.as_str()),
+                            ("regions", regions_str.as_str()),
+                            ("playbooks", playbooks_str.as_str()),
+                        ],
+                    );
+                    let providers_val = t(
+                        lang,
+                        if preview.includes_ai_providers {
+                            MsgKey::ModalVaultIncluded
+                        } else {
+                            MsgKey::ModalVaultNotIncluded
+                        },
+                    );
+                    let prefs_val = t(
+                        lang,
+                        if preview.includes_preferences {
+                            MsgKey::ModalVaultIncluded
+                        } else {
+                            MsgKey::ModalVaultNotIncluded
+                        },
+                    );
+                    let meta_summary = t_fmt(
+                        lang,
+                        MsgKey::ModalVaultPreviewMeta,
+                        &[
+                            ("providers", providers_val.as_ref()),
+                            ("prefs", prefs_val.as_ref()),
+                            ("created", preview.created_at.as_str()),
+                        ],
+                    );
                     card.child(
                         div()
                             .w_full()
@@ -1297,13 +1451,20 @@ fn render_backup_restore_tab(
                                     .gap(px(8.))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(px(theme::TEXT_XS))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme::signal_live_text())
-                                            .child("Archive Decrypted — Dry-Run Preview"),
+                                            .child(
+                                                t(lang, MsgKey::ModalVaultPreviewHeading)
+                                                    .into_owned(),
+                                            ),
                                     )
                                     .child(
                                         div()
+                                            .flex_none()
                                             .font_family(theme::MONO_FONT)
                                             .text_size(px(theme::TEXT_2XS))
                                             .text_color(theme::text_dim())
@@ -1315,17 +1476,13 @@ fn render_backup_restore_tab(
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(theme::TEXT_XS))
                                     .text_color(theme::text_secondary())
-                                    .child(format!(
-                                        "{} hosts ({} with secrets) · {} regions · {} playbooks",
-                                        preview.hosts_count,
-                                        preview.hosts_with_secrets,
-                                        preview.saved_regions_count,
-                                        preview.playbooks_count
-                                    )),
+                                    .child(counts_summary),
                             )
                             .when(!preview.host_names.is_empty(), |box_el| {
-                                let overflow =
-                                    preview.hosts_count.saturating_sub(preview.host_names.len().min(4));
+                                let overflow = preview
+                                    .hosts_count
+                                    .saturating_sub(preview.host_names.len().min(4));
+                                let overflow_str = format_integer(lang.locale, overflow as u64);
                                 box_el.child(
                                     div()
                                         .w_full()
@@ -1355,7 +1512,11 @@ fn render_backup_restore_tab(
                                                     .font_family(theme::MONO_FONT)
                                                     .text_size(px(theme::TEXT_2XS))
                                                     .text_color(theme::text_dim())
-                                                    .child(format!("+{overflow} more")),
+                                                    .child(t_fmt(
+                                                        lang,
+                                                        MsgKey::ModalVaultPreviewMoreHosts,
+                                                        &[("count", overflow_str.as_str())],
+                                                    )),
                                             )
                                         }),
                                 )
@@ -1364,34 +1525,18 @@ fn render_backup_restore_tab(
                                 div()
                                     .text_size(px(theme::TEXT_XS))
                                     .text_color(theme::text_muted())
-                                    .child(format!(
-                                        "AI providers: {} · Preferences: {} · Created: {}",
-                                        if preview.includes_ai_providers {
-                                            "Included"
-                                        } else {
-                                            "Not included"
-                                        },
-                                        if preview.includes_preferences {
-                                            "Included"
-                                        } else {
-                                            "Not included"
-                                        },
-                                        preview.created_at
-                                    )),
+                                    .child(meta_summary),
                             )
                             .when(!preview.overlapping_host_ids.is_empty(), |box_el| {
                                 box_el.child(
                                     div()
                                         .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::amber_200())
-                                        .child(format!(
-                                            "{} existing host{} match IDs in this backup and will be updated.",
-                                            preview.overlapping_host_ids.len(),
-                                            if preview.overlapping_host_ids.len() == 1 {
-                                                ""
-                                            } else {
-                                                "s"
-                                            }
+                                        .child(t_plural(
+                                            lang,
+                                            MsgKey::ModalVaultPreviewOverlap,
+                                            preview.overlapping_host_ids.len() as u64,
+                                            &[],
                                         )),
                                 )
                             })
@@ -1400,12 +1545,14 @@ fn render_backup_restore_tab(
                                 div()
                                     .w_full()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(px(6.))
                                     .child(
                                         div()
                                             .id("backup-mode-merge")
                                             .flex_1()
+                                            .min_w(px(160.))
                                             .py(px(6.))
                                             .px(px(10.))
                                             .rounded(px(theme::RADIUS_SM))
@@ -1432,12 +1579,15 @@ fn render_backup_restore_tab(
                                                 this.backup_import_mode = BackupImportMode::Merge;
                                                 cx.notify();
                                             }))
-                                            .child("Merge (Recommended)"),
+                                            .child(
+                                                t(lang, MsgKey::ModalVaultModeMerge).into_owned(),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .id("backup-mode-replace")
                                             .flex_1()
+                                            .min_w(px(160.))
                                             .py(px(6.))
                                             .px(px(10.))
                                             .rounded(px(theme::RADIUS_SM))
@@ -1464,14 +1614,18 @@ fn render_backup_restore_tab(
                                                 this.backup_import_mode = BackupImportMode::Replace;
                                                 cx.notify();
                                             }))
-                                            .child("Replace Saved Targets"),
+                                            .child(
+                                                t(lang, MsgKey::ModalVaultModeReplace).into_owned(),
+                                            ),
                                     ),
                             )
                             .child(
                                 div()
                                     .text_size(px(theme::TEXT_2XS))
                                     .text_color(theme::text_dim())
-                                    .child("Built-in Windows 11 Sandbox is always preserved."),
+                                    .child(
+                                        t(lang, MsgKey::ModalVaultSandboxPreserved).into_owned(),
+                                    ),
                             ),
                     )
                 })
@@ -1480,6 +1634,7 @@ fn render_backup_restore_tab(
                     div()
                         .w_full()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_end()
                         .gap(px(8.))
@@ -1503,11 +1658,17 @@ fn render_backup_restore_tab(
                                 .text_size(px(theme::TEXT_SM))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text_primary())
-                                .child(if import_busy && wb.backup_import_preview.is_none() {
-                                    "Decrypting…"
-                                } else {
-                                    "Decrypt & Preview"
-                                }),
+                                .child(
+                                    t(
+                                        lang,
+                                        if import_busy && wb.backup_import_preview.is_none() {
+                                            MsgKey::ModalVaultDecrypting
+                                        } else {
+                                            MsgKey::ModalVaultDecryptPreview
+                                        },
+                                    )
+                                    .into_owned(),
+                                ),
                         )
                         .when(wb.backup_import_preview.is_some(), |row| {
                             let is_replace = wb.backup_import_mode == BackupImportMode::Replace;
@@ -1543,13 +1704,19 @@ fn render_backup_restore_tab(
                                     } else {
                                         theme::signal_live_text()
                                     })
-                                    .child(if import_busy {
-                                        "Restoring…"
-                                    } else if is_replace {
-                                        "Apply Replace Restore"
-                                    } else {
-                                        "Apply Merge Restore"
-                                    }),
+                                    .child(
+                                        t(
+                                            lang,
+                                            if import_busy {
+                                                MsgKey::ModalVaultRestoring
+                                            } else if is_replace {
+                                                MsgKey::ModalVaultApplyReplace
+                                            } else {
+                                                MsgKey::ModalVaultApplyMerge
+                                            },
+                                        )
+                                        .into_owned(),
+                                    ),
                             )
                         }),
                 ),

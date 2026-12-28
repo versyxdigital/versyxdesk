@@ -13,7 +13,7 @@
 use crate::theme;
 use gpui::{Font, FontFeatures, FontStyle, FontWeight, TextRun, Window, px, rgba};
 use std::collections::HashMap;
-use versyxdesk_core::i18n::Locale;
+use versyxdesk_core::i18n::{self, Locale, MsgKey, ResolvedLanguage};
 
 pub const TITLEBAR_HEIGHT: f32 = 36.0;
 pub const SESSION_ROW_HEIGHT: f32 = 40.0;
@@ -417,6 +417,7 @@ pub struct TabLayoutInput {
 
 #[derive(Debug, Clone)]
 pub struct ChromeLayoutInput {
+    pub lang: ResolvedLanguage,
     pub client_width: f32,
     pub caption_width: f32,
     pub on_session: bool,
@@ -757,8 +758,8 @@ fn measure_titlebar_candidate(
     let group_gap = if compact_gaps { 6.0 } else { 8.0 };
 
     let show_wordmark = matches!(density, TitlebarDensity::Full | TitlebarDensity::CompactGaps);
-    let show_status_transport =
-        density <= TitlebarDensity::NoWordmark || input.status_is_alert;
+    let show_status_transport = density <= TitlebarDensity::NoWordmark
+        || (input.status_is_alert && density < TitlebarDensity::ModeDropdown);
     let mode_as_dropdown =
         density >= TitlebarDensity::ModeDropdown || collapse_mode_for_live;
     let show_input_in_bar = input.on_session && density < TitlebarDensity::OverflowInput;
@@ -821,7 +822,7 @@ fn measure_titlebar_candidate(
         let status_w = if show_status_transport {
             raw_status_w
         } else {
-            raw_status_w.min(100.0)
+            raw_status_w.min(96.0)
         };
         left_w += group_gap + status_w;
     } else if let Some(ref alert_txt) = input.home_background_alert {
@@ -840,15 +841,20 @@ fn measure_titlebar_candidate(
         let mode_w = if mode_as_dropdown {
             let eye_w = if input.active_mode_is_watch { 16.0 + 5.0 } else { 0.0 };
             let lbl_w = measurer.measure_text(ChromeFontStyle::UiSemibold12, &input.active_mode_label);
-            (10.0 + eye_w + lbl_w + 6.0 + 12.0 + 8.0).clamp(76.0, 124.0)
+            (10.0 + eye_w + lbl_w + 6.0 + 12.0 + 8.0).clamp(76.0, 118.0)
         } else {
             let pad = if compact_gaps { 14.0 } else { 18.0 };
-            let w_human = measurer.measure_text(ChromeFontStyle::UiSemibold12, "Human") + pad;
-            let w_copilot = measurer.measure_text(ChromeFontStyle::UiSemibold12, "Co-Pilot") + pad;
-            let w_auto = measurer.measure_text(ChromeFontStyle::UiSemibold12, "Auto") + pad;
+            let lbl_human = i18n::t(input.lang, MsgKey::ChromeModeHuman);
+            let lbl_copilot = i18n::t(input.lang, MsgKey::ChromeModeCopilot);
+            let lbl_auto = i18n::t(input.lang, MsgKey::ChromeModeAuto);
+            let lbl_watch = i18n::t(input.lang, MsgKey::ChromeModeWatch);
+            let w_human = measurer.measure_text(ChromeFontStyle::UiSemibold12, &lbl_human) + pad;
+            let w_copilot =
+                measurer.measure_text(ChromeFontStyle::UiSemibold12, &lbl_copilot) + pad;
+            let w_auto = measurer.measure_text(ChromeFontStyle::UiSemibold12, &lbl_auto) + pad;
             let w_watch = 14.0
                 + 4.0
-                + measurer.measure_text(ChromeFontStyle::UiSemibold12, "Watch")
+                + measurer.measure_text(ChromeFontStyle::UiSemibold12, &lbl_watch)
                 + pad;
             4.0 + w_human + w_copilot + w_auto + w_watch + control_gap * 3.0
         };
@@ -858,15 +864,17 @@ fn measure_titlebar_candidate(
             TakeoverDisplayStyle::Hidden => {}
             TakeoverDisplayStyle::Full => {
                 if let Some(ref owner) = input.live_owner_label {
-                    let owner_w = (12.0
+                    // Matches titlebar `#tb-input-owner`: px(7)*2 + border(2) + dot(6) + gap(5) = 27 px.
+                    let owner_w = (27.0
                         + measurer.measure_text(ChromeFontStyle::UiMedium12, owner))
-                        .clamp(48.0, 96.0);
+                        .clamp(48.0, 104.0);
                     center_w += control_gap + owner_w;
                 }
+                let default_takeover = i18n::t(input.lang, MsgKey::ChromeTakeoverEsc);
                 let btn_txt = input
                     .takeover_label
                     .as_deref()
-                    .unwrap_or("Take over · Esc");
+                    .unwrap_or(default_takeover.as_ref());
                 let btn_w = (10.0
                     + 12.0
                     + 6.0
@@ -877,9 +885,9 @@ fn measure_titlebar_candidate(
             }
             TakeoverDisplayStyle::Compact => {
                 if let Some(ref owner) = input.live_owner_label {
-                    let owner_w = (10.0
+                    let owner_w = (27.0
                         + measurer.measure_text(ChromeFontStyle::UiMedium12, owner))
-                        .clamp(36.0, 68.0);
+                        .clamp(42.0, 68.0);
                     center_w += control_gap + owner_w;
                 }
                 center_w += control_gap + TAKEOVER_MIN_WIDTH;
@@ -900,22 +908,33 @@ fn measure_titlebar_candidate(
                 center_w += group_gap + rec_w;
             }
             RecordingDisplayStyle::CompactRec => {
-                let rec_w =
-                    8.0 + 8.0 + 5.0 + measurer.measure_text(ChromeFontStyle::MonoSemibold11, "REC") + 8.0;
+                let rec_lbl = i18n::t(input.lang, MsgKey::ChromeRecShort);
+                let rec_ellipsis = i18n::t(input.lang, MsgKey::ChromeRecEllipsis);
+                let text_w = measurer
+                    .measure_text(ChromeFontStyle::MonoSemibold11, &rec_lbl)
+                    .max(measurer.measure_text(ChromeFontStyle::UiMedium12, &rec_ellipsis));
+                // Matches titlebar compact recording pill (capped at 72 px when compact).
+                let rec_w = (9.0 + 13.0 + 6.0 + text_w + 9.0).min(72.0);
                 center_w += control_gap + rec_w;
             }
         }
 
         if show_approvals_in_bar {
-            let lbl = format!("{} Pending", input.pending_approvals_count);
+            let lbl = i18n::t_plural(
+                input.lang,
+                MsgKey::ChromePendingApprovals,
+                input.pending_approvals_count as u64,
+                &[],
+            );
             let app_w =
                 8.0 + 6.0 + 5.0 + measurer.measure_text(ChromeFontStyle::MonoSemibold11, &lbl) + 8.0;
             center_w += control_gap + app_w;
         }
 
         if show_curtain_in_bar {
+            let cur_lbl = i18n::t(input.lang, MsgKey::ChromeCurtainShort);
             let cur_w =
-                8.0 + 6.0 + 5.0 + measurer.measure_text(ChromeFontStyle::MonoMedium11, "Curtain") + 8.0;
+                8.0 + 6.0 + 5.0 + measurer.measure_text(ChromeFontStyle::MonoMedium11, &cur_lbl) + 8.0;
             center_w += control_gap + cur_w;
         }
     }
@@ -939,9 +958,10 @@ fn measure_titlebar_candidate(
 
     if show_input_in_bar {
         let w = if show_input_label {
+            let input_lbl = i18n::t(input.lang, MsgKey::ChromeInputLabel);
             8.0 + 16.0
                 + 6.0
-                + measurer.measure_text(ChromeFontStyle::UiMedium12, "Input")
+                + measurer.measure_text(ChromeFontStyle::UiMedium12, &input_lbl)
                 + 4.0
                 + 12.0
                 + 6.0
@@ -1113,9 +1133,10 @@ fn solve_session_row_candidate(
             PanelItemKind::Chat => {
                 let badge_w = if input.chat_unread_count > 0 { 18.0 } else { 0.0 };
                 if show_panel_labels {
+                    let lbl = i18n::t(input.lang, MsgKey::ChromePanelChat);
                     8.0 + 16.0
                         + 6.0
-                        + measurer.measure_text(ChromeFontStyle::UiMedium12, "Chat")
+                        + measurer.measure_text(ChromeFontStyle::UiMedium12, &lbl)
                         + badge_w
                         + 8.0
                 } else {
@@ -1125,9 +1146,10 @@ fn solve_session_row_candidate(
             PanelItemKind::Shell => {
                 let badge_w = if input.shell_live_tabs > 0 { 16.0 } else { 0.0 };
                 if show_panel_labels {
+                    let lbl = i18n::t(input.lang, MsgKey::ChromePanelShell);
                     8.0 + 16.0
                         + 6.0
-                        + measurer.measure_text(ChromeFontStyle::UiMedium12, "Shell")
+                        + measurer.measure_text(ChromeFontStyle::UiMedium12, &lbl)
                         + badge_w
                         + 8.0
                 } else {
@@ -1136,9 +1158,10 @@ fn solve_session_row_candidate(
             }
             PanelItemKind::Files => {
                 if show_panel_labels {
+                    let lbl = i18n::t(input.lang, MsgKey::ChromePanelFiles);
                     8.0 + 16.0
                         + 6.0
-                        + measurer.measure_text(ChromeFontStyle::UiMedium12, "Files")
+                        + measurer.measure_text(ChromeFontStyle::UiMedium12, &lbl)
                         + 8.0
                 } else {
                     CTRL_MIN_WIDTH
@@ -1146,9 +1169,10 @@ fn solve_session_row_candidate(
             }
             PanelItemKind::Agent => {
                 if show_agent_label {
+                    let lbl = i18n::t(input.lang, MsgKey::ChromePanelAgent);
                     8.0 + 16.0
                         + 6.0
-                        + measurer.measure_text(ChromeFontStyle::UiMedium12, "Agent")
+                        + measurer.measure_text(ChromeFontStyle::UiMedium12, &lbl)
                         + 8.0
                 } else {
                     CTRL_MIN_WIDTH
@@ -1162,7 +1186,8 @@ fn solve_session_row_candidate(
     let home_width = if compact_home {
         CTRL_MIN_WIDTH
     } else {
-        8.0 + 16.0 + 6.0 + measurer.measure_text(ChromeFontStyle::UiMedium12, "Home") + 8.0
+        let home_lbl = i18n::t(input.lang, MsgKey::ChromeHomeLabel);
+        8.0 + 16.0 + 6.0 + measurer.measure_text(ChromeFontStyle::UiMedium12, &home_lbl) + 8.0
     };
     let new_btn_width = CTRL_MIN_WIDTH;
 
@@ -1325,12 +1350,23 @@ fn solve_session_row_candidate(
             hidden_indices.push(evict_idx);
             visible_indices.retain(|&i| i != evict_idx);
             let hidden_count = hidden_indices.len();
-            let picker_label = format!("{hidden_count} more");
-            overflow_picker_width = 8.0
-                + measurer.measure_text(ChromeFontStyle::UiMedium12, &picker_label)
+            let picker_label = i18n::t_plural(
+                input.lang,
+                MsgKey::ChromeTabsMore,
+                hidden_count as u64,
+                &[],
+            );
+            let any_hidden_alert = hidden_indices.iter().any(|&i| {
+                let t = &input.tabs[i];
+                t.has_recording || t.has_agent_activity || t.has_pending_approval
+            });
+            let alert_dot_w = if any_hidden_alert { 10.0 } else { 0.0 };
+            // Matches session_row `#sr-overflow-picker`: px(8)*2 + border(2) + optional dot(6+4) + mono text + gap(4) + chevron(11).
+            overflow_picker_width = 18.0
+                + alert_dot_w
+                + measurer.measure_text(ChromeFontStyle::MonoMedium12, &picker_label)
                 + 4.0
-                + 12.0
-                + 8.0;
+                + 12.0;
             let budget_with_picker = tab_area_budget - overflow_picker_width - control_gap;
             if let Some(widths) = fit_subset(&visible_indices, budget_with_picker) {
                 fitted = Some(widths);
@@ -1396,11 +1432,21 @@ fn solve_session_row_candidate(
 
     // Spare room for the active tab (minimum required floor: active tab + picker if >1 tab).
     let active_floor_needed = if total_tabs > 1 {
-        let min_picker = 8.0
-            + measurer.measure_text(ChromeFontStyle::UiMedium12, &format!("{} more", total_tabs - 1))
+        let min_picker_lbl = i18n::t_plural(
+            input.lang,
+            MsgKey::ChromeTabsMore,
+            (total_tabs - 1) as u64,
+            &[],
+        );
+        let any_inactive_alert = input.tabs.iter().any(|t| {
+            !t.is_active && (t.has_recording || t.has_agent_activity || t.has_pending_approval)
+        });
+        let alert_dot_w = if any_inactive_alert { 10.0 } else { 0.0 };
+        let min_picker = 18.0
+            + alert_dot_w
+            + measurer.measure_text(ChromeFontStyle::MonoMedium12, &min_picker_lbl)
             + 4.0
             + 12.0
-            + 8.0
             + control_gap;
         TAB_MIN_ACTIVE_WIDTH + control_gap + min_picker
     } else {
@@ -1581,6 +1627,7 @@ mod tests {
 
     fn base_input(width: f32, tabs: Vec<TabLayoutInput>) -> ChromeLayoutInput {
         ChromeLayoutInput {
+            lang: ResolvedLanguage::ENGLISH,
             client_width: width,
             caption_width: WINDOW_CAPTION_WIDTH,
             on_session: !tabs.is_empty(),
@@ -1881,6 +1928,7 @@ mod tests {
         let standard_widths = [1440.0, 1280.0, 1024.0, 900.0, 899.0, 768.0, 640.0, 480.0];
         for &w in &standard_widths {
             let mut input = base_input(w, tabs.clone());
+            input.lang = ResolvedLanguage::pseudo();
             input.active_mode_label = pseudo_localize("Co-Pilot");
             input.active_scale_label = pseudo_localize("Fit");
             input.status_full_text = pseudo_localize("QUIC 4 ms");
@@ -1908,25 +1956,35 @@ mod tests {
             );
         }
 
-        // 1b. Watch mode (extra Eye icon in mode dropdown) under +35% pseudo-locale at 480 px.
+        // 1b. Worst-case Watch mode + verbose mode label + alert status + hidden tab alerts at 480 px.
         {
-            let mut watch_input = base_input(480.0, tabs.clone());
+            let mut alert_tabs = tabs.clone();
+            alert_tabs[2].has_recording = true;
+            let mut watch_input = base_input(480.0, alert_tabs);
+            watch_input.lang = ResolvedLanguage::pseudo();
             watch_input.active_mode_is_watch = true;
-            watch_input.active_mode_label = pseudo_localize("Watch");
+            // Deliberately saturate the mode dropdown width cap (e.g. German/Russian verbose labels).
+            watch_input.active_mode_label = pseudo_localize("Beobachten / Watch Mode");
             watch_input.active_scale_label = pseudo_localize("Fit");
-            watch_input.status_full_text = pseudo_localize("QUIC 4 ms");
+            watch_input.status_full_text = pseudo_localize("Reconnecting 3/22");
             watch_input.status_compact_text = pseudo_localize("Reconnecting");
+            watch_input.status_is_alert = true;
             let mut resolver = ChromeLayoutResolver::new();
             let res = resolver.resolve(&watch_input, &mut measurer);
             assert!(
                 res.titlebar.used_width <= 480.5,
-                "pseudo-locale Watch titlebar overflow at 480px: used={}px",
+                "pseudo-locale worst-case Watch alert titlebar overflow at 480px: used={}px",
                 res.titlebar.used_width
             );
             assert!(
                 res.titlebar.left_drag_width >= DRAG_FLOOR_WIDTH - 0.5,
-                "pseudo-locale Watch drag floor violated at 480px: drag={}px",
+                "pseudo-locale worst-case Watch alert drag floor violated at 480px: drag={}px",
                 res.titlebar.left_drag_width
+            );
+            assert!(
+                res.session_row.used_width <= 480.5,
+                "pseudo-locale session row overflow with hidden alert dot at 480px: used={}px",
+                res.session_row.used_width
             );
         }
 
@@ -1934,6 +1992,7 @@ mod tests {
         let live_widths = [1440.0, 1280.0, 1024.0, 900.0, 768.0, 640.0];
         for &w in &live_widths {
             let mut input = base_input(w, tabs.clone());
+            input.lang = ResolvedLanguage::pseudo();
             input.active_mode_label = pseudo_localize("Co-Pilot");
             input.active_scale_label = pseudo_localize("Fit");
             input.status_full_text = pseudo_localize("QUIC 4 ms");
@@ -1969,6 +2028,7 @@ mod tests {
         // 3. Verify 12 px hysteresis still holds under +35% expanded labels and resets on invalidate().
         let mut resolver = ChromeLayoutResolver::new();
         let mut quiet = base_input(1440.0, tabs);
+        quiet.lang = ResolvedLanguage::pseudo();
         quiet.active_mode_label = pseudo_localize("Co-Pilot");
         quiet.active_scale_label = pseudo_localize("Fit");
         quiet.status_full_text = pseudo_localize("QUIC 4 ms");

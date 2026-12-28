@@ -10,6 +10,7 @@
 //! - Class & Entity-Relationship Diagrams (`classDiagram`, `erDiagram`)
 
 use crate::markdown::scrollable_x_container_with_handle;
+use crate::state::current_ui_language;
 use crate::theme;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Corners, FontWeight, Hsla, InteractiveElement as _,
@@ -18,8 +19,10 @@ use gpui::{
     prelude::FluentBuilder as _, px, rgba, size,
 };
 use gpui_component::{GlobalState, Icon, IconName};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
+use versyxdesk_core::i18n::{MsgKey, ResolvedLanguage, t, t_fmt};
 
 #[derive(Default)]
 struct MermaidBlockUiState {
@@ -46,13 +49,35 @@ pub fn render_mermaid_block_view(
         (st.show_source || parsed.is_none(), copied, st.scroll_handle.clone())
     };
 
+    let ui_lang = current_ui_language(cx);
     let copy_src = raw_source.to_string();
 
     let header_title = match parsed {
-        Some(diag) => format!("MERMAID · {}", diag.kind_label()),
-        None => "MERMAID · Source".to_string(),
+        Some(diag) => {
+            let kind = diag.localized_kind_label(ui_lang);
+            t_fmt(ui_lang, MsgKey::MdMermaidHeaderKind, &[("kind", kind.as_ref())])
+        }
+        None => t(ui_lang, MsgKey::MdMermaidHeaderSource).into_owned(),
     };
     let can_toggle = parsed.is_some();
+    let toggle_label = t(
+        ui_lang,
+        if show_source {
+            MsgKey::MdMermaidDiagram
+        } else {
+            MsgKey::MdMermaidSource
+        },
+    )
+    .into_owned();
+    let copy_label = t(
+        ui_lang,
+        if copied {
+            MsgKey::CommonCopied
+        } else {
+            MsgKey::CommonCopy
+        },
+    )
+    .into_owned();
 
     let body: AnyElement = if show_source {
         let longest_line = raw_source
@@ -155,7 +180,7 @@ pub fn render_mermaid_block_view(
                                         });
                                         window.refresh();
                                     })
-                                    .child(if show_source { "Diagram" } else { "Source" }),
+                                    .child(toggle_label),
                             )
                         })
                         .child(
@@ -224,7 +249,7 @@ pub fn render_mermaid_block_view(
                                         theme::text_muted()
                                     }),
                                 )
-                                .child(if copied { "Copied" } else { "Copy" }),
+                                .child(copy_label),
                         ),
                 ),
         )
@@ -242,12 +267,18 @@ pub enum MermaidDiagram {
 }
 
 impl MermaidDiagram {
-    fn kind_label(&self) -> &'static str {
-        match self {
-            MermaidDiagram::Graph(g) => g.kind_label,
-            MermaidDiagram::Sequence(_) => "Sequence",
-            MermaidDiagram::Pie(_) => "Pie",
-        }
+    fn localized_kind_label(&self, lang: ResolvedLanguage) -> Cow<'static, str> {
+        let key = match self {
+            MermaidDiagram::Graph(g) => match g.kind_label {
+                "State" => MsgKey::MdMermaidKindState,
+                "Class" => MsgKey::MdMermaidKindClass,
+                "ER" => MsgKey::MdMermaidKindEr,
+                _ => MsgKey::MdMermaidKindFlowchart,
+            },
+            MermaidDiagram::Sequence(_) => MsgKey::MdMermaidKindSequence,
+            MermaidDiagram::Pie(_) => MsgKey::MdMermaidKindPie,
+        };
+        t(lang, key)
     }
 }
 

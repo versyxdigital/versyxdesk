@@ -46,7 +46,7 @@ use versyxdesk_core::desktop::native_proto::{
     PinchWheelAccumulator, PrecisionScrollAccumulator,
 };
 use versyxdesk_core::desktop::session_manager::DesktopSession;
-use versyxdesk_core::i18n::ResolvedLanguage;
+use versyxdesk_core::i18n::{MsgKey, ResolvedLanguage, t, t_fmt};
 use versyxdesk_core::types::{
     ControlMode, HostProtocol, KeyboardGrabEscapeChord, PinchGestureMode, SessionInfo,
 };
@@ -2025,8 +2025,35 @@ impl Render for MonitorWindowView {
                 .into_any_element(),
         };
 
+        let lang = self.resolved_language;
         let is_max = window.is_maximized();
+        let win_w: f32 = window.viewport_size().width.into();
+        let compact_titlebar = win_w < 820.0;
         let scale_mode_now = self.scale_mode;
+        let mon_num_str = mon_num.to_string();
+        let remote_w_str = remote_w.to_string();
+        let remote_h_str = remote_h.to_string();
+        let display_badge = t_fmt(
+            lang,
+            MsgKey::CommonDisplayNumRes,
+            &[
+                ("num", mon_num_str.as_str()),
+                ("width", remote_w_str.as_str()),
+                ("height", remote_h_str.as_str()),
+            ],
+        );
+        let grab_tip = t_fmt(
+            lang,
+            MsgKey::MonitorGrabTip,
+            &[("num", mon_num_str.as_str()), ("chord", esc_label)],
+        );
+        let rel_tip_supported = t_fmt(
+            lang,
+            MsgKey::MonitorRelMouseTip,
+            &[("num", mon_num_str.as_str()), ("chord", esc_label)],
+        );
+        let rel_tip_unsupported = t(lang, MsgKey::CommonRelMouseRequiresHost).into_owned();
+        let fs_tip = t(lang, MsgKey::MonitorFullscreenTip).into_owned();
 
         div()
             .relative()
@@ -2034,10 +2061,12 @@ impl Render for MonitorWindowView {
             .flex()
             .flex_col()
             .bg(theme::bg_app())
-            .font(theme::ui_font_for_locale(self.resolved_language.locale))
+            .font(theme::ui_font_for_locale(lang.locale))
             .text_color(theme::text_primary())
             // Windowed compact integrated title bar (hidden in Fullscreen!)
             .when(!is_fs, |root| {
+                let rel_tip_bar_supported = rel_tip_supported.clone();
+                let rel_tip_bar_unsupported = rel_tip_unsupported.clone();
                 root.child(
                     div()
                         .flex_none()
@@ -2053,6 +2082,7 @@ impl Render for MonitorWindowView {
                         .child(div().flex_none().size(px(7.)).rounded_full().bg(status_dot))
                         .child(
                             div()
+                                .min_w_0()
                                 .max_w(px(180.))
                                 .truncate()
                                 .text_size(px(theme::TEXT_XS))
@@ -2062,7 +2092,10 @@ impl Render for MonitorWindowView {
                         )
                         .child(
                             div()
-                                .flex_none()
+                                .min_w_0()
+                                .max_w(px(190.))
+                                .truncate()
+                                .whitespace_nowrap()
                                 .px(px(6.))
                                 .py(px(1.5))
                                 .rounded(px(theme::RADIUS_XS))
@@ -2070,12 +2103,13 @@ impl Render for MonitorWindowView {
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_2XS))
                                 .text_color(theme::text_muted())
-                                .child(format!("Display {mon_num} · {remote_w}×{remote_h}")),
+                                .child(display_badge),
                         )
                         // Empty flexible drag spacer (NEVER wraps interactive buttons!)
                         .child(
                             div()
                                 .flex_1()
+                                .min_w(px(24.))
                                 .h_full()
                                 .window_control_area(WindowControlArea::Drag),
                         )
@@ -2091,9 +2125,9 @@ impl Render for MonitorWindowView {
                                 .bg(theme::bg_input())
                                 .children(
                                     [
-                                        (ScaleMode::Fit, "Fit"),
-                                        (ScaleMode::Fill, "Fill"),
-                                        (ScaleMode::Native, "1:1"),
+                                        (ScaleMode::Fit, t(lang, MsgKey::ChromeScaleFit)),
+                                        (ScaleMode::Fill, t(lang, MsgKey::ChromeScaleFill)),
+                                        (ScaleMode::Native, t(lang, MsgKey::ChromeScaleNative)),
                                     ]
                                     .into_iter()
                                     .enumerate()
@@ -2101,6 +2135,7 @@ impl Render for MonitorWindowView {
                                         let active = m == scale_mode_now;
                                         div()
                                             .id(("pop-scale", ix))
+                                            .whitespace_nowrap()
                                             .px(px(6.))
                                             .py(px(2.))
                                             .rounded(px(theme::RADIUS_XS))
@@ -2122,7 +2157,7 @@ impl Render for MonitorWindowView {
                                                 window.focus(&this.viewport_focus, cx);
                                                 cx.notify();
                                             }))
-                                            .child(lbl)
+                                            .child(lbl.into_owned())
                                     }),
                                 ),
                         )
@@ -2131,8 +2166,9 @@ impl Render for MonitorWindowView {
                             div()
                                 .id("pop-grab")
                                 .flex_none()
+                                .whitespace_nowrap()
                                 .h(px(24.))
-                                .px(px(7.))
+                                .px(px(if compact_titlebar { 6. } else { 7. }))
                                 .rounded(px(theme::RADIUS_SM))
                                 .bg(if grab_armed {
                                     theme::signal_live_bg()
@@ -2168,27 +2204,42 @@ impl Render for MonitorWindowView {
                                     }
                                 })
                                 .tooltip(move |window, cx| {
-                                    Tooltip::new(format!(
-                                        "Grab All Keys on Display {mon_num} (Escape: {esc_label})"
-                                    ))
-                                    .build(window, cx)
+                                    Tooltip::new(grab_tip.clone()).build(window, cx)
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let next = !this.keyboard_grab_enabled;
                                     this.set_grab_enabled(next, false, Some(window), cx);
                                 }))
                                 .child(Icon::new(VersyxIcon::Keyboard).size(px(11.5)))
-                                .child(if grab_on { "Grabbed" } else { "Grab" }),
+                                .when(!compact_titlebar, |btn| {
+                                    btn.child(
+                                        t(
+                                            lang,
+                                            if grab_on {
+                                                MsgKey::CommonGrabbed
+                                            } else {
+                                                MsgKey::CommonGrab
+                                            },
+                                        )
+                                        .into_owned(),
+                                    )
+                                }),
                         )
                         // Relative Mouse Lock toggle (Native hosts)
                         .when(info.protocol == HostProtocol::Native, |bar| {
                             let rel_supported = info.relative_mouse_supported;
+                            let tip_text = if !rel_supported {
+                                rel_tip_bar_unsupported
+                            } else {
+                                rel_tip_bar_supported
+                            };
                             bar.child(
                                 div()
                                     .id("pop-rel-mouse")
                                     .flex_none()
+                                    .whitespace_nowrap()
                                     .h(px(24.))
-                                    .px(px(7.))
+                                    .px(px(if compact_titlebar { 6. } else { 7. }))
                                     .rounded(px(theme::RADIUS_SM))
                                     .bg(if rel_locked {
                                         theme::signal_live_bg()
@@ -2222,20 +2273,25 @@ impl Render for MonitorWindowView {
                                         }
                                     })
                                     .tooltip(move |window, cx| {
-                                        Tooltip::new(if !rel_supported {
-                                            "Relative Mouse Lock requires VersyxDesk-Host v0.1.26+".to_string()
-                                        } else {
-                                            format!(
-                                                "Relative Mouse Lock on Display {mon_num} (Escape: {esc_label})"
-                                            )
-                                        })
-                                        .build(window, cx)
+                                        Tooltip::new(tip_text.clone()).build(window, cx)
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_relative_mouse_lock(window, cx);
                                     }))
                                     .child(Icon::new(VersyxIcon::Lock).size(px(10.5)))
-                                    .child(if rel_locked { "Rel Locked" } else { "Rel Mouse" }),
+                                    .when(!compact_titlebar, |btn| {
+                                        btn.child(
+                                            t(
+                                                lang,
+                                                if rel_locked {
+                                                    MsgKey::CommonRelLocked
+                                                } else {
+                                                    MsgKey::CommonRelMouse
+                                                },
+                                            )
+                                            .into_owned(),
+                                        )
+                                    }),
                             )
                         })
                         // Fullscreen button
@@ -2251,8 +2307,8 @@ impl Render for MonitorWindowView {
                                 .text_color(theme::text_secondary())
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Fullscreen (F11)").build(window, cx)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(fs_tip.clone()).build(window, cx)
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.release_held_modifiers(true, cx);
@@ -2374,6 +2430,7 @@ impl Render for MonitorWindowView {
                                 .justify_center()
                                 .child(
                                     div()
+                                        .max_w(px((stage_w - 24.0).max(200.0)))
                                         .px(px(11.))
                                         .py(px(5.))
                                         .rounded(px(theme::RADIUS_MD))
@@ -2382,7 +2439,9 @@ impl Render for MonitorWindowView {
                                         .border_color(theme::signal_live_border())
                                         .shadow_lg()
                                         .flex()
+                                        .flex_wrap()
                                         .items_center()
+                                        .justify_center()
                                         .gap(px(6.))
                                         .child(
                                             div()
@@ -2396,7 +2455,10 @@ impl Render for MonitorWindowView {
                                                 .text_size(px(theme::TEXT_XS))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme::text_primary())
-                                                .child("Relative Mouse Locked"),
+                                                .child(
+                                                    t(lang, MsgKey::CommonRelMouseLocked)
+                                                        .into_owned(),
+                                                ),
                                         )
                                         .child(
                                             div()
@@ -2409,7 +2471,11 @@ impl Render for MonitorWindowView {
                                                 .font_family(theme::MONO_FONT)
                                                 .text_size(px(theme::TEXT_2XS))
                                                 .text_color(theme::signal_live_text())
-                                                .child(format!("Press {esc_label} to release")),
+                                                .child(t_fmt(
+                                                    lang,
+                                                    MsgKey::CommonPressToRelease,
+                                                    &[("chord", esc_label)],
+                                                )),
                                         ),
                                 ),
                         )
@@ -2417,12 +2483,27 @@ impl Render for MonitorWindowView {
                     .when(!info.connected || mon_info.is_none(), |stage| {
                         let msg = if !info.connected {
                             if info.reconnect.is_some() {
-                                format!("Reconnecting to {}…", info.host_name)
+                                t_fmt(
+                                    lang,
+                                    MsgKey::CommonReconnectingHost,
+                                    &[("host", info.host_name.as_str())],
+                                )
                             } else {
-                                format!("Disconnected from {}", info.host_name)
+                                t_fmt(
+                                    lang,
+                                    MsgKey::CommonDisconnectedHost,
+                                    &[("host", info.host_name.as_str())],
+                                )
                             }
                         } else {
-                            format!("Display {mon_num} is no longer reported by {}", info.host_name)
+                            t_fmt(
+                                lang,
+                                MsgKey::MonitorDisplayRemoved,
+                                &[
+                                    ("num", mon_num_str.as_str()),
+                                    ("host", info.host_name.as_str()),
+                                ],
+                            )
                         };
                         stage.child(
                             div()
@@ -2459,11 +2540,25 @@ impl Render for MonitorWindowView {
                     // Fullscreen auto-hiding floating pill for pop-out window
                     .when(is_fs && !rel_locked, |stage| {
                         if self.fullscreen_pill_visible {
-                            let scale_lbl = match self.scale_mode {
-                                ScaleMode::Fit => "Fit",
-                                ScaleMode::Fill => "Fill",
-                                ScaleMode::Native => "1:1",
-                            };
+                            let scale_lbl = t(
+                                lang,
+                                match self.scale_mode {
+                                    ScaleMode::Fit => MsgKey::ChromeScaleFit,
+                                    ScaleMode::Fill => MsgKey::ChromeScaleFill,
+                                    ScaleMode::Native => MsgKey::ChromeScaleNative,
+                                },
+                            )
+                            .into_owned();
+                            let fs_host_disp = t_fmt(
+                                lang,
+                                MsgKey::MonitorFsHostDisplay,
+                                &[
+                                    ("host", info.host_name.as_str()),
+                                    ("num", mon_num_str.as_str()),
+                                ],
+                            );
+                            let rel_tip_fs_supported = rel_tip_supported.clone();
+                            let rel_tip_fs_unsupported = rel_tip_unsupported.clone();
                             stage.child(
                                 div()
                                     .absolute()
@@ -2495,6 +2590,9 @@ impl Render for MonitorWindowView {
                                             .child(
                                                 div()
                                                     .id("popout-fs-pill")
+                                                    .max_w(px((stage_w - 16.0).max(240.0)))
+                                                    .min_w_0()
+                                                    .overflow_hidden()
                                                     .h(px(30.))
                                                     .px(px(9.))
                                                     .rounded(px(theme::RADIUS_MD))
@@ -2527,15 +2625,13 @@ impl Render for MonitorWindowView {
                                                             .text_size(px(theme::TEXT_XS))
                                                             .font_weight(gpui::FontWeight::MEDIUM)
                                                             .text_color(theme::text_primary())
-                                                            .child(format!(
-                                                                "{} · Disp {mon_num}",
-                                                                info.host_name
-                                                            )),
+                                                            .child(fs_host_disp),
                                                     )
                                                     .child(
                                                         div()
                                                             .id("pop-fs-grab")
                                                             .flex_none()
+                                                            .whitespace_nowrap()
                                                             .h(px(20.))
                                                             .px(px(6.))
                                                             .rounded(px(theme::RADIUS_SM))
@@ -2573,11 +2669,17 @@ impl Render for MonitorWindowView {
                                                                     );
                                                                 },
                                                             ))
-                                                            .child(if grab_on {
-                                                                "Grabbed"
-                                                            } else {
-                                                                "Grab"
-                                                            })
+                                                            .child(
+                                                                t(
+                                                                    lang,
+                                                                    if grab_on {
+                                                                        MsgKey::CommonGrabbed
+                                                                    } else {
+                                                                        MsgKey::CommonGrab
+                                                                    },
+                                                                )
+                                                                .into_owned(),
+                                                            )
                                                             .child(
                                                                 div()
                                                                     .font_family(theme::MONO_FONT)
@@ -2590,10 +2692,16 @@ impl Render for MonitorWindowView {
                                                         |row| {
                                                             let rel_supported =
                                                                 info.relative_mouse_supported;
+                                                            let tip_text = if !rel_supported {
+                                                                rel_tip_fs_unsupported
+                                                            } else {
+                                                                rel_tip_fs_supported
+                                                            };
                                                             row.child(
                                                                 div()
                                                                     .id("pop-fs-rel-mouse")
                                                                     .flex_none()
+                                                                    .whitespace_nowrap()
                                                                     .h(px(20.))
                                                                     .px(px(6.))
                                                                     .rounded(px(theme::RADIUS_SM))
@@ -2621,13 +2729,9 @@ impl Render for MonitorWindowView {
                                                                     })
                                                                     .cursor_pointer()
                                                                     .tooltip(move |window, cx| {
-                                                                        Tooltip::new(if !rel_supported {
-                                                                            "Relative Mouse Lock requires VersyxDesk-Host v0.1.26+".to_string()
-                                                                        } else {
-                                                                            format!(
-                                                                                "Relative Mouse Lock on Display {mon_num} (Escape: {esc_label})"
-                                                                            )
-                                                                        })
+                                                                        Tooltip::new(
+                                                                            tip_text.clone(),
+                                                                        )
                                                                         .build(window, cx)
                                                                     })
                                                                     .on_click(cx.listener(
@@ -2638,11 +2742,17 @@ impl Render for MonitorWindowView {
                                                                             );
                                                                         },
                                                                     ))
-                                                                    .child(if rel_locked {
-                                                                        "Rel Locked"
-                                                                    } else {
-                                                                        "Rel Mouse"
-                                                                    }),
+                                                                    .child(
+                                                                        t(
+                                                                            lang,
+                                                                            if rel_locked {
+                                                                                MsgKey::CommonRelLocked
+                                                                            } else {
+                                                                                MsgKey::CommonRelMouse
+                                                                            },
+                                                                        )
+                                                                        .into_owned(),
+                                                                    ),
                                                             )
                                                         },
                                                     )
@@ -2650,6 +2760,7 @@ impl Render for MonitorWindowView {
                                                         div()
                                                             .id("pop-fs-scale")
                                                             .flex_none()
+                                                            .whitespace_nowrap()
                                                             .h(px(20.))
                                                             .px(px(6.))
                                                             .rounded(px(theme::RADIUS_SM))
@@ -2683,6 +2794,7 @@ impl Render for MonitorWindowView {
                                                         div()
                                                             .id("pop-fs-exit")
                                                             .flex_none()
+                                                            .whitespace_nowrap()
                                                             .h(px(20.))
                                                             .px(px(6.))
                                                             .rounded(px(theme::RADIUS_SM))
@@ -2706,7 +2818,10 @@ impl Render for MonitorWindowView {
                                                                 Icon::new(IconName::Minimize)
                                                                     .size(px(10.5)),
                                                             )
-                                                            .child("Exit"),
+                                                            .child(
+                                                                t(lang, MsgKey::CommonExit)
+                                                                    .into_owned(),
+                                                            ),
                                                     ),
                                             ),
                                     ),

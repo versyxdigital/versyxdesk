@@ -8,6 +8,7 @@ use crate::theme::{self, ScaleMode};
 use crate::{ViewportShiftTab, ViewportTab};
 use versyxdesk_core::agent::runner::AGENT_RUNNER;
 use versyxdesk_core::desktop::guardrails::check_action_guardrails;
+use versyxdesk_core::i18n::{self, MsgKey, ResolvedLanguage};
 use versyxdesk_core::types::{
     ActionPreviewMeta, AgentRunState, AgentRunStatus, AgentStepStatus, ControlMode, DesktopAction,
     HostGuardrails, HostProtocol, McpActivityRecord, McpActivityStatus, MonitorInfo,
@@ -304,10 +305,10 @@ pub enum GhostActionSource {
 }
 
 impl GhostActionSource {
-    fn tag(self) -> &'static str {
+    fn tag(self, lang: ResolvedLanguage) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::CoPilot => "CO-PILOT",
-            Self::ExternalMcp => "MCP",
+            Self::CoPilot => i18n::t(lang, MsgKey::ViewportGhostSourceCopilot),
+            Self::ExternalMcp => std::borrow::Cow::Borrowed("MCP"),
         }
     }
 }
@@ -348,17 +349,27 @@ pub fn pick_awaiting_agent_for_preview<'a>(
 }
 
 /// Formats the Ghost Preview source tag with an optional sanitized agent label (e.g. `CO-PILOT · Agent 2`).
+#[cfg(test)]
 pub fn format_ghost_source_badge(
     source: GhostActionSource,
     agent_label: Option<&str>,
 ) -> String {
-    let base = source.tag();
+    format_ghost_source_badge_localized(source, agent_label, ResolvedLanguage::ENGLISH)
+}
+
+/// Locale-aware variant of `format_ghost_source_badge`.
+pub fn format_ghost_source_badge_localized(
+    source: GhostActionSource,
+    agent_label: Option<&str>,
+    lang: ResolvedLanguage,
+) -> String {
+    let base = source.tag(lang);
     match agent_label
         .map(sanitize_ghost_inline_text)
         .filter(|s| !s.is_empty())
     {
         Some(lbl) => format!("{base} · {lbl}"),
-        None => base.to_string(),
+        None => base.into_owned(),
     }
 }
 
@@ -378,9 +389,19 @@ pub fn should_suppress_cursor_for_preview(
 
 /// Formats the bottom-left Active Lease / Multi-Agent Team HUD badge when >= 2 agents are live
 /// or when external MCP / built-in participants are actively contending for `input_lease`.
+#[cfg(test)]
 pub fn format_viewport_lease_hud(
     session_live_count: usize,
     lease: Option<&SessionLeaseSnapshot>,
+) -> Option<(gpui::Hsla, String)> {
+    format_viewport_lease_hud_localized(session_live_count, lease, ResolvedLanguage::ENGLISH)
+}
+
+/// Locale-aware variant of `format_viewport_lease_hud`.
+pub fn format_viewport_lease_hud_localized(
+    session_live_count: usize,
+    lease: Option<&SessionLeaseSnapshot>,
+    lang: ResolvedLanguage,
 ) -> Option<(gpui::Hsla, String)> {
     let active_lease = lease.and_then(|l| l.active.as_ref());
     let waiter_count = lease.map(|l| l.waiters.len()).unwrap_or(0);
@@ -388,28 +409,42 @@ pub fn format_viewport_lease_hud(
         return None;
     }
     let participant_count = session_live_count.max(1 + waiter_count);
-    let noun = if participant_count == 1 {
-        "Agent"
-    } else {
-        "Agents"
-    };
+    let agents_str = i18n::t_plural(lang, MsgKey::ViewportLeaseAgents, participant_count as u64, &[]);
     let dot = active_lease
         .map(|a| theme::agent_color_hsla(Some(a.agent_color.as_str()), 0xff))
         .unwrap_or_else(theme::signal_live);
     let text = if let Some(holder) = active_lease {
         let clean_lbl = sanitize_ghost_inline_text(&holder.agent_label);
+        let default_agent = i18n::t(lang, MsgKey::ViewportDefaultAgent);
         let holder_name = if clean_lbl.is_empty() {
-            "Agent"
+            default_agent.as_ref()
         } else {
             clean_lbl.as_str()
         };
         if waiter_count > 0 {
-            format!("{participant_count} {noun} · {holder_name} [LEASE +{waiter_count}]")
+            let waiters_str = waiter_count.to_string();
+            i18n::t_fmt(
+                lang,
+                MsgKey::ViewportLeaseHolderQueued,
+                &[
+                    ("agents", agents_str.as_str()),
+                    ("holder", holder_name),
+                    ("waiters", waiters_str.as_str()),
+                ],
+            )
         } else {
-            format!("{participant_count} {noun} · {holder_name} [LEASE]")
+            i18n::t_fmt(
+                lang,
+                MsgKey::ViewportLeaseHolder,
+                &[("agents", agents_str.as_str()), ("holder", holder_name)],
+            )
         }
     } else {
-        format!("{participant_count} {noun} · Parallel")
+        i18n::t_fmt(
+            lang,
+            MsgKey::ViewportLeaseParallel,
+            &[("agents", agents_str.as_str())],
+        )
     };
     Some((dot, text))
 }
@@ -446,14 +481,13 @@ fn evaluate_preview_guardrails(
     clamped_action: &DesktopAction,
     meta: &ActionPreviewMeta,
     guardrails: &HostGuardrails,
+    lang: ResolvedLanguage,
 ) -> Option<String> {
     if let Some(v) = check_action_guardrails(clamped_action, Some(guardrails)) {
         return Some(v);
     }
     if meta.hotkey_has_unrecognized_key && !guardrails.blocked_hotkeys.is_empty() {
-        return Some(
-            "Blocked by host guardrail: unrecognized key token in hotkey.".to_string(),
-        );
+        return Some(i18n::t(lang, MsgKey::ViewportGuardrailUnrecognizedHotkey).into_owned());
     }
     if meta.has_newline {
         match clamped_action {
@@ -513,12 +547,32 @@ fn evaluate_preview_guardrails(
 /// (`CO-PILOT APPROVAL REQUIRED` > `EXTERNAL MCP ACTION PENDING`, matching the bottom banner).
 /// Coordinates are clamped identically to `DesktopSession::execute_action()`, and submit /
 /// guardrail checks are evaluated on the full unsanitized action before display truncation.
+#[cfg(test)]
 pub fn resolve_ghost_action_preview(
     awaiting_agent: Option<&AgentRunState>,
     pending_mcp: Option<&McpActivityRecord>,
     guardrails: &HostGuardrails,
     remote_w: u32,
     remote_h: u32,
+) -> Option<GhostActionPreview> {
+    resolve_ghost_action_preview_localized(
+        awaiting_agent,
+        pending_mcp,
+        guardrails,
+        remote_w,
+        remote_h,
+        ResolvedLanguage::ENGLISH,
+    )
+}
+
+/// Locale-aware variant of `resolve_ghost_action_preview`.
+pub fn resolve_ghost_action_preview_localized(
+    awaiting_agent: Option<&AgentRunState>,
+    pending_mcp: Option<&McpActivityRecord>,
+    guardrails: &HostGuardrails,
+    remote_w: u32,
+    remote_h: u32,
+    lang: ResolvedLanguage,
 ) -> Option<GhostActionPreview> {
     if let Some(run) = awaiting_agent {
         let step = run
@@ -546,7 +600,7 @@ pub fn resolve_ghost_action_preview(
         };
         let label = step
             .and_then(|s| s.action_summary.clone().or_else(|| s.thought.clone()))
-            .unwrap_or_else(|| "Pending desktop action".to_string());
+            .unwrap_or_else(|| i18n::t(lang, MsgKey::ViewportPendingDesktopAction).into_owned());
         return Some(GhostActionPreview {
             source: GhostActionSource::CoPilot,
             run_id: Some(run.run_id.clone()),
@@ -565,7 +619,8 @@ pub fn resolve_ghost_action_preview(
         let (action, meta, guardrail_violation) = match (&rec.action, &rec.action_meta) {
             (Some(act), Some(existing_meta)) => {
                 let clamped = act.clamp_to_desktop(remote_w, remote_h);
-                let violation = evaluate_preview_guardrails(&clamped, existing_meta, guardrails);
+                let violation =
+                    evaluate_preview_guardrails(&clamped, existing_meta, guardrails, lang);
                 (Some(clamped), existing_meta.clone(), violation)
             }
             (Some(act), None) => {
@@ -620,7 +675,17 @@ pub fn sanitize_ghost_inline_text(raw: &str) -> String {
 /// Formats preview text for single-glance visibility: surfaces line breaks as `↵` and tabs as `⇥`,
 /// strips non-printable control and Unicode bidi override characters to prevent visual spoofing,
 /// and appends the omitted-character suffix once from `ActionPreviewMeta`.
+#[cfg(test)]
 pub fn format_ghost_preview_text(raw: &str, truncated_chars: Option<usize>) -> String {
+    format_ghost_preview_text_localized(raw, truncated_chars, ResolvedLanguage::ENGLISH)
+}
+
+/// Locale-aware variant of `format_ghost_preview_text`.
+pub fn format_ghost_preview_text_localized(
+    raw: &str,
+    truncated_chars: Option<usize>,
+    lang: ResolvedLanguage,
+) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
@@ -640,20 +705,35 @@ pub fn format_ghost_preview_text(raw: &str, truncated_chars: Option<usize>) -> S
     if let Some(rem) = truncated_chars
         && rem > 0
     {
-        out.push_str(&format!("… (+{rem} chars)"));
+        out.push_str(&i18n::t_plural(
+            lang,
+            MsgKey::ViewportGhostCharsOmitted,
+            rem as u64,
+            &[],
+        ));
     }
     out
 }
 
 /// Formats the Ghost Preview badge label for a `Scroll` action without overflowing on `i32::MIN`.
+#[cfg(test)]
 pub fn format_ghost_scroll_tag(delta_y: i32) -> String {
-    let mag = delta_y.unsigned_abs();
+    format_ghost_scroll_tag_localized(delta_y, ResolvedLanguage::ENGLISH)
+}
+
+/// Locale-aware variant of `format_ghost_scroll_tag`.
+pub fn format_ghost_scroll_tag_localized(delta_y: i32, lang: ResolvedLanguage) -> String {
+    let mag = delta_y.unsigned_abs().to_string();
     if delta_y < 0 {
-        format!("SCROLL ↑ ({mag})")
+        i18n::t_fmt(lang, MsgKey::ViewportGhostScrollUp, &[("amount", mag.as_str())])
     } else if delta_y > 0 {
-        format!("SCROLL ↓ ({mag})")
+        i18n::t_fmt(
+            lang,
+            MsgKey::ViewportGhostScrollDown,
+            &[("amount", mag.as_str())],
+        )
     } else {
-        "SCROLL (0)".to_string()
+        i18n::t(lang, MsgKey::ViewportGhostScrollZero).into_owned()
     }
 }
 
@@ -835,6 +915,7 @@ fn render_ghost_spatial_overlay(
     remote_h: u32,
     draw_w: f32,
     draw_h: f32,
+    lang: ResolvedLanguage,
 ) -> Option<AnyElement> {
     if !is_spatial_ghost_action(preview.action.as_ref()) {
         return None;
@@ -864,7 +945,8 @@ fn render_ghost_spatial_overlay(
         )
     };
 
-    let source_tag = format_ghost_source_badge(preview.source, preview.agent_label.as_deref());
+    let source_tag =
+        format_ghost_source_badge_localized(preview.source, preview.agent_label.as_deref(), lang);
     let agent_dot_col = preview
         .agent_label
         .as_deref()
@@ -901,16 +983,26 @@ fn render_ghost_spatial_overlay(
                     button: Some(CoreMouseButton::Right),
                     ..
                 })
-                | Some(DesktopAction::RightClick { .. }) => "R-CLICK".to_string(),
+                | Some(DesktopAction::RightClick { .. }) => {
+                    i18n::t(lang, MsgKey::ViewportGhostTagRClick).into_owned()
+                }
                 Some(DesktopAction::Click {
                     button: Some(CoreMouseButton::Middle),
                     ..
-                }) => "M-CLICK".to_string(),
-                Some(DesktopAction::Click { .. }) => "CLICK".to_string(),
-                Some(DesktopAction::DoubleClick { .. }) => "2× CLICK".to_string(),
-                Some(DesktopAction::MoveMouse { .. }) => "MOVE".to_string(),
-                Some(DesktopAction::Scroll { delta_y, .. }) => format_ghost_scroll_tag(*delta_y),
-                _ => "ACTION".to_string(),
+                }) => i18n::t(lang, MsgKey::ViewportGhostTagMClick).into_owned(),
+                Some(DesktopAction::Click { .. }) => {
+                    i18n::t(lang, MsgKey::ViewportGhostTagClick).into_owned()
+                }
+                Some(DesktopAction::DoubleClick { .. }) => {
+                    i18n::t(lang, MsgKey::ViewportGhostTagDblClick).into_owned()
+                }
+                Some(DesktopAction::MoveMouse { .. }) => {
+                    i18n::t(lang, MsgKey::ViewportGhostTagMove).into_owned()
+                }
+                Some(DesktopAction::Scroll { delta_y, .. }) => {
+                    format_ghost_scroll_tag_localized(*delta_y, lang)
+                }
+                _ => i18n::t(lang, MsgKey::ViewportGhostTagAction).into_owned(),
             };
             let coord_text = format!("({x}, {y})");
 
@@ -946,7 +1038,7 @@ fn render_ghost_spatial_overlay(
 
             let cx_px = (rx * scale_x).clamp(0.0, draw_w);
             let cy_px = (ry * scale_y).clamp(0.0, draw_h);
-            let badge_max_w = (draw_w - 16.0).clamp(112.0, 230.0);
+            let badge_max_w = (draw_w - 16.0).clamp(112.0, 310.0);
             let space_right = (draw_w - cx_px).max(0.0);
             let flip_left = space_right < (badge_max_w + 32.0) && cx_px > space_right;
             let top_px = if cy_px > (draw_h - 92.0).max(48.0) {
@@ -956,6 +1048,7 @@ fn render_ghost_spatial_overlay(
             };
             let badge = div()
                 .max_w(px(badge_max_w))
+                .overflow_hidden()
                 .px(px(8.))
                 .py(px(4.))
                 .rounded(px(theme::RADIUS_SM))
@@ -968,12 +1061,14 @@ fn render_ghost_spatial_overlay(
                 .gap(px(2.))
                 .child(
                     div()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(6.))
                         .child(
                             div()
                                 .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(4.))
                                 .py(px(0.5))
                                 .rounded(px(theme::RADIUS_XS))
@@ -990,8 +1085,8 @@ fn render_ghost_spatial_overlay(
                         )
                         .child(
                             div()
-                                .min_w_0()
-                                .truncate()
+                                .flex_none()
+                                .whitespace_nowrap()
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_2XS))
                                 .text_color(theme::text_primary())
@@ -999,7 +1094,7 @@ fn render_ghost_spatial_overlay(
                         )
                         .child(
                             div()
-                                .flex_none()
+                                .min_w_0()
                                 .max_w(px(110.))
                                 .flex()
                                 .items_center()
@@ -1065,13 +1160,13 @@ fn render_ghost_spatial_overlay(
             let is_double = double_click.unwrap_or(false);
             let rect_opt = *resolved_rect;
             let action_tag = if is_double {
-                "2× UI CLICK"
+                i18n::t(lang, MsgKey::ViewportGhostTagUiDblClick)
             } else if *button == Some(CoreMouseButton::Right) {
-                "UI R-CLICK"
+                i18n::t(lang, MsgKey::ViewportGhostTagUiRClick)
             } else if *button == Some(CoreMouseButton::Middle) {
-                "UI M-CLICK"
+                i18n::t(lang, MsgKey::ViewportGhostTagUiMClick)
             } else {
-                "UI CLICK"
+                i18n::t(lang, MsgKey::ViewportGhostTagUiClick)
             };
             let elem_desc = resolved_label
                 .as_deref()
@@ -1152,11 +1247,11 @@ fn render_ghost_spatial_overlay(
             let ry = *y as f32;
             let rect_opt = *resolved_rect;
             let action_tag = if *method == Some(TypeMethod::Paste) {
-                "UI PASTE"
+                i18n::t(lang, MsgKey::ViewportGhostTagUiPaste)
             } else if clear_first.unwrap_or(false) {
-                "UI REPLACE"
+                i18n::t(lang, MsgKey::ViewportGhostTagUiReplace)
             } else {
-                "UI TYPE"
+                i18n::t(lang, MsgKey::ViewportGhostTagUiType)
             };
             let elem_desc = resolved_label
                 .as_deref()
@@ -1281,7 +1376,7 @@ fn render_ghost_spatial_overlay(
                 .inset_0(),
             );
 
-            let badge_max_w = (draw_w - 16.0).clamp(132.0, 260.0);
+            let badge_max_w = (draw_w - 16.0).clamp(132.0, 320.0);
             let max_left = (draw_w - badge_max_w - 8.0).max(8.0);
             let mid_x = (((fx + tx) * 0.5) * scale_x - badge_max_w * 0.5).clamp(8.0, max_left);
             let mid_y = (((fy + ty) * 0.5) * scale_y - 34.0)
@@ -1292,6 +1387,7 @@ fn render_ghost_spatial_overlay(
                     .left(px(mid_x))
                     .top(px(mid_y))
                     .max_w(px(badge_max_w))
+                    .overflow_hidden()
                     .px(px(8.))
                     .py(px(4.))
                     .rounded(px(theme::RADIUS_SM))
@@ -1304,12 +1400,14 @@ fn render_ghost_spatial_overlay(
                     .gap(px(2.))
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(6.))
                             .child(
                                 div()
                                     .flex_none()
+                                    .whitespace_nowrap()
                                     .px(px(4.))
                                     .py(px(0.5))
                                     .rounded(px(theme::RADIUS_XS))
@@ -1322,7 +1420,7 @@ fn render_ghost_spatial_overlay(
                                     .text_size(px(10.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(badge_fg)
-                                    .child("DRAG"),
+                                    .child(i18n::t(lang, MsgKey::ViewportGhostTagDrag)),
                             )
                             .child(
                                 div()
@@ -1335,7 +1433,7 @@ fn render_ghost_spatial_overlay(
                             )
                             .child(
                                 div()
-                                    .flex_none()
+                                    .min_w_0()
                                     .max_w(px(110.))
                                     .flex()
                                     .items_center()
@@ -1433,7 +1531,7 @@ fn paint_semantic_element_rect(
 
 #[allow(clippy::too_many_arguments)]
 fn render_spatial_semantic_badge(
-    action_tag: &'static str,
+    action_tag: std::borrow::Cow<'static, str>,
     coord_text: String,
     source_tag: &str,
     agent_dot_col: Option<gpui::Hsla>,
@@ -1447,7 +1545,7 @@ fn render_spatial_semantic_badge(
     badge_fg: gpui::Hsla,
     guardrail_msg: Option<String>,
 ) -> AnyElement {
-    let badge_max_w = (draw_w - 16.0).clamp(140.0, 280.0);
+    let badge_max_w = (draw_w - 16.0).clamp(140.0, 340.0);
     let space_right = (draw_w - cx_px).max(0.0);
     let flip_left = space_right < (badge_max_w + 32.0) && cx_px > space_right;
     let top_px = if cy_px > (draw_h - 92.0).max(48.0) {
@@ -1457,6 +1555,7 @@ fn render_spatial_semantic_badge(
     };
     let badge = div()
         .max_w(px(badge_max_w))
+        .overflow_hidden()
         .px(px(8.))
         .py(px(4.))
         .rounded(px(theme::RADIUS_SM))
@@ -1469,12 +1568,14 @@ fn render_spatial_semantic_badge(
         .gap(px(2.))
         .child(
             div()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .child(
                     div()
                         .flex_none()
+                        .whitespace_nowrap()
                         .px(px(4.))
                         .py(px(0.5))
                         .rounded(px(theme::RADIUS_XS))
@@ -1500,7 +1601,7 @@ fn render_spatial_semantic_badge(
                 )
                 .child(
                     div()
-                        .flex_none()
+                        .min_w_0()
                         .max_w(px(110.))
                         .flex()
                         .items_center()
@@ -1557,6 +1658,7 @@ fn render_spatial_semantic_badge(
 fn render_ghost_non_spatial_card(
     preview: &GhostActionPreview,
     stage_w: f32,
+    lang: ResolvedLanguage,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> Option<AnyElement> {
     // `TypeElement` intentionally renders BOTH its spatial target control bounding box AND its
@@ -1583,7 +1685,8 @@ fn render_ghost_non_spatial_card(
             theme::amber_200(),
         )
     };
-    let source_tag = format_ghost_source_badge(preview.source, preview.agent_label.as_deref());
+    let source_tag =
+        format_ghost_source_badge_localized(preview.source, preview.agent_label.as_deref(), lang);
     let agent_dot_col = preview
         .agent_label
         .as_deref()
@@ -1599,19 +1702,33 @@ fn render_ghost_non_spatial_card(
                 .take(8)
                 .enumerate()
                 .map(|(ix, spec)| {
+                    let num_str = (ix + 1).to_string();
                     let lbl = spec
                         .label
                         .as_deref()
                         .map(sanitize_ghost_inline_text)
                         .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| format!("Co-Agent {}", ix + 1));
-                    let goal = format_ghost_preview_text(&spec.goal, None);
+                        .unwrap_or_else(|| {
+                            i18n::t_fmt(
+                                lang,
+                                MsgKey::ViewportGhostCoAgentNum,
+                                &[("num", num_str.as_str())],
+                            )
+                        });
+                    let goal = format_ghost_preview_text_localized(&spec.goal, None, lang);
                     let scope = if let Some(ref rn) = spec.workspace_region_name {
                         let clean = sanitize_ghost_inline_text(rn);
                         if clean.is_empty() {
                             String::new()
                         } else {
-                            format!(" [Region: {clean}]")
+                            format!(
+                                " {}",
+                                i18n::t_fmt(
+                                    lang,
+                                    MsgKey::ViewportGhostScopeRegion,
+                                    &[("name", clean.as_str())],
+                                )
+                            )
                         }
                     } else if let Some(ref reg) = spec.workspace_region {
                         format!(" [{}×{} @ {},{}]", reg.width, reg.height, reg.x, reg.y)
@@ -1622,7 +1739,14 @@ fn render_ghost_non_spatial_card(
                             .map(sanitize_ghost_inline_text)
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| format!("HWND 0x{:X}", tw.hwnd));
-                        format!(" [Win: {win_lbl}]")
+                        format!(
+                            " {}",
+                            i18n::t_fmt(
+                                lang,
+                                MsgKey::ViewportGhostScopeWin,
+                                &[("title", win_lbl.as_str())],
+                            )
+                        )
                     } else {
                         String::new()
                     };
@@ -1637,11 +1761,11 @@ fn render_ghost_non_spatial_card(
     {
         Some(DesktopAction::TypeText { text, method, .. }) => {
             let tag = if *method == Some(TypeMethod::Paste) {
-                "PASTE"
+                i18n::t(lang, MsgKey::ViewportGhostTagPaste)
             } else {
-                "TYPE"
+                i18n::t(lang, MsgKey::ViewportGhostTagType)
             };
-            let formatted = format_ghost_preview_text(text, truncated_chars);
+            let formatted = format_ghost_preview_text_localized(text, truncated_chars, lang);
             let empty = formatted.is_empty();
             (tag, Vec::new(), 0usize, (!empty).then_some(formatted), empty)
         }
@@ -1655,11 +1779,11 @@ fn render_ghost_non_spatial_card(
             ..
         }) => {
             let tag = if *method == Some(TypeMethod::Paste) {
-                "UI PASTE"
+                i18n::t(lang, MsgKey::ViewportGhostTagUiPaste)
             } else if clear_first.unwrap_or(false) {
-                "UI REPLACE"
+                i18n::t(lang, MsgKey::ViewportGhostTagUiReplace)
             } else {
-                "UI TYPE"
+                i18n::t(lang, MsgKey::ViewportGhostTagUiType)
             };
             let desc = resolved_label
                 .as_deref()
@@ -1669,12 +1793,13 @@ fn render_ghost_non_spatial_card(
             let formatted = if resolved_is_password.unwrap_or(false) {
                 format!("{desc}: ••••")
             } else {
-                let body = format_ghost_preview_text(text, truncated_chars);
+                let body = format_ghost_preview_text_localized(text, truncated_chars, lang);
                 if body.is_empty() {
+                    let empty_lbl = i18n::t(lang, MsgKey::ViewportGhostEmptyText);
                     if desc.is_empty() {
-                        "(empty text)".to_string()
+                        empty_lbl.into_owned()
                     } else {
-                        format!("{desc}: (empty text)")
+                        format!("{desc}: {empty_lbl}")
                     }
                 } else if desc.is_empty() {
                     body
@@ -1686,20 +1811,22 @@ fn render_ghost_non_spatial_card(
             (tag, Vec::new(), 0usize, (!empty).then_some(formatted), empty)
         }
         Some(DesktopAction::PressKey { key }) => {
+            let tag = i18n::t(lang, MsgKey::ViewportGhostTagKey);
             let clean = sanitize_ghost_inline_text(key);
             if clean.is_empty() {
                 (
-                    "KEY",
+                    tag,
                     Vec::new(),
                     0,
                     Some(sanitize_ghost_inline_text(&preview.label)),
                     false,
                 )
             } else {
-                ("KEY", vec![clean], 0, None, false)
+                (tag, vec![clean], 0, None, false)
             }
         }
         Some(DesktopAction::Hotkey { keys }) => {
+            let tag = i18n::t(lang, MsgKey::ViewportGhostTagHotkey);
             let cleaned: Vec<String> = keys
                 .iter()
                 .map(|k| sanitize_ghost_inline_text(k))
@@ -1712,21 +1839,21 @@ fn render_ghost_non_spatial_card(
                 .saturating_add(preview.meta.truncated_hotkey_count.unwrap_or(0));
             if visible.is_empty() {
                 (
-                    "HOTKEY",
+                    tag,
                     Vec::new(),
                     0,
                     Some(sanitize_ghost_inline_text(&preview.label)),
                     false,
                 )
             } else {
-                ("HOTKEY", visible, overflow, None, false)
+                (tag, visible, overflow, None, false)
             }
         }
         Some(DesktopAction::ClipboardSet { text }) => {
-            let formatted = format_ghost_preview_text(text, truncated_chars);
+            let formatted = format_ghost_preview_text_localized(text, truncated_chars, lang);
             let empty = formatted.is_empty();
             (
-                "CLIPBOARD",
+                i18n::t(lang, MsgKey::ViewportGhostTagClipboard),
                 Vec::new(),
                 0,
                 (!empty).then_some(formatted),
@@ -1734,14 +1861,25 @@ fn render_ghost_non_spatial_card(
             )
         }
         Some(DesktopAction::Wait { ms }) => {
-            ("WAIT", Vec::new(), 0, Some(format!("{ms} ms")), false)
+            let ms_str = i18n::format_integer(lang.locale, *ms);
+            (
+                i18n::t(lang, MsgKey::ViewportGhostTagWait),
+                Vec::new(),
+                0,
+                Some(i18n::t_fmt(
+                    lang,
+                    MsgKey::ViewportGhostWaitMs,
+                    &[("ms", ms_str.as_str())],
+                )),
+                false,
+            )
         }
         Some(DesktopAction::SpawnAgents { agents }) => (
-            "SPAWN TEAM",
+            i18n::t(lang, MsgKey::ViewportGhostTagSpawnTeam),
             Vec::new(),
             0,
             if agents.is_empty() {
-                Some("No co-agents specified".to_string())
+                Some(i18n::t(lang, MsgKey::ViewportGhostNoCoAgents).into_owned())
             } else {
                 None
             },
@@ -1753,12 +1891,18 @@ fn render_ghost_non_spatial_card(
                 .map(sanitize_ghost_inline_text)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("HWND 0x{hwnd:X}"));
-            ("FOCUS WIN", Vec::new(), 0, Some(desc), false)
+            (
+                i18n::t(lang, MsgKey::ViewportGhostTagFocusWin),
+                Vec::new(),
+                0,
+                Some(desc),
+                false,
+            )
         }
         Some(DesktopAction::PostNote {
             target, message, ..
         }) => {
-            let body = format_ghost_preview_text(message, truncated_chars);
+            let body = format_ghost_preview_text_localized(message, truncated_chars, lang);
             let txt = match target
                 .as_deref()
                 .map(sanitize_ghost_inline_text)
@@ -1767,13 +1911,23 @@ fn render_ghost_non_spatial_card(
                 Some(t) => format!("[{t}] {body}"),
                 None => body,
             };
-            ("BOARD NOTE", Vec::new(), 0, Some(txt), false)
+            (
+                i18n::t(lang, MsgKey::ViewportGhostTagBoardNote),
+                Vec::new(),
+                0,
+                Some(txt),
+                false,
+            )
         }
         _ => (
-            "ACTION",
+            i18n::t(lang, MsgKey::ViewportGhostTagAction),
             Vec::new(),
             0,
-            Some(format_ghost_preview_text(&preview.label, None)),
+            Some(format_ghost_preview_text_localized(
+                &preview.label,
+                None,
+                lang,
+            )),
             false,
         ),
     };
@@ -1807,6 +1961,7 @@ fn render_ghost_non_spatial_card(
                         .child(
                             div()
                                 .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(5.))
                                 .py(px(1.))
                                 .rounded(px(theme::RADIUS_XS))
@@ -1831,13 +1986,18 @@ fn render_ghost_non_spatial_card(
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(10.))
                                 .text_color(theme::text_muted())
-                                .child(format!("GHOST PREVIEW · {source_tag}")),
+                                .child(i18n::t_fmt(
+                                    lang,
+                                    MsgKey::ViewportGhostHeader,
+                                    &[("source", source_tag.as_str())],
+                                )),
                         ),
                 )
                 .when(submits, |hdr| {
                     hdr.child(
                         div()
                             .flex_none()
+                            .whitespace_nowrap()
                             .px(px(5.))
                             .py(px(1.))
                             .rounded(px(theme::RADIUS_XS))
@@ -1848,7 +2008,7 @@ fn render_ghost_non_spatial_card(
                             .text_size(px(10.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme::amber_200())
-                            .child("⏎ SUBMIT"),
+                            .child(i18n::t(lang, MsgKey::ViewportGhostSubmit)),
                     )
                 }),
         );
@@ -1944,7 +2104,7 @@ fn render_ghost_non_spatial_card(
                 .font_family(theme::MONO_FONT)
                 .text_size(px(theme::TEXT_2XS))
                 .text_color(theme::text_muted())
-                .child("(empty text)"),
+                .child(i18n::t(lang, MsgKey::ViewportGhostEmptyText)),
         );
     }
 
@@ -1992,6 +2152,7 @@ fn render_agent_workspace_overlays(
     remote_h: u32,
     draw_w: f32,
     draw_h: f32,
+    lang: ResolvedLanguage,
 ) -> Option<AnyElement> {
     if session_live_runs.is_empty() || remote_w == 0 || remote_h == 0 {
         return None;
@@ -2005,7 +2166,7 @@ fn render_agent_workspace_overlays(
             .as_deref()
             .map(sanitize_ghost_inline_text)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Agent".to_string());
+            .unwrap_or_else(|| i18n::t(lang, MsgKey::ViewportDefaultAgent).into_owned());
         let (raw_rect, scope_desc) = if let Some(reg) = run.workspace_region {
             let desc = run
                 .workspace_region_name
@@ -2304,16 +2465,37 @@ fn render_multi_agent_cursor_overlays(
 }
 
 /// Formats the live auto-reconnect countdown string for the Viewport HUD card.
+#[cfg(test)]
 pub fn format_reconnect_countdown(next_retry_at_ms: i64, now_ms: i64, is_connecting: bool) -> String {
+    format_reconnect_countdown_localized(
+        next_retry_at_ms,
+        now_ms,
+        is_connecting,
+        ResolvedLanguage::ENGLISH,
+    )
+}
+
+/// Locale-aware variant of `format_reconnect_countdown`.
+pub fn format_reconnect_countdown_localized(
+    next_retry_at_ms: i64,
+    now_ms: i64,
+    is_connecting: bool,
+    lang: ResolvedLanguage,
+) -> String {
     if is_connecting {
-        return "Connecting now…".to_string();
+        return i18n::t(lang, MsgKey::ViewportReconnectConnectingNow).into_owned();
     }
     let rem_ms = next_retry_at_ms.saturating_sub(now_ms).max(0);
     let secs = rem_ms.saturating_add(999) / 1000;
     if secs == 0 {
-        "Retrying now…".to_string()
+        i18n::t(lang, MsgKey::ViewportReconnectRetryingNow).into_owned()
     } else {
-        format!("Retrying in {secs}s…")
+        let secs_str = secs.to_string();
+        i18n::t_fmt(
+            lang,
+            MsgKey::ViewportReconnectRetryingIn,
+            &[("secs", secs_str.as_str())],
+        )
     }
 }
 
@@ -2325,6 +2507,7 @@ pub fn render_viewport(
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
+    let lang = wb.resolved_language;
     let remote_w = info.width.max(1);
     let remote_h = info.height.max(1);
     let stage_bounds_cell = wb.viewport_bounds.clone();
@@ -2370,12 +2553,13 @@ pub fn render_viewport(
         .mcp_activities
         .iter()
         .find(|m| m.status == McpActivityStatus::AwaitingApproval);
-    let ghost_preview = resolve_ghost_action_preview(
+    let ghost_preview = resolve_ghost_action_preview_localized(
         awaiting_agent,
         pending_mcp,
         &wb.active_host_guardrails,
         remote_w,
         remote_h,
+        lang,
     );
     let ghost_guardrail_blocked = ghost_preview
         .as_ref()
@@ -3098,10 +3282,26 @@ pub fn render_viewport(
                 }
             };
             let tag = match watcher.status {
-                RegionWatcherStatus::Triggered => format!("[TRIGGERED] {}", watcher.name),
-                RegionWatcherStatus::Paused => format!("[PAUSED] {}", watcher.name),
-                RegionWatcherStatus::Error => format!("[ERR] {}", watcher.name),
-                RegionWatcherStatus::Armed => format!("[WATCH] {}", watcher.name),
+                RegionWatcherStatus::Triggered => i18n::t_fmt(
+                    lang,
+                    MsgKey::ViewportWatcherTriggered,
+                    &[("name", watcher.name.as_str())],
+                ),
+                RegionWatcherStatus::Paused => i18n::t_fmt(
+                    lang,
+                    MsgKey::ViewportWatcherPaused,
+                    &[("name", watcher.name.as_str())],
+                ),
+                RegionWatcherStatus::Error => i18n::t_fmt(
+                    lang,
+                    MsgKey::ViewportWatcherError,
+                    &[("name", watcher.name.as_str())],
+                ),
+                RegionWatcherStatus::Armed => i18n::t_fmt(
+                    lang,
+                    MsgKey::ViewportWatcherArmed,
+                    &[("name", watcher.name.as_str())],
+                ),
             };
             overlay_rects.push(OverlayPaintRect {
                 x: vis.x as f32,
@@ -3441,6 +3641,7 @@ pub fn render_viewport(
             remote_h,
             tf.draw_w,
             tf.draw_h,
+            lang,
         )
     {
         frame_box = frame_box.child(ws_layer);
@@ -3449,7 +3650,7 @@ pub fn render_viewport(
     // Authoritative spatial Ghost Action Preview overlay (Co-Pilot or MCP Gate AwaitingApproval)
     if let Some(ref preview) = ghost_preview
         && let Some(spatial_el) =
-            render_ghost_spatial_overlay(preview, remote_w, remote_h, tf.draw_w, tf.draw_h)
+            render_ghost_spatial_overlay(preview, remote_w, remote_h, tf.draw_w, tf.draw_h, lang)
     {
         frame_box = frame_box.child(spatial_el);
     }
@@ -3518,18 +3719,48 @@ pub fn render_viewport(
     // Focus status telemetry label
     let (focus_dot, focus_text, focus_col) = if let Some(dm) = draw_mode {
         if dm.target.is_protected_zone() {
-            (theme::amber_400(), "Drawing Protected Zone", theme::amber_300())
+            (
+                theme::amber_400(),
+                i18n::t(lang, MsgKey::ViewportFocusDrawZone),
+                theme::amber_300(),
+            )
+        } else if dm.target.is_region_watcher() {
+            (
+                theme::signal_live(),
+                i18n::t(lang, MsgKey::ViewportFocusDrawWatcher),
+                theme::signal_live_text(),
+            )
         } else {
-            (theme::sky_400(), "Drawing Saved Region", theme::sky_300())
+            (
+                theme::sky_400(),
+                i18n::t(lang, MsgKey::ViewportFocusDrawRegion),
+                theme::sky_300(),
+            )
         }
     } else if info.control_mode == ControlMode::Watch {
-        (theme::amber_400(), "Watch Only", theme::amber_300())
+        (
+            theme::amber_400(),
+            i18n::t(lang, MsgKey::ViewportFocusWatchOnly),
+            theme::amber_300(),
+        )
     } else if running_agent.is_some() {
-        (theme::signal_live(), "AI Driving", theme::signal_live_text())
+        (
+            theme::signal_live(),
+            i18n::t(lang, MsgKey::ViewportFocusAiDriving),
+            theme::signal_live_text(),
+        )
     } else if is_focused {
-        (theme::text_white(), "Remote Focus", theme::text_primary())
+        (
+            theme::text_white(),
+            i18n::t(lang, MsgKey::ViewportFocusRemote),
+            theme::text_primary(),
+        )
     } else {
-        (theme::text_dim(), "Click Canvas to Type", theme::text_muted())
+        (
+            theme::text_dim(),
+            i18n::t(lang, MsgKey::ViewportFocusClickCanvas),
+            theme::text_muted(),
+        )
     };
 
     let sb_measure = stage_bounds_cell.clone();
@@ -3686,9 +3917,10 @@ pub fn render_viewport(
                                     .text_size(px(theme::TEXT_SM))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_secondary())
-                                    .child(format!(
-                                        "Connected to {} — awaiting first frame…",
-                                        info.host_name
+                                    .child(i18n::t_fmt(
+                                        lang,
+                                        MsgKey::ViewportAwaitingFirstFrame,
+                                        &[("host", info.host_name.as_str())],
                                     )),
                             ),
                     ),
@@ -3701,14 +3933,22 @@ pub fn render_viewport(
                 .flatten(),
             |stage, rec| {
                 let now_ms = chrono::Utc::now().timestamp_millis();
-                let countdown =
-                    format_reconnect_countdown(rec.next_retry_at_ms, now_ms, is_connecting);
+                let countdown = format_reconnect_countdown_localized(
+                    rec.next_retry_at_ms,
+                    now_ms,
+                    is_connecting,
+                    lang,
+                );
                 let detail = rec
                     .last_error
                     .as_deref()
                     .or(last_error.as_deref())
-                    .unwrap_or("Connection interrupted — waiting for host to come back online.")
-                    .to_string();
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        i18n::t(lang, MsgKey::ViewportReconnectDefaultDetail).into_owned()
+                    });
+                let attempt_str = rec.attempt.to_string();
+                let max_str = rec.max_attempts.to_string();
             stage.child(
                 div()
                     .absolute()
@@ -3749,10 +3989,16 @@ pub fn render_viewport(
                                     .text_size(px(theme::TEXT_LG))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_white())
-                                    .child(format!("Reconnecting to {}…", info.host_name)),
+                                    .child(i18n::t_fmt(
+                                        lang,
+                                        MsgKey::CommonReconnectingHost,
+                                        &[("host", info.host_name.as_str())],
+                                    )),
                             )
                             .child(
                                 div()
+                                    .max_w_full()
+                                    .truncate()
                                     .px(px(10.))
                                     .py(px(3.))
                                     .rounded(px(theme::RADIUS_SM))
@@ -3761,9 +4007,14 @@ pub fn render_viewport(
                                     .text_size(px(theme::TEXT_XS))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::amber_300())
-                                    .child(format!(
-                                        "Attempt {} of {} · {countdown}",
-                                        rec.attempt, rec.max_attempts
+                                    .child(i18n::t_fmt(
+                                        lang,
+                                        MsgKey::ViewportReconnectAttempt,
+                                        &[
+                                            ("attempt", attempt_str.as_str()),
+                                            ("max", max_str.as_str()),
+                                            ("countdown", countdown.as_str()),
+                                        ],
                                     )),
                             )
                             .child(
@@ -3780,7 +4031,9 @@ pub fn render_viewport(
                                 div()
                                     .pt_2()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
+                                    .justify_center()
                                     .gap_2()
                                     .child(
                                         div()
@@ -3794,6 +4047,7 @@ pub fn render_viewport(
                                             .flex()
                                             .items_center()
                                             .justify_center()
+                                            .whitespace_nowrap()
                                             .text_size(px(theme::TEXT_SM))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(theme::text_white())
@@ -3805,7 +4059,7 @@ pub fn render_viewport(
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.reconnect_active_session(window, cx);
                                             }))
-                                            .child("Retry Now"),
+                                            .child(i18n::t(lang, MsgKey::ViewportRetryNow)),
                                     )
                                     .child(
                                         div()
@@ -3817,6 +4071,7 @@ pub fn render_viewport(
                                             .flex()
                                             .items_center()
                                             .justify_center()
+                                            .whitespace_nowrap()
                                             .text_size(px(theme::TEXT_SM))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(theme::rose_300())
@@ -3828,7 +4083,7 @@ pub fn render_viewport(
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.cancel_active_auto_reconnect(cx);
                                             }))
-                                            .child("Cancel"),
+                                            .child(i18n::t(lang, MsgKey::CommonCancel)),
                                     )
                                     .child(
                                         div()
@@ -3840,6 +4095,7 @@ pub fn render_viewport(
                                             .flex()
                                             .items_center()
                                             .justify_center()
+                                            .whitespace_nowrap()
                                             .text_size(px(theme::TEXT_SM))
                                             .text_color(theme::text_secondary())
                                             .cursor_pointer()
@@ -3850,7 +4106,7 @@ pub fn render_viewport(
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.detach_session(window, cx);
                                             }))
-                                            .child("Mission Control"),
+                                            .child(i18n::t(lang, MsgKey::CommonMissionControl)),
                                     ),
                             ),
                     ),
@@ -3920,9 +4176,17 @@ pub fn render_viewport(
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_white())
                                     .child(if approval.is_some() {
-                                        format!("Waiting for approval on {}…", info.host_name)
+                                        i18n::t_fmt(
+                                            lang,
+                                            MsgKey::ViewportApprovalWaitingTitle,
+                                            &[("host", info.host_name.as_str())],
+                                        )
                                     } else {
-                                        format!("Connecting to {}…", info.host_name)
+                                        i18n::t_fmt(
+                                            lang,
+                                            MsgKey::CommonConnectingHost,
+                                            &[("host", info.host_name.as_str())],
+                                        )
                                     }),
                             )
                             .child(
@@ -3931,27 +4195,34 @@ pub fn render_viewport(
                                     .text_size(px(theme::TEXT_XS))
                                     .text_color(theme::text_muted())
                                     .child(if approval.is_some() {
-                                        "Approve or deny this connection in VersyxDesk Host on the remote PC."
+                                        i18n::t(lang, MsgKey::ViewportApprovalWaitingBody)
                                     } else {
                                         match info.protocol {
                                             HostProtocol::Native => {
-                                                "Establishing encrypted VersyxDesk Native (TLS 1.3) stream"
+                                                i18n::t(lang, MsgKey::ViewportConnectingNative)
                                             }
-                                            HostProtocol::Vnc => "Negotiating direct RFB/VNC handshake",
+                                            HostProtocol::Vnc => {
+                                                i18n::t(lang, MsgKey::ViewportConnectingVnc)
+                                            }
                                             HostProtocol::Rdp => {
-                                                "Negotiating direct RDP (TLS / CredSSP) handshake"
+                                                i18n::t(lang, MsgKey::ViewportConnectingRdp)
                                             }
                                             HostProtocol::Sandbox => {
-                                                "Initialising built-in Windows 11 Sandbox"
+                                                i18n::t(lang, MsgKey::ViewportConnectingSandbox)
                                             }
                                         }
                                     }),
                             )
                             .when_some(rem_ms, |card, ms| {
                                 let label = if ms == 0 {
-                                    "Expiring…".to_string()
+                                    i18n::t(lang, MsgKey::ViewportApprovalExpiring).into_owned()
                                 } else {
-                                    format!("{}s remaining", ms.div_ceil(1000))
+                                    let secs_str = ms.div_ceil(1000).to_string();
+                                    i18n::t_fmt(
+                                        lang,
+                                        MsgKey::ViewportApprovalRemaining,
+                                        &[("secs", secs_str.as_str())],
+                                    )
                                 };
                                 card.child(
                                     div()
@@ -3992,7 +4263,7 @@ pub fn render_viewport(
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.cancel_pending_approval_session(window, cx);
                                                 }))
-                                                .child("Cancel"),
+                                                .child(i18n::t(lang, MsgKey::CommonCancel)),
                                         ),
                                 )
                             }),
@@ -4007,8 +4278,7 @@ pub fn render_viewport(
                 && info.approval_pending.is_none(),
             |stage| {
             let err_msg = last_error.unwrap_or_else(|| {
-                "Connection closed or host unreachable. Check hostname, port, and credentials."
-                    .to_string()
+                i18n::t(lang, MsgKey::ViewportDisconnectedDefaultErr).into_owned()
             });
             stage.child(
                 div()
@@ -4044,10 +4314,11 @@ pub fn render_viewport(
                             )
                             .child(
                                 div()
+                                    .text_center()
                                     .text_size(px(theme::TEXT_LG))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_white())
-                                    .child("Session Disconnected"),
+                                    .child(i18n::t(lang, MsgKey::CommonSessionDisconnected)),
                             )
                             .child(
                                 div()
@@ -4063,7 +4334,9 @@ pub fn render_viewport(
                                 div()
                                     .pt_2()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
+                                    .justify_center()
                                     .gap_2()
                                     .child(
                                         div()
@@ -4077,6 +4350,7 @@ pub fn render_viewport(
                                             .flex()
                                             .items_center()
                                             .justify_center()
+                                            .whitespace_nowrap()
                                             .text_size(px(theme::TEXT_SM))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(theme::text_white())
@@ -4088,7 +4362,7 @@ pub fn render_viewport(
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.reconnect_active_session(window, cx);
                                             }))
-                                            .child("Reconnect"),
+                                            .child(i18n::t(lang, MsgKey::CommonReconnect)),
                                     )
                                     .child(
                                         div()
@@ -4100,6 +4374,7 @@ pub fn render_viewport(
                                             .flex()
                                             .items_center()
                                             .justify_center()
+                                            .whitespace_nowrap()
                                             .text_size(px(theme::TEXT_SM))
                                             .text_color(theme::text_secondary())
                                             .cursor_pointer()
@@ -4110,7 +4385,7 @@ pub fn render_viewport(
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.detach_session(window, cx);
                                             }))
-                                            .child("Mission Control"),
+                                            .child(i18n::t(lang, MsgKey::CommonMissionControl)),
                                     ),
                             ),
                     ),
@@ -4135,22 +4410,54 @@ pub fn render_viewport(
                     px(14.)
                 };
                 let mode_desc = match (confirm.mode, confirm.dpi_scale_pct) {
-                    (Some(m), Some(dpi)) => format!("{}×{} ({dpi}% DPI)", m.width, m.height),
-                    (Some(m), None) => format!("{}×{} ({} Hz)", m.width, m.height, m.refresh_hz),
-                    (None, Some(dpi)) => format!("{dpi}% DPI"),
-                    (None, None) => "new display settings".to_string(),
+                    (Some(m), Some(dpi)) => {
+                        let w_s = m.width.to_string();
+                        let h_s = m.height.to_string();
+                        let d_s = dpi.to_string();
+                        i18n::t_fmt(
+                            lang,
+                            MsgKey::ViewportDisplayModeDpi,
+                            &[
+                                ("width", w_s.as_str()),
+                                ("height", h_s.as_str()),
+                                ("dpi", d_s.as_str()),
+                            ],
+                        )
+                    }
+                    (Some(m), None) => {
+                        let w_s = m.width.to_string();
+                        let h_s = m.height.to_string();
+                        let hz_s = m.refresh_hz.to_string();
+                        i18n::t_fmt(
+                            lang,
+                            MsgKey::ViewportDisplayModeHz,
+                            &[
+                                ("width", w_s.as_str()),
+                                ("height", h_s.as_str()),
+                                ("hz", hz_s.as_str()),
+                            ],
+                        )
+                    }
+                    (None, Some(dpi)) => {
+                        let d_s = dpi.to_string();
+                        i18n::t_fmt(lang, MsgKey::ViewportDisplayDpiOnly, &[("dpi", d_s.as_str())])
+                    }
+                    (None, None) => i18n::t(lang, MsgKey::ViewportDisplayNewSettings).into_owned(),
                 };
+                let rem_secs_str = rem_secs.to_string();
                 stage.child(
                     div()
                         .absolute()
                         .top(top_offset)
                         .left_0()
                         .right_0()
+                        .px(px(12.))
                         .flex()
                         .justify_center()
                         .child(
                             div()
                                 .id("vp-display-confirm-banner")
+                                .max_w_full()
                                 .occlude()
                                 .cursor_default()
                                 .px(px(12.))
@@ -4177,27 +4484,36 @@ pub fn render_viewport(
                                 .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .flex()
                                         .items_center()
                                         .gap(px(6.))
                                         .child(
                                             div()
+                                                .flex_none()
                                                 .size(px(6.5))
                                                 .rounded_full()
                                                 .bg(theme::amber_400()),
                                         )
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .truncate()
                                                 .text_size(px(theme::TEXT_XS))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme::text_primary())
-                                                .child(format!("Keep {mode_desc}?")),
+                                                .child(i18n::t_fmt(
+                                                    lang,
+                                                    MsgKey::ViewportDisplayKeepPrompt,
+                                                    &[("mode", mode_desc.as_str())],
+                                                )),
                                         ),
                                 )
                                 .child(
                                     div()
                                         .id("vp-display-keep-btn")
                                         .flex_none()
+                                        .whitespace_nowrap()
                                         .px(px(10.))
                                         .py(px(4.))
                                         .rounded(px(theme::RADIUS_SM))
@@ -4210,12 +4526,13 @@ pub fn render_viewport(
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.confirm_remote_display_mode(cx);
                                         }))
-                                        .child("Keep"),
+                                        .child(i18n::t(lang, MsgKey::ViewportDisplayKeep)),
                                 )
                                 .child(
                                     div()
                                         .id("vp-display-revert-btn")
                                         .flex_none()
+                                        .whitespace_nowrap()
                                         .px(px(9.))
                                         .py(px(4.))
                                         .rounded(px(theme::RADIUS_SM))
@@ -4231,7 +4548,11 @@ pub fn render_viewport(
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.revert_pending_remote_display_mode(cx);
                                         }))
-                                        .child(format!("Revert ({rem_secs}s)")),
+                                        .child(i18n::t_fmt(
+                                            lang,
+                                            MsgKey::ViewportDisplayRevert,
+                                            &[("secs", rem_secs_str.as_str())],
+                                        )),
                                 ),
                         ),
                 )
@@ -4271,9 +4592,10 @@ pub fn render_viewport(
                 .child(wb.hover_coords_view.clone())
                 // Compact Active Lease / Multi-Agent Team HUD badge (pure click-through, shown only when >= 2 agents active or waiters queued)
                 .when_some(
-                    format_viewport_lease_hud(
+                    format_viewport_lease_hud_localized(
                         session_live_runs.len(),
                         wb.session_coop_snapshot.as_ref().map(|c| &c.lease),
+                        lang,
                     ),
                     |row, (dot, txt)| {
                         row.child(
@@ -4310,7 +4632,7 @@ pub fn render_viewport(
             |stage| {
                 let non_spatial_ghost = ghost_preview
                     .as_ref()
-                    .and_then(|p| render_ghost_non_spatial_card(p, stage_w, cx));
+                    .and_then(|p| render_ghost_non_spatial_card(p, stage_w, lang, cx));
                 let banner_bg = if ghost_guardrail_blocked {
                     rgba(0x1f0b0ef2).into()
                 } else {
@@ -4340,7 +4662,9 @@ pub fn render_viewport(
                             .iter()
                             .find(|s| s.id == pending_step_id)
                             .and_then(|s| s.action_summary.clone().or_else(|| s.thought.clone()))
-                            .unwrap_or_else(|| "Pending desktop action".to_string()),
+                            .unwrap_or_else(|| {
+                                i18n::t(lang, MsgKey::ViewportPendingDesktopAction).into_owned()
+                            }),
                     );
                     let agent_pill_label = run
                         .agent_label
@@ -4351,7 +4675,7 @@ pub fn render_viewport(
                         theme::agent_color_hsla(run.agent_color.as_deref(), 0xff);
                     let extra_awaiting = awaiting_agent_count.saturating_sub(1);
                     div()
-                        .max_w(px(560.))
+                        .max_w(px((stage_w - 24.0).clamp(240.0, 560.0)))
                         .px(px(12.))
                         .py(px(8.))
                         .rounded(px(theme::RADIUS_MD))
@@ -4381,12 +4705,16 @@ pub fn render_viewport(
                                         .gap(px(6.))
                                         .child(
                                             div()
-                                                .flex_none()
+                                                .min_w_0()
+                                                .truncate()
                                                 .font_family(theme::MONO_FONT)
                                                 .text_size(px(theme::TEXT_2XS))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(banner_accent)
-                                                .child("CO-PILOT APPROVAL REQUIRED"),
+                                                .child(i18n::t(
+                                                    lang,
+                                                    MsgKey::ViewportBannerCopilotApproval,
+                                                )),
                                         )
                                         .when_some(agent_pill_label, |row, lbl| {
                                             row.child(
@@ -4421,13 +4749,18 @@ pub fn render_viewport(
                                             )
                                         })
                                         .when(extra_awaiting > 0, |row| {
+                                            let extra_str = extra_awaiting.to_string();
                                             row.child(
                                                 div()
                                                     .flex_none()
                                                     .font_family(theme::MONO_FONT)
                                                     .text_size(px(10.))
                                                     .text_color(theme::text_muted())
-                                                    .child(format!("+{extra_awaiting} queued")),
+                                                    .child(i18n::t_fmt(
+                                                        lang,
+                                                        MsgKey::ViewportBannerQueued,
+                                                        &[("count", extra_str.as_str())],
+                                                    )),
                                             )
                                         })
                                         .when(ghost_guardrail_blocked, |row| {
@@ -4442,7 +4775,10 @@ pub fn render_viewport(
                                                     .text_size(px(10.))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(theme::rose_200())
-                                                    .child("⊘ GUARDRAIL"),
+                                                    .child(i18n::t(
+                                                        lang,
+                                                        MsgKey::ViewportBannerGuardrail,
+                                                    )),
                                             )
                                         }),
                                 )
@@ -4459,6 +4795,7 @@ pub fn render_viewport(
                             div()
                                 .id("vp-approve-agent")
                                 .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(11.))
                                 .py(px(4.))
                                 .rounded(px(theme::RADIUS_SM))
@@ -4472,12 +4809,13 @@ pub fn render_viewport(
                                     let _ = AGENT_RUNNER.resolve_approval(&pending_step_id, true);
                                     this.refresh_all_snapshots(cx);
                                 }))
-                                .child("Approve"),
+                                .child(i18n::t(lang, MsgKey::CommonApprove)),
                         )
                         .child(
                             div()
                                 .id("vp-reject-agent")
                                 .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(10.))
                                 .py(px(4.))
                                 .rounded(px(theme::RADIUS_SM))
@@ -4492,7 +4830,7 @@ pub fn render_viewport(
                                         AGENT_RUNNER.resolve_approval(&pending_step_id_rej, false);
                                     this.refresh_all_snapshots(cx);
                                 }))
-                                .child("Reject"),
+                                .child(i18n::t(lang, MsgKey::CommonReject)),
                         )
                         .into_any_element()
                 } else if let Some(rec) = pending_mcp {
@@ -4507,7 +4845,7 @@ pub fn render_viewport(
                     let mcp_agent_dot =
                         theme::agent_color_hsla(rec.agent_color.as_deref(), 0xff);
                     div()
-                        .max_w(px(560.))
+                        .max_w(px((stage_w - 24.0).clamp(240.0, 560.0)))
                         .px(px(12.))
                         .py(px(8.))
                         .rounded(px(theme::RADIUS_MD))
@@ -4531,12 +4869,16 @@ pub fn render_viewport(
                                         .gap(px(6.))
                                         .child(
                                             div()
-                                                .flex_none()
+                                                .min_w_0()
+                                                .truncate()
                                                 .font_family(theme::MONO_FONT)
                                                 .text_size(px(theme::TEXT_2XS))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(banner_accent)
-                                                .child("EXTERNAL MCP ACTION PENDING"),
+                                                .child(i18n::t(
+                                                    lang,
+                                                    MsgKey::ViewportBannerMcpApproval,
+                                                )),
                                         )
                                         .when_some(mcp_agent_label, |row, lbl| {
                                             row.child(
@@ -4582,7 +4924,10 @@ pub fn render_viewport(
                                                     .text_size(px(10.))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(theme::rose_200())
-                                                    .child("⊘ GUARDRAIL"),
+                                                    .child(i18n::t(
+                                                        lang,
+                                                        MsgKey::ViewportBannerGuardrail,
+                                                    )),
                                             )
                                         }),
                                 )
@@ -4599,6 +4944,7 @@ pub fn render_viewport(
                             div()
                                 .id("vp-approve-mcp")
                                 .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(11.))
                                 .py(px(4.))
                                 .rounded(px(theme::RADIUS_SM))
@@ -4614,12 +4960,13 @@ pub fn render_viewport(
                                         this.refresh_all_snapshots(cx);
                                     }
                                 }))
-                                .child("Approve"),
+                                .child(i18n::t(lang, MsgKey::CommonApprove)),
                         )
                         .child(
                             div()
                                 .id("vp-deny-mcp")
                                 .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(10.))
                                 .py(px(4.))
                                 .rounded(px(theme::RADIUS_SM))
@@ -4635,25 +4982,36 @@ pub fn render_viewport(
                                         this.refresh_all_snapshots(cx);
                                     }
                                 }))
-                                .child("Deny"),
+                                .child(i18n::t(lang, MsgKey::CommonDeny)),
                         )
                         .into_any_element()
                 } else {
                     let run = running_agent.expect("checked above");
                     let multi_n = session_live_runs.len();
+                    let step_s = run.steps.len().to_string();
+                    let max_s = run.max_steps.to_string();
                     let step_txt = if multi_n >= 2 {
-                        format!(
-                            "{multi_n} Agents Active · Step {}/{}",
-                            run.steps.len(),
-                            run.max_steps
+                        let cnt_s = multi_n.to_string();
+                        i18n::t_fmt(
+                            lang,
+                            MsgKey::ViewportBannerMultiAgentsStep,
+                            &[
+                                ("count", cnt_s.as_str()),
+                                ("step", step_s.as_str()),
+                                ("max", max_s.as_str()),
+                            ],
                         )
                     } else {
-                        format!("AI Active · Step {}/{}", run.steps.len(), run.max_steps)
+                        i18n::t_fmt(
+                            lang,
+                            MsgKey::ViewportBannerAiActiveStep,
+                            &[("step", step_s.as_str()), ("max", max_s.as_str())],
+                        )
                     };
                     let stop_lbl = if multi_n >= 2 {
-                        "Stop All (Esc)"
+                        i18n::t(lang, MsgKey::ViewportBannerStopAllEsc)
                     } else {
-                        "Take Over (Esc)"
+                        i18n::t(lang, MsgKey::ViewportBannerTakeOverEsc)
                     };
                     div()
                         .px(px(10.))
@@ -4678,6 +5036,7 @@ pub fn render_viewport(
                             div()
                                 .id("vp-takeover")
                                 .flex_none()
+                                .whitespace_nowrap()
                                 .px(px(8.))
                                 .py(px(3.))
                                 .rounded(px(theme::RADIUS_SM))
@@ -4747,16 +5106,22 @@ pub fn render_viewport(
             .flatten(),
             |stage, (step_count, limit_reached, pending_snaps)| {
                 let count_label = if limit_reached {
-                    format!(
-                        "{step_count}/{} (limit)",
-                        versyxdesk_core::playbooks::MAX_PLAYBOOK_STEPS
+                    let cnt_s = step_count.to_string();
+                    let max_s = versyxdesk_core::playbooks::MAX_PLAYBOOK_STEPS.to_string();
+                    i18n::t_fmt(
+                        lang,
+                        MsgKey::ViewportRecStepsLimit,
+                        &[("count", cnt_s.as_str()), ("max", max_s.as_str())],
                     )
                 } else if pending_snaps > 0 {
-                    format!("{step_count} steps · snapping UI…")
-                } else if step_count == 1 {
-                    "1 step".to_string()
+                    i18n::t_plural(
+                        lang,
+                        MsgKey::ViewportRecStepsSnapping,
+                        step_count as u64,
+                        &[],
+                    )
                 } else {
-                    format!("{step_count} steps")
+                    i18n::t_plural(lang, MsgKey::ViewportRecSteps, step_count as u64, &[])
                 };
                 let has_display_confirm = wb
                     .pending_display_confirm
@@ -4783,6 +5148,7 @@ pub fn render_viewport(
                         .child(
                             div()
                                 .id("vp-rec-hud-pill")
+                                .max_w_full()
                                 .occlude()
                                 .cursor_default()
                                 .px(px(10.))
@@ -4811,17 +5177,26 @@ pub fn render_viewport(
                                 .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                                 .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                                 .on_scroll(|_, _, cx| cx.stop_propagation())
-                                .child(div().size(px(7.)).rounded_full().bg(theme::rose_400()))
                                 .child(
                                     div()
+                                        .flex_none()
+                                        .size(px(7.))
+                                        .rounded_full()
+                                        .bg(theme::rose_400()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(theme::TEXT_2XS))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::rose_200())
-                                        .child("REC"),
+                                        .child(i18n::t(lang, MsgKey::ChromeRecShort)),
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::text_primary())
@@ -4830,6 +5205,8 @@ pub fn render_viewport(
                                 .child(
                                     div()
                                         .id("vp-rec-stop-btn")
+                                        .flex_none()
+                                        .whitespace_nowrap()
                                         .px(px(8.))
                                         .py(px(3.))
                                         .rounded(px(theme::RADIUS_SM))
@@ -4847,11 +5224,12 @@ pub fn render_viewport(
                                             cx.stop_propagation();
                                             this.stop_playbook_recording_for_review(window, cx);
                                         }))
-                                        .child("Stop & Review"),
+                                        .child(i18n::t(lang, MsgKey::ViewportRecStopReview)),
                                 )
                                 .child(
                                     div()
                                         .id("vp-rec-cancel-btn")
+                                        .flex_none()
                                         .size(px(20.))
                                         .rounded(px(theme::RADIUS_XS))
                                         .flex()
@@ -4949,9 +5327,14 @@ pub fn render_viewport(
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::signal_live_text())
                                     .child(if extra > 0 {
-                                        format!("ALERT +{extra}")
+                                        let extra_s = extra.to_string();
+                                        i18n::t_fmt(
+                                            lang,
+                                            MsgKey::ViewportAlertBadgeExtra,
+                                            &[("extra", extra_s.as_str())],
+                                        )
                                     } else {
-                                        "ALERT".to_string()
+                                        i18n::t(lang, MsgKey::ViewportAlertBadge).into_owned()
                                     }),
                             )
                             .child(
@@ -4979,6 +5362,7 @@ pub fn render_viewport(
                                     div()
                                         .id("vp-alert-jump")
                                         .flex_none()
+                                        .whitespace_nowrap()
                                         .px(px(7.))
                                         .py(px(2.5))
                                         .rounded(px(theme::RADIUS_SM))
@@ -4992,7 +5376,7 @@ pub fn render_viewport(
                                             cx.stop_propagation();
                                             this.jump_to_session(&jump_sid, false, window, cx);
                                         }))
-                                        .child("Jump"),
+                                        .child(i18n::t(lang, MsgKey::CommonJump)),
                                 )
                             })
                             .child(
@@ -5064,13 +5448,13 @@ pub fn render_viewport(
             let show_hud_coords = stage_w >= 580.0;
 
             let badge_label = if is_watcher {
-                "WATCH REGION"
+                i18n::t(lang, MsgKey::ViewportDrawBadgeWatch)
             } else {
                 match (is_zone, is_editing) {
-                    (false, false) => "DRAW REGION",
-                    (false, true) => "EDIT REGION",
-                    (true, false) => "DRAW ZONE",
-                    (true, true) => "EDIT ZONE",
+                    (false, false) => i18n::t(lang, MsgKey::ViewportDrawBadgeDrawRegion),
+                    (false, true) => i18n::t(lang, MsgKey::ViewportDrawBadgeEditRegion),
+                    (true, false) => i18n::t(lang, MsgKey::ViewportDrawBadgeDrawZone),
+                    (true, true) => i18n::t(lang, MsgKey::ViewportDrawBadgeEditZone),
                 }
             };
 
@@ -5144,6 +5528,7 @@ pub fn render_viewport(
                         div()
                             .id("vp-draw-save")
                             .flex_none()
+                            .whitespace_nowrap()
                             .h(px(30.))
                             .px(px(11.))
                             .rounded(px(theme::RADIUS_SM))
@@ -5162,12 +5547,17 @@ pub fn render_viewport(
                                 cx.stop_propagation();
                                 this.commit_viewport_draw(window, cx);
                             }))
-                            .child(if is_watcher { "Use Region" } else { "Save" }),
+                            .child(if is_watcher {
+                                i18n::t(lang, MsgKey::ViewportDrawUseRegion)
+                            } else {
+                                i18n::t(lang, MsgKey::CommonSave)
+                            }),
                     )
                     .child(
                         div()
                             .id("vp-draw-redraw")
                             .flex_none()
+                            .whitespace_nowrap()
                             .h(px(30.))
                             .px(px(8.))
                             .rounded(px(theme::RADIUS_SM))
@@ -5183,7 +5573,7 @@ pub fn render_viewport(
                                 cx.stop_propagation();
                                 this.reset_viewport_draw_rect(window, cx);
                             }))
-                            .child("Redraw"),
+                            .child(i18n::t(lang, MsgKey::ViewportDrawRedraw)),
                     )
                     .child(
                         div()
@@ -5209,13 +5599,13 @@ pub fn render_viewport(
                     .into_any_element()
             } else {
                 let prompt_text = if is_dragging {
-                    "Release mouse to set bounds — Esc to cancel"
+                    i18n::t(lang, MsgKey::ViewportDrawPromptDragging)
                 } else if is_watcher {
-                    "Click & drag on the desktop to define a Visual Region Watcher"
+                    i18n::t(lang, MsgKey::ViewportDrawPromptWatcher)
                 } else if is_zone {
-                    "Click & drag on the desktop to define a Protected No-Click Zone"
+                    i18n::t(lang, MsgKey::ViewportDrawPromptZone)
                 } else {
-                    "Click & drag on the desktop to define a Saved Region"
+                    i18n::t(lang, MsgKey::ViewportDrawPromptRegion)
                 };
                 div()
                     .id("vp-draw-hud-prompt")
@@ -5262,6 +5652,7 @@ pub fn render_viewport(
                         div()
                             .id("vp-draw-cancel-hint")
                             .flex_none()
+                            .whitespace_nowrap()
                             .px(px(7.))
                             .py(px(2.))
                             .rounded(px(theme::RADIUS_SM))
@@ -5275,7 +5666,7 @@ pub fn render_viewport(
                                 cx.stop_propagation();
                                 this.cancel_viewport_draw(window, cx);
                             }))
-                            .child("Cancel (Esc)"),
+                            .child(i18n::t(lang, MsgKey::ViewportDrawCancelEsc)),
                     )
                     .into_any_element()
             };
@@ -5311,6 +5702,7 @@ pub fn render_viewport(
                     .justify_center()
                     .child(
                         div()
+                            .max_w(px((stage_w - 24.0).max(200.0)))
                             .px(px(11.))
                             .py(px(5.))
                             .rounded(px(theme::RADIUS_MD))
@@ -5319,7 +5711,9 @@ pub fn render_viewport(
                             .border_color(theme::signal_live_border())
                             .shadow_lg()
                             .flex()
+                            .flex_wrap()
                             .items_center()
+                            .justify_center()
                             .gap(px(6.))
                             .child(
                                 div()
@@ -5333,7 +5727,7 @@ pub fn render_viewport(
                                     .text_size(px(theme::TEXT_XS))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_primary())
-                                    .child("Relative Mouse Locked"),
+                                    .child(i18n::t(lang, MsgKey::CommonRelMouseLocked)),
                             )
                             .child(
                                 div()
@@ -5346,7 +5740,11 @@ pub fn render_viewport(
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(theme::TEXT_2XS))
                                     .text_color(theme::signal_live_text())
-                                    .child(format!("Press {esc_lbl} to release")),
+                                    .child(i18n::t_fmt(
+                                        lang,
+                                        MsgKey::CommonPressToRelease,
+                                        &[("chord", esc_lbl)],
+                                    )),
                             ),
                     ),
             )
@@ -5357,6 +5755,7 @@ pub fn render_viewport(
                 info,
                 is_connecting,
                 wb.active_session_quic_loss_delta(&info.id),
+                wb.resolved_language,
             );
             let fs_owner = crate::topbar::active_owner_label_for_session(wb, &info.id);
             let fs_rec = info
@@ -5383,9 +5782,9 @@ pub fn render_viewport(
                 let pinned = wb.fullscreen_pill_pinned;
                 let show_sidebar = wb.show_sidebar;
                 let scale_label = match wb.scale_mode {
-                    ScaleMode::Fit => "Fit",
-                    ScaleMode::Fill => "Fill",
-                    ScaleMode::Native => "1:1",
+                    ScaleMode::Fit => i18n::t(lang, MsgKey::ChromeScaleFit),
+                    ScaleMode::Fill => i18n::t(lang, MsgKey::ChromeScaleFill),
+                    ScaleMode::Native => i18n::t(lang, MsgKey::ChromeScaleNative),
                 };
                 let multi_mon_label = (info.remote_monitors.len() > 1).then(|| {
                     let cur_num = info
@@ -5394,7 +5793,13 @@ pub fn render_viewport(
                         .position(|m| m.index == info.active_monitor_index)
                         .map(|i| i + 1)
                         .unwrap_or(1);
-                    format!("Disp {}/{}", cur_num, info.remote_monitors.len())
+                    let cur_s = cur_num.to_string();
+                    let tot_s = info.remote_monitors.len().to_string();
+                    i18n::t_fmt(
+                        lang,
+                        MsgKey::ViewportFsDispProgress,
+                        &[("current", cur_s.as_str()), ("total", tot_s.as_str())],
+                    )
                 });
 
                 let is_draw_dragging = wb.is_viewport_draw_dragging();
@@ -5510,6 +5915,7 @@ pub fn render_viewport(
                                                 div()
                                                     .id("fsp-takeover")
                                                     .flex_none()
+                                                    .whitespace_nowrap()
                                                     .h(px(22.))
                                                     .px(px(7.))
                                                     .rounded(px(theme::RADIUS_SM))
@@ -5528,7 +5934,7 @@ pub fn render_viewport(
                                                         cx.stop_propagation();
                                                         this.take_over_session(&fs_sid_takeover, cx);
                                                     }))
-                                                    .child("Take over · Esc"),
+                                                    .child(i18n::t(lang, MsgKey::ChromeTakeoverEsc)),
                                             )
                                         })
                                         .when_some(fs_rec.clone(), |pill, hms| {
@@ -5569,6 +5975,7 @@ pub fn render_viewport(
                                             div()
                                                 .id("fsp-grab")
                                                 .flex_none()
+                                                .whitespace_nowrap()
                                                 .h(px(22.))
                                                 .px(px(7.))
                                                 .rounded(px(theme::RADIUS_SM))
@@ -5598,12 +6005,16 @@ pub fn render_viewport(
                                                 })
                                                 .tooltip(move |window, cx| {
                                                     Tooltip::new(if grab_on {
-                                                        format!(
-                                                            "Keyboard Grab active — release with {esc_full} or click"
+                                                        i18n::t_fmt(
+                                                            lang,
+                                                            MsgKey::ViewportFsGrabActiveTip,
+                                                            &[("chord", esc_full)],
                                                         )
                                                     } else {
-                                                        format!(
-                                                            "Grab All Keys (Alt+Tab, Win+*) — escape with {esc_full}"
+                                                        i18n::t_fmt(
+                                                            lang,
+                                                            MsgKey::ViewportFsGrabInactiveTip,
+                                                            &[("chord", esc_full)],
                                                         )
                                                     })
                                                     .build(window, cx)
@@ -5635,9 +6046,9 @@ pub fn render_viewport(
                                                             theme::text_secondary()
                                                         })
                                                         .child(if grab_on {
-                                                            "Grabbed"
+                                                            i18n::t(lang, MsgKey::CommonGrabbed)
                                                         } else {
-                                                            "Grab"
+                                                            i18n::t(lang, MsgKey::CommonGrab)
                                                         }),
                                                 )
                                                 .when(show_esc_badge, |btn| {
@@ -5659,6 +6070,7 @@ pub fn render_viewport(
                                                 div()
                                                     .id("fsp-rel-mouse")
                                                     .flex_none()
+                                                    .whitespace_nowrap()
                                                     .h(px(22.))
                                                     .px(px(7.))
                                                     .rounded(px(theme::RADIUS_SM))
@@ -5686,11 +6098,23 @@ pub fn render_viewport(
                                                     })
                                                     .tooltip(move |window, cx| {
                                                         Tooltip::new(if !rel_supported {
-                                                            "Relative Mouse Lock requires VersyxDesk-Host v0.1.26+".to_string()
+                                                            i18n::t(
+                                                                lang,
+                                                                MsgKey::CommonRelMouseRequiresHost,
+                                                            )
+                                                            .into_owned()
                                                         } else if rel_locked {
-                                                            format!("Relative Mouse Locked — press {esc_rel} to release")
+                                                            i18n::t_fmt(
+                                                                lang,
+                                                                MsgKey::ViewportFsRelLockedTip,
+                                                                &[("chord", esc_rel)],
+                                                            )
                                                         } else {
-                                                            format!("Lock Relative Mouse for 3D / CAD apps (Escape: {esc_rel})")
+                                                            i18n::t_fmt(
+                                                                lang,
+                                                                MsgKey::ViewportFsRelUnlockedTip,
+                                                                &[("chord", esc_rel)],
+                                                            )
                                                         })
                                                         .build(window, cx)
                                                     })
@@ -5721,9 +6145,15 @@ pub fn render_viewport(
                                                                 theme::text_dim()
                                                             })
                                                             .child(if rel_locked {
-                                                                "Rel Locked"
+                                                                i18n::t(
+                                                                    lang,
+                                                                    MsgKey::CommonRelLocked,
+                                                                )
                                                             } else {
-                                                                "Rel Mouse"
+                                                                i18n::t(
+                                                                    lang,
+                                                                    MsgKey::CommonRelMouse,
+                                                                )
                                                             }),
                                                     ),
                                             )
@@ -5734,6 +6164,7 @@ pub fn render_viewport(
                                                 div()
                                                     .id("fsp-monitor")
                                                     .flex_none()
+                                                    .whitespace_nowrap()
                                                     .h(px(22.))
                                                     .px(px(7.))
                                                     .rounded(px(theme::RADIUS_SM))
@@ -5750,9 +6181,13 @@ pub fn render_viewport(
                                                         s.bg(theme::bg_pill_hover())
                                                             .text_color(theme::text_white())
                                                     })
-                                                    .tooltip(|window, cx| {
+                                                    .tooltip(move |window, cx| {
                                                         Tooltip::new(
-                                                            "Switch active remote monitor",
+                                                            i18n::t(
+                                                                lang,
+                                                                MsgKey::ViewportFsSwitchMonitorTip,
+                                                            )
+                                                            .into_owned(),
                                                         )
                                                         .build(window, cx)
                                                     })
@@ -5768,6 +6203,7 @@ pub fn render_viewport(
                                             div()
                                                 .id("fsp-scale")
                                                 .flex_none()
+                                                .whitespace_nowrap()
                                                 .h(px(22.))
                                                 .px(px(7.))
                                                 .rounded(px(theme::RADIUS_SM))
@@ -5784,9 +6220,15 @@ pub fn render_viewport(
                                                     s.bg(theme::bg_pill_hover())
                                                         .text_color(theme::text_white())
                                                 })
-                                                .tooltip(|window, cx| {
-                                                    Tooltip::new("Toggle Fit / Fill scaling")
-                                                        .build(window, cx)
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(
+                                                        i18n::t(
+                                                            lang,
+                                                            MsgKey::ViewportFsToggleScaleTip,
+                                                        )
+                                                        .into_owned(),
+                                                    )
+                                                    .build(window, cx)
                                                 })
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     cx.stop_propagation();
@@ -5821,11 +6263,20 @@ pub fn render_viewport(
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(theme::bg_hover()))
                                                 .tooltip(move |window, cx| {
-                                                    Tooltip::new(if show_sidebar {
-                                                        "Hide AI sidebar"
-                                                    } else {
-                                                        "Show AI sidebar"
-                                                    })
+                                                    Tooltip::new(
+                                                        if show_sidebar {
+                                                            i18n::t(
+                                                                lang,
+                                                                MsgKey::ViewportFsHideSidebarTip,
+                                                            )
+                                                        } else {
+                                                            i18n::t(
+                                                                lang,
+                                                                MsgKey::ViewportFsShowSidebarTip,
+                                                            )
+                                                        }
+                                                        .into_owned(),
+                                                    )
                                                     .build(window, cx)
                                                 })
                                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -5867,11 +6318,17 @@ pub fn render_viewport(
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(theme::bg_hover()))
                                                 .tooltip(move |window, cx| {
-                                                    Tooltip::new(if pinned {
-                                                        "Unpin floating toolbar (auto-hide)"
-                                                    } else {
-                                                        "Pin floating toolbar"
-                                                    })
+                                                    Tooltip::new(
+                                                        if pinned {
+                                                            i18n::t(
+                                                                lang,
+                                                                MsgKey::ViewportFsUnpinTip,
+                                                            )
+                                                        } else {
+                                                            i18n::t(lang, MsgKey::ViewportFsPinTip)
+                                                        }
+                                                        .into_owned(),
+                                                    )
                                                     .build(window, cx)
                                                 })
                                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -5897,6 +6354,7 @@ pub fn render_viewport(
                                             div()
                                                 .id("fsp-exit")
                                                 .flex_none()
+                                                .whitespace_nowrap()
                                                 .h(px(22.))
                                                 .px(px(7.))
                                                 .rounded(px(theme::RADIUS_SM))
@@ -5919,7 +6377,7 @@ pub fn render_viewport(
                                                     this.toggle_fullscreen_mode(window, cx);
                                                 }))
                                                 .child(Icon::new(IconName::Minimize).size(px(11.)))
-                                                .child("Exit"),
+                                                .child(i18n::t(lang, MsgKey::CommonExit)),
                                         ),
                                 ),
                         ),
@@ -5941,6 +6399,9 @@ pub fn render_viewport(
                         .child(
                             div()
                                 .id("vp-fullscreen-compact-strip")
+                                .max_w(px((stage_w - 16.0).max(240.0)))
+                                .min_w_0()
+                                .overflow_hidden()
                                 .occlude()
                                 .h(px(24.))
                                 .px(px(8.))
@@ -5968,6 +6429,7 @@ pub fn render_viewport(
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .max_w(px(136.))
                                         .truncate()
                                         .text_size(px(11.))
@@ -5978,6 +6440,8 @@ pub fn render_viewport(
                                 .when(fs_health.is_alert, |strip| {
                                     strip.child(
                                         div()
+                                            .flex_none()
+                                            .whitespace_nowrap()
                                             .font_family(theme::MONO_FONT)
                                             .text_size(px(10.5))
                                             .text_color(theme::chrome_status_warning())
@@ -5988,6 +6452,8 @@ pub fn render_viewport(
                                     strip
                                         .child(
                                             div()
+                                                .flex_none()
+                                                .whitespace_nowrap()
                                                 .text_size(px(11.))
                                                 .text_color(theme::chrome_status_positive())
                                                 .child(owner),
@@ -5995,6 +6461,8 @@ pub fn render_viewport(
                                         .child(
                                             div()
                                                 .id("fsp-compact-takeover")
+                                                .flex_none()
+                                                .whitespace_nowrap()
                                                 .px(px(6.))
                                                 .py(px(1.))
                                                 .rounded(px(theme::RADIUS_XS))
@@ -6010,17 +6478,20 @@ pub fn render_viewport(
                                                         cx,
                                                     );
                                                 }))
-                                                .child("Take over · Esc"),
+                                                .child(i18n::t(lang, MsgKey::ChromeTakeoverEsc)),
                                         )
                                 })
                                 .when_some(fs_rec, |strip, hms| {
                                     strip.child(
                                         div()
+                                            .flex_none()
+                                            .whitespace_nowrap()
                                             .flex()
                                             .items_center()
                                             .gap(px(4.))
                                             .child(
                                                 div()
+                                                    .flex_none()
                                                     .size(px(5.5))
                                                     .rounded_full()
                                                     .bg(theme::chrome_status_stop()),
@@ -6037,6 +6508,8 @@ pub fn render_viewport(
                                 .child(
                                     div()
                                         .id("fsp-compact-exit")
+                                        .flex_none()
+                                        .whitespace_nowrap()
                                         .px(px(5.))
                                         .py(px(1.))
                                         .rounded(px(theme::RADIUS_XS))
@@ -6051,7 +6524,7 @@ pub fn render_viewport(
                                             cx.stop_propagation();
                                             this.toggle_fullscreen_mode(window, cx);
                                         }))
-                                        .child("Exit (F11)"),
+                                        .child(i18n::t(lang, MsgKey::ViewportFsExitF11)),
                                 ),
                         ),
                 )
@@ -6103,6 +6576,8 @@ pub fn render_viewport(
                             .child(
                                 div()
                                     .id("vp-annot-tool-laser")
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .h(px(24.))
                                     .px(px(8.))
                                     .rounded(px(theme::RADIUS_XS))
@@ -6133,11 +6608,13 @@ pub fn render_viewport(
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_annotation_tool(AnnotationToolMode::Laser, cx);
                                     }))
-                                    .child("Laser"),
+                                    .child(i18n::t(lang, MsgKey::ViewportAnnotLaser)),
                             )
                             .child(
                                 div()
                                     .id("vp-annot-tool-draw")
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .h(px(24.))
                                     .px(px(8.))
                                     .rounded(px(theme::RADIUS_XS))
@@ -6168,13 +6645,25 @@ pub fn render_viewport(
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_annotation_tool(AnnotationToolMode::Draw, cx);
                                     }))
-                                    .child("Draw"),
+                                    .child(i18n::t(lang, MsgKey::ViewportAnnotDraw)),
                             )
                             .child(div().w(px(1.)).h(px(14.)).bg(theme::border_hairline()))
                             .children(ANNOTATION_COLOR_PRESETS.iter().enumerate().map(
                                 |(idx, &(rgb, label))| {
                                     let selected = cur_color == rgb;
-                                    let tip: SharedString = format!("Color: {label}").into();
+                                    let color_name: std::borrow::Cow<'static, str> = match label {
+                                        "Red" => i18n::t(lang, MsgKey::ColorRed),
+                                        "Amber" => i18n::t(lang, MsgKey::ViewportAnnotColorAmber),
+                                        "Sky" => i18n::t(lang, MsgKey::ViewportAnnotColorSky),
+                                        "Green" => i18n::t(lang, MsgKey::ColorGreen),
+                                        other => std::borrow::Cow::Borrowed(other),
+                                    };
+                                    let tip: SharedString = i18n::t_fmt(
+                                        lang,
+                                        MsgKey::ViewportAnnotColorTip,
+                                        &[("color", color_name.as_ref())],
+                                    )
+                                    .into();
                                     div()
                                         .id(("vp-annot-color", idx))
                                         .size(px(20.))
@@ -6207,6 +6696,8 @@ pub fn render_viewport(
                             .child(
                                 div()
                                     .id("vp-annot-clear")
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .h(px(24.))
                                     .px(px(8.))
                                     .rounded(px(theme::RADIUS_XS))
@@ -6223,11 +6714,13 @@ pub fn render_viewport(
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.clear_annotations(cx);
                                     }))
-                                    .child("Clear"),
+                                    .child(i18n::t(lang, MsgKey::CommonClear)),
                             )
                             .child(
                                 div()
                                     .id("vp-annot-done")
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .h(px(24.))
                                     .px(px(8.))
                                     .rounded(px(theme::RADIUS_XS))
@@ -6244,7 +6737,7 @@ pub fn render_viewport(
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.exit_annotation_mode(window, cx);
                                     }))
-                                    .child("Done (Esc)"),
+                                    .child(i18n::t(lang, MsgKey::ViewportAnnotDoneEsc)),
                             ),
                     ),
             )
@@ -6345,7 +6838,11 @@ pub fn render_viewport(
                                                 .text_size(px(theme::TEXT_SM))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(theme::text_white())
-                                                .child(format!("Host Chat · {host_label}")),
+                                                .child(i18n::t_fmt(
+                                                    lang,
+                                                    MsgKey::ViewportChatTitle,
+                                                    &[("host", host_label.as_str())],
+                                                )),
                                         )
                                         .child(
                                             div()
@@ -6354,9 +6851,15 @@ pub fn render_viewport(
                                                 .text_size(px(theme::TEXT_2XS))
                                                 .text_color(theme::text_dim())
                                                 .child(if chat_allowed {
-                                                    "Ephemeral attended support · never saved to disk"
+                                                    i18n::t(
+                                                        lang,
+                                                        MsgKey::ViewportChatSubtitleAllowed,
+                                                    )
                                                 } else {
-                                                    "Disabled on remote host"
+                                                    i18n::t(
+                                                        lang,
+                                                        MsgKey::ViewportChatSubtitleDisabled,
+                                                    )
                                                 }),
                                         ),
                                 )
@@ -6414,15 +6917,20 @@ pub fn render_viewport(
                                                         .text_size(px(theme::TEXT_XS))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(theme::text_secondary())
-                                                        .child("No messages yet"),
+                                                        .child(i18n::t(
+                                                            lang,
+                                                            MsgKey::ViewportChatEmptyTitle,
+                                                        )),
                                                 )
                                                 .child(
                                                     div()
+                                                        .text_center()
                                                         .text_size(px(theme::TEXT_2XS))
                                                         .text_color(theme::text_dim())
-                                                        .child(
-                                                            "Messages appear in the remote Host Card Chat tab.",
-                                                        ),
+                                                        .child(i18n::t(
+                                                            lang,
+                                                            MsgKey::ViewportChatEmptyHint,
+                                                        )),
                                                 )
                                                 .into_any_element()
                                         } else {
@@ -6463,9 +6971,11 @@ pub fn render_viewport(
                                                             m.timestamp_ms,
                                                         )
                                                         .map(|dt| {
-                                                            dt.with_timezone(&chrono::Local)
-                                                                .format("%H:%M")
-                                                                .to_string()
+                                                            i18n::format_time_hm(
+                                                                lang.locale,
+                                                                dt.with_timezone(&chrono::Local)
+                                                                    .time(),
+                                                            )
                                                         })
                                                         .unwrap_or_default();
                                                     div()
@@ -6527,11 +7037,17 @@ pub fn render_viewport(
                                                                                 )
                                                                                 .child(
                                                                                     if is_system {
-                                                                                        "Host Notice"
-                                                                                            .to_string()
+                                                                                        i18n::t(
+                                                                                            lang,
+                                                                                            MsgKey::ViewportChatHostNotice,
+                                                                                        )
+                                                                                        .into_owned()
                                                                                     } else if is_own_client {
-                                                                                        "You"
-                                                                                            .to_string()
+                                                                                        i18n::t(
+                                                                                            lang,
+                                                                                            MsgKey::ViewportChatYou,
+                                                                                        )
+                                                                                        .into_owned()
                                                                                     } else {
                                                                                         m.sender_name
                                                                                     },
@@ -6625,6 +7141,7 @@ pub fn render_viewport(
                                     div()
                                         .id("vp-support-chat-send")
                                         .flex_none()
+                                        .whitespace_nowrap()
                                         .h(px(28.))
                                         .px(px(10.))
                                         .rounded(px(theme::RADIUS_SM))
@@ -6659,7 +7176,7 @@ pub fn render_viewport(
                                                     this.send_support_chat_message(window, cx);
                                                 }))
                                         })
-                                        .child("Send"),
+                                        .child(i18n::t(lang, MsgKey::CommonSend)),
                                 ),
                         ),
                 )
@@ -6684,6 +7201,7 @@ fn render_side_by_side_stage(
     _window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
+    let lang = wb.resolved_language;
     let monitors: Vec<MonitorInfo> = wb
         .side_by_side_monitors
         .iter()
@@ -6833,7 +7351,20 @@ fn render_side_by_side_stage(
                                     .text_size(px(theme::TEXT_2XS))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_primary())
-                                    .child(format!("Display {} · {rw}×{rh}", mon_idx + 1)),
+                                    .child({
+                                        let n_s = (mon_idx + 1).to_string();
+                                        let w_s = rw.to_string();
+                                        let h_s = rh.to_string();
+                                        i18n::t_fmt(
+                                            lang,
+                                            MsgKey::CommonDisplayNumRes,
+                                            &[
+                                                ("num", n_s.as_str()),
+                                                ("width", w_s.as_str()),
+                                                ("height", h_s.as_str()),
+                                            ],
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -6862,7 +7393,7 @@ fn render_side_by_side_stage(
                                         cx.stop_propagation();
                                         this.focus_single_monitor(mon_idx, window, cx);
                                     }))
-                                    .child("Focus"),
+                                    .child(i18n::t(lang, MsgKey::ViewportSbsFocus)),
                             )
                             .child(
                                 div()
@@ -6887,11 +7418,14 @@ fn render_side_by_side_stage(
                                         s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
                                     })
                                     .tooltip(move |window, cx| {
-                                        Tooltip::new(if is_popped {
-                                            "Focus pop-out window"
-                                        } else {
-                                            "Pop out display into its own window"
-                                        })
+                                        Tooltip::new(
+                                            if is_popped {
+                                                i18n::t(lang, MsgKey::ViewportSbsFocusPopoutTip)
+                                            } else {
+                                                i18n::t(lang, MsgKey::ViewportSbsPopoutTip)
+                                            }
+                                            .into_owned(),
+                                        )
                                         .build(window, cx)
                                     })
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -6952,12 +7486,15 @@ fn render_side_by_side_stage(
                                     rh,
                                     draw_w,
                                     draw_h,
+                                    lang,
                                 ),
                                 |b, ws| b.child(ws),
                             )
                             .when_some(
                                 ghost_preview.and_then(|preview| {
-                                    render_ghost_spatial_overlay(preview, rw, rh, draw_w, draw_h)
+                                    render_ghost_spatial_overlay(
+                                        preview, rw, rh, draw_w, draw_h, lang,
+                                    )
                                 }),
                                 |b, spatial| b.child(spatial),
                             )
@@ -7400,21 +7937,38 @@ fn render_side_by_side_stage(
                 .justify_between()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(div().size(px(6.)).rounded_full().bg(theme::signal_live()))
                         .child(
                             div()
+                                .flex_none()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(theme::signal_live()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_2XS))
                                 .text_color(theme::text_secondary())
-                                .child(format!("SIDE-BY-SIDE · {mon_count} DISPLAYS STREAMING")),
+                                .child(i18n::t_plural(
+                                    lang,
+                                    MsgKey::ViewportSbsStreaming,
+                                    mon_count as u64,
+                                    &[],
+                                )),
                         ),
                 )
                 .child(
                     div()
                         .id("sbs-exit")
+                        .flex_none()
+                        .whitespace_nowrap()
                         .px(px(7.))
                         .py(px(2.))
                         .rounded(px(theme::RADIUS_XS))
@@ -7429,7 +7983,7 @@ fn render_side_by_side_stage(
                             this.restore_viewport_focus_if_unblocked(window, cx);
                             cx.notify();
                         }))
-                        .child("Exit Side-by-Side"),
+                        .child(i18n::t(lang, MsgKey::ViewportSbsExit)),
                 ),
         )
         .child(
@@ -8003,7 +8557,7 @@ mod tests {
         if let Some(DesktopAction::TypeText { ref text, .. }) = preview_long.action {
             let formatted =
                 format_ghost_preview_text(text, preview_long.meta.truncated_text_chars);
-            assert!(formatted.ends_with("… (+10000 chars)"));
+            assert!(formatted.ends_with("… (+10,000 chars)"));
         } else {
             panic!("expected TypeText");
         }
@@ -8528,5 +9082,39 @@ mod tests {
         };
         let (_, txt_bidi) = format_viewport_lease_hud(2, Some(&bidi_lease)).unwrap();
         assert_eq!(txt_bidi, "2 Agents · Agent [LEASE]");
+    }
+
+    #[test]
+    fn localized_viewport_formatters_expand_cleanly_under_pseudo_locale() {
+        let pseudo = ResolvedLanguage::pseudo();
+
+        let src = format_ghost_source_badge_localized(
+            GhostActionSource::CoPilot,
+            Some("Agent 2"),
+            pseudo,
+        );
+        assert!(src.contains("Agent 2") && src.contains('['));
+        assert_eq!(
+            format_ghost_source_badge_localized(GhostActionSource::ExternalMcp, None, pseudo),
+            "MCP"
+        );
+
+        let (_, lease_par) = format_viewport_lease_hud_localized(2, None, pseudo).unwrap();
+        assert!(lease_par.contains('2') && lease_par.contains('['));
+
+        let trunc_one = format_ghost_preview_text_localized("hello", Some(1), ResolvedLanguage::ENGLISH);
+        assert_eq!(trunc_one, "hello… (+1 char)");
+        let trunc_many = format_ghost_preview_text_localized("hello", Some(4), pseudo);
+        assert!(trunc_many.starts_with("hello[") && trunc_many.contains('4'));
+
+        let scroll_up = format_ghost_scroll_tag_localized(-120, pseudo);
+        assert!(scroll_up.contains("120") && scroll_up.contains('['));
+        let scroll_zero = format_ghost_scroll_tag_localized(0, pseudo);
+        assert!(scroll_zero.contains('['));
+
+        let retry = format_reconnect_countdown_localized(5_000, 1_500, false, pseudo);
+        assert!(retry.contains('4') && retry.contains('['));
+        let conn = format_reconnect_countdown_localized(5_000, 1_500, true, pseudo);
+        assert!(conn.contains('['));
     }
 }

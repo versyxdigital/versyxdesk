@@ -7,7 +7,7 @@
   "lang.picker.pseudo_badge": "QA",
   "lang.picker.live_reload_hint": "Działa od razu · Bez restartu",
   "lang.picker.preview_hint": "Tryb podglądu: wszystkie 12 systemów pisma",
-  "lang.picker.host_service_upgrade_hint": "Zaktualizuj usługę SYSTEM Hosta do v0.1.38+, aby zapisać język",
+  "lang.picker.host_service_upgrade_hint": "Zaktualizuj usługę SYSTEM Hosta do v0.2.0+, aby zapisać język",
   "lang.picker.toast_updated": "Ustawiono język interfejsu: {language}",
   "lang.picker.toast_save_failed": "Nie udało się zapisać ustawienia języka: {error}",
   "lang.palette.open_title": "Zmień język interfejsu",

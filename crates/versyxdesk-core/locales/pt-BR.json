@@ -7,7 +7,7 @@
   "lang.picker.pseudo_badge": "QA",
   "lang.picker.live_reload_hint": "Aplica imediatamente · Sem reiniciar",
   "lang.picker.preview_hint": "Modo prévia: todos os 12 scripts ativos",
-  "lang.picker.host_service_upgrade_hint": "Atualize o serviço SYSTEM do Host para v0.1.38+ para salvar o idioma",
+  "lang.picker.host_service_upgrade_hint": "Atualize o serviço SYSTEM do Host para v0.2.0+ para salvar o idioma",
   "lang.picker.toast_updated": "Idioma de exibição definido para {language}",
   "lang.picker.toast_save_failed": "Falha ao salvar a preferência de idioma: {error}",
   "lang.palette.open_title": "Alterar idioma de exibição",

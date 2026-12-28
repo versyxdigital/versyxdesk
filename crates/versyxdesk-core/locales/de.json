@@ -7,7 +7,7 @@
   "lang.picker.pseudo_badge": "QA",
   "lang.picker.live_reload_hint": "Sofort wirksam · Kein Neustart erforderlich",
   "lang.picker.preview_hint": "Vorschaumodus: alle 12 Schriftsysteme aktiviert",
-  "lang.picker.host_service_upgrade_hint": "Host-SYSTEM-Dienst auf v0.1.38+ aktualisieren, um Sprache zu speichern",
+  "lang.picker.host_service_upgrade_hint": "Host-SYSTEM-Dienst auf v0.2.0+ aktualisieren, um Sprache zu speichern",
   "lang.picker.toast_updated": "Anzeigesprache auf {language} eingestellt",
   "lang.picker.toast_save_failed": "Spracheinstellung konnte nicht gespeichert werden: {error}",
   "lang.palette.open_title": "Anzeigesprache ändern",

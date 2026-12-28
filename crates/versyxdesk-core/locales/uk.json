@@ -7,7 +7,7 @@
   "lang.picker.pseudo_badge": "QA",
   "lang.picker.live_reload_hint": "Застосовується миттєво · Без перезапуску",
   "lang.picker.preview_hint": "Режим перегляду: увімкнено всі 12 писемностей",
-  "lang.picker.host_service_upgrade_hint": "Оновіть службу SYSTEM Хоста до v0.1.38+, щоб зберегти мову",
+  "lang.picker.host_service_upgrade_hint": "Оновіть службу SYSTEM Хоста до v0.2.0+, щоб зберегти мову",
   "lang.picker.toast_updated": "Встановлено мову інтерфейсу: {language}",
   "lang.picker.toast_save_failed": "Не вдалося зберегти налаштування мови: {error}",
   "lang.palette.open_title": "Змінити мову інтерфейсу",

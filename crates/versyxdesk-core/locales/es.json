@@ -7,7 +7,7 @@
   "lang.picker.pseudo_badge": "QA",
   "lang.picker.live_reload_hint": "Se aplica al instante · No requiere reinicio",
   "lang.picker.preview_hint": "Vista previa: los 12 sistemas de escritura activos",
-  "lang.picker.host_service_upgrade_hint": "Actualiza el servicio SYSTEM del Host a v0.1.38+ para guardar el idioma",
+  "lang.picker.host_service_upgrade_hint": "Actualiza el servicio SYSTEM del Host a v0.2.0+ para guardar el idioma",
   "lang.picker.toast_updated": "Idioma de visualización cambiado a {language}",
   "lang.picker.toast_save_failed": "No se pudo guardar la preferencia de idioma: {error}",
   "lang.palette.open_title": "Cambiar idioma de visualización",

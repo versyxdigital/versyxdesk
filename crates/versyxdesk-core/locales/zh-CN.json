@@ -7,7 +7,7 @@
   "lang.picker.pseudo_badge": "QA",
   "lang.picker.live_reload_hint": "立即生效 · 无需重启",
   "lang.picker.preview_hint": "预览模式：已启用全部 12 种文字",
-  "lang.picker.host_service_upgrade_hint": "将主机 SYSTEM 服务更新至 v0.1.38+ 即可保存语言设置",
+  "lang.picker.host_service_upgrade_hint": "将主机 SYSTEM 服务更新至 v0.2.0+ 即可保存语言设置",
   "lang.picker.toast_updated": "显示语言已设为 {language}",
   "lang.picker.toast_save_failed": "保存语言偏好设置失败：{error}",
   "lang.palette.open_title": "更改显示语言",

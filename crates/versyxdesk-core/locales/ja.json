@@ -7,7 +7,7 @@
   "lang.picker.pseudo_badge": "QA",
   "lang.picker.live_reload_hint": "即時適用・再起動不要",
   "lang.picker.preview_hint": "プレビューモード：全12スクリプト有効",
-  "lang.picker.host_service_upgrade_hint": "言語設定を保存するには、ホストの SYSTEM サービスを v0.1.38 以降に更新してください",
+  "lang.picker.host_service_upgrade_hint": "言語設定を保存するには、ホストの SYSTEM サービスを v0.2.0 以降に更新してください",
   "lang.picker.toast_updated": "表示言語を「{language}」に設定しました",
   "lang.picker.toast_save_failed": "言語設定の保存に失敗しました：{error}",
   "lang.palette.open_title": "表示言語を変更",

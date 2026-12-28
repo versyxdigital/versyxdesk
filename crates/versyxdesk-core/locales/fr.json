@@ -7,7 +7,7 @@
   "lang.picker.pseudo_badge": "QA",
   "lang.picker.live_reload_hint": "Effet immédiat · Aucun redémarrage requis",
   "lang.picker.preview_hint": "Mode aperçu : les 12 écritures sont activées",
-  "lang.picker.host_service_upgrade_hint": "Mettez à jour le service SYSTEM de l’Hôte vers v0.1.38+ pour enregistrer la langue",
+  "lang.picker.host_service_upgrade_hint": "Mettez à jour le service SYSTEM de l’Hôte vers v0.2.0+ pour enregistrer la langue",
   "lang.picker.toast_updated": "Langue d’affichage définie sur {language}",
   "lang.picker.toast_save_failed": "Échec de l’enregistrement de la langue : {error}",
   "lang.palette.open_title": "Changer la langue d’affichage",

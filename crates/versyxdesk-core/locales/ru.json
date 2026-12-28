@@ -7,7 +7,7 @@
   "lang.picker.pseudo_badge": "QA",
   "lang.picker.live_reload_hint": "Применяется сразу · Перезапуск не требуется",
   "lang.picker.preview_hint": "Режим предпросмотра: включены все 12 письменностей",
-  "lang.picker.host_service_upgrade_hint": "Обновите службу SYSTEM хоста до v0.1.38+, чтобы сохранить язык",
+  "lang.picker.host_service_upgrade_hint": "Обновите службу SYSTEM хоста до v0.2.0+, чтобы сохранить язык",
   "lang.picker.toast_updated": "Язык интерфейса изменён: {language}",
   "lang.picker.toast_save_failed": "Не удалось сохранить выбор языка: {error}",
   "lang.palette.open_title": "Изменить язык интерфейса",

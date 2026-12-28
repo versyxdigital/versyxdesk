@@ -7,7 +7,7 @@
   "lang.picker.pseudo_badge": "QA",
   "lang.picker.live_reload_hint": "즉시 적용 · 재시작 불필요",
   "lang.picker.preview_hint": "미리 보기 모드: 12개 문자 체계 모두 활성화",
-  "lang.picker.host_service_upgrade_hint": "언어를 저장하려면 호스트 SYSTEM 서비스를 v0.1.38 이상으로 업데이트하세요",
+  "lang.picker.host_service_upgrade_hint": "언어를 저장하려면 호스트 SYSTEM 서비스를 v0.2.0 이상으로 업데이트하세요",
   "lang.picker.toast_updated": "표시 언어가 변경되었습니다: {language}",
   "lang.picker.toast_save_failed": "언어 설정을 저장하지 못했습니다: {error}",
   "lang.palette.open_title": "표시 언어 변경",

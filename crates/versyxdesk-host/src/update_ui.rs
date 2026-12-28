@@ -482,7 +482,7 @@ pub fn service_lacks_m16_ipc(
     SemVer::parse(snapshot_host_version).is_none_or(|v| v < min_ver)
 }
 
-/// Returns `true` when the Host Card is talking to an older `SYSTEM` service (`< 0.1.38`) that
+/// Returns `true` when the Host Card is talking to an older `SYSTEM` service (`< 0.2.0`) that
 /// does not yet support Milestone 21 `SetLanguage` Named Pipe IPC.
 pub fn service_lacks_m21_ipc(
     is_remote: bool,
@@ -502,8 +502,8 @@ pub fn service_lacks_m21_ipc(
     }
     let min_ver = SemVer {
         major: 0,
-        minor: 1,
-        patch: 38,
+        minor: 2,
+        patch: 0,
         pre: Vec::new(),
     };
     SemVer::parse(snapshot_host_version).is_none_or(|v| v < min_ver)
@@ -3180,15 +3180,16 @@ mod tests {
     }
 
     #[test]
-    fn service_lacks_m21_ipc_gates_only_pre_0_1_38_mismatched_services() {
-        assert!(!service_lacks_m21_ipc(false, true, "0.1.37", "0.1.38"));
-        assert!(!service_lacks_m21_ipc(true, false, "0.1.37", "0.1.38"));
+    fn service_lacks_m21_ipc_gates_only_pre_0_2_0_mismatched_services() {
+        assert!(!service_lacks_m21_ipc(false, true, "0.1.37", "0.2.0"));
+        assert!(!service_lacks_m21_ipc(true, false, "0.1.37", "0.2.0"));
         assert!(!service_lacks_m21_ipc(true, true, "0.1.37", "0.1.37"));
-        assert!(service_lacks_m21_ipc(true, true, "", "0.1.38"));
-        assert!(service_lacks_m21_ipc(true, true, "0.1.37", "0.1.38"));
+        assert!(service_lacks_m21_ipc(true, true, "", "0.2.0"));
         assert!(service_lacks_m21_ipc(true, true, "0.1.37", "0.2.0"));
-        assert!(!service_lacks_m21_ipc(true, true, "0.1.38", "0.2.0"));
-        assert!(!service_lacks_m21_ipc(true, true, "0.1.38", "0.1.38"));
+        assert!(service_lacks_m21_ipc(true, true, "0.1.38", "0.2.0"));
+        assert!(service_lacks_m21_ipc(true, true, "0.1.37", "0.2.1"));
+        assert!(!service_lacks_m21_ipc(true, true, "0.2.0", "0.2.1"));
+        assert!(!service_lacks_m21_ipc(true, true, "0.2.0", "0.2.0"));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::assets::VersyxIcon;
-use crate::state::{HelpDrawerTab, McpVerifyState, VersyxDeskWorkbench};
+use crate::state::{HelpDrawerTab, HelpLicenseSection, McpVerifyState, VersyxDeskWorkbench};
 use crate::theme;
 use crate::topbar::commands::HELP_GUIDES_URL;
 use gpui::{
@@ -21,6 +21,7 @@ use versyxdesk_core::updater::DEFAULT_RELEASES_PAGE_URL;
 const GITHUB_REPO_URL: &str = "https://github.com/versyxdigital/versyxdesk";
 const AGENT_API_DOCS_URL: &str =
     "https://github.com/versyxdigital/versyxdesk/blob/main/docs/AGENT-API.md";
+const OPTION_EXT_SOURCE_URL: &str = "https://github.com/soc/option-ext";
 
 pub fn render_help_drawer(
     wb: &VersyxDeskWorkbench,
@@ -33,11 +34,12 @@ pub fn render_help_drawer(
 
     let current_ver = versyxdesk_core::core_version();
     let active_tab = wb.help_drawer_tab;
-    let tabs: [(HelpDrawerTab, &str); 4] = [
+    let tabs: [(HelpDrawerTab, &str); 5] = [
         (HelpDrawerTab::About, "About"),
         (HelpDrawerTab::Shortcuts, "Shortcuts"),
         (HelpDrawerTab::McpSetup, "MCP Setup"),
         (HelpDrawerTab::Diagnostics, "Diagnostics"),
+        (HelpDrawerTab::Licenses, "Licenses"),
     ];
 
     let tab_body = match active_tab {
@@ -45,6 +47,7 @@ pub fn render_help_drawer(
         HelpDrawerTab::Shortcuts => render_shortcuts_tab(wb),
         HelpDrawerTab::McpSetup => render_mcp_setup_tab(wb, cx),
         HelpDrawerTab::Diagnostics => render_diagnostics_tab(wb, cx),
+        HelpDrawerTab::Licenses => render_licenses_tab(wb, cx),
     };
 
     Some(
@@ -209,6 +212,8 @@ pub fn render_help_drawer(
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
                                                 .text_size(px(theme::TEXT_XS))
                                                 .font_weight(if is_active {
                                                     FontWeight::SEMIBOLD
@@ -536,7 +541,33 @@ fn render_about_tab(
                     "Agent & MCP Docs",
                     AGENT_API_DOCS_URL,
                     cx,
-                )),
+                ))
+                .child(
+                    div()
+                        .id("help-about-open-licenses")
+                        .h(px(30.))
+                        .px(px(10.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::bg_pill())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(theme::TEXT_XS))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_secondary())
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(theme::bg_pill_hover())
+                                .border_color(theme::border_strong())
+                                .text_color(theme::text_white())
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.select_help_drawer_tab(HelpDrawerTab::Licenses, cx);
+                        }))
+                        .child("Open Source Licenses"),
+                ),
         ))
         .into_any_element()
 }
@@ -1312,6 +1343,267 @@ fn diag_stat_tile(label: &str, value: String) -> impl IntoElement {
         )
 }
 
+fn render_licenses_tab(
+    wb: &VersyxDeskWorkbench,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> AnyElement {
+    let selected = wb.help_license_section;
+    let exported_path = wb.last_licenses_export.clone();
+    let sections: [(HelpLicenseSection, &str); 5] = [
+        (HelpLicenseSection::Notice, "NOTICE"),
+        (HelpLicenseSection::Apache2, "Apache-2.0"),
+        (HelpLicenseSection::FontsIcons, "Fonts & Icons"),
+        (HelpLicenseSection::Mpl2, "MPL-2.0"),
+        (HelpLicenseSection::ThirdParty, "All Crates"),
+    ];
+
+    let crate_count = versyxdesk_core::licenses::compiled_crate_count();
+    let option_ext_ver = versyxdesk_core::licenses::option_ext_version();
+
+    let (section_title, section_body, truncated_note): (String, String, Option<String>) =
+        match selected {
+            HelpLicenseSection::Notice => (
+                "NOTICE — Attribution & Third-Party Summary".to_string(),
+                versyxdesk_core::licenses::VERSYXDESK_NOTICE.to_string(),
+                None,
+            ),
+            HelpLicenseSection::Apache2 => (
+                "LICENSE — Apache License, Version 2.0".to_string(),
+                versyxdesk_core::licenses::VERSYXDESK_LICENSE.to_string(),
+                None,
+            ),
+            HelpLicenseSection::FontsIcons => (
+                "Bundled Fonts (SIL OFL 1.1) & Icons (Lucide ISC / Feather MIT)".to_string(),
+                versyxdesk_core::licenses::fonts_and_icons_licenses_excerpt().to_string(),
+                None,
+            ),
+            HelpLicenseSection::Mpl2 => (
+                format!(
+                    "option-ext {option_ext_ver} — Mozilla Public License 2.0 (Section 3.2 Notice)"
+                ),
+                versyxdesk_core::licenses::mpl2_license_excerpt().to_string(),
+                None,
+            ),
+            HelpLicenseSection::ThirdParty => {
+                let full = versyxdesk_core::licenses::crates_licenses_excerpt();
+                let total_lines = full.lines().count();
+                let preview: String = full.lines().take(120).collect::<Vec<_>>().join("\n");
+                let note = if total_lines > 120 {
+                    Some(format!(
+                        "Showing first 120 of {total_lines} lines. Use Copy Full Notices or Export .txt Notices above for the complete {crate_count}-crate inventory and verbatim upstream notices."
+                    ))
+                } else {
+                    None
+                };
+                (
+                    "Upstream Notices, Crate Copyrights & Compiled Inventory".to_string(),
+                    preview,
+                    note,
+                )
+            }
+        };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .child(drawer_card(
+            "Open Source License Compliance",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(kv_row("VersyxDesk License", "Apache-2.0 (Versyx Digital)".into()))
+                .child(kv_row("Bundled Fonts", "Geist & Geist Mono · SIL OFL-1.1".into()))
+                .child(kv_row("Bundled Icons", "Lucide (ISC) · Feather (MIT)".into()))
+                .child(kv_row(
+                    "Weak Copyleft (§3.3)",
+                    format!("option-ext {option_ext_ver} · MPL-2.0 (unmodified)"),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .pt(px(4.))
+                        .child(
+                            div()
+                                .id("help-lic-copy")
+                                .h(px(30.))
+                                .px(px(12.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::btn_elevated_bg())
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_white())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::btn_elevated_hover()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_license_notices(cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::Copy)
+                                        .size(px(12.))
+                                        .text_color(theme::text_white()),
+                                )
+                                .child("Copy Full Notices"),
+                        )
+                        .child(
+                            div()
+                                .id("help-lic-export")
+                                .h(px(30.))
+                                .px(px(12.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::btn_primary_bg())
+                                .border_1()
+                                .border_color(theme::btn_primary_border())
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_white())
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(theme::btn_primary_hover())
+                                        .border_color(theme::btn_primary_border_hover())
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.export_license_notices(cx);
+                                }))
+                                .child(
+                                    Icon::new(VersyxIcon::Download)
+                                        .size(px(12.))
+                                        .text_color(theme::text_white()),
+                                )
+                                .child("Export .txt Notices"),
+                        )
+                        .child(external_link_btn(
+                            "help-lic-option-ext-src",
+                            "option-ext Source",
+                            OPTION_EXT_SOURCE_URL,
+                            cx,
+                        ))
+                        .when_some(exported_path, |row, path| {
+                            row.child(
+                                div()
+                                    .id("help-lic-reveal")
+                                    .h(px(30.))
+                                    .px(px(10.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(theme::bg_pill())
+                                    .border_1()
+                                    .border_color(theme::border_hairline())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .text_size(px(theme::TEXT_XS))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_secondary())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::bg_pill_hover())
+                                            .text_color(theme::text_white())
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_local_path_in_explorer(path.clone(), true, cx);
+                                    }))
+                                    .child("Reveal in Explorer"),
+                            )
+                        }),
+                ),
+        ))
+        .child(drawer_card(
+            &section_title,
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .children(sections.into_iter().enumerate().map(|(ix, (sec, label))| {
+                            let is_sel = sec == selected;
+                            div()
+                                .id(("help-lic-sec", ix))
+                                .h(px(26.))
+                                .px(px(9.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(if is_sel {
+                                    theme::bg_selected()
+                                } else {
+                                    theme::bg_pill()
+                                })
+                                .border_1()
+                                .border_color(if is_sel {
+                                    theme::border_strong()
+                                } else {
+                                    theme::border_hairline()
+                                })
+                                .flex()
+                                .items_center()
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(if is_sel {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_sel {
+                                    theme::text_white()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::bg_pill_hover()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.help_license_section = sec;
+                                    cx.notify();
+                                }))
+                                .child(label)
+                        })),
+                )
+                .when_some(truncated_note, |col, note| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .text_size(px(theme::TEXT_2XS))
+                            .text_color(theme::text_muted())
+                            .child(note),
+                    )
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::bg_app())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .overflow_hidden()
+                        .child(crate::markdown::scrollable_x_container(
+                            wb,
+                            usize::MAX - 3 - (selected as usize),
+                            true,
+                            div()
+                                .p(px(10.))
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(10.5))
+                                .line_height(px(16.))
+                                .text_color(theme::text_secondary())
+                                .whitespace_nowrap()
+                                .child(section_body),
+                        )),
+                ),
+        ))
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1323,6 +1615,7 @@ mod tests {
             GITHUB_REPO_URL,
             DEFAULT_RELEASES_PAGE_URL,
             AGENT_API_DOCS_URL,
+            OPTION_EXT_SOURCE_URL,
         ] {
             assert_eq!(
                 versyxdesk_core::updater::sanitize_external_url(url).as_deref(),

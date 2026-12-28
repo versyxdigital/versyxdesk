@@ -22,6 +22,9 @@ Loaded on demand by `prepare-release`. `prepare-release` keeps its approval gate
 | `target/release/versyxdesk.exe` | `VersyxDesk.exe` |
 | `target/release/versyxdesk-host.exe` | `VersyxDesk-Host.exe` |
 | `target/release/versyxdesk-server.exe` | `VersyxDesk-Server.exe` |
+| `LICENSE` | `LICENSE` |
+| `NOTICE` | `NOTICE` |
+| `THIRD_PARTY_LICENSES.txt` | `THIRD_PARTY_LICENSES.txt` |
 | `dist/SHA256SUMS.txt` | `SHA256SUMS.txt` |
 
 ## Required Release Notes Callouts
@@ -32,6 +35,7 @@ Loaded on demand by `prepare-release`. `prepare-release` keeps its approval gate
 ## Companion Release Hooks
 
 ### Pre-Tag Checks
+- **Before every release (and whenever `Cargo.toml` / `Cargo.lock` or bundled assets changed):** Run `pwsh -File scripts/audit-licenses.ps1 -Check` (or `-Update` to refresh `THIRD_PARTY_LICENSES.txt` after dependency updates).
 - **Before every release (and whenever protocol, auth, IPC, ACL, vault, guardrails, server, shell, or file-transfer code changed):** Run `.agents/skills/security-audit-versyxdesk/SKILL.md` (trust-boundary audit and secret/path hygiene scan).
 - **When UI, GPUI layout, Sandbox, MCP, REST API, or Host Card changed:** Run `.agents/skills/smoke-test-versyxdesk/SKILL.md` in an isolated temp data directory and non-default ports.
 - **When visible client workbench or Host Card UI changed:** Refresh affected documentation screenshots under `docs/assets/` using `.agents/skills/capture-docs-screenshots/SKILL.md`.

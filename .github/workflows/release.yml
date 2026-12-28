@@ -56,6 +56,10 @@ jobs:
         with:
           key: release-win64
 
+      - name: Audit dependency licenses & third-party notices
+        shell: pwsh
+        run: pwsh -File scripts/audit-licenses.ps1 -Check
+
       - name: Build release executables
         shell: pwsh
         run: cargo build --locked --release --workspace
@@ -71,20 +75,28 @@ jobs:
           $artifacts = @(
             @{ Src = 'target\release\versyxdesk.exe';        Dst = 'VersyxDesk.exe' },
             @{ Src = 'target\release\versyxdesk-host.exe';   Dst = 'VersyxDesk-Host.exe' },
-            @{ Src = 'target\release\versyxdesk-server.exe'; Dst = 'VersyxDesk-Server.exe' }
+            @{ Src = 'target\release\versyxdesk-server.exe'; Dst = 'VersyxDesk-Server.exe' },
+            @{ Src = 'LICENSE';                              Dst = 'LICENSE' },
+            @{ Src = 'NOTICE';                               Dst = 'NOTICE' },
+            @{ Src = 'THIRD_PARTY_LICENSES.txt';             Dst = 'THIRD_PARTY_LICENSES.txt' }
           )
 
           $checksumLines = @()
           foreach ($a in $artifacts) {
             if (-not (Test-Path $a.Src)) {
-              throw "Expected release binary missing: $($a.Src)"
+              throw "Expected release artifact missing: $($a.Src)"
             }
             $dstPath = Join-Path $dist $a.Dst
             Copy-Item -Path $a.Src -Destination $dstPath -Force
             $hash = (Get-FileHash -Path $dstPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            $sizeMb = [math]::Round((Get-Item $dstPath).Length / 1MB, 2)
+            $sizeBytes = (Get-Item $dstPath).Length
+            $sizeLabel = if ($sizeBytes -ge 1MB) {
+              "$([math]::Round($sizeBytes / 1MB, 2)) MB"
+            } else {
+              "$([math]::Round($sizeBytes / 1KB, 1)) KB"
+            }
             $checksumLines += "$hash  $($a.Dst)"
-            Write-Host "Packaged $($a.Dst) ($sizeMb MB) SHA256=$hash"
+            Write-Host "Packaged $($a.Dst) ($sizeLabel) SHA256=$hash"
           }
 
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
@@ -141,6 +153,7 @@ jobs:
             '- **Host PC (PC you want to control):** Download **`VersyxDesk-Host.exe`**, place it in a permanent folder, and double-click to start. Allow **Private networks** when Windows Firewall prompts.',
             '- **Client PC (PC you connect from):** Download **`VersyxDesk.exe`**, launch it, click **Add Windows PC -> Versyx Native**, and enter your host IP, port `4685`, and the Access Token shown by the host.',
             '- **Headless API / MCP Server (optional):** `VersyxDesk-Server.exe` runs the local HTTP/MCP engine without the desktop UI.',
+            '- **Licenses & Notices:** VersyxDesk is licensed under Apache-2.0 (`LICENSE`). Attribution notices and third-party open-source licenses are included in `NOTICE`, `THIRD_PARTY_LICENSES.txt`, and embedded inside each executable.',
             '',
             'Verify download integrity against `SHA256SUMS.txt`.'
           )
@@ -167,12 +180,15 @@ jobs:
           # never leave duplicate drafts or publish an incomplete release.
           Remove-StaleDraftReleases -RepoName $repo -ReleaseTag $tag
 
-          # Create as a draft while uploading all 4 assets, then publish atomically so
+          # Create as a draft while uploading all assets, then publish atomically so
           # existing clients never observe a release before assets and SHA256SUMS.txt attach.
           gh release create $tag `
             dist/VersyxDesk.exe `
             dist/VersyxDesk-Host.exe `
             dist/VersyxDesk-Server.exe `
+            dist/LICENSE `
+            dist/NOTICE `
+            dist/THIRD_PARTY_LICENSES.txt `
             dist/SHA256SUMS.txt `
             --draft `
             --target "${{ github.sha }}" `
@@ -206,7 +222,7 @@ jobs:
             '',
             "- Version: ``$version``",
             "- Commit: ``${{ github.sha }}``",
-            '- Assets: `VersyxDesk.exe`, `VersyxDesk-Host.exe`, `VersyxDesk-Server.exe`, `SHA256SUMS.txt`'
+            '- Assets: `VersyxDesk.exe`, `VersyxDesk-Host.exe`, `VersyxDesk-Server.exe`, `LICENSE`, `NOTICE`, `THIRD_PARTY_LICENSES.txt`, `SHA256SUMS.txt`'
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Skip duplicate release notice

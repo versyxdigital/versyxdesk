@@ -187,5 +187,5 @@ Release executables are written to `target\release\`:
 ---
 
 <p align="center">
-  Built by <strong>Versyx Digital</strong> · Licensed under the Apache-2.0 License
+  Built by <strong>Versyx Digital</strong> · Licensed under the <a href="LICENSE">Apache-2.0 License</a> · <a href="NOTICE">Notice</a> · <a href="THIRD_PARTY_LICENSES.txt">Third-Party Licenses</a>
 </p>

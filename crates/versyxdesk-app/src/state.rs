@@ -250,6 +250,16 @@ pub enum HelpDrawerTab {
     Shortcuts,
     McpSetup,
     Diagnostics,
+    Licenses,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpLicenseSection {
+    Notice,
+    Apache2,
+    FontsIcons,
+    Mpl2,
+    ThirdParty,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2040,6 +2050,9 @@ pub struct VersyxDeskWorkbench {
     pub backup_import_error: Option<String>,
     backup_action_gen: u64,
     pub help_mcp_client: McpClientKind,
+    pub help_license_section: HelpLicenseSection,
+    pub last_licenses_export: Option<std::path::PathBuf>,
+    licenses_exporting: bool,
     pub diagnostics_mask_hosts: bool,
     pub diagnostics_preview_bundle: Option<DiagnosticsBundle>,
     pub last_diagnostics_export: Option<std::path::PathBuf>,
@@ -3038,6 +3051,9 @@ impl VersyxDeskWorkbench {
             backup_import_error: None,
             backup_action_gen: 0,
             help_mcp_client: McpClientKind::ClaudeCode,
+            help_license_section: HelpLicenseSection::Notice,
+            last_licenses_export: None,
+            licenses_exporting: false,
             diagnostics_mask_hosts: true,
             diagnostics_preview_bundle: None,
             last_diagnostics_export: None,
@@ -23062,6 +23078,44 @@ impl VersyxDeskWorkbench {
                 }
                 Err(err) => {
                     this.show_toast(err, "warning", cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn copy_license_notices(&mut self, cx: &mut Context<Self>) {
+        let bundle = versyxdesk_core::licenses::combined_license_bundle();
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(bundle));
+        self.show_toast("Copied complete license & third-party notices", "info", cx);
+    }
+
+    pub fn export_license_notices(&mut self, cx: &mut Context<Self>) {
+        if self.licenses_exporting {
+            return;
+        }
+        self.licenses_exporting = true;
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { versyxdesk_core::licenses::export_licenses_bundle_atomic(None) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.licenses_exporting = false;
+                match res {
+                    Ok(path) => {
+                        let fname = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "VersyxDesk-Licenses.txt".into());
+                        this.last_licenses_export = Some(path);
+                        this.show_toast(format!("Exported {fname}"), "success", cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.show_toast(err, "warning", cx);
+                    }
                 }
             });
         })

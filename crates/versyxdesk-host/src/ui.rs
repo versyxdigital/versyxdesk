@@ -517,6 +517,7 @@ pub(crate) struct HostCardView {
     pub(crate) service_busy: Option<ServiceBusyOp>,
     log_opening: bool,
     log_clearing: bool,
+    licenses_opening: bool,
     ipc_poller_started: bool,
     fast_ipc_poll: Arc<AtomicBool>,
     seen_knock_ids: std::collections::HashSet<u64>,
@@ -737,6 +738,7 @@ impl HostCardView {
             service_busy: None,
             log_opening: false,
             log_clearing: false,
+            licenses_opening: false,
             ipc_poller_started: false,
             fast_ipc_poll: Arc::new(AtomicBool::new(initial_fast_poll)),
             seen_knock_ids: std::collections::HashSet::new(),
@@ -2956,6 +2958,35 @@ impl HostCardView {
                             cx.notify();
                         }
                     }
+                    Err(err) => this.show_toast(err, true, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_licenses_file(&mut self, cx: &mut Context<Self>) {
+        if self.licenses_opening {
+            return;
+        }
+        self.licenses_opening = true;
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res: Result<String, String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let base_dir = tray::normalize_shell_path(&resolve_service_log_snapshot_dir());
+                    let path = versyxdesk_core::licenses::export_licenses_bundle_atomic(Some(
+                        &base_dir,
+                    ))?;
+                    tray::open_log_file_sync(&path)?;
+                    Ok("Opened VersyxDesk open-source licenses".to_string())
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.licenses_opening = false;
+                match res {
+                    Ok(msg) => this.show_toast(msg, false, cx),
                     Err(err) => this.show_toast(err, true, cx),
                 }
             });
@@ -9134,6 +9165,38 @@ impl HostCardView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(text_primary())
                             .child("GitHub Releases"),
+                    ),
+            )
+            // Row 3: Open Source Licenses (embedded Apache-2.0, NOTICE & third-party notices)
+            .child(
+                div()
+                    .id("help-open-licenses")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(bg_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_footer_menu(cx);
+                        this.open_licenses_file(cx);
+                    }))
+                    .child(
+                        Icon::new(HostIcon::FileText)
+                            .size(px(13.5))
+                            .text_color(text_secondary())
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(text_primary())
+                            .child("Open Source Licenses"),
                     ),
             )
             .child(popover_divider())

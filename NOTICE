@@ -1,0 +1,69 @@
+VersyxDesk
+Copyright 2026 Versyx Digital (https://versyx.digital)
+
+This product includes software developed by Versyx Digital
+(https://github.com/versyxdigital/versyxdesk), licensed under the
+Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Third-Party Components, Fonts, Icons & Mandatory Notices
+================================================================================
+
+VersyxDesk bundles and links third-party open-source components, fonts, and
+icons under their respective licenses. Complete license texts, copyright
+notices, and the full dependency inventory are provided in
+THIRD_PARTY_LICENSES.txt.
+
+Key third-party notices required for binary and source redistributions:
+
+1. Geist and Geist Mono Fonts (SIL Open Font License 1.1)
+   Copyright (c) 2023 Vercel, in collaboration with basement.studio
+   Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font)
+   Bundled unmodified in VersyxDesk.exe and VersyxDesk-Host.exe under the
+   SIL Open Font License, Version 1.1 (see crates/versyxdesk-app/assets/fonts/OFL.txt
+   and THIRD_PARTY_LICENSES.txt).
+
+2. Lucide Icons (ISC License) & Feather-Derived Icons (MIT License)
+   Copyright (c) 2026 Lucide Icons and Contributors (ISC License)
+   Portions derived from Feather: Copyright (c) 2013-present Cole Bemis (MIT License)
+   Bundled in VersyxDesk.exe, VersyxDesk-Host.exe, and gpui-kit-assets
+   (see LICENSE-LUCIDE.txt and THIRD_PARTY_LICENSES.txt).
+
+3. option-ext 0.2.0 (Mozilla Public License 2.0 — Weak File-Level Copyleft)
+   VersyxDesk links the unmodified `option-ext` crate (v0.2.0, transitive
+   dependency of `dirs` / `dirs-sys`) under the Mozilla Public License,
+   Version 2.0 (MPL-2.0) as part of an Apache-2.0 Larger Work pursuant to
+   MPL-2.0 Section 3.3. Pursuant to MPL-2.0 Section 3.2, the unmodified Source
+   Code Form of `option-ext` is available at:
+     - https://github.com/soc/option-ext
+     - https://crates.io/crates/option-ext/0.2.0
+   The full MPL-2.0 license text is reproduced in THIRD_PARTY_LICENSES.txt.
+
+4. rusty-opus / Opus Audio Codec (BSD-3-Clause + Royalty-Free Patent Disclosures)
+   Copyright (c) 2026, Remade-With-Rust contributors
+   Copyright 2026 restsend.com
+   Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin,
+                       Timothy B. Terriberry, CSIRO, Gregory Maxwell,
+                       Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon
+   Opus is subject to the royalty-free patent licenses specified at:
+     - Xiph.Org Foundation: https://datatracker.ietf.org/ipr/1524/
+     - Microsoft Corporation: https://datatracker.ietf.org/ipr/1914/
+     - Broadcom Corporation: https://datatracker.ietf.org/ipr/1526/
+   See THIRD_PARTY_LICENSES.txt for the verbatim rusty-opus NOTICE and license.
+
+5. *ring* Cryptography Library (Apache-2.0 AND ISC)
+   Copyright 2015-2025 Brian Smith (ISC License)
+   Includes portions sourced from BoringSSL (Apache-2.0 / ISC), fiat-crypto
+   (Copyright 2015-2020 the fiat-crypto authors, Apache-2.0), and once_cell
+   (MIT OR Apache-2.0). See THIRD_PARTY_LICENSES.txt.
+
+6. ICU4X & Unicode Character Tables (Unicode-3.0)
+   Copyright (c) 1991-2024 Unicode, Inc.
+   Portions of ICU4X may have been adapted from ICU4C and/or ICU4J
+   (ICU 1.8.1 to ICU 57.1, Copyright (c) 1995-2016 International Business
+   Machines Corporation and others). See THIRD_PARTY_LICENSES.txt.
+
+7. GPUI, GPUI Kit, IronRDP, russh, quinn, rustls & Other Rust Crates
+   Licensed under Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, ISC, BSL-1.0,
+   Zlib, 0BSD, CC0-1.0, and Unlicense. See THIRD_PARTY_LICENSES.txt for all
+   per-crate attributions and full license texts.

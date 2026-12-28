@@ -36,6 +36,10 @@ jobs:
         shell: pwsh
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      - name: Audit dependency licenses & third-party notices
+        shell: pwsh
+        run: pwsh -File scripts/audit-licenses.ps1 -Check
+
   test:
     name: Test (Workspace)
     runs-on: windows-latest

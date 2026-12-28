@@ -313,6 +313,7 @@ struct CliArgs {
     staged_path: Option<PathBuf>,
     expected_sha256: Option<String>,
     show_version: bool,
+    show_licenses: bool,
     show_help: bool,
 }
 
@@ -369,6 +370,7 @@ where
         staged_path: None,
         expected_sha256: None,
         show_version: false,
+        show_licenses: false,
         show_help: false,
     };
     let args: Vec<String> = iter.into_iter().map(Into::into).collect();
@@ -377,6 +379,7 @@ where
         match args[i].as_str() {
             "-h" | "--help" => out.show_help = true,
             "-V" | "--version" => out.show_version = true,
+            "--license" | "--licenses" => out.show_licenses = true,
             "--check-update" => out.check_update = true,
             "--update-service" => out.update_service = true,
             "--target-version" => {
@@ -611,7 +614,7 @@ fn build_safe_relaunch_args(cli: &CliArgs) -> Vec<OsString> {
 fn print_help() {
     println!(
         r#"VersyxDesk Native Host — Lightweight Windows Remote Desktop Streaming Agent
-Copyright (c) Versyx Digital
+Copyright (c) 2026 Versyx Digital · Apache-2.0 License
 
 USAGE:
   versyxdesk-host [OPTIONS]
@@ -658,6 +661,7 @@ OPTIONS:
   --service-status        Print the current Windows Service state
   --check-update          Check GitHub Releases for a newer VersyxDesk-Host version
   --update-service        Download, verify, and atomically update the installed SYSTEM Service
+  --licenses              Print VersyxDesk and third-party open-source licenses
   -V, --version           Print VersyxDesk-Host version
   -h, --help              Show this help message
 "#
@@ -3763,6 +3767,11 @@ fn main() -> anyhow::Result<()> {
     if cli.show_version {
         tray::attach_parent_console();
         println!("VersyxDesk-Host v{}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if cli.show_licenses {
+        tray::attach_parent_console();
+        versyxdesk_core::licenses::write_licenses_to_stdout();
         return Ok(());
     }
     if cli.service_status {
@@ -15148,6 +15157,11 @@ mod tests {
 
         let ver_cli = parse_cli_args_from(["-V"]);
         assert!(ver_cli.show_version);
+        assert!(!ver_cli.show_licenses);
+        let lic_cli = parse_cli_args_from(["--licenses"]);
+        assert!(lic_cli.show_licenses);
+        let lic_singular_cli = parse_cli_args_from(["--license"]);
+        assert!(lic_singular_cli.show_licenses);
         let check_cli = parse_cli_args_from(["--check-update"]);
         assert!(check_cli.check_update);
 

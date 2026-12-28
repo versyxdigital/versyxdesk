@@ -1,50 +1,122 @@
+use std::path::PathBuf;
 use versyxdesk_core::agent::runner::AGENT_RUNNER;
 use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
 use versyxdesk_core::server::start_server;
-use std::path::PathBuf;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,quinn_udp=error")),
-        )
-        .init();
+#[derive(Debug, PartialEq, Eq)]
+struct ServerCliArgs {
+    host: String,
+    port: u16,
+    web_dist: Option<PathBuf>,
+    show_help: bool,
+    show_version: bool,
+    show_licenses: bool,
+}
 
-    let mut host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
-    let mut port: u16 = std::env::var("PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(4680);
-    let mut web_dist: Option<PathBuf> = std::env::var("VERSYXDESK_WEB_DIST")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
+fn parse_cli_args_from<I, S>(
+    iter: I,
+    default_host: String,
+    default_port: u16,
+    default_web_dist: Option<PathBuf>,
+) -> ServerCliArgs
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut out = ServerCliArgs {
+        host: default_host,
+        port: default_port,
+        web_dist: default_web_dist,
+        show_help: false,
+        show_version: false,
+        show_licenses: false,
+    };
 
-    let mut args = std::env::args().skip(1);
+    let mut args = iter.into_iter().map(Into::into);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "-h" | "--help" => out.show_help = true,
+            "-V" | "--version" => out.show_version = true,
+            "--license" | "--licenses" => out.show_licenses = true,
             "--host" => {
                 if let Some(v) = args.next() {
-                    host = v;
+                    out.host = v;
                 }
             }
             "--port" => {
                 if let Some(v) = args.next()
                     && let Ok(p) = v.parse()
                 {
-                    port = p;
+                    out.port = p;
                 }
             }
             "--web-dist" => {
                 if let Some(v) = args.next() {
-                    web_dist = Some(PathBuf::from(v));
+                    out.web_dist = Some(PathBuf::from(v));
                 }
             }
             _ => {}
         }
     }
+    out
+}
+
+fn print_help() {
+    println!(
+        "VersyxDesk Headless Server v{} — Versyx Digital (Apache-2.0 License)\n\n\
+         USAGE:\n  versyxdesk-server [OPTIONS]\n\n\
+         OPTIONS:\n  \
+           --host <IP>        Bind address (default: 127.0.0.1 or $HOST)\n  \
+           --port <PORT>      HTTP / WS / MCP port (default: 4680 or $PORT)\n  \
+           --web-dist <DIR>   Optional static web UI directory\n  \
+           --licenses         Print VersyxDesk and third-party open-source licenses\n  \
+           -V, --version      Print server version\n  \
+           -h, --help         Show this help message",
+        versyxdesk_core::core_version()
+    );
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let default_host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let default_port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4680);
+    let default_web_dist: Option<PathBuf> = std::env::var("VERSYXDESK_WEB_DIST")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+
+    let cli = parse_cli_args_from(
+        std::env::args().skip(1),
+        default_host,
+        default_port,
+        default_web_dist,
+    );
+
+    if cli.show_help {
+        print_help();
+        return Ok(());
+    }
+    if cli.show_version {
+        println!(
+            "VersyxDesk-Server v{} (Apache-2.0 License)",
+            versyxdesk_core::core_version()
+        );
+        return Ok(());
+    }
+    if cli.show_licenses {
+        versyxdesk_core::licenses::write_licenses_to_stdout();
+        return Ok(());
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,quinn_udp=error")),
+        )
+        .init();
 
     if versyxdesk_core::store::config::CONFIG_STORE.is_vault_locked() {
         if let Ok(pass) = std::env::var("VERSYXDESK_VAULT_PASSPHRASE")
@@ -63,7 +135,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let handle = start_server(&host, port, web_dist).await?;
+    let handle = start_server(&cli.host, cli.port, cli.web_dist).await?;
     tracing::info!(
         "VersyxDesk headless server listening on http://{} (MCP: /mcp)",
         handle.local_addr
@@ -77,4 +149,43 @@ async fn main() -> anyhow::Result<()> {
     SESSION_MANAGER.dispose_all_async().await;
     handle.shutdown();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_server_cli_flags_cover_info_and_bind_options() {
+        let help = parse_cli_args_from(["--help"], "127.0.0.1".into(), 4680, None);
+        assert!(help.show_help);
+        assert!(!help.show_version);
+        assert!(!help.show_licenses);
+
+        let short_help = parse_cli_args_from(["-h"], "127.0.0.1".into(), 4680, None);
+        assert!(short_help.show_help);
+
+        let ver = parse_cli_args_from(["-V"], "127.0.0.1".into(), 4680, None);
+        assert!(ver.show_version);
+
+        let ver_long = parse_cli_args_from(["--version"], "127.0.0.1".into(), 4680, None);
+        assert!(ver_long.show_version);
+
+        let lic = parse_cli_args_from(["--licenses"], "127.0.0.1".into(), 4680, None);
+        assert!(lic.show_licenses);
+
+        let lic_singular = parse_cli_args_from(["--license"], "127.0.0.1".into(), 4680, None);
+        assert!(lic_singular.show_licenses);
+
+        let bind = parse_cli_args_from(
+            ["--host", "192.0.2.10", "--port", "4691", "--web-dist", "dist"],
+            "127.0.0.1".into(),
+            4680,
+            None,
+        );
+        assert_eq!(bind.host, "192.0.2.10");
+        assert_eq!(bind.port, 4691);
+        assert_eq!(bind.web_dist, Some(PathBuf::from("dist")));
+        assert!(!bind.show_help && !bind.show_version && !bind.show_licenses);
+    }
 }

@@ -97,6 +97,9 @@ cargo test --locked --workspace
 # Run strict linter (matches CI — must pass with 0 warnings)
 cargo clippy --locked --workspace --all-targets -- -D warnings
 
+# Verify dependency license compliance & THIRD_PARTY_LICENSES.txt sync (matches CI)
+pwsh -File scripts/audit-licenses.ps1 -Check   # Use -Update after dependency changes
+
 # Build optimized release binaries (target\release\versyxdesk*.exe)
 cargo build --locked --release --workspace
 
@@ -194,6 +197,7 @@ These invariants were established from real bugs discovered during live Windows 
 - [ ] `cargo check --locked --workspace` passes cleanly.
 - [ ] `cargo test --locked --workspace` passes all unit and integration tests (add tests in `crates/versyxdesk-core/tests/engine_tests.rs` or unit modules for new behavior).
 - [ ] `cargo clippy --locked --workspace --all-targets -- -D warnings` passes with **0 warnings**.
+- [ ] `pwsh -File scripts/audit-licenses.ps1 -Check` passes (run `-Update` whenever dependencies or bundled assets change so `THIRD_PARTY_LICENSES.txt` stays in sync).
 - [ ] If touching GPUI UI, scaling, keyboard focus, Markdown/Mermaid rendering, or host card: launch `versyxdesk` / `versyxdesk-host` in an isolated temp data dir and visually verify against the built-in Windows 11 Sandbox (check `Fit`/`Fill`/`1:1`, zero console/RefCell errors, and responsive layout).
 - [ ] If touching `mcp/mod.rs` or `server/`: verify `/api/health` and `POST /mcp` (`initialize`, `tools/list`, `tools/call`).
 - [ ] **Roadmap & plan archive:** Update `docs/ROADMAP.md` checkboxes (`[ ]` → `[~]` → `[x]` with target/shipped version), copy the finalized (accepted) plan to `docs/history/plans/` (sanitized, relative links), and update `docs/history/plans/README.md`.

@@ -8,7 +8,7 @@ fn main() {
         res.set("CompanyName", "Versyx Digital");
         res.set(
             "LegalCopyright",
-            "Copyright © 2026 Versyx Digital. All rights reserved.",
+            "Copyright © 2026 Versyx Digital. Licensed under the Apache License, Version 2.0.",
         );
         res.set("ProductName", "VersyxDesk Host");
         res.set(

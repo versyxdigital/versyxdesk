@@ -1854,18 +1854,22 @@ mod tests {
         mgr.set_language(ResolvedLanguage::new(Locale::Ja));
         mgr.set_language(ResolvedLanguage::pseudo());
 
-        // All 8 European locales must translate the curtain notice while keeping safety escape chords verbatim.
-        for loc in [
-            Locale::De,
-            Locale::Fr,
-            Locale::Es,
-            Locale::It,
-            Locale::PtBr,
-            Locale::Pl,
-            Locale::Ru,
-            Locale::Uk,
+        // All 11 translated locales (8 European + 3 East Asian CJK) must map the right GDI face
+        // and translate the curtain notice while keeping safety escape chords verbatim.
+        for (loc, expected_face) in [
+            (Locale::De, "Segoe UI"),
+            (Locale::Fr, "Segoe UI"),
+            (Locale::Es, "Segoe UI"),
+            (Locale::It, "Segoe UI"),
+            (Locale::PtBr, "Segoe UI"),
+            (Locale::Pl, "Segoe UI"),
+            (Locale::Ru, "Segoe UI"),
+            (Locale::Uk, "Segoe UI"),
+            (Locale::Ja, "Yu Gothic UI"),
+            (Locale::ZhCn, "Microsoft YaHei UI"),
+            (Locale::Ko, "Malgun Gothic"),
         ] {
-            assert_eq!(curtain_gdi_font_face(loc), "Segoe UI");
+            assert_eq!(curtain_gdi_font_face(loc), expected_face);
             let (title, sub) = curtain_overlay_strings(ResolvedLanguage::new(loc));
             assert_ne!(title, en_title, "{loc:?} curtain title must be translated");
             assert_ne!(sub, en_sub, "{loc:?} curtain subtitle must be translated");

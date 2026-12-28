@@ -158,7 +158,7 @@ impl TextMeasurer for WindowTextMeasurer<'_> {
     }
 }
 
-fn is_wide_cjk_char(ch: char) -> bool {
+pub(crate) fn is_wide_cjk_char(ch: char) -> bool {
     matches!(
         ch as u32,
         0x1100..=0x115F
@@ -2177,6 +2177,164 @@ mod tests {
                 TitlebarDensity::Full,
                 "{loc:?} invalidate() must restore Full at 1440px"
             );
+        }
+    }
+
+    #[test]
+    fn cjk_locales_fit_all_widths_and_preserve_drag_floor_and_hysteresis() {
+        let mut measurer = DeterministicTextMeasurer;
+        let tabs = make_tabs(&["HOMESERVER", "DEVBOX", "WORKSTATION", "LAB-01"], 0);
+        let cjk_locales = [Locale::Ja, Locale::ZhCn, Locale::Ko];
+        let widths = [1440.0, 1280.0, 1024.0, 900.0, 899.0, 768.0, 640.0, 480.0];
+
+        for loc in cjk_locales {
+            let lang = ResolvedLanguage::new(loc);
+            // 1. Active session + curtain + approvals across 1440 px down to 480 px.
+            for &w in &widths {
+                let mut input = base_input(w, tabs.clone());
+                input.lang = lang;
+                input.active_mode_label = i18n::t(lang, MsgKey::ChromeModeCopilot).into_owned();
+                input.active_scale_label = i18n::t(lang, MsgKey::ChromeScaleFit).into_owned();
+                input.status_full_text = "QUIC 4 ms".into();
+                input.status_compact_text = "4 ms".into();
+                input.curtain_active = true;
+                input.pending_approvals_count = 2;
+                let mut resolver = ChromeLayoutResolver::new();
+                let res = resolver.resolve(&input, &mut measurer);
+                assert!(
+                    res.titlebar.used_width <= w + 0.5,
+                    "{loc:?} titlebar overflow at {w}px: used={}px",
+                    res.titlebar.used_width
+                );
+                assert!(
+                    res.session_row.used_width <= w + 0.5,
+                    "{loc:?} session row overflow at {w}px: used={}px",
+                    res.session_row.used_width
+                );
+                assert!(
+                    res.titlebar.left_drag_width >= DRAG_FLOOR_WIDTH - 0.5,
+                    "{loc:?} drag floor violated at {w}px: drag={}px",
+                    res.titlebar.left_drag_width
+                );
+                assert!(
+                    res.session_row.visible_tabs.iter().any(|t| t.is_active),
+                    "{loc:?} active tab hidden at {w}px"
+                );
+            }
+
+            // 2. Live agent + localized Take over · Esc + Recording across 1440..640 px.
+            for &w in &[1440.0, 1024.0, 900.0, 768.0, 640.0] {
+                let mut input = base_input(w, tabs.clone());
+                input.lang = lang;
+                input.active_mode_label = i18n::t(lang, MsgKey::ChromeModeWatch).into_owned();
+                input.active_mode_is_watch = true;
+                input.active_scale_label = i18n::t(lang, MsgKey::ChromeScaleFit).into_owned();
+                input.live_owner_label =
+                    Some(format!("{} 1", i18n::t(lang, MsgKey::ChromePanelAgent)));
+                input.takeover_label = Some(i18n::t(lang, MsgKey::ChromeTakeoverEsc).into_owned());
+                input.has_recording_pill = true;
+                input.recording_full_text = "00:12:38".into();
+                let mut resolver = ChromeLayoutResolver::new();
+                let res = resolver.resolve(&input, &mut measurer);
+                assert!(
+                    res.titlebar.used_width <= w + 0.5,
+                    "{loc:?} live titlebar overflow at {w}px: used={}px",
+                    res.titlebar.used_width
+                );
+                assert!(
+                    res.session_row.used_width <= w + 0.5,
+                    "{loc:?} live session row overflow at {w}px: used={}px",
+                    res.session_row.used_width
+                );
+                assert!(
+                    res.titlebar.left_drag_width >= DRAG_FLOOR_WIDTH - 0.5,
+                    "{loc:?} live drag floor violated at {w}px: drag={}px",
+                    res.titlebar.left_drag_width
+                );
+                assert_ne!(
+                    res.titlebar.takeover_style,
+                    TakeoverDisplayStyle::Hidden,
+                    "{loc:?} Take over must remain visible at {w}px"
+                );
+                assert_ne!(
+                    res.titlebar.recording_style,
+                    RecordingDisplayStyle::Hidden,
+                    "{loc:?} Recording pill must remain visible at {w}px"
+                );
+            }
+
+            // 3. Stateful 12 px hysteresis and invalidate() reset under full-width CJK strings.
+            let mut resolver = ChromeLayoutResolver::new();
+            let mut quiet = base_input(1440.0, tabs.clone());
+            quiet.lang = lang;
+            quiet.active_mode_label = i18n::t(lang, MsgKey::ChromeModeCopilot).into_owned();
+            quiet.active_scale_label = i18n::t(lang, MsgKey::ChromeScaleFit).into_owned();
+            quiet.status_full_text = "QUIC 4 ms".into();
+            quiet.status_compact_text = "4 ms".into();
+
+            let d_1440 = resolver.resolve(&quiet, &mut measurer).titlebar.density;
+            assert_eq!(d_1440, TitlebarDensity::Full, "{loc:?} expected Full at 1440px");
+
+            quiet.client_width = 899.0;
+            let d_899 = resolver.resolve(&quiet, &mut measurer).titlebar.density;
+            assert!(
+                d_899 > TitlebarDensity::Full,
+                "{loc:?} must collapse below Full at 899px"
+            );
+
+            quiet.client_width = 906.0;
+            let d_906 = resolver.resolve(&quiet, &mut measurer).titlebar.density;
+            assert_eq!(
+                d_899, d_906,
+                "{loc:?} hysteresis must block premature promotion at 906px"
+            );
+
+            resolver.invalidate();
+            quiet.client_width = 1440.0;
+            let d_reset = resolver.resolve(&quiet, &mut measurer).titlebar.density;
+            assert_eq!(
+                d_reset,
+                TitlebarDensity::Full,
+                "{loc:?} invalidate() must restore Full at 1440px"
+            );
+
+            // 4. Full-width CJK host tab names truncate cleanly on UTF-8 boundaries down to 480 px.
+            let cjk_tabs = make_tabs(
+                &[
+                    "東京ワークステーション-01",
+                    "北京服务器主机-01",
+                    "서울워크스테이션-01",
+                    "ラボ端末-02",
+                ],
+                0,
+            );
+            for &w in &[1024.0, 640.0, 480.0] {
+                let mut input = base_input(w, cjk_tabs.clone());
+                input.lang = lang;
+                input.active_mode_label = i18n::t(lang, MsgKey::ChromeModeCopilot).into_owned();
+                input.active_scale_label = i18n::t(lang, MsgKey::ChromeScaleFit).into_owned();
+                input.status_full_text = "QUIC 4 ms".into();
+                input.status_compact_text = "4 ms".into();
+                let mut cjk_resolver = ChromeLayoutResolver::new();
+                let res = cjk_resolver.resolve(&input, &mut measurer);
+                assert!(
+                    res.session_row.used_width <= w + 0.5,
+                    "{loc:?} CJK tab labels overflowed at {w}px: used={}px",
+                    res.session_row.used_width
+                );
+                assert!(
+                    res.titlebar.left_drag_width >= DRAG_FLOOR_WIDTH - 0.5,
+                    "{loc:?} CJK tab drag floor violated at {w}px: drag={}px",
+                    res.titlebar.left_drag_width
+                );
+                assert!(
+                    res.session_row
+                        .visible_tabs
+                        .iter()
+                        .all(|t| !t.display_label.trim().is_empty()),
+                    "{loc:?} truncated CJK tab produced empty label at {w}px"
+                );
+            }
         }
     }
 }

@@ -658,6 +658,18 @@ pub(crate) struct HostCardView {
     toast: Option<ToastMsg>,
 }
 
+/// Returns `true` when Host Card global keystroke interception should dismiss overlays on `Esc`.
+/// Defers when an active Windows / CJK IME pre-edit composition is in progress.
+fn should_intercept_host_escape(key: &str, active_ime_composing: bool) -> bool {
+    key.eq_ignore_ascii_case("escape") && !active_ime_composing
+}
+
+/// Returns `true` when `InputEvent::PressEnter` inside Host Card Support Chat should send the
+/// message (plain Enter while no Windows / CJK IME composition is active).
+fn should_submit_host_chat_enter(secondary: bool, active_ime_composing: bool) -> bool {
+    !secondary && !active_ime_composing
+}
+
 impl HostCardView {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -793,11 +805,17 @@ impl HostCardView {
         .detach();
 
         // Global Escape dismissal for active Update Overlay or footer popovers.
+        // Defer when a Windows/CJK IME pre-edit composition is active so `Esc` cancels IME
+        // composition rather than dismissing the Settings/Token popover or Support Chat.
         let weak_keys = cx.entity().downgrade();
         cx.intercept_keystrokes(move |evt, _window, cx| {
-            if evt.keystroke.key.eq_ignore_ascii_case("escape")
-                && let Ok(handled) = weak_keys.update(cx, |this, cx| this.handle_escape(cx))
-                && handled
+            let key = evt.keystroke.key.as_str();
+            if let Ok(handled) = weak_keys.update(cx, |this, cx| {
+                if !should_intercept_host_escape(key, this.has_active_ime_composition(cx)) {
+                    return false;
+                }
+                this.handle_escape(cx)
+            }) && handled
             {
                 cx.stop_propagation();
             }
@@ -814,11 +832,17 @@ impl HostCardView {
         let token_label_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(token_label_ph));
         let chat_input = cx.new(|cx| InputState::new(window, cx).placeholder(chat_ph));
-        let chat_sub = cx.subscribe_in(&chat_input, window, |this, _, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { secondary: false, .. }) {
-                this.send_support_chat(window, cx);
-            }
-        });
+        let chat_sub = cx.subscribe_in(
+            &chat_input,
+            window,
+            |this, ent, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { secondary, .. } = ev
+                    && should_submit_host_chat_enter(*secondary, ent.read(cx).is_composing())
+                {
+                    this.send_support_chat(window, cx);
+                }
+            },
+        );
         let initial_chat_last_id = initial_snapshot
             .support_chat_messages
             .iter()
@@ -1618,6 +1642,10 @@ impl HostCardView {
         if self.dismiss_footer_menu() {
             cx.notify();
         }
+    }
+
+    fn has_active_ime_composition(&self, cx: &App) -> bool {
+        self.token_label_input.read(cx).is_composing() || self.chat_input.read(cx).is_composing()
     }
 
     fn handle_escape(&mut self, cx: &mut Context<Self>) -> bool {
@@ -8758,7 +8786,7 @@ impl HostCardView {
         };
         let lang_title = i18n::t(resolved_lang, MsgKey::LangPickerMenuRow).into_owned();
         let lang_live_hint = i18n::t(resolved_lang, MsgKey::LangPickerLiveReloadHint).into_owned();
-        let lang_preview_hint = if allow_preview {
+        let lang_preview_hint = if i18n::should_show_dev_locale_preview_hint(allow_preview) {
             Some(i18n::t(resolved_lang, MsgKey::LangPickerPreviewHint).into_owned())
         } else {
             None
@@ -11849,22 +11877,11 @@ mod tests {
             LanguagePreference, Locale, ResolvedLanguage, host_language_badge,
             host_language_display_label, host_language_options,
         };
+        let mut expected_prod = vec![LanguagePreference::System];
+        expected_prod.extend(Locale::ALL.into_iter().map(LanguagePreference::Locale));
         let prod = host_language_options(false, false);
-        assert_eq!(
-            prod,
-            vec![
-                LanguagePreference::System,
-                LanguagePreference::Locale(Locale::En),
-                LanguagePreference::Locale(Locale::De),
-                LanguagePreference::Locale(Locale::Es),
-                LanguagePreference::Locale(Locale::Fr),
-                LanguagePreference::Locale(Locale::It),
-                LanguagePreference::Locale(Locale::Pl),
-                LanguagePreference::Locale(Locale::PtBr),
-                LanguagePreference::Locale(Locale::Ru),
-                LanguagePreference::Locale(Locale::Uk),
-            ]
-        );
+        assert_eq!(prod, expected_prod);
+        assert_eq!(prod.len(), 1 + Locale::ALL.len());
         let mut expected_dev_pseudo = prod.clone();
         expected_dev_pseudo.push(LanguagePreference::Pseudo);
         assert_eq!(host_language_options(false, true), expected_dev_pseudo);
@@ -11883,7 +11900,40 @@ mod tests {
             host_language_display_label(LanguagePreference::System, Locale::Ja, en),
             "System Default (Japanese)"
         );
+        assert_eq!(
+            host_language_display_label(
+                LanguagePreference::Locale(Locale::De),
+                Locale::En,
+                ResolvedLanguage::new(Locale::Ja)
+            ),
+            "Deutsch (ドイツ語)"
+        );
+        assert_eq!(
+            host_language_display_label(
+                LanguagePreference::Locale(Locale::De),
+                Locale::En,
+                ResolvedLanguage::new(Locale::ZhCn)
+            ),
+            "Deutsch (德语)"
+        );
+        assert_eq!(
+            host_language_display_label(
+                LanguagePreference::Locale(Locale::De),
+                Locale::En,
+                ResolvedLanguage::new(Locale::Ko)
+            ),
+            "Deutsch (독일어)"
+        );
+        assert_eq!(
+            host_language_display_label(
+                LanguagePreference::Locale(Locale::Ja),
+                Locale::En,
+                ResolvedLanguage::new(Locale::Ja)
+            ),
+            "日本語"
+        );
         assert_eq!(host_language_badge(en), "en");
+        assert_eq!(host_language_badge(ResolvedLanguage::new(Locale::ZhCn)), "zh-CN");
         assert_eq!(host_language_badge(ResolvedLanguage::pseudo()), "QA");
     }
 
@@ -12003,7 +12053,8 @@ mod tests {
             assert!(!pseudo_desc.contains('{'));
         }
 
-        // Verify all 8 European locales render genuine localized Host Card helpers without placeholder leaks.
+        // Verify all 11 translated locales (8 European + 3 East Asian CJK) render genuine localized
+        // Host Card helpers without placeholder leaks.
         let en_idle = format_idle_subtitle_localized(true, false, 60, en);
         let en_caps = summarize_token_caps_localized(&perms, en);
         let (en_rev, _) = localize_ipc_mutation_toast(Some("Revoked scoped access token"), en).unwrap();
@@ -12020,20 +12071,37 @@ mod tests {
             super::Locale::Pl,
             super::Locale::Ru,
             super::Locale::Uk,
+            super::Locale::Ja,
+            super::Locale::ZhCn,
+            super::Locale::Ko,
         ] {
             let lang = ResolvedLanguage::new(loc);
             let idle = format_idle_subtitle_localized(true, false, 60, lang);
             assert!(idle.contains("60") && !idle.contains('{') && idle != en_idle);
             let caps = summarize_token_caps_localized(&perms, lang);
             assert!(caps.contains(" · ") && !caps.contains('{') && caps != en_caps);
-            let (rev_eu, warn_eu) =
+            let (rev_loc, warn_loc) =
                 localize_ipc_mutation_toast(Some("Revoked scoped access token"), lang).unwrap();
-            assert!(!rev_eu.is_empty() && !rev_eu.contains('{') && !warn_eu && rev_eu != en_rev);
-            let exit_eu = crate::service::update_exit::localized_describe(
+            assert!(!rev_loc.is_empty() && !rev_loc.contains('{') && !warn_loc && rev_loc != en_rev);
+            let exit_loc = crate::service::update_exit::localized_describe(
                 crate::service::update_exit::HEALTH_CHECK_ROLLED_BACK,
                 lang,
             );
-            assert!(!exit_eu.is_empty() && !exit_eu.contains('{') && exit_eu != en_exit);
+            assert!(!exit_loc.is_empty() && !exit_loc.contains('{') && exit_loc != en_exit);
         }
+    }
+
+    #[test]
+    fn host_card_escape_and_chat_enter_defer_to_active_windows_ime_composition() {
+        assert!(super::should_intercept_host_escape("escape", false));
+        assert!(super::should_intercept_host_escape("Escape", false));
+        assert!(!super::should_intercept_host_escape("escape", true));
+        assert!(!super::should_intercept_host_escape("enter", false));
+        assert!(!super::should_intercept_host_escape("a", false));
+
+        assert!(super::should_submit_host_chat_enter(false, false));
+        assert!(!super::should_submit_host_chat_enter(false, true));
+        assert!(!super::should_submit_host_chat_enter(true, false));
+        assert!(!super::should_submit_host_chat_enter(true, true));
     }
 }

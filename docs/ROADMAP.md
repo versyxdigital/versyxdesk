@@ -314,15 +314,15 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 24. East Asian (CJK) Locales & Complete 12-Language Polish (`ja`, `zh-CN`, `ko`) *(Planned)*
+## 24. East Asian (CJK) Locales & Complete 12-Language Polish (`ja`, `zh-CN`, `ko`) *(In Progress on `develop`, targeting `v0.2.0`)*
 
-- `[ ]` **East Asian (CJK) Translations — Japanese, Standard Chinese & Korean (`ja`, `zh-CN`, `ko`)**
+- `[~]` **East Asian (CJK) Translations — Japanese, Standard Chinese & Korean (`ja`, `zh-CN`, `ko`)** *(in progress on `develop`, targeting `v0.2.0`)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`
   - **Scope:** Author complete, native-quality, domain-accurate translations across the entire Client, Host, Tray, Curtain, Toast, Playbook, and DVR export catalog for **Japanese (`ja` — `日本語`)**, **Chinese (Standard / Simplified `zh-CN` — `简体中文`)**, and **Korean (`ko` — `한국어`)**, using idiomatic native computing terminology, consistent register/politeness, clean full-width/half-width spacing, and SOV-safe named placeholder ordering (`{host}`, `{count}`, `{shortcut}`) with zero English word-order concatenation.
-- `[ ]` **CJK DirectWrite Typography, Character Wrapping & Windows IME Composition Hardening**
+- `[~]` **CJK DirectWrite Typography, Character Wrapping & Windows IME Composition Hardening** *(in progress on `develop`, targeting `v0.2.0`)*
   - **Target crates:** `versyxdesk-app`, `versyxdesk-host`
   - **Scope:** Verify crisp regional Han/Kana/Hangul rendering via locale-ordered DirectWrite font fallbacks (`Yu Gothic UI` / `Meiryo`, `Microsoft YaHei UI`, `Malgun Gothic`) across GPUI chrome, `topbar/layout.rs` DirectWrite text measurement, Markdown tables, Mermaid diagrams, Win32 tray menus, Action Center toasts, and Privacy Curtain GDI overlays with zero tofu (`□`) glyphs or baseline jitter. Verify clean CJK wrapping without horizontal overflow in narrow (`480 px`) client layouts and the `408 × 712` Host Card, and smoke-test Windows Japanese/Chinese/Korean IME composition across Mission Control search, Host modal, Agent Chat composer, `Ctrl+K` Command Palette, and Remote File Browser filter.
-- `[ ]` **Complete `12 × 12` Language Picker Matrix, Regression Gates & Documentation Sync**
+- `[~]` **Complete `12 × 12` Language Picker Matrix, Regression Gates & Documentation Sync** *(in progress on `develop`, targeting `v0.2.0`)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`
   - **Scope:** Activate `日本語`, `简体中文`, and `한국어` in both Client and Host Language Picker dropdowns, completing the full `12 × 12` `<Native Name> (<Name in Enabled Language>)` display matrix (e.g., `Deutsch (German)` in English, `Deutsch (ドイツ語)` in Japanese, `Deutsch (德语)` in Standard Chinese, `Deutsch (독일어)` in Korean). Enforce full 12-locale automated tests (key parity, placeholder parity, plural coverage, untranslated-leak guard, and picker display invariants), and update `README.md`, `docs/UI-GUIDE.md`, and `docs/ARCHITECTURE.md` with supported languages and localization engineering invariants.
 

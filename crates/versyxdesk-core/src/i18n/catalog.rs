@@ -412,6 +412,46 @@ pub fn validate_locale_parity(
     validate_locale_parity_map(en_catalog, locale, &target)
 }
 
+fn is_kana_letter(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3041}'..='\u{3096}'
+            | '\u{30A1}'..='\u{30FA}'
+            | '\u{FF66}'..='\u{FF6F}'
+            | '\u{FF71}'..='\u{FF9D}'
+    )
+}
+
+fn is_kana_char(c: char) -> bool {
+    is_kana_letter(c)
+        || matches!(
+            c,
+            '\u{3099}'..='\u{309F}'
+                | '\u{30FC}'..='\u{30FF}'
+                | '\u{FF70}'
+                | '\u{FF9E}'..='\u{FF9F}'
+        )
+}
+
+fn is_hangul_syllable(c: char) -> bool {
+    matches!(c, '\u{AC00}'..='\u{D7A3}')
+}
+
+fn is_hangul_char(c: char) -> bool {
+    is_hangul_syllable(c)
+        || matches!(
+            c,
+            '\u{1100}'..='\u{11FF}'
+                | '\u{3131}'..='\u{318E}'
+                | '\u{A960}'..='\u{A97F}'
+                | '\u{D7B0}'..='\u{D7FF}'
+        )
+}
+
+fn is_han_char(c: char) -> bool {
+    matches!(c, '\u{4E00}'..='\u{9FFF}')
+}
+
 fn contains_whole_word_case_insensitive(haystack: &str, needle: &str) -> bool {
     let lower = haystack.to_lowercase();
     let needle_lower = needle.to_lowercase();
@@ -515,6 +555,21 @@ fn check_single_string_hygiene(
         {
             return Err(format!(
                 "{tag}.json key \"{key}\" uses plain ASCII space with French punctuation/guillemets (use NBSP/NNBSP): {loc_text:?}"
+            ));
+        }
+        Locale::Ja if loc_text.chars().any(is_hangul_char) => {
+            return Err(format!(
+                "{tag}.json key \"{key}\" contains Korean Hangul character in Japanese catalog: {loc_text:?}"
+            ));
+        }
+        Locale::ZhCn if loc_text.chars().any(|c| is_kana_char(c) || is_hangul_char(c)) => {
+            return Err(format!(
+                "{tag}.json key \"{key}\" contains Japanese Kana or Korean Hangul character in Simplified Chinese catalog: {loc_text:?}"
+            ));
+        }
+        Locale::Ko if loc_text.chars().any(is_kana_char) => {
+            return Err(format!(
+                "{tag}.json key \"{key}\" contains Japanese Kana character in Korean catalog: {loc_text:?}"
             ));
         }
         _ => {}
@@ -660,27 +715,26 @@ pub fn validate_locale_quality(
             }
         }
         Locale::Ja => {
-            if !combined_chars
-                .chars()
-                .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c))
+            if !combined_chars.chars().any(is_kana_letter)
+                || !combined_chars.chars().any(is_han_char)
             {
-                return Err(format!("{tag}.json is missing expected Japanese Kana characters"));
+                return Err(format!(
+                    "{tag}.json is missing expected Japanese Kana and Kanji characters"
+                ));
             }
         }
         Locale::ZhCn => {
-            if !combined_chars
-                .chars()
-                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
-            {
-                return Err(format!("{tag}.json is missing expected Simplified Chinese Han characters"));
+            if !combined_chars.chars().any(is_han_char) {
+                return Err(format!(
+                    "{tag}.json is missing expected Simplified Chinese Han characters"
+                ));
             }
         }
         Locale::Ko => {
-            if !combined_chars
-                .chars()
-                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
-            {
-                return Err(format!("{tag}.json is missing expected Korean Hangul characters"));
+            if !combined_chars.chars().any(is_hangul_syllable) {
+                return Err(format!(
+                    "{tag}.json is missing expected Korean Hangul characters"
+                ));
             }
         }
         Locale::En => {}

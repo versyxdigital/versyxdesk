@@ -1497,6 +1497,170 @@ pub enum CoAgentScopeDraft {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct KeyModsSnapshot {
+    control: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+    secondary: bool,
+}
+
+impl KeyModsSnapshot {
+    fn from_keystroke(ks: &gpui::Keystroke, cx: &App) -> Self {
+        Self {
+            control: ks.modifiers.control,
+            alt: ks.modifiers.alt,
+            shift: ks.modifiers.shift,
+            platform: ks.modifiers.platform,
+            secondary: ks.modifiers.secondary(cx),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandPaletteNavAction {
+    Up,
+    Down,
+    Execute,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposerPopoverNavAction {
+    Up,
+    Down,
+    Accept,
+}
+
+/// Returns `true` if the currently focused `gpui-component` input inside `window` has an active
+/// Windows / CJK IME pre-edit composition (`ime_marked_range.is_some()`).
+///
+/// Must only be called for `main_win_handle`, which always mounts `gpui_component::Root`.
+fn focused_input_is_composing(window: &mut Window, cx: &mut App) -> bool {
+    use gpui_component::WindowExt as _;
+    use gpui_component::input::AnyInputState;
+
+    match window.focused_input(cx) {
+        Some(AnyInputState::Input(state)) => state.read(cx).is_composing(),
+        Some(AnyInputState::Textarea(state)) => state.read(cx).is_composing(),
+        Some(AnyInputState::Editor(state)) => state.read(cx).is_composing(),
+        _ => false,
+    }
+}
+
+fn should_intercept_global_escape(key: &str, active_ime_composing: bool) -> bool {
+    key.eq_ignore_ascii_case("escape") && !active_ime_composing
+}
+
+fn should_intercept_chrome_f6(
+    key: &str,
+    mods: KeyModsSnapshot,
+    blocked_or_grabbed: bool,
+    active_ime_composing: bool,
+) -> bool {
+    key.eq_ignore_ascii_case("f6")
+        && !mods.control
+        && !mods.alt
+        && !mods.platform
+        && !blocked_or_grabbed
+        && !active_ime_composing
+}
+
+fn should_intercept_picker_enter(
+    key: &str,
+    mods: KeyModsSnapshot,
+    picker_open: bool,
+    picker_ime_composing: bool,
+) -> bool {
+    picker_open
+        && !picker_ime_composing
+        && !mods.control
+        && !mods.alt
+        && !mods.platform
+        && (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
+}
+
+fn resolve_command_palette_key(
+    key: &str,
+    mods: KeyModsSnapshot,
+    palette_open: bool,
+    palette_ime_composing: bool,
+) -> Option<CommandPaletteNavAction> {
+    if !palette_open || palette_ime_composing {
+        return None;
+    }
+    let is_up = key.eq_ignore_ascii_case("up")
+        || key.eq_ignore_ascii_case("arrowup")
+        || (key.eq_ignore_ascii_case("p")
+            && mods.control
+            && !mods.alt
+            && !mods.shift
+            && !mods.platform);
+    if is_up {
+        return Some(CommandPaletteNavAction::Up);
+    }
+    let is_down = key.eq_ignore_ascii_case("down")
+        || key.eq_ignore_ascii_case("arrowdown")
+        || (key.eq_ignore_ascii_case("n")
+            && mods.control
+            && !mods.alt
+            && !mods.shift
+            && !mods.platform);
+    if is_down {
+        return Some(CommandPaletteNavAction::Down);
+    }
+    let is_enter = (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
+        && !mods.control
+        && !mods.alt
+        && !mods.platform;
+    if is_enter {
+        return Some(CommandPaletteNavAction::Execute);
+    }
+    None
+}
+
+fn resolve_composer_popover_key(
+    key: &str,
+    mods: KeyModsSnapshot,
+    popover_active_and_focused: bool,
+    composer_ime_composing: bool,
+) -> Option<ComposerPopoverNavAction> {
+    if !popover_active_and_focused
+        || composer_ime_composing
+        || mods.control
+        || mods.alt
+        || mods.shift
+        || mods.platform
+    {
+        return None;
+    }
+    if key.eq_ignore_ascii_case("up") || key.eq_ignore_ascii_case("arrowup") {
+        Some(ComposerPopoverNavAction::Up)
+    } else if key.eq_ignore_ascii_case("down") || key.eq_ignore_ascii_case("arrowdown") {
+        Some(ComposerPopoverNavAction::Down)
+    } else if key.eq_ignore_ascii_case("tab")
+        || key.eq_ignore_ascii_case("enter")
+        || key.eq_ignore_ascii_case("return")
+    {
+        Some(ComposerPopoverNavAction::Accept)
+    } else {
+        None
+    }
+}
+
+fn should_intercept_composer_submit_chord(
+    key: &str,
+    mods: KeyModsSnapshot,
+    composer_focused: bool,
+    composer_ime_composing: bool,
+) -> bool {
+    composer_focused
+        && !composer_ime_composing
+        && (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
+        && (mods.control || mods.secondary)
+        && !mods.alt
+}
+
 pub struct PlaybookEditorParamDraft {
     pub name: String,
     pub label: Option<String>,
@@ -3758,6 +3922,8 @@ impl VersyxDeskWorkbench {
                 return;
             }
             let key = evt.keystroke.key.as_str();
+            let mods = KeyModsSnapshot::from_keystroke(&evt.keystroke, cx);
+            let ime_composing = focused_input_is_composing(window, cx);
             let shell_focused = wb_weak_keys
                 .update(cx, |this, _| {
                     this.shell_drawer_open
@@ -3771,7 +3937,7 @@ impl VersyxDeskWorkbench {
                             .is_some_and(|t| t.status.is_live())
                 })
                 .unwrap_or(false);
-            if key.eq_ignore_ascii_case("escape")
+            if should_intercept_global_escape(key, ime_composing)
                 && let Ok(handled) =
                     wb_weak_keys.update(cx, |this, cx| this.handle_global_escape(window, cx))
                 && handled
@@ -3860,52 +4026,52 @@ impl VersyxDeskWorkbench {
                 });
                 cx.stop_propagation();
             } else if wb_weak_keys
-                .update(cx, |this, _| {
-                    matches!(
-                        this.active_chrome_popover,
-                        Some(
-                            ActiveChromePopover::SessionOverflowPicker
-                                | ActiveChromePopover::NewSessionPicker
-                        )
+                .update(cx, |this, cx| {
+                    let (picker_open, picker_composing) = match this.active_chrome_popover {
+                        Some(ActiveChromePopover::SessionOverflowPicker) => {
+                            (true, this.session_picker_input.read(cx).is_composing())
+                        }
+                        Some(ActiveChromePopover::NewSessionPicker) => {
+                            (true, this.new_session_picker_input.read(cx).is_composing())
+                        }
+                        _ => (false, false),
+                    };
+                    should_intercept_picker_enter(
+                        key,
+                        mods,
+                        picker_open,
+                        picker_composing || ime_composing,
                     )
                 })
                 .unwrap_or(false)
-                && !evt.keystroke.modifiers.control
-                && !evt.keystroke.modifiers.alt
-                && !evt.keystroke.modifiers.platform
-                && (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
             {
                 let _ = wb_weak_keys.update(cx, |this, cx| {
                     this.activate_first_picker_match(window, cx);
                     this.suppress_enter_keyup();
                 });
                 cx.stop_propagation();
-            } else if key.eq_ignore_ascii_case("f6")
-                && !evt.keystroke.modifiers.control
-                && !evt.keystroke.modifiers.alt
-                && !evt.keystroke.modifiers.platform
-                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
-                    if this.has_blocking_modal_or_popover() || this.is_keyboard_grab_armed(window)
-                    {
-                        return false;
-                    }
-                    if this.chrome_focus.is_focused(window) {
-                        this.chrome_focus_target = None;
-                        this.restore_viewport_focus_if_unblocked(window, cx);
-                    } else {
-                        let initial = this
-                            .active_session_id
-                            .clone()
-                            .map(ChromeFocusTarget::SessionTab)
-                            .unwrap_or(ChromeFocusTarget::HomeTab);
-                        this.chrome_focus_target = Some(this.resolve_visible_focus_target(initial));
-                        window.focus(&this.chrome_focus, cx);
-                    }
-                    this.suppressed_keyups.insert("f6".to_string());
-                    cx.notify();
-                    true
-                })
-                && handled
+            } else if let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
+                let blocked_or_grabbed =
+                    this.has_blocking_modal_or_popover() || this.is_keyboard_grab_armed(window);
+                if !should_intercept_chrome_f6(key, mods, blocked_or_grabbed, ime_composing) {
+                    return false;
+                }
+                if this.chrome_focus.is_focused(window) {
+                    this.chrome_focus_target = None;
+                    this.restore_viewport_focus_if_unblocked(window, cx);
+                } else {
+                    let initial = this
+                        .active_session_id
+                        .clone()
+                        .map(ChromeFocusTarget::SessionTab)
+                        .unwrap_or(ChromeFocusTarget::HomeTab);
+                    this.chrome_focus_target = Some(this.resolve_visible_focus_target(initial));
+                    window.focus(&this.chrome_focus, cx);
+                }
+                this.suppressed_keyups.insert("f6".to_string());
+                cx.notify();
+                true
+            }) && handled
             {
                 cx.stop_propagation();
             } else if (key == "`"
@@ -3964,46 +4130,34 @@ impl VersyxDeskWorkbench {
                 && handled
             {
                 cx.stop_propagation();
-            } else if wb_weak_keys
-                .update(cx, |this, _| this.command_palette_open)
-                .unwrap_or(false)
+            } else if let Some(nav_action) = wb_weak_keys
+                .update(cx, |this, cx| {
+                    let composing =
+                        ime_composing || this.command_palette_input.read(cx).is_composing();
+                    resolve_command_palette_key(key, mods, this.command_palette_open, composing)
+                })
+                .ok()
+                .flatten()
             {
-                let is_up = key.eq_ignore_ascii_case("up")
-                    || key.eq_ignore_ascii_case("arrowup")
-                    || (key.eq_ignore_ascii_case("p")
-                        && evt.keystroke.modifiers.control
-                        && !evt.keystroke.modifiers.alt
-                        && !evt.keystroke.modifiers.shift
-                        && !evt.keystroke.modifiers.platform);
-                let is_down = key.eq_ignore_ascii_case("down")
-                    || key.eq_ignore_ascii_case("arrowdown")
-                    || (key.eq_ignore_ascii_case("n")
-                        && evt.keystroke.modifiers.control
-                        && !evt.keystroke.modifiers.alt
-                        && !evt.keystroke.modifiers.shift
-                        && !evt.keystroke.modifiers.platform);
-                let is_enter = (key.eq_ignore_ascii_case("enter")
-                    || key.eq_ignore_ascii_case("return"))
-                    && !evt.keystroke.modifiers.control
-                    && !evt.keystroke.modifiers.alt
-                    && !evt.keystroke.modifiers.platform;
-                if is_up {
-                    let _ = wb_weak_keys
-                        .update(cx, |this, cx| this.move_command_palette_selection(-1, cx));
-                    cx.stop_propagation();
-                } else if is_down {
-                    let _ = wb_weak_keys
-                        .update(cx, |this, cx| this.move_command_palette_selection(1, cx));
-                    cx.stop_propagation();
-                } else if is_enter {
-                    let _ = wb_weak_keys.update(cx, |this, cx| {
-                        this.execute_selected_palette_command(window, cx);
-                        // Suppress orphan Enter key-UP *after* executing the command because
-                        // AttachSession / ConnectHost / ReconnectSession clear `suppressed_keyups`.
-                        this.suppress_enter_keyup();
-                    });
-                    cx.stop_propagation();
+                match nav_action {
+                    CommandPaletteNavAction::Up => {
+                        let _ = wb_weak_keys
+                            .update(cx, |this, cx| this.move_command_palette_selection(-1, cx));
+                    }
+                    CommandPaletteNavAction::Down => {
+                        let _ = wb_weak_keys
+                            .update(cx, |this, cx| this.move_command_palette_selection(1, cx));
+                    }
+                    CommandPaletteNavAction::Execute => {
+                        let _ = wb_weak_keys.update(cx, |this, cx| {
+                            this.execute_selected_palette_command(window, cx);
+                            // Suppress orphan Enter key-UP *after* executing the command because
+                            // AttachSession / ConnectHost / ReconnectSession clear `suppressed_keyups`.
+                            this.suppress_enter_keyup();
+                        });
+                    }
                 }
+                cx.stop_propagation();
             } else if key.eq_ignore_ascii_case("f11")
                 && !evt.keystroke.modifiers.control
                 && !evt.keystroke.modifiers.alt
@@ -4122,9 +4276,9 @@ impl VersyxDeskWorkbench {
                 && handled
             {
                 cx.stop_propagation();
-            } else if wb_weak_keys
+            } else if let Some(pop_action) = wb_weak_keys
                 .update(cx, |this, cx| {
-                    this.show_sidebar
+                    let active_and_focused = this.show_sidebar
                         && this.sidebar_tab == SidebarTab::Agent
                         && this.agent_sub_view == AgentSubView::Chat
                         && !this.is_viewing_readonly_other_host_thread()
@@ -4135,41 +4289,28 @@ impl VersyxDeskWorkbench {
                             .agent_goal_input
                             .read(cx)
                             .focus_handle(cx)
-                            .is_focused(window)
+                            .is_focused(window);
+                    let composing =
+                        ime_composing || this.agent_goal_input.read(cx).is_composing();
+                    resolve_composer_popover_key(key, mods, active_and_focused, composing)
                 })
-                .unwrap_or(false)
-                && !evt.keystroke.modifiers.control
-                && !evt.keystroke.modifiers.alt
-                && !evt.keystroke.modifiers.shift
-                && !evt.keystroke.modifiers.platform
-                && (key.eq_ignore_ascii_case("up")
-                    || key.eq_ignore_ascii_case("arrowup")
-                    || key.eq_ignore_ascii_case("down")
-                    || key.eq_ignore_ascii_case("arrowdown")
-                    || key.eq_ignore_ascii_case("tab")
-                    || key.eq_ignore_ascii_case("enter")
-                    || key.eq_ignore_ascii_case("return"))
-                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
-                    let is_up =
-                        key.eq_ignore_ascii_case("up") || key.eq_ignore_ascii_case("arrowup");
-                    let is_down =
-                        key.eq_ignore_ascii_case("down") || key.eq_ignore_ascii_case("arrowdown");
-                    if is_up {
-                        this.move_composer_popover_selection(-1, cx)
-                    } else if is_down {
-                        this.move_composer_popover_selection(1, cx)
-                    } else {
+                .ok()
+                .flatten()
+                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| match pop_action {
+                    ComposerPopoverNavAction::Up => this.move_composer_popover_selection(-1, cx),
+                    ComposerPopoverNavAction::Down => this.move_composer_popover_selection(1, cx),
+                    ComposerPopoverNavAction::Accept => {
                         this.accept_composer_popover_selection(window, cx)
                     }
                 })
                 && handled
             {
                 cx.stop_propagation();
-            } else if (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
-                && (evt.keystroke.modifiers.control || evt.keystroke.modifiers.secondary(cx))
-                && !evt.keystroke.modifiers.alt
-                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
-                    let goal_focused = this.show_sidebar
+            } else if let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
+                let goal_focused = should_intercept_composer_submit_chord(
+                    key,
+                    mods,
+                    this.show_sidebar
                         && this.sidebar_tab == SidebarTab::Agent
                         && this.agent_sub_view == AgentSubView::Chat
                         && !this.is_viewing_readonly_other_host_thread()
@@ -4177,31 +4318,37 @@ impl VersyxDeskWorkbench {
                             .agent_goal_input
                             .read(cx)
                             .focus_handle(cx)
-                            .is_focused(window);
-                    let co_goal_focused = this.is_coop_board_visible()
+                            .is_focused(window),
+                    ime_composing || this.agent_goal_input.read(cx).is_composing(),
+                );
+                let co_goal_focused = should_intercept_composer_submit_chord(
+                    key,
+                    mods,
+                    this.is_coop_board_visible()
                         && this.co_agent_composer_open
                         && this
                             .agent_coop_inputs
                             .co_agent_goal
                             .read(cx)
                             .focus_handle(cx)
-                            .is_focused(window);
-                    if !goal_focused && !co_goal_focused {
-                        return false;
-                    }
-                    if this.has_blocking_modal_or_popover() {
-                        // Swallow Ctrl+Enter while an overlay/drawer is open so it neither submits
-                        // a hidden prompt nor inserts a stray newline into the background input.
-                        return true;
-                    }
-                    if co_goal_focused {
-                        this.submit_co_agent_spawn(window, cx);
-                    } else {
-                        this.submit_agent_goal_shortcut(window, cx);
-                    }
-                    true
-                })
-                && handled
+                            .is_focused(window),
+                    ime_composing || this.agent_coop_inputs.co_agent_goal.read(cx).is_composing(),
+                );
+                if !goal_focused && !co_goal_focused {
+                    return false;
+                }
+                if this.has_blocking_modal_or_popover() {
+                    // Swallow Ctrl+Enter while an overlay/drawer is open so it neither submits
+                    // a hidden prompt nor inserts a stray newline into the background input.
+                    return true;
+                }
+                if co_goal_focused {
+                    this.submit_co_agent_spawn(window, cx);
+                } else {
+                    this.submit_agent_goal_shortcut(window, cx);
+                }
+                true
+            }) && handled
             {
                 cx.stop_propagation();
             }
@@ -4215,7 +4362,7 @@ impl VersyxDeskWorkbench {
             |this, ent, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter {
                     secondary: true, ..
-                } => {
+                } if !ent.read(cx).is_composing() => {
                     this.submit_agent_goal_shortcut(window, cx);
                 }
                 InputEvent::Change => {
@@ -4231,8 +4378,9 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.thread_rename_input,
             window,
-            |this, _, ev: &InputEvent, window, cx| {
+            |this, ent, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { secondary: false, .. })
+                    && !ent.read(cx).is_composing()
                     && this.thread_rename_id.is_some()
                 {
                     this.suppress_enter_keyup();
@@ -4247,8 +4395,9 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.agent_coop_inputs.co_agent_goal,
             window,
-            |this, _, ev: &InputEvent, window, cx| {
+            |this, ent, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { secondary: true, .. } = ev
+                    && !ent.read(cx).is_composing()
                     && this.is_coop_board_visible()
                     && this.co_agent_composer_open
                     && !this.has_blocking_modal_or_popover()
@@ -4261,8 +4410,9 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.agent_coop_inputs.coop_board_note,
             window,
-            |this, _, ev: &InputEvent, window, cx| {
+            |this, ent, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { secondary: false, .. } = ev
+                    && !ent.read(cx).is_composing()
                     && this.is_coop_board_visible()
                     && !this.has_blocking_modal_or_popover()
                 {
@@ -4289,7 +4439,7 @@ impl VersyxDeskWorkbench {
             &wb.host_modal_inputs.pairing_uri,
             window,
             |this, ent, evt: &InputEvent, window, cx| {
-                if matches!(evt, InputEvent::PressEnter { .. }) {
+                if matches!(evt, InputEvent::PressEnter { .. }) && !ent.read(cx).is_composing() {
                     let raw = ent.read(cx).value().to_string();
                     this.apply_pairing_uri_str(&raw, window, cx);
                 }
@@ -4313,8 +4463,8 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.draw_name_input,
             window,
-            |this, _, evt: &InputEvent, window, cx| {
-                if matches!(evt, InputEvent::PressEnter { .. }) {
+            |this, ent, evt: &InputEvent, window, cx| {
+                if matches!(evt, InputEvent::PressEnter { .. }) && !ent.read(cx).is_composing() {
                     this.suppress_enter_keyup();
                     this.commit_viewport_draw(window, cx);
                 }
@@ -4326,8 +4476,10 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.support_chat_input,
             window,
-            |this, _, evt: &InputEvent, window, cx| {
-                if matches!(evt, InputEvent::PressEnter { secondary: false, .. }) {
+            |this, ent, evt: &InputEvent, window, cx| {
+                if matches!(evt, InputEvent::PressEnter { secondary: false, .. })
+                    && !ent.read(cx).is_composing()
+                {
                     this.suppress_enter_keyup();
                     this.send_support_chat_message(window, cx);
                 }
@@ -4361,8 +4513,9 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.file_browser_new_folder_input,
             window,
-            |this, _, evt: &InputEvent, window, cx| {
+            |this, ent, evt: &InputEvent, window, cx| {
                 if matches!(evt, InputEvent::PressEnter { secondary: false, .. })
+                    && !ent.read(cx).is_composing()
                     && this.file_browser_open
                     && this.file_browser_new_folder_open
                 {
@@ -4375,8 +4528,9 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.file_browser_rename_input,
             window,
-            |this, _, evt: &InputEvent, window, cx| {
+            |this, ent, evt: &InputEvent, window, cx| {
                 if matches!(evt, InputEvent::PressEnter { secondary: false, .. })
+                    && !ent.read(cx).is_composing()
                     && this.file_browser_open
                     && this.file_browser_renaming_entry.is_some()
                 {
@@ -4391,7 +4545,7 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.command_palette_input,
             window,
-            |this, _, evt: &InputEvent, window, cx| match evt {
+            |this, ent, evt: &InputEvent, window, cx| match evt {
                 InputEvent::Change if this.command_palette_open => {
                     this.command_palette_selected = 0;
                     this.command_palette_scroll
@@ -4400,7 +4554,7 @@ impl VersyxDeskWorkbench {
                 }
                 InputEvent::PressEnter {
                     secondary: false, ..
-                } if this.command_palette_open => {
+                } if this.command_palette_open && !ent.read(cx).is_composing() => {
                     this.execute_selected_palette_command(window, cx);
                     this.suppress_enter_keyup();
                 }
@@ -4437,12 +4591,14 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.control_inputs.key_deck_chord,
             window,
-            |this, _, evt: &InputEvent, window, cx| match evt {
+            |this, ent, evt: &InputEvent, window, cx| match evt {
                 InputEvent::Change => {
                     this.key_deck_error = None;
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } if this.key_deck_edit_open => {
+                InputEvent::PressEnter { .. }
+                    if this.key_deck_edit_open && !ent.read(cx).is_composing() =>
+                {
                     this.save_key_deck_entry(window, cx);
                 }
                 _ => {}
@@ -4456,13 +4612,15 @@ impl VersyxDeskWorkbench {
             cx.subscribe_in(
                 kd_inp,
                 window,
-                |this, _, evt: &InputEvent, window, cx| match evt {
+                |this, ent, evt: &InputEvent, window, cx| match evt {
                     InputEvent::Change => {
                         if this.key_deck_error.take().is_some() {
                             cx.notify();
                         }
                     }
-                    InputEvent::PressEnter { .. } if this.key_deck_edit_open => {
+                    InputEvent::PressEnter { .. }
+                        if this.key_deck_edit_open && !ent.read(cx).is_composing() =>
+                    {
                         this.save_key_deck_entry(window, cx);
                     }
                     _ => {}
@@ -4475,8 +4633,11 @@ impl VersyxDeskWorkbench {
         cx.subscribe_in(
             &wb.vault_unlock_passphrase_input,
             window,
-            |this, _, evt: &InputEvent, window, cx| {
-                if matches!(evt, InputEvent::PressEnter { .. }) && this.vault_status.locked {
+            |this, ent, evt: &InputEvent, window, cx| {
+                if matches!(evt, InputEvent::PressEnter { .. })
+                    && !ent.read(cx).is_composing()
+                    && this.vault_status.locked
+                {
                     this.trigger_vault_unlock_passphrase(window, cx);
                 }
             },
@@ -15901,8 +16062,10 @@ impl VersyxDeskWorkbench {
                 subscriptions.push(cx.subscribe_in(
                     &input,
                     window,
-                    |this, _, evt: &InputEvent, _, cx| {
-                        if matches!(evt, InputEvent::PressEnter { .. }) {
+                    |this, ent, evt: &InputEvent, _, cx| {
+                        if matches!(evt, InputEvent::PressEnter { .. })
+                            && !ent.read(cx).is_composing()
+                        {
                             this.submit_fleet_dispatch(cx);
                         }
                     },
@@ -16710,8 +16873,10 @@ impl VersyxDeskWorkbench {
                     subscriptions.push(cx.subscribe_in(
                         &input,
                         window,
-                        |this, _, evt: &InputEvent, _window, cx| {
-                            if matches!(evt, InputEvent::PressEnter { .. }) {
+                        |this, ent, evt: &InputEvent, _window, cx| {
+                            if matches!(evt, InputEvent::PressEnter { .. })
+                                && !ent.read(cx).is_composing()
+                            {
                                 this.suppress_enter_keyup();
                                 this.submit_playbook_runner(cx);
                             }
@@ -26850,5 +27015,120 @@ mod cursor_tests {
             super::format_transfer_byte_limit(1536 * 1024 * 1024, de),
             "1,5 GB"
         );
+    }
+
+    #[test]
+    fn windows_ime_composition_defers_workbench_keystroke_interception() {
+        use super::{
+            CommandPaletteNavAction, ComposerPopoverNavAction, KeyModsSnapshot,
+            resolve_command_palette_key, resolve_composer_popover_key,
+            should_intercept_chrome_f6, should_intercept_composer_submit_chord,
+            should_intercept_global_escape, should_intercept_picker_enter,
+        };
+
+        let plain = KeyModsSnapshot::default();
+        let ctrl = KeyModsSnapshot {
+            control: true,
+            secondary: true,
+            ..Default::default()
+        };
+        let shift = KeyModsSnapshot {
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl_alt = KeyModsSnapshot {
+            control: true,
+            alt: true,
+            secondary: true,
+            ..Default::default()
+        };
+
+        // 1. Global Escape: cancels IME pre-edit when composing, intercepts when idle; ignores non-Esc.
+        assert!(should_intercept_global_escape("escape", false));
+        assert!(should_intercept_global_escape("Escape", false));
+        assert!(!should_intercept_global_escape("escape", true));
+        assert!(!should_intercept_global_escape("enter", false));
+
+        // 2. Chrome F6: Japanese MS-IME uses F6 for Hiragana conversion — defer while composing.
+        assert!(should_intercept_chrome_f6("f6", plain, false, false));
+        assert!(should_intercept_chrome_f6("F6", shift, false, false));
+        assert!(!should_intercept_chrome_f6("f6", plain, false, true));
+        assert!(!should_intercept_chrome_f6("f6", plain, true, false));
+        assert!(!should_intercept_chrome_f6("f6", ctrl, false, false));
+        assert!(!should_intercept_chrome_f6("f7", plain, false, false));
+
+        // 3. SessionOverflowPicker / NewSessionPicker Enter: defer candidate confirmation to IME.
+        assert!(should_intercept_picker_enter("enter", plain, true, false));
+        assert!(should_intercept_picker_enter("Return", plain, true, false));
+        assert!(!should_intercept_picker_enter("enter", plain, true, true));
+        assert!(!should_intercept_picker_enter("enter", plain, false, false));
+        assert!(!should_intercept_picker_enter("enter", ctrl, true, false));
+        assert!(!should_intercept_picker_enter("escape", plain, true, false));
+
+        // 4. Command Palette navigation (`Up`/`Down`/`Ctrl+P`/`Ctrl+N`/`Enter`): defer all while composing.
+        assert_eq!(
+            resolve_command_palette_key("up", plain, true, false),
+            Some(CommandPaletteNavAction::Up)
+        );
+        assert_eq!(
+            resolve_command_palette_key("p", ctrl, true, false),
+            Some(CommandPaletteNavAction::Up)
+        );
+        assert_eq!(
+            resolve_command_palette_key("arrowdown", plain, true, false),
+            Some(CommandPaletteNavAction::Down)
+        );
+        assert_eq!(
+            resolve_command_palette_key("n", ctrl, true, false),
+            Some(CommandPaletteNavAction::Down)
+        );
+        assert_eq!(
+            resolve_command_palette_key("enter", plain, true, false),
+            Some(CommandPaletteNavAction::Execute)
+        );
+        assert_eq!(resolve_command_palette_key("enter", ctrl, true, false), None);
+        assert_eq!(resolve_command_palette_key("up", plain, false, false), None);
+        for (k, m) in [("up", plain), ("down", plain), ("enter", plain), ("p", ctrl), ("n", ctrl)] {
+            assert_eq!(
+                resolve_command_palette_key(k, m, true, true),
+                None,
+                "Command Palette key {k:?} must defer while IME is composing"
+            );
+        }
+
+        // 5. Agent Chat `/` & `@` popover (`Up`/`Down`/`Tab`/`Enter`): defer while composing or modified.
+        assert_eq!(
+            resolve_composer_popover_key("arrowup", plain, true, false),
+            Some(ComposerPopoverNavAction::Up)
+        );
+        assert_eq!(
+            resolve_composer_popover_key("down", plain, true, false),
+            Some(ComposerPopoverNavAction::Down)
+        );
+        assert_eq!(
+            resolve_composer_popover_key("tab", plain, true, false),
+            Some(ComposerPopoverNavAction::Accept)
+        );
+        assert_eq!(
+            resolve_composer_popover_key("enter", plain, true, false),
+            Some(ComposerPopoverNavAction::Accept)
+        );
+        assert_eq!(resolve_composer_popover_key("tab", shift, true, false), None);
+        assert_eq!(resolve_composer_popover_key("enter", plain, false, false), None);
+        for k in ["up", "down", "tab", "enter", "return"] {
+            assert_eq!(
+                resolve_composer_popover_key(k, plain, true, true),
+                None,
+                "Composer popover key {k:?} must defer while IME is composing"
+            );
+        }
+
+        // 6. Composer `Ctrl+Enter` submit chord: fires when focused & idle, defers while composing.
+        assert!(should_intercept_composer_submit_chord("enter", ctrl, true, false));
+        assert!(should_intercept_composer_submit_chord("Return", ctrl, true, false));
+        assert!(!should_intercept_composer_submit_chord("enter", ctrl, true, true));
+        assert!(!should_intercept_composer_submit_chord("enter", plain, true, false));
+        assert!(!should_intercept_composer_submit_chord("enter", ctrl_alt, true, false));
+        assert!(!should_intercept_composer_submit_chord("enter", ctrl, false, false));
     }
 }

@@ -2324,8 +2324,8 @@ mod tests {
 
     #[test]
     fn language_palette_items_respect_gates_and_match_native_localized_and_bcp47_queries() {
-        // Production gating: picker opener + System Default + English + all 8 European locales
-        // (CJK stays gated until Milestone 24).
+        // Production gating: picker opener + System Default + all 12 production locales
+        // (`qps-ploc` stays gated until explicitly enabled for QA).
         let prod = build_language_palette_items(
             LanguagePreference::System,
             Locale::En,
@@ -2348,6 +2348,9 @@ mod tests {
                 "wb:language:pt-BR",
                 "wb:language:ru",
                 "wb:language:uk",
+                "wb:language:ja",
+                "wb:language:zh-CN",
+                "wb:language:ko",
             ]
         );
 
@@ -2501,6 +2504,120 @@ mod tests {
                     .map(|i| i.id.as_str()),
                 Some("wb:language:uk"),
                 "{loc:?} must match active locale exonym '{active_exonym}'"
+            );
+        }
+    }
+
+    #[test]
+    fn cjk_locales_support_bilingual_command_palette_search() {
+        let info: SessionInfo = serde_json::from_value(serde_json::json!({
+            "id": "sess-cjk",
+            "hostId": "h-cjk",
+            "hostName": "WORKSTATION",
+            "protocol": "native",
+            "width": 1920,
+            "height": 1080,
+            "connected": true,
+            "browserAttached": false,
+            "headlessReady": true,
+            "controlMode": "copilot",
+            "mcpApprovalMode": "auto",
+            "monitorPreset": "primary",
+            "createdAt": "2026-12-28T00:00:00Z",
+            "lastActivityAt": "2026-12-28T00:00:00Z",
+            "clipboardText": "",
+            "recordedActionCount": 0,
+            "timelineCount": 0,
+            "fileTransferV2Supported": true,
+            "filesAllowed": true,
+            "remoteShellSupported": true,
+            "remoteShellAllowed": true,
+            "fileBrowserSupported": true,
+            "fileBrowserAllowed": true,
+            "tokenRole": "owner"
+        }))
+        .expect("valid SessionInfo");
+
+        for (loc, active_de_exonym, native_query, expected_id) in [
+            (Locale::Ja, "ドイツ語", "日本語", "wb:language:ja"),
+            (Locale::ZhCn, "德语", "简体中文", "wb:language:zh-CN"),
+            (Locale::Ko, "독일어", "한국어", "wb:language:ko"),
+        ] {
+            let lang = ResolvedLanguage::new(loc);
+
+            let m15 = build_m15_session_palette_items(&info, false, lang);
+            assert_ne!(
+                m15[0].title, "Toggle Integrated Remote Shell Drawer",
+                "{loc:?} should translate Remote Shell palette title"
+            );
+            assert_eq!(
+                filter_palette_items(m15.clone(), "powershell")
+                    .first()
+                    .map(|i| i.id.as_str()),
+                Some("ctrl:shell-ps"),
+                "{loc:?} must match English 'powershell'"
+            );
+            assert_eq!(
+                filter_palette_items(m15.clone(), "file browser")
+                    .first()
+                    .map(|i| i.id.as_str()),
+                Some("ctrl:file-browser"),
+                "{loc:?} must match English 'file browser'"
+            );
+            let localized_fb_title = m15
+                .iter()
+                .find(|i| i.id == "ctrl:file-browser")
+                .unwrap()
+                .title
+                .clone();
+            assert_eq!(
+                filter_palette_items(m15, &localized_fb_title)
+                    .first()
+                    .map(|i| i.id.as_str()),
+                Some("ctrl:file-browser"),
+                "{loc:?} must match localized CJK File Browser title"
+            );
+
+            let guides = help_guides_palette_item(lang);
+            assert_ne!(guides.title, "Help Guides");
+            assert_eq!(filter_palette_items(vec![guides.clone()], "guides").len(), 1);
+            assert_eq!(
+                filter_palette_items(vec![guides.clone()], &guides.title).len(),
+                1
+            );
+
+            let lang_items = build_language_palette_items(
+                LanguagePreference::Locale(loc),
+                Locale::En,
+                lang,
+                false,
+                false,
+            );
+            assert_eq!(
+                lang_items.len(),
+                2 + Locale::ALL.len(),
+                "production Command Palette must expose all 12 locales"
+            );
+            assert_eq!(
+                filter_palette_items(lang_items.clone(), native_query)
+                    .first()
+                    .map(|i| i.id.as_str()),
+                Some(expected_id),
+                "{loc:?} must match native CJK endonym '{native_query}'"
+            );
+            assert_eq!(
+                filter_palette_items(lang_items.clone(), active_de_exonym)
+                    .first()
+                    .map(|i| i.id.as_str()),
+                Some("wb:language:de"),
+                "{loc:?} must match active CJK exonym '{active_de_exonym}' for German"
+            );
+            assert_eq!(
+                filter_palette_items(lang_items, "korean")
+                    .first()
+                    .map(|i| i.id.as_str()),
+                Some("wb:language:ko"),
+                "{loc:?} must match canonical English exonym 'korean'"
             );
         }
     }

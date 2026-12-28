@@ -28,8 +28,8 @@ pub use names::{
 
 /// Environment variable enabling the `+35%` pseudo-locale (`qps-ploc`) in release builds for QA.
 pub const ENV_ENABLE_PSEUDO_LOCALE: &str = "VERSYXDESK_ENABLE_PSEUDO_LOCALE";
-/// Environment variable exposing all 12 script rows in Language Picker dropdowns during dev QA
-/// before the remaining East Asian (CJK) translation catalogs are populated in Milestone 24.
+/// Compatibility environment variable previously used to preview East Asian (CJK) script rows in
+/// Language Picker dropdowns before Milestone 24 activated all 12 locales in production.
 pub const ENV_PREVIEW_ALL_LOCALES: &str = "VERSYXDESK_PREVIEW_ALL_LOCALES";
 
 const EN_CATALOG_JSON: &str = include_str!("../../locales/en.json");
@@ -41,6 +41,9 @@ const ES_CATALOG_JSON: &str = include_str!("../../locales/es.json");
 const PT_BR_CATALOG_JSON: &str = include_str!("../../locales/pt-BR.json");
 const RU_CATALOG_JSON: &str = include_str!("../../locales/ru.json");
 const UK_CATALOG_JSON: &str = include_str!("../../locales/uk.json");
+const JA_CATALOG_JSON: &str = include_str!("../../locales/ja.json");
+const ZH_CN_CATALOG_JSON: &str = include_str!("../../locales/zh-CN.json");
+const KO_CATALOG_JSON: &str = include_str!("../../locales/ko.json");
 
 fn load_embedded_catalog(tag: &str, json: &str) -> IndexedCatalog {
     IndexedCatalog::from_json_str(json).unwrap_or_else(|err| {
@@ -67,6 +70,12 @@ static RU_CATALOG: LazyLock<IndexedCatalog> =
     LazyLock::new(|| load_embedded_catalog("ru", RU_CATALOG_JSON));
 static UK_CATALOG: LazyLock<IndexedCatalog> =
     LazyLock::new(|| load_embedded_catalog("uk", UK_CATALOG_JSON));
+static JA_CATALOG: LazyLock<IndexedCatalog> =
+    LazyLock::new(|| load_embedded_catalog("ja", JA_CATALOG_JSON));
+static ZH_CN_CATALOG: LazyLock<IndexedCatalog> =
+    LazyLock::new(|| load_embedded_catalog("zh-CN", ZH_CN_CATALOG_JSON));
+static KO_CATALOG: LazyLock<IndexedCatalog> =
+    LazyLock::new(|| load_embedded_catalog("ko", KO_CATALOG_JSON));
 
 /// All 12 VersyxDesk target locales (English baseline + 11 localized languages).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -143,28 +152,18 @@ impl Locale {
 
     /// Whether this locale currently has 100% verified catalog coverage for production pickers.
     ///
-    /// Milestone 21 enabled `En`; Milestone 23 enables all 8 European locales (`Fr`, `It`, `De`,
-    /// `Pl`, `Es`, `PtBr`, `Ru`, `Uk`); Milestone 24 will enable CJK (`Ja`, `ZhCn`, `Ko`).
+    /// Milestone 21 enabled `En`; Milestone 23 enabled all 8 European locales (`Fr`, `It`, `De`,
+    /// `Pl`, `Es`, `PtBr`, `Ru`, `Uk`); Milestone 24 enables all 3 East Asian (CJK) locales
+    /// (`Ja`, `ZhCn`, `Ko`), completing all 12 supported production languages.
     pub const fn is_production_ready(self) -> bool {
-        matches!(
-            self,
-            Locale::En
-                | Locale::Fr
-                | Locale::It
-                | Locale::De
-                | Locale::Pl
-                | Locale::Es
-                | Locale::PtBr
-                | Locale::Ru
-                | Locale::Uk
-        )
+        let _ = self;
+        true
     }
 
     /// Returns locales shown in the Language Picker dropdown.
     ///
-    /// Production builds only expose `is_production_ready()` locales so users never encounter
-    /// half-translated screens; setting `include_dev_preview = true` exposes all 12 script rows
-    /// for QA before Milestone 24 adds East Asian (CJK) translations.
+    /// All 12 supported locales are production-ready; `include_dev_preview` is retained for
+    /// backward compatibility with `ENV_PREVIEW_ALL_LOCALES`.
     pub fn selectable_locales(include_dev_preview: bool) -> Vec<Locale> {
         if include_dev_preview {
             Locale::ALL.to_vec()
@@ -436,10 +435,18 @@ pub fn is_pseudo_locale_allowed() -> bool {
     cfg!(debug_assertions) || env_flag_enabled(ENV_ENABLE_PSEUDO_LOCALE)
 }
 
-/// Returns `true` when `VERSYXDESK_PREVIEW_ALL_LOCALES=1` is set so QA can inspect all 12 script
-/// rows in the Language Picker dropdown before Milestone 24 adds East Asian (CJK) translations.
+/// Compatibility helper for `VERSYXDESK_PREVIEW_ALL_LOCALES=1`, previously used to expose East
+/// Asian (CJK) script rows in Language Picker dropdowns before Milestone 24 activated all 12
+/// locales in production.
 pub fn is_dev_locale_preview_enabled() -> bool {
     env_flag_enabled(ENV_PREVIEW_ALL_LOCALES)
+}
+
+/// Returns `true` only when dev preview is enabled AND at least one locale in `Locale::ALL` is
+/// still gated out of production pickers (so once all 12 locales are production-ready, neither
+/// Client nor Host Card displays a stale preview banner).
+pub fn should_show_dev_locale_preview_hint(allow_preview: bool) -> bool {
+    allow_preview && Locale::ALL.iter().any(|l| !l.is_production_ready())
 }
 
 /// Parses a Windows `GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, ...)` double-NUL-terminated
@@ -664,10 +671,10 @@ pub const fn required_plural_categories(locale: Locale) -> &'static [PluralCateg
 }
 
 fn catalog_for_locale(locale: Locale) -> Option<&'static IndexedCatalog> {
-    // Each translated locale is parsed lazily on first use via `LazyLock<IndexedCatalog>` so
-    // inactive locales incur zero startup latency and zero heap memory. Returning `None` for
-    // untranslated locales guarantees `lookup_plural_template` falls through cleanly to
-    // `EN_CATALOG` using English CLDR plural rules.
+    // All 12 locale catalogs are embedded and parsed lazily on first use via
+    // `LazyLock<IndexedCatalog>` so inactive locales incur zero startup latency and zero heap
+    // memory; `lookup_plural_template_in` still guarantees English CLDR plural fallback if an
+    // empty/missing catalog is ever encountered.
     match locale {
         Locale::En => Some(&EN_CATALOG),
         Locale::Fr => Some(&FR_CATALOG),
@@ -678,7 +685,9 @@ fn catalog_for_locale(locale: Locale) -> Option<&'static IndexedCatalog> {
         Locale::PtBr => Some(&PT_BR_CATALOG),
         Locale::Ru => Some(&RU_CATALOG),
         Locale::Uk => Some(&UK_CATALOG),
-        _ => None,
+        Locale::Ja => Some(&JA_CATALOG),
+        Locale::ZhCn => Some(&ZH_CN_CATALOG),
+        Locale::Ko => Some(&KO_CATALOG),
     }
 }
 
@@ -1379,19 +1388,13 @@ mod tests {
 
     #[test]
     fn production_gate_hides_untranslated_and_pseudo_locales() {
-        // Production (allow_pseudo = false, allow_dev_locales = false) enables EN + all 8 European
-        // locales while keeping untranslated CJK locales and dev-only Pseudo gated until M24.
-        for ready in [
-            Locale::En,
-            Locale::De,
-            Locale::Es,
-            Locale::Fr,
-            Locale::It,
-            Locale::Pl,
-            Locale::PtBr,
-            Locale::Ru,
-            Locale::Uk,
-        ] {
+        // Production (allow_pseudo = false, allow_dev_locales = false) enables all 12 supported
+        // locales (EN + 8 European + 3 East Asian CJK) while keeping dev-only Pseudo gated.
+        for ready in Locale::ALL {
+            assert!(
+                ready.is_production_ready(),
+                "Locale::{ready:?} must be active in production"
+            );
             assert_eq!(
                 resolve_language_preference(
                     LanguagePreference::Locale(ready),
@@ -1406,26 +1409,11 @@ mod tests {
                 ResolvedLanguage::new(ready)
             );
         }
-        for gated_cjk in [Locale::Ja, Locale::ZhCn, Locale::Ko] {
-            assert_eq!(
-                resolve_language_preference(
-                    LanguagePreference::Locale(gated_cjk),
-                    Locale::En,
-                    false,
-                    false
-                ),
-                ResolvedLanguage::ENGLISH
-            );
-            assert_eq!(
-                resolve_language_preference(LanguagePreference::System, gated_cjk, false, false),
-                ResolvedLanguage::ENGLISH
-            );
-        }
         assert_eq!(
             resolve_language_preference(LanguagePreference::Pseudo, Locale::En, false, false),
             ResolvedLanguage::ENGLISH
         );
-        // Dev preview allows inspecting all 12 locales & pseudo.
+        // Dev/QA flag enables Pseudo-Locale while preserving all 12 production locales.
         assert_eq!(
             resolve_language_preference(LanguagePreference::Locale(Locale::Ja), Locale::En, true, true),
             ResolvedLanguage::new(Locale::Ja)
@@ -1434,21 +1422,16 @@ mod tests {
             resolve_language_preference(LanguagePreference::Pseudo, Locale::En, true, false),
             ResolvedLanguage::pseudo()
         );
-        assert_eq!(
-            Locale::selectable_locales(false),
-            vec![
-                Locale::En,
-                Locale::De,
-                Locale::Es,
-                Locale::Fr,
-                Locale::It,
-                Locale::Pl,
-                Locale::PtBr,
-                Locale::Ru,
-                Locale::Uk,
-            ]
-        );
+        assert_eq!(Locale::selectable_locales(false), Locale::ALL.to_vec());
         assert_eq!(Locale::selectable_locales(true).len(), 12);
+        assert!(
+            !should_show_dev_locale_preview_hint(false),
+            "preview hint must stay hidden when allow_preview is false"
+        );
+        assert!(
+            !should_show_dev_locale_preview_hint(true),
+            "preview hint must stay suppressed once all 12 locales are production-ready"
+        );
         for loc in Locale::ALL {
             assert_eq!(
                 loc.is_production_ready(),
@@ -1502,18 +1485,17 @@ mod tests {
 
     #[test]
     fn untranslated_locale_plural_fallback_uses_english_plural_rules() {
-        // Untranslated locales falling back to English templates must always use English CLDR
-        // plural rules (never applying e.g. CJK `Other` for 1 or Slavic `One` for 21 onto EN).
-        assert_eq!(
-            t_plural(ResolvedLanguage::new(Locale::Ja), MsgKey::LangUnitSecond, 1, &[]),
-            "1 second"
-        );
-        assert_eq!(
-            t_plural(ResolvedLanguage::new(Locale::Ja), MsgKey::LangUnitSecond, 2, &[]),
-            "2 seconds"
-        );
-        // Empty catalog fallback always uses English CLDR plural rules regardless of locale.
+        // Empty or missing catalog fallback must always use English CLDR plural rules (never
+        // applying e.g. CJK `Other` for 1, French `One` for 0, or Slavic `One` for 21 onto EN).
         let empty = IndexedCatalog::empty();
+        assert_eq!(
+            lookup_plural_template_in(Some(&empty), Locale::Ja, MsgKey::LangUnitSecond, 1),
+            "{count} second"
+        );
+        assert_eq!(
+            lookup_plural_template_in(None, Locale::Ja, MsgKey::LangUnitSecond, 2),
+            "{count} seconds"
+        );
         assert_eq!(
             lookup_plural_template_in(Some(&empty), Locale::Fr, MsgKey::LangUnitSecond, 0),
             "{count} seconds"
@@ -1644,6 +1626,58 @@ mod tests {
         assert_eq!(t_plural(uk, MsgKey::LangUnitHost, 5, &[]), "5 хостів");
         assert!(t(uk, MsgKey::ChromeTakeoverShort).contains("Перехопити"));
         assert!(t(uk, MsgKey::HostCurtainTitle).contains("Шторка приватності"));
+    }
+
+    #[test]
+    fn east_asian_cjk_catalogs_pass_full_validation_and_plural_checks() {
+        assert_translated_locale_complete(Locale::Ja, JA_CATALOG_JSON);
+        assert_translated_locale_complete(Locale::ZhCn, ZH_CN_CATALOG_JSON);
+        assert_translated_locale_complete(Locale::Ko, KO_CATALOG_JSON);
+
+        // Japanese 1-form CLDR (`other`): invariant counters across 0, 1, 2, 5, 21.
+        let ja = ResolvedLanguage::new(Locale::Ja);
+        for (n, expected_sec, expected_host) in [
+            (0, "0秒", "0台のホスト"),
+            (1, "1秒", "1台のホスト"),
+            (2, "2秒", "2台のホスト"),
+            (5, "5秒", "5台のホスト"),
+            (21, "21秒", "21台のホスト"),
+        ] {
+            assert_eq!(t_plural(ja, MsgKey::LangUnitSecond, n, &[]), expected_sec);
+            assert_eq!(t_plural(ja, MsgKey::LangUnitHost, n, &[]), expected_host);
+        }
+        assert!(t(ja, MsgKey::ChromeTakeoverShort).contains("引き継ぐ"));
+        assert!(t(ja, MsgKey::HostCurtainTitle).contains("プライバシーカーテン"));
+
+        // Standard Chinese (zh-CN) 1-form CLDR (`other`): Simplified Han counters across 0, 1, 2, 5, 21.
+        let zh = ResolvedLanguage::new(Locale::ZhCn);
+        for (n, expected_sec, expected_host) in [
+            (0, "0 秒", "0 台主机"),
+            (1, "1 秒", "1 台主机"),
+            (2, "2 秒", "2 台主机"),
+            (5, "5 秒", "5 台主机"),
+            (21, "21 秒", "21 台主机"),
+        ] {
+            assert_eq!(t_plural(zh, MsgKey::LangUnitSecond, n, &[]), expected_sec);
+            assert_eq!(t_plural(zh, MsgKey::LangUnitHost, n, &[]), expected_host);
+        }
+        assert!(t(zh, MsgKey::ChromeTakeoverShort).contains("接管控制"));
+        assert!(t(zh, MsgKey::HostCurtainTitle).contains("隐私幕布"));
+
+        // Korean 1-form CLDR (`other`): Hangul counters across 0, 1, 2, 5, 21.
+        let ko = ResolvedLanguage::new(Locale::Ko);
+        for (n, expected_sec, expected_host) in [
+            (0, "0초", "호스트 0대"),
+            (1, "1초", "호스트 1대"),
+            (2, "2초", "호스트 2대"),
+            (5, "5초", "호스트 5대"),
+            (21, "21초", "호스트 21대"),
+        ] {
+            assert_eq!(t_plural(ko, MsgKey::LangUnitSecond, n, &[]), expected_sec);
+            assert_eq!(t_plural(ko, MsgKey::LangUnitHost, n, &[]), expected_host);
+        }
+        assert!(t(ko, MsgKey::ChromeTakeoverShort).contains("제어 인수"));
+        assert!(t(ko, MsgKey::HostCurtainTitle).contains("프라이버시 커튼"));
     }
 
     #[test]
@@ -1780,7 +1814,124 @@ mod tests {
         validate_locale_quality(&slavic_en, Locale::Pl, valid_pl)
             .expect("valid 4-form Polish catalog with full diacritics must pass");
 
-        // 9. Untranslated multi-word English catalog fails the >=92% threshold.
+        // 9. CJK cross-script separation, Unicode boundaries & script presence guards (`ja`, `zh-CN`, `ko`).
+        let ja_with_hangul = r#"{
+            "curtain.sub": "Ctrl+Alt+Del または Ctrl+Alt+Esc で解除します (한국어)",
+            "prose": "Windows ホストに直接接続します",
+            "items": {"other": "{count} 件の項目"}
+        }"#;
+        let err = validate_locale_quality(&mini_en, Locale::Ja, ja_with_hangul).unwrap_err();
+        assert!(err.contains("Korean Hangul"), "got: {err}");
+
+        let ja_with_jamo = r#"{
+            "curtain.sub": "Ctrl+Alt+Del または Ctrl+Alt+Esc で解除します ㄱ",
+            "prose": "Windows ホストに直接接続します",
+            "items": {"other": "{count} 件の項目"}
+        }"#;
+        let err = validate_locale_quality(&mini_en, Locale::Ja, ja_with_jamo).unwrap_err();
+        assert!(err.contains("Korean Hangul"), "got: {err}");
+
+        let ja_missing_kanji = r#"{
+            "curtain.sub": "Ctrl+Alt+Del または Ctrl+Alt+Esc でかいじょします",
+            "prose": "Windows ホストにちょくせつせつぞくします",
+            "items": {"other": "{count} こ"}
+        }"#;
+        let err = validate_locale_quality(&mini_en, Locale::Ja, ja_missing_kanji).unwrap_err();
+        assert!(err.contains("Kana and Kanji"), "got: {err}");
+
+        // Pure Han + `・` (U+30FB) / `ー` (U+30FC) without actual Kana letters must fail `ja` presence.
+        let ja_missing_kana = r#"{
+            "curtain.sub": "Ctrl+Alt+Del・Ctrl+Alt+Esc 解除ー",
+            "prose": "直接接続 Windows",
+            "items": {"other": "{count} 件"}
+        }"#;
+        let err = validate_locale_quality(&mini_en, Locale::Ja, ja_missing_kana).unwrap_err();
+        assert!(err.contains("Kana and Kanji"), "got: {err}");
+
+        let valid_ja = r#"{
+            "curtain.sub": "Ctrl+Alt+Del または Ctrl+Alt+Esc で解除します",
+            "prose": "Windows ホストに直接接続します",
+            "items": {"other": "{count} 件の項目"}
+        }"#;
+        validate_locale_quality(&mini_en, Locale::Ja, valid_ja)
+            .expect("valid Japanese catalog with Kana + Kanji and 1-form CLDR other must pass");
+
+        let zh_with_kana = r#"{
+            "curtain.sub": "按 Ctrl+Alt+Del 或 Ctrl+Alt+Esc 解锁の",
+            "prose": "直接连接到您的 Windows 主机",
+            "items": {"other": "{count} 项"}
+        }"#;
+        let err = validate_locale_quality(&mini_en, Locale::ZhCn, zh_with_kana).unwrap_err();
+        assert!(err.contains("Japanese Kana or Korean Hangul"), "got: {err}");
+
+        let zh_with_prolonged = r#"{
+            "curtain.sub": "按 Ctrl+Alt+Del 或 Ctrl+Alt+Esc 解锁ー",
+            "prose": "直接连接到您的 Windows 主机",
+            "items": {"other": "{count} 项"}
+        }"#;
+        let err = validate_locale_quality(&mini_en, Locale::ZhCn, zh_with_prolonged).unwrap_err();
+        assert!(err.contains("Japanese Kana or Korean Hangul"), "got: {err}");
+
+        let zh_with_hangul = r#"{
+            "curtain.sub": "按 Ctrl+Alt+Del 或 Ctrl+Alt+Esc 解锁 (한글)",
+            "prose": "直接连接到您的 Windows 主机",
+            "items": {"other": "{count} 项"}
+        }"#;
+        let err = validate_locale_quality(&mini_en, Locale::ZhCn, zh_with_hangul).unwrap_err();
+        assert!(err.contains("Japanese Kana or Korean Hangul"), "got: {err}");
+
+        let zh_missing_han = r#"{
+            "curtain.sub": "Ctrl+Alt+Del / Ctrl+Alt+Esc",
+            "prose": "Windows Host Direct",
+            "items": {"other": "{count} items"}
+        }"#;
+        let err = validate_locale_quality(&mini_en, Locale::ZhCn, zh_missing_han).unwrap_err();
+        assert!(err.contains("Simplified Chinese Han"), "got: {err}");
+
+        // Shared CJK middle dot `・` (U+30FB) must NOT trigger Japanese Kana false positive in `zh-CN`.
+        let valid_zh = r#"{
+            "curtain.sub": "按 Ctrl+Alt+Del 或 Ctrl+Alt+Esc 解锁・退出",
+            "prose": "直接连接到您的 Windows 主机",
+            "items": {"other": "{count} 项"}
+        }"#;
+        validate_locale_quality(&mini_en, Locale::ZhCn, valid_zh)
+            .expect("valid Simplified Chinese catalog (including U+30FB middle dot) must pass");
+
+        let ko_with_kana = r#"{
+            "curtain.sub": "Ctrl+Alt+Del 또는 Ctrl+Alt+Esc 키로 해제します",
+            "prose": "Windows 호스트에 직접 연결합니다",
+            "items": {"other": "{count}개 항목"}
+        }"#;
+        let err = validate_locale_quality(&mini_en, Locale::Ko, ko_with_kana).unwrap_err();
+        assert!(err.contains("Japanese Kana"), "got: {err}");
+
+        let ko_with_halfwidth_kana = r#"{
+            "curtain.sub": "Ctrl+Alt+Del 또는 Ctrl+Alt+Esc 키로 해제ｱ",
+            "prose": "Windows 호스트에 직접 연결합니다",
+            "items": {"other": "{count}개 항목"}
+        }"#;
+        let err =
+            validate_locale_quality(&mini_en, Locale::Ko, ko_with_halfwidth_kana).unwrap_err();
+        assert!(err.contains("Japanese Kana"), "got: {err}");
+
+        let ko_missing_hangul = r#"{
+            "curtain.sub": "Ctrl+Alt+Del / Ctrl+Alt+Esc",
+            "prose": "Windows Host Direct",
+            "items": {"other": "{count} items"}
+        }"#;
+        let err = validate_locale_quality(&mini_en, Locale::Ko, ko_missing_hangul).unwrap_err();
+        assert!(err.contains("Korean Hangul"), "got: {err}");
+
+        // Shared CJK middle dot `・` (U+30FB) must NOT trigger Japanese Kana false positive in `ko`.
+        let valid_ko = r#"{
+            "curtain.sub": "Ctrl+Alt+Del・Ctrl+Alt+Esc 키로 해제합니다",
+            "prose": "Windows 호스트에 직접 연결합니다",
+            "items": {"other": "{count}개 항목"}
+        }"#;
+        validate_locale_quality(&mini_en, Locale::Ko, valid_ko)
+            .expect("valid Korean catalog (including U+30FB middle dot) must pass");
+
+        // 10. Untranslated multi-word English catalog fails the >=92% threshold.
         let en = validate_canonical_english_catalog(EN_CATALOG_JSON).unwrap();
         let err = validate_locale_quality(&en, Locale::De, EN_CATALOG_JSON).unwrap_err();
         assert!(err.contains("translated only"), "got: {err}");

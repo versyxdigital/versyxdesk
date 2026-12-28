@@ -36,6 +36,36 @@ Every translator and reviewer must keep these terms consistent across **Client W
 
 ---
 
+## 1b. East Asian (CJK) Terminology Matrix (`ja`, `zh-CN`, `ko`)
+
+| English | Japanese (`ja` — 日本語) | Standard Chinese (`zh-CN` — 简体中文) | Korean (`ko` — 한국어) |
+| :--- | :--- | :--- | :--- |
+| **Host** | ホスト | 主机 | 호스트 |
+| **Session** | セッション | 会话 | 세션 |
+| **Playbook** | プレイブック | 剧本 | 플레이북 |
+| **Privacy Curtain** | プライバシーカーテン | 隐私幕布 | 프라이버시 커튼 |
+| **Knock to Connect** | 接続承認リクエスト | 连接请求审批 | 연결 승인 요청 |
+| **Security Vault** | セキュリティ保管庫 | 安全保管库 | 보안 금고 |
+| **Scoped Token** | スコープ付きトークン | 限定权限令牌 | 범위 제한 토큰 |
+| **Take over** (short pill) | 引き継ぐ | 接管控制 | 제어 인수 |
+| **Protected Zone** | 保護ゾーン | 受保护区域 | 보호 구역 |
+| **Saved Region** | 保存済み領域 | 已保存区域 | 저장된 영역 |
+| **Co-Pilot** | Co-Pilot | 副驾驶 | 코파일럿 |
+| **Watch** (mode) | 閲覧 | 仅观看 | 보기 |
+| **Control** (mode) | 操作 | 控制 | 제어 |
+| **Remote Shell** | リモートシェル | 远程终端 | 원격 셸 |
+| **File Browser** | ファイルブラウザー | 文件浏览器 | 파일 브라우저 |
+| **Virtual Display** | 仮想ディスプレイ | 虚拟显示器 | 가상 디스플레이 |
+| **Region Watcher** | 領域ウォッチャー | 区域监视器 | 영역 감시기 |
+| **Pop-out** | 別ウィンドウ | 独立窗口 | 팝아웃 |
+| **Board** (tab) | ボード | 协作板 | 보드 |
+| **Activity** (tab) | アクティビティ | 活动 | 활동 |
+| **Controls** (tab) | コントロール | 控制 | 제어 |
+| **Providers** (tab) | プロバイダー | 模型提供商 | 공급자 |
+| **Sandbox** | サンドボックス | 沙盒 | 샌드박스 |
+
+---
+
 ## 2. Tokens Kept Verbatim Across All Locales
 
 Do **not** translate or alter these brand names, protocol tokens, file extensions, or OS shortcut keys:
@@ -79,6 +109,23 @@ Do **not** translate or alter these brand names, protocol tokens, file extension
 - **Ukrainian (`uk`):**
   - Use authentic idiomatic Ukrainian desktop terminology (`налаштування`, `сховище`, `підключення`, `файли`, `екран`) rather than Russian calques, with accurate 4-form CLDR declension (`one`: `1, 21, 101`; `few`: `2–4, 22–24`; `many`: `0, 5–20, 11, 111`; `other`: fallback).
   - Never include Russian-only Cyrillic letters (`ы`, `э`, `ъ`, `ё`).
+
+### East Asian / CJK (`ja`, `zh-CN`, `ko`)
+- **Japanese (`ja`):**
+  - Use polite *desu/masu* (`です`/`ます`) in prose and instructions, and concise noun/verb forms on buttons and tabs.
+  - Use standard Japanese punctuation (`。`, `、`, `「…」`, `：`) and natural SOV `{placeholder}` ordering with zero English word-order concatenation.
+  - Never include Korean Hangul syllables/jamo.
+  - **CLDR plural:** 1-form `other` using natural Japanese counters (`秒`, `分`, `時間`, `件`, `個`, `回`).
+- **Standard Chinese (`zh-CN`):**
+  - Use idiomatic Mainland Simplified Chinese desktop terminology (`剪贴板`, `分辨率`, `快捷键`, `设置`, `文件`, `文件夹`, `复制`, `粘贴`, `鼠标`, `屏幕`).
+  - Use standard Chinese punctuation (`。`, `，`, `“…”`, `：`) and clean half-width/full-width spacing around Latin and numeric tokens.
+  - Never include Japanese Kana or Korean Hangul characters.
+  - **CLDR plural:** 1-form `other` using natural Chinese counters (`秒`, `分钟`, `小时`, `个`, `项`, `次`).
+- **Korean (`ko`):**
+  - Use consistent polite Korean software style (`합니다`/`하세요` in prose, concise action nouns/verbs on buttons) with natural spacing (`띄어쓰기`) and SOV `{placeholder}` ordering.
+  - Frame dynamic `{placeholder}` values neutrally (e.g., quotes, parentheses, or noun labels) so Korean particles (`은/는`, `이/가`, `을/를`) never mismatch unknown runtime names.
+  - Never include Japanese Kana characters.
+  - **CLDR plural:** 1-form `other` using natural Korean counters (`초`, `분`, `시간`, `개`, `건`, `회`).
 
 ---
 

@@ -49,6 +49,7 @@ When you want help with a task, open the optional **Agent sidebar** to work alon
 - **Share files, folders, and shells:** Drag and drop files or folders up to 2 GB with automatic resume, browse remote folders when enabled, or open an optional PowerShell drawer with `Ctrl+\``.
 - **Record and replay:** Save live video directly to MP4 or MKV, scrub recent activity in the DVR tab, and export animated WebP, GIF, or Markdown logs.
 - **Help someone live or test offline:** Guide a remote user with an optional laser pointer, screen drawing, and support chat — or launch the built-in Windows 11 Sandbox to test every feature offline.
+- **Use VersyxDesk in your language:** Switch live between 12 languages — English, French, Italian, German, Polish, Spanish, Portuguese (Brazil), Russian, Ukrainian, Japanese, Standard Chinese, and Korean — with no restart.
 
 ### Optional AI Co-Pilot & Conversation Threads
 - **One thread per task, per PC:** Keep each task in its own thread with automatic titles, message replies, branching, and saved scroll positions.

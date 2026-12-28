@@ -141,7 +141,7 @@ pub fn render_language_picker_popover(
 
     let title = i18n::t(resolved, MsgKey::LangPickerTitle).into_owned();
     let live_hint = i18n::t(resolved, MsgKey::LangPickerLiveReloadHint).into_owned();
-    let preview_hint = if allow_preview {
+    let preview_hint = if i18n::should_show_dev_locale_preview_hint(allow_preview) {
         Some(i18n::t(resolved, MsgKey::LangPickerPreviewHint).into_owned())
     } else {
         None
@@ -425,20 +425,11 @@ mod tests {
 
     #[test]
     fn language_picker_options_respect_production_preview_and_pseudo_gates() {
-        let expected_prod = vec![
-            LanguagePreference::System,
-            LanguagePreference::Locale(Locale::En),
-            LanguagePreference::Locale(Locale::De),
-            LanguagePreference::Locale(Locale::Es),
-            LanguagePreference::Locale(Locale::Fr),
-            LanguagePreference::Locale(Locale::It),
-            LanguagePreference::Locale(Locale::Pl),
-            LanguagePreference::Locale(Locale::PtBr),
-            LanguagePreference::Locale(Locale::Ru),
-            LanguagePreference::Locale(Locale::Uk),
-        ];
+        let mut expected_prod = vec![LanguagePreference::System];
+        expected_prod.extend(Locale::ALL.into_iter().map(LanguagePreference::Locale));
         let prod = language_picker_options(false, false);
         assert_eq!(prod, expected_prod);
+        assert_eq!(prod.len(), 1 + Locale::ALL.len());
 
         let mut expected_dev_pseudo = expected_prod;
         expected_dev_pseudo.push(LanguagePreference::Pseudo);
@@ -498,6 +489,67 @@ mod tests {
                 ResolvedLanguage::new(Locale::Es)
             ),
             "Italiano"
+        );
+        // East Asian (CJK) 12x12 picker matrix formatting & self-label bracket omission.
+        assert_eq!(
+            preference_display_label(LanguagePreference::Locale(Locale::Ja), Locale::En, en),
+            "日本語 (Japanese)"
+        );
+        assert_eq!(
+            preference_display_label(LanguagePreference::Locale(Locale::ZhCn), Locale::En, en),
+            "简体中文 (Standard Chinese)"
+        );
+        assert_eq!(
+            preference_display_label(LanguagePreference::Locale(Locale::Ko), Locale::En, en),
+            "한국어 (Korean)"
+        );
+        assert_eq!(
+            preference_display_label(
+                LanguagePreference::Locale(Locale::De),
+                Locale::En,
+                ResolvedLanguage::new(Locale::Ja)
+            ),
+            "Deutsch (ドイツ語)"
+        );
+        assert_eq!(
+            preference_display_label(
+                LanguagePreference::Locale(Locale::De),
+                Locale::En,
+                ResolvedLanguage::new(Locale::ZhCn)
+            ),
+            "Deutsch (德语)"
+        );
+        assert_eq!(
+            preference_display_label(
+                LanguagePreference::Locale(Locale::De),
+                Locale::En,
+                ResolvedLanguage::new(Locale::Ko)
+            ),
+            "Deutsch (독일어)"
+        );
+        assert_eq!(
+            preference_display_label(
+                LanguagePreference::Locale(Locale::Ja),
+                Locale::En,
+                ResolvedLanguage::new(Locale::Ja)
+            ),
+            "日本語"
+        );
+        assert_eq!(
+            preference_display_label(
+                LanguagePreference::Locale(Locale::ZhCn),
+                Locale::En,
+                ResolvedLanguage::new(Locale::ZhCn)
+            ),
+            "简体中文"
+        );
+        assert_eq!(
+            preference_display_label(
+                LanguagePreference::Locale(Locale::Ko),
+                Locale::En,
+                ResolvedLanguage::new(Locale::Ko)
+            ),
+            "한국어"
         );
     }
 

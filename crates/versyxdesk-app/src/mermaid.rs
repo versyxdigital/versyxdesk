@@ -80,18 +80,13 @@ pub fn render_mermaid_block_view(
     .into_owned();
 
     let body: AnyElement = if show_source {
-        let longest_line = raw_source
-            .lines()
-            .map(|l| l.chars().count())
-            .max()
-            .unwrap_or(0);
         // Plain text (not a nested `SelectableText` participant): the enclosing
         // `TextView` custom block owns cross-boundary selection & copy text, preventing
         // duplicate clipboard output when dragging across a Mermaid block in Source mode.
         scrollable_x_container_with_handle(
             block_id,
             scroll_handle,
-            longest_line > 42,
+            should_scroll_mermaid_source(raw_source),
             div()
                 .min_w_full()
                 .flex_none()
@@ -1454,6 +1449,80 @@ struct GraphLayout {
     back_edges: HashSet<usize>,
 }
 
+/// Estimates visual advance width of `s` in Latin character-width units, weighting full-width
+/// CJK / Kana / Hangul / full-width punctuation glyphs at `1.8` Latin units so Japanese,
+/// Simplified Chinese, and Korean Mermaid labels never clip inside fixed boxes or pills.
+fn display_width_units(s: &str) -> f32 {
+    s.chars()
+        .map(|ch| {
+            if crate::topbar::layout::is_wide_cjk_char(ch) {
+                1.8
+            } else {
+                1.0
+            }
+        })
+        .sum()
+}
+
+fn should_scroll_mermaid_source(raw_source: &str) -> bool {
+    raw_source
+        .lines()
+        .map(display_width_units)
+        .fold(0.0f32, f32::max)
+        > 42.0
+}
+
+fn measure_edge_label_pill_width(text: &str) -> f32 {
+    (display_width_units(text) * 6.4 + 14.0).clamp(32.0, 188.0)
+}
+
+fn measure_sequence_col_width(participants: &[SeqParticipant]) -> f32 {
+    let mut col_w = 112.0f32;
+    for p in participants {
+        let units = display_width_units(&p.label) + if p.is_actor { 2.0 } else { 0.0 };
+        let w = (units * 7.5 + 24.0).clamp(90.0, 204.0);
+        col_w = col_w.max(w);
+    }
+    col_w
+}
+
+fn measure_sequence_col_gap(seq: &SequenceDiagram, col_w: f32) -> f32 {
+    let mut gap = 28.0f32;
+    for it in &seq.items {
+        if let SeqItem::Message {
+            from, to, label, ..
+        } = it
+            && from.abs_diff(*to) == 1
+            && !label.is_empty()
+        {
+            let needed_span = display_width_units(label) * 6.4 + 20.0;
+            gap = gap.max((needed_span - col_w).clamp(28.0, 120.0));
+        }
+    }
+    gap
+}
+
+fn measure_sequence_right_self_extra(seq: &SequenceDiagram) -> f32 {
+    let p_count = seq.participants.len();
+    let mut extra = 0.0f32;
+    for it in &seq.items {
+        if let SeqItem::Message {
+            from, to, label, ..
+        } = it
+            && *from == *to
+            && *from + 1 == p_count
+        {
+            let label_w = if label.is_empty() {
+                0.0
+            } else {
+                40.0 + display_width_units(label) * 6.4 + 12.0
+            };
+            extra = extra.max(48.0f32.max(label_w).min(220.0));
+        }
+    }
+    extra
+}
+
 fn measure_graph_node(node: &GraphNode) -> (f32, f32) {
     match node.shape {
         NodeShape::StartDot => return (18.0, 18.0),
@@ -1462,20 +1531,18 @@ fn measure_graph_node(node: &GraphNode) -> (f32, f32) {
     }
 
     let label_lines: Vec<&str> = node.label.lines().collect();
-    let max_label_chars = label_lines
+    let max_label_units = label_lines
         .iter()
-        .map(|l| l.chars().count())
-        .max()
-        .unwrap_or(1);
-    let max_detail_chars = node
+        .map(|l| display_width_units(l))
+        .fold(1.0f32, f32::max);
+    let max_detail_units = node
         .details
         .iter()
-        .map(|d| d.chars().count())
-        .max()
-        .unwrap_or(0);
-    let max_chars = max_label_chars.max(max_detail_chars).clamp(4, 28);
+        .map(|d| display_width_units(d))
+        .fold(0.0f32, f32::max);
+    let max_units = max_label_units.max(max_detail_units).clamp(4.0, 32.0);
 
-    let base_w = (max_chars as f32 * 7.4 + 26.0).clamp(76.0, 214.0);
+    let base_w = (max_units * 7.4 + 26.0).clamp(76.0, 260.0);
     let label_h = (label_lines.len().max(1) as f32) * 16.0;
     let detail_h = if node.details.is_empty() {
         0.0
@@ -1485,9 +1552,9 @@ fn measure_graph_node(node: &GraphNode) -> (f32, f32) {
     let base_h = (label_h + detail_h + 18.0).max(34.0);
 
     match node.shape {
-        NodeShape::Diamond => ((base_w + 34.0).clamp(96.0, 224.0), (base_h + 26.0).max(60.0)),
+        NodeShape::Diamond => ((base_w + 34.0).clamp(96.0, 264.0), (base_h + 26.0).max(60.0)),
         NodeShape::Circle => {
-            let d = base_w.max(base_h).clamp(46.0, 104.0);
+            let d = base_w.max(base_h).clamp(46.0, 124.0);
             (d, d)
         }
         NodeShape::Cylinder => (base_w, base_h + 12.0),
@@ -1719,7 +1786,8 @@ fn layout_graph(diagram: &GraphDiagram) -> GraphLayout {
         }
         let sx = (min_x - 14.0).max(6.0);
         let sy = (min_y - 26.0).max(6.0);
-        let sw = (max_x - sx) + 14.0;
+        let title_min_w = display_width_units(&sg.title) * 6.8 + 20.0;
+        let sw = ((max_x - sx) + 14.0).max(title_min_w);
         let sh = (max_y - sy) + 14.0;
         total_w = total_w.max(sx + sw + 10.0);
         total_h = total_h.max(sy + sh + 10.0);
@@ -2194,7 +2262,7 @@ fn render_graph_diagram(
     // Crisp Edge Label Pills centered on connector midpoints
     for re in &routed_edges {
         if let Some((ref text, mx, my)) = re.label {
-            let est_w = ((text.chars().count() as f32) * 6.4 + 14.0).clamp(32.0, 148.0);
+            let est_w = measure_edge_label_pill_width(text);
             let lx = (mx - est_w * 0.5).clamp(4.0, (diag_w - est_w - 4.0).max(4.0));
             let ly = (my - 10.0).clamp(4.0, (diag_h - 22.0).max(4.0));
             stage = stage.child(
@@ -2246,26 +2314,16 @@ fn render_sequence_diagram(
     let header_h = 32.0f32;
     let row_h = 40.0f32;
 
-    // Size participant columns cleanly based on labels & message density
-    let mut col_w = 112.0f32;
-    for p in &seq.participants {
-        let w = (p.label.chars().count() as f32 * 7.5 + 24.0).clamp(90.0, 160.0);
-        col_w = col_w.max(w);
-    }
-    let col_gap = 28.0f32;
+    // Size participant columns & inter-column gap cleanly based on CJK-aware labels
+    let col_w = measure_sequence_col_width(&seq.participants);
+    let col_gap = measure_sequence_col_gap(seq, col_w);
     let centers: Vec<f32> = (0..p_count)
         .map(|i| pad_x + i as f32 * (col_w + col_gap) + col_w * 0.5)
         .collect();
 
     let mut diag_w = pad_x * 2.0 + p_count as f32 * col_w + p_count.saturating_sub(1) as f32 * col_gap;
-    // Extra room on right if last participant has a self-message
-    let has_right_self = seq
-        .items
-        .iter()
-        .any(|it| matches!(it, SeqItem::Message { from, to, .. } if *from == *to && *from + 1 == p_count));
-    if has_right_self {
-        diag_w += 48.0;
-    }
+    // Extra room on right if last participant has a self-message (scaled for CJK labels)
+    diag_w += measure_sequence_right_self_extra(seq);
 
     // Compute per-row Y positions with extra vertical headroom before block starts & else dividers
     // so ALT/LOOP/OPT and [else: ...] headers never touch message text!
@@ -3064,5 +3122,136 @@ mod tests {
         };
         assert_eq!(eg.kind_label, "ER");
         assert_eq!(eg.edges.len(), 1);
+    }
+
+    #[test]
+    fn cjk_display_width_and_layout_measure_wider_than_equal_char_ascii() {
+        // 10 CJK characters weigh ~1.8x an equal-length 10-character ASCII string across ja/zh-CN/ko.
+        let ascii_10 = "abcdefghij";
+        let ja_10 = "セキュリティ保管庫用";
+        let zh_10 = "安全保管库隐私幕布锁";
+        let ko_10 = "보안금고프라이버시용";
+        assert_eq!(ascii_10.chars().count(), 10);
+        assert_eq!(ja_10.chars().count(), 10);
+        assert_eq!(zh_10.chars().count(), 10);
+        assert_eq!(ko_10.chars().count(), 10);
+
+        let ascii_u = display_width_units(ascii_10);
+        assert!((ascii_u - 10.0).abs() < 0.01);
+        for cjk in [ja_10, zh_10, ko_10] {
+            let u = display_width_units(cjk);
+            assert!(
+                u > ascii_u * 1.7,
+                "CJK string {cjk:?} should measure ~1.8x ASCII width (got {u}, ascii {ascii_u})"
+            );
+        }
+
+        // Flowchart nodes & edge label pills expand for CJK labels without clipping.
+        let ascii_node = GraphNode {
+            label: ascii_10.into(),
+            shape: NodeShape::Rect,
+            subgraph: None,
+            details: Vec::new(),
+        };
+        let (ascii_w, _) = measure_graph_node(&ascii_node);
+        for cjk in [ja_10, zh_10, ko_10] {
+            let node = GraphNode {
+                label: cjk.into(),
+                shape: NodeShape::Rect,
+                subgraph: None,
+                details: Vec::new(),
+            };
+            let (w, _) = measure_graph_node(&node);
+            assert!(
+                w > ascii_w + 40.0,
+                "CJK node {cjk:?} ({w}px) must measure meaningfully wider than 10-char ASCII ({ascii_w}px)"
+            );
+
+            let pill_ascii = measure_edge_label_pill_width(ascii_10);
+            let pill_cjk = measure_edge_label_pill_width(cjk);
+            assert!(
+                pill_cjk > pill_ascii + 35.0,
+                "CJK edge pill {cjk:?} ({pill_cjk}px) must measure wider than ASCII ({pill_ascii}px)"
+            );
+        }
+
+        // Full Japanese/Chinese/Korean sequence diagrams widen participant columns cleanly.
+        let ascii_seq_src = "sequenceDiagram\n  participant A as ClientHost\n  participant B as ServerNode\n  A->>B: Handshake";
+        let ja_seq_src = "sequenceDiagram\n  participant A as クライアント接続端末\n  participant B as プライバシーカーテン\n  A->>B: 接続承認リクエスト";
+        let zh_seq_src = "sequenceDiagram\n  participant A as 远程控制主机终端设备\n  participant B as 安全保管库与隐私幕布\n  A->>B: 连接请求审批";
+        let ko_seq_src = "sequenceDiagram\n  participant A as 원격제어클라이언트창\n  participant B as 프라이버시커튼호스트\n  A->>B: 연결 승인 요청";
+        let MermaidDiagram::Sequence(ascii_seq) = parse_mermaid(ascii_seq_src).unwrap() else {
+            panic!("expected sequence");
+        };
+        let ascii_col = measure_sequence_col_width(&ascii_seq.participants);
+        for (name, src) in [("ja", ja_seq_src), ("zh-CN", zh_seq_src), ("ko", ko_seq_src)] {
+            let MermaidDiagram::Sequence(seq) = parse_mermaid(src).unwrap() else {
+                panic!("expected sequence for {name}");
+            };
+            let col = measure_sequence_col_width(&seq.participants);
+            assert!(
+                col > ascii_col + 35.0,
+                "{name} sequence column ({col}px) must exceed equal-char ASCII column ({ascii_col}px)"
+            );
+        }
+
+        // Subgraph bounding boxes expand for CJK subgraph titles over narrow member nodes.
+        let ascii_sg = "flowchart TD\n  subgraph S [Auth]\n    A[OK]\n  end";
+        let ja_sg = "flowchart TD\n  subgraph S [セキュリティ保管庫とプライバシーカーテン]\n    A[OK]\n  end";
+        let MermaidDiagram::Graph(g_ascii) = parse_mermaid(ascii_sg).unwrap() else {
+            panic!("expected graph");
+        };
+        let MermaidDiagram::Graph(g_ja) = parse_mermaid(ja_sg).unwrap() else {
+            panic!("expected graph");
+        };
+        let lay_ascii = layout_graph(&g_ascii);
+        let lay_ja = layout_graph(&g_ja);
+        assert!(
+            lay_ja.subgraphs[0].w > lay_ascii.subgraphs[0].w + 100.0,
+            "CJK subgraph title must widen bounding box: ja={} ascii={}",
+            lay_ja.subgraphs[0].w,
+            lay_ascii.subgraphs[0].w
+        );
+        assert!(lay_ja.width >= lay_ja.subgraphs[0].x + lay_ja.subgraphs[0].w);
+
+        // Rightmost self-message margin widens for CJK labels vs equal-character-count ASCII.
+        let ascii_self = "sequenceDiagram\n  participant H as Host\n  H->>H: Capture123";
+        let ko_self = "sequenceDiagram\n  participant H as Host\n  H->>H: 화면캡처및암호화시작";
+        let MermaidDiagram::Sequence(s_ascii) = parse_mermaid(ascii_self).unwrap() else {
+            panic!("expected sequence");
+        };
+        let MermaidDiagram::Sequence(s_ko) = parse_mermaid(ko_self).unwrap() else {
+            panic!("expected sequence");
+        };
+        assert!(
+            measure_sequence_right_self_extra(&s_ko) > measure_sequence_right_self_extra(&s_ascii) + 30.0
+        );
+
+        // Long CJK adjacent message between short-named participants widens inter-column gap.
+        let short_msg = "sequenceDiagram\n  participant A\n  participant B\n  A->>B: OK";
+        let cjk_msg = "sequenceDiagram\n  participant A\n  participant B\n  A->>B: 接続承認リクエストとセキュリティ保管庫検証";
+        let MermaidDiagram::Sequence(s_short_msg) = parse_mermaid(short_msg).unwrap() else {
+            panic!("expected sequence");
+        };
+        let MermaidDiagram::Sequence(s_cjk_msg) = parse_mermaid(cjk_msg).unwrap() else {
+            panic!("expected sequence");
+        };
+        let base_col = measure_sequence_col_width(&s_short_msg.participants);
+        assert_eq!(measure_sequence_col_gap(&s_short_msg, base_col), 28.0);
+        assert!(
+            measure_sequence_col_gap(&s_cjk_msg, base_col) > 80.0,
+            "long CJK adjacent message must expand column gap beyond default 28px"
+        );
+
+        // Source-mode horizontal scroll enables for 25-char CJK lines (~45 Latin units > 42) across
+        // all 3 East Asian locales while staying off for 25-char ASCII lines (25 <= 42).
+        let ascii_25 = "A[1234567890123456789012]";
+        let ja_25 = "A[セキュリティ保管庫とプライバシーカーテンの設定確認画面]";
+        let zh_25 = "A[安全保管库与隐私幕布远程会话连接请求审批设置画面]";
+        let ko_25 = "A[보안금고와프라이버시커튼원격세션연결승인요청설정화면]";
+        assert!(!should_scroll_mermaid_source(ascii_25));
+        assert!(should_scroll_mermaid_source(ja_25));
+        assert!(should_scroll_mermaid_source(zh_25));
+        assert!(should_scroll_mermaid_source(ko_25));
     }
 }

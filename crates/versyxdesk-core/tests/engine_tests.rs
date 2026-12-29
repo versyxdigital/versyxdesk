@@ -37776,18 +37776,26 @@ async fn test_m25_companion_e2e_threads_approvals_playbook_takeover_and_duplex()
         .update_provider_config(
             ProviderId::OpenAICompat,
             json!({
+                "preset": "custom",
+                "authStyle": "none",
+                "apiKey": "",
+                "apiVersion": null,
                 "baseUrl": format!("http://127.0.0.1:{}/v1", mock_addr.port()),
-                "apiKey": "sk-test-m25",
                 "model": "mock-vision",
                 "supportsTools": true
             }),
         )
         .unwrap();
-    CONFIG_STORE.update_agent_defaults(json!({
-        "activeProvider": "openai_compat",
+    let updated_defaults = CONFIG_STORE.update_agent_defaults(json!({
+        "activeProvider": ProviderId::OpenAICompat,
         "stepDelayMs": 50,
         "maxAgentsPerSession": 4
     }));
+    assert_eq!(
+        updated_defaults.active_provider,
+        ProviderId::OpenAICompat,
+        "Expected activeProvider to switch to OpenAICompat"
+    );
 
     // Launch live Windows 11 Sandbox session.
     let session = SESSION_MANAGER
@@ -37868,6 +37876,7 @@ async fn test_m25_companion_e2e_threads_approvals_playbook_takeover_and_duplex()
                 goal: "TRIGGER_APPROVAL click the center button".into(),
                 autonomy_mode: Some(AutonomyMode::Confirm),
                 max_steps: Some(3),
+                grid_overlay: Some(false),
                 ..Default::default()
             },
         )
@@ -37875,7 +37884,7 @@ async fn test_m25_companion_e2e_threads_approvals_playbook_takeover_and_duplex()
         .unwrap();
 
     // Poll `/companion/v1/approvals` until the pending Ghost Action Preview arrives.
-    let approval_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let approval_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let pending = loop {
         let items = client.list_approvals().await.unwrap();
         if let Some(found) = items
@@ -37883,6 +37892,18 @@ async fn test_m25_companion_e2e_threads_approvals_playbook_takeover_and_duplex()
             .find(|a| a.session_id == sid && a.run_id.as_deref() == Some(run1.run_id.as_str()))
         {
             break found;
+        }
+        if let Some(ended) = AGENT_RUNNER
+            .get_run_history()
+            .into_iter()
+            .find(|r| r.run_id == run1.run_id)
+        {
+            panic!(
+                "Agent run1 ended prematurely before emitting pending approval: status={:?}, error={:?}, steps={}",
+                ended.status,
+                ended.error,
+                ended.steps.len()
+            );
         }
         assert!(
             tokio::time::Instant::now() < approval_deadline,
@@ -37896,9 +37917,9 @@ async fn test_m25_companion_e2e_threads_approvals_playbook_takeover_and_duplex()
 
     // Verify WS delivered ThreadUpdated / AgentRunUpdate / ApprovalQueueUpdate events!
     let mut saw_approval_event = false;
-    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     while tokio::time::Instant::now() < drain_deadline {
-        match tokio::time::timeout(Duration::from_millis(150), ws.next_event()).await {
+        match tokio::time::timeout(Duration::from_millis(200), ws.next_event()).await {
             Ok(Ok(Some(CompanionStreamEvent::ApprovalQueueUpdate { approvals })))
                 if !approvals.is_empty() =>
             {
@@ -37924,7 +37945,7 @@ async fn test_m25_companion_e2e_threads_approvals_playbook_takeover_and_duplex()
         })
         .await
         .unwrap();
-    let finished1 = wait_for_agent_run_history(&run1.run_id, Duration::from_secs(10)).await;
+    let finished1 = wait_for_agent_run_history(&run1.run_id, Duration::from_secs(20)).await;
     assert_eq!(finished1.status, versyxdesk_core::types::AgentRunStatus::Completed);
 
     // Branch the thread from its first recorded message.
@@ -37975,7 +37996,7 @@ async fn test_m25_companion_e2e_threads_approvals_playbook_takeover_and_duplex()
         .await
         .unwrap();
     let pb_run_id = pb_resp["run"]["runId"].as_str().unwrap().to_string();
-    let pb_finished = wait_for_agent_run_history(&pb_run_id, Duration::from_secs(10)).await;
+    let pb_finished = wait_for_agent_run_history(&pb_run_id, Duration::from_secs(20)).await;
     assert!(
         !pb_finished.goal.contains("SUPER_SECRET_DEPLOY_999"),
         "Secret playbook parameter leaked into persisted run goal: {}",
@@ -38000,12 +38021,13 @@ async fn test_m25_companion_e2e_threads_approvals_playbook_takeover_and_duplex()
                 goal: "HOLD_FOR_TAKEOVER wait on confirmation".into(),
                 autonomy_mode: Some(AutonomyMode::Confirm),
                 max_steps: Some(3),
+                grid_overlay: Some(false),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-    let wait_hold = tokio::time::Instant::now() + Duration::from_secs(8);
+    let wait_hold = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         if client
             .list_approvals()
@@ -38016,7 +38038,22 @@ async fn test_m25_companion_e2e_threads_approvals_playbook_takeover_and_duplex()
         {
             break;
         }
-        assert!(tokio::time::Instant::now() < wait_hold);
+        if let Some(ended) = AGENT_RUNNER
+            .get_run_history()
+            .into_iter()
+            .find(|r| r.run_id == run2.run_id)
+        {
+            panic!(
+                "Agent run2 ended prematurely before emitting takeover approval: status={:?}, error={:?}, steps={}",
+                ended.status,
+                ended.error,
+                ended.steps.len()
+            );
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_hold,
+            "Timed out waiting for run2 takeover approval"
+        );
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 

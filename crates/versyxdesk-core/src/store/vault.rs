@@ -20,6 +20,7 @@ pub const PASS_PREFIX: &str = "vxd-pass-v1:";
 pub const CLIENT_DPAPI_ENTROPY: &[u8] = b"VersyxDesk-Client-DPAPI-v1";
 pub const HOST_DPAPI_ENTROPY: &[u8] = b"VersyxDesk-Host-DPAPI-v1";
 pub const CLIENT_HELLO_DEK_ENTROPY: &[u8] = b"VersyxDesk-Client-HelloDEK-v1";
+pub const CLIENT_COMPANION_KEY_DPAPI_ENTROPY: &[u8] = b"VersyxDesk-Companion-Key-DPAPI-v1";
 
 const VAULT_DEK_AAD_PREFIX: &[u8] = b"VersyxDesk-Vault-DEK-v1:";
 const VAULT_FIELD_AAD_PREFIX: &[u8] = b"VersyxDesk-Vault-Field-v1:";

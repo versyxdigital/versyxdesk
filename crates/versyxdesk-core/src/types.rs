@@ -250,7 +250,7 @@ fn default_ssh_use_known_hosts() -> bool {
     true
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshTunnelConfig {
     #[serde(default)]
@@ -265,6 +265,10 @@ pub struct SshTunnelConfig {
     pub auth_method: SshAuthMethod,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_key_path: Option<String>,
+    /// Optional in-memory PEM/OpenSSH private key (primarily for mobile Keychain/Keystore where
+    /// filesystem `~/.ssh/` paths do not exist). Sealed at rest in Vault and masked in public views.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_pem: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_passphrase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,6 +277,30 @@ pub struct SshTunnelConfig {
     pub pinned_host_key_sha256: Option<String>,
     #[serde(default = "default_ssh_use_known_hosts")]
     pub use_known_hosts: bool,
+}
+
+impl std::fmt::Debug for SshTunnelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshTunnelConfig")
+            .field("enabled", &self.enabled)
+            .field("jump_host", &self.jump_host)
+            .field("jump_port", &self.jump_port)
+            .field("username", &self.username)
+            .field("auth_method", &self.auth_method)
+            .field("private_key_path", &self.private_key_path)
+            .field(
+                "private_key_pem",
+                &self.private_key_pem.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "key_passphrase",
+                &self.key_passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("pinned_host_key_sha256", &self.pinned_host_key_sha256)
+            .field("use_known_hosts", &self.use_known_hosts)
+            .finish()
+    }
 }
 
 impl Default for SshTunnelConfig {
@@ -284,6 +312,7 @@ impl Default for SshTunnelConfig {
             username: String::new(),
             auth_method: SshAuthMethod::PrivateKey,
             private_key_path: None,
+            private_key_pem: None,
             key_passphrase: None,
             password: None,
             pinned_host_key_sha256: None,
@@ -307,6 +336,8 @@ pub struct SshTunnelPublicConfig {
     pub use_known_hosts: bool,
     pub has_password: bool,
     pub has_key_passphrase: bool,
+    #[serde(default)]
+    pub has_private_key_pem: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1067,6 +1098,114 @@ pub struct Playbook {
     pub updated_at: String,
 }
 
+pub const COMPANION_DEFAULT_PORT: u16 = 4686;
+pub const MAX_COMPANION_DEVICES: usize = 16;
+pub const MAX_COMPANION_DEVICE_LABEL_CHARS: usize = 48;
+
+fn default_companion_bind() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_companion_port() -> u16 {
+    COMPANION_DEFAULT_PORT
+}
+
+/// Persisted individually revocable mobile device pairing token for the opt-in
+/// Mobile AI Co-Pilot Companion Bridge (`config.json`, sealed at rest by DPAPI / Vault DEK).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionDeviceToken {
+    pub id: String,
+    pub label: String,
+    /// Raw `VXDC-...` secret in unlocked RAM; `vxd-dpapi-v1:` / `vxd-pass-v1:` sealed on disk;
+    /// cleared immediately in `strip_secrets_for_locked_ram` when the Security Vault locks.
+    pub token: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_peer_ip: Option<String>,
+}
+
+impl std::fmt::Debug for CompanionDeviceToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompanionDeviceToken")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("token", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .field("last_used_at", &self.last_used_at)
+            .field("last_peer_ip", &self.last_peer_ip)
+            .finish()
+    }
+}
+
+/// Opt-in Mobile AI Co-Pilot Companion Bridge configuration persisted in `config.json`.
+/// Disabled by default (`enabled: false`) and bound strictly to loopback (`127.0.0.1:4686`)
+/// unless explicitly configured for LAN/Tailscale by the desktop operator.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionBridgeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_companion_bind")]
+    pub bind: String,
+    #[serde(default = "default_companion_port")]
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<CompanionDeviceToken>,
+}
+
+impl Default for CompanionBridgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: default_companion_bind(),
+            port: default_companion_port(),
+            devices: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for CompanionBridgeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompanionBridgeConfig")
+            .field("enabled", &self.enabled)
+            .field("bind", &self.bind)
+            .field("port", &self.port)
+            .field("devices", &self.devices)
+            .finish()
+    }
+}
+
+/// Sanitized non-secret mobile device projection safe for UI & `/api/config` responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionDevicePublicInfo {
+    pub id: String,
+    pub label: String,
+    pub token_preview: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_peer_ip: Option<String>,
+    #[serde(default)]
+    pub connected: bool,
+}
+
+/// Sanitized Mobile Companion Bridge summary exposed in `SanitizedConfig` (zero raw tokens).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SanitizedCompanionBridgeConfig {
+    pub enabled: bool,
+    pub bind: String,
+    pub port: u16,
+    pub device_count: usize,
+    #[serde(default)]
+    pub devices: Vec<CompanionDevicePublicInfo>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -1084,6 +1223,9 @@ pub struct AppConfig {
     /// Optional customized global Windows Key Deck shortcuts (`None` uses built-in `WINDOWS_SHORTCUTS`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_deck: Option<Vec<KeyDeckEntry>>,
+    /// Opt-in Mobile AI Co-Pilot Companion Bridge settings & paired device tokens (never exported in `.vxdbackup`).
+    #[serde(default)]
+    pub companion_bridge: CompanionBridgeConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1178,6 +1320,8 @@ pub struct SanitizedConfig {
     pub ui: UiPreferences,
     #[serde(default)]
     pub key_deck: Vec<KeyDeckEntry>,
+    #[serde(default)]
+    pub companion_bridge: SanitizedCompanionBridgeConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1981,8 +2125,9 @@ impl DesktopAction {
     /// evaluated on the full unsanitized payload (preserving submit classification, newline
     /// detection, and exact omitted character/key counts without baking suffixes into `.text`).
     pub fn prepare_for_preview(&self) -> (Self, ActionPreviewMeta) {
+        let will_submit = classify_submit_action(self).is_some();
         let mut meta = ActionPreviewMeta {
-            will_submit: crate::agent::tools::classify_submit_action(self).is_some(),
+            will_submit,
             has_newline: matches!(
                 self,
                 DesktopAction::TypeText { text, .. } | DesktopAction::TypeElement { text, .. }
@@ -3024,4 +3169,178 @@ pub struct RegionWatcherAlert {
     pub playbook_triggered: Option<String>,
     pub notify_toast: bool,
     pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitKind {
+    TypeSubmit,
+    KeySubmit,
+    HotkeySubmit,
+}
+
+/// Pure, cross-platform classification of whether a [`DesktopAction`] submits a form/prompt.
+/// Shared by both `DesktopAction::prepare_for_preview` (desktop + mobile) and `agent::tools`.
+pub fn classify_submit_action(action: &DesktopAction) -> Option<SubmitKind> {
+    match action {
+        DesktopAction::TypeText {
+            text,
+            submit,
+            newline_mode,
+            method,
+            ..
+        }
+        | DesktopAction::TypeElement {
+            text,
+            submit,
+            newline_mode,
+            method,
+            ..
+        } => {
+            if *submit == Some(true) {
+                return Some(SubmitKind::TypeSubmit);
+            }
+            let has_newline = text.contains('\n') || text.contains('\r');
+            if has_newline
+                && (*newline_mode == Some(NewlineMode::Enter)
+                    || *method == Some(TypeMethod::Paste))
+            {
+                return Some(SubmitKind::TypeSubmit);
+            }
+            None
+        }
+        DesktopAction::PressKey { key } => {
+            let k: String = key
+                .trim()
+                .to_lowercase()
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
+                .collect();
+            if k == "enter" || k == "return" {
+                Some(SubmitKind::KeySubmit)
+            } else {
+                None
+            }
+        }
+        DesktopAction::Hotkey { keys } => {
+            let normalized: Vec<String> = keys
+                .iter()
+                .map(|k| {
+                    k.trim()
+                        .to_lowercase()
+                        .chars()
+                        .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
+                        .collect()
+                })
+                .collect();
+            let has_enter = normalized.iter().any(|k| k == "enter" || k == "return");
+            if !has_enter {
+                return None;
+            }
+            let non_enter: Vec<&String> = normalized
+                .iter()
+                .filter(|k| k.as_str() != "enter" && k.as_str() != "return")
+                .collect();
+            let is_shift_only = !non_enter.is_empty()
+                && non_enter
+                    .iter()
+                    .all(|k| matches!(k.as_str(), "shift" | "shiftleft" | "shiftright"));
+            if is_shift_only {
+                None
+            } else {
+                Some(SubmitKind::HotkeySubmit)
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_tunnel_config_debug_redacts_all_secret_fields() {
+        let cfg = SshTunnelConfig {
+            enabled: true,
+            jump_host: "198.51.100.10".into(),
+            jump_port: 2222,
+            username: "ops".into(),
+            auth_method: SshAuthMethod::PrivateKey,
+            private_key_path: Some("/keys/id_ed25519".into()),
+            private_key_pem: Some(
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nDEMO-SECRET-PEM-NEVER-LOG\n-----END OPENSSH PRIVATE KEY-----".into(),
+            ),
+            key_passphrase: Some("demo-secret-passphrase-never-log".into()),
+            password: Some("demo-secret-password-never-log".into()),
+            pinned_host_key_sha256: Some("SHA256:demo-pin".into()),
+            use_known_hosts: true,
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("DEMO-SECRET-PEM-NEVER-LOG"));
+        assert!(!rendered.contains("demo-secret-passphrase-never-log"));
+        assert!(!rendered.contains("demo-secret-password-never-log"));
+        assert!(rendered.contains("private_key_pem: Some(\"[REDACTED]\")"));
+        assert!(rendered.contains("key_passphrase: Some(\"[REDACTED]\")"));
+        assert!(rendered.contains("password: Some(\"[REDACTED]\")"));
+        assert!(rendered.contains("198.51.100.10"));
+
+        let empty = SshTunnelConfig::default();
+        let empty_rendered = format!("{empty:?}");
+        assert!(empty_rendered.contains("private_key_pem: None"));
+        assert!(empty_rendered.contains("key_passphrase: None"));
+        assert!(empty_rendered.contains("password: None"));
+    }
+
+    #[test]
+    fn classify_submit_action_and_prepare_for_preview_match_cross_platform() {
+        let shift_enter = DesktopAction::Hotkey {
+            keys: vec!["Shift".into(), "Enter".into()],
+        };
+        assert_eq!(classify_submit_action(&shift_enter), None);
+        assert!(!shift_enter.prepare_for_preview().1.will_submit);
+
+        let ctrl_enter = DesktopAction::Hotkey {
+            keys: vec!["Ctrl".into(), "Return".into()],
+        };
+        assert_eq!(
+            classify_submit_action(&ctrl_enter),
+            Some(SubmitKind::HotkeySubmit)
+        );
+        assert!(ctrl_enter.prepare_for_preview().1.will_submit);
+
+        let spaced_enter = DesktopAction::PressKey {
+            key: " Return ".into(),
+        };
+        assert_eq!(
+            classify_submit_action(&spaced_enter),
+            Some(SubmitKind::KeySubmit)
+        );
+        assert!(spaced_enter.prepare_for_preview().1.will_submit);
+
+        let paste_newline = DesktopAction::TypeText {
+            text: "line1\nline2".into(),
+            submit: None,
+            newline_mode: None,
+            method: Some(TypeMethod::Paste),
+            restore_clipboard: None,
+        };
+        assert_eq!(
+            classify_submit_action(&paste_newline),
+            Some(SubmitKind::TypeSubmit)
+        );
+        assert!(paste_newline.prepare_for_preview().1.will_submit);
+
+        let enter_newline = DesktopAction::TypeText {
+            text: "line1\nline2".into(),
+            submit: None,
+            newline_mode: Some(NewlineMode::Enter),
+            method: Some(TypeMethod::Keys),
+            restore_clipboard: None,
+        };
+        assert_eq!(
+            classify_submit_action(&enter_newline),
+            Some(SubmitKind::TypeSubmit)
+        );
+        assert!(enter_newline.prepare_for_preview().1.will_submit);
+    }
 }

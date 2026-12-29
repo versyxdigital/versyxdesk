@@ -24,6 +24,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
+use tokio::sync::broadcast;
+
+/// Live thread mutation notification emitted by [`ThreadStore`] for real-time observers
+/// (such as the Mobile AI Co-Pilot Companion Bridge).
+#[derive(Debug, Clone)]
+pub enum ThreadStreamEvent {
+    Updated {
+        thread: Box<ThreadSummary>,
+        latest_message: Option<Box<ThreadMessage>>,
+    },
+    Deleted {
+        thread_id: String,
+    },
+}
 
 pub const DEFAULT_THREAD_TITLE: &str = "New thread";
 pub const MAX_THREADS_PER_HOST: usize = 50;
@@ -302,6 +316,8 @@ struct ThreadStoreInner {
     /// Coalescing signal for the lazy background writer thread (`schedule_persist`).
     bg_notify: (Mutex<bool>, Condvar),
     bg_started: AtomicBool,
+    /// Broadcast channel notifying real-time observers (Companion Bridge) of thread updates.
+    event_tx: broadcast::Sender<ThreadStreamEvent>,
 }
 
 impl ThreadStoreInner {
@@ -357,6 +373,7 @@ impl ThreadStore {
 
     pub fn load_at(storage_file: PathBuf) -> Self {
         let loaded = Self::read_threads_file(&storage_file).unwrap_or_default();
+        let (event_tx, _) = broadcast::channel(128);
         Self {
             inner: Arc::new(ThreadStoreInner {
                 storage_file,
@@ -365,8 +382,27 @@ impl ThreadStore {
                 persist_lock: Mutex::new(()),
                 bg_notify: (Mutex::new(false), Condvar::new()),
                 bg_started: AtomicBool::new(false),
+                event_tx,
             }),
         }
+    }
+
+    /// Subscribes to live thread mutation events (`Updated` / `Deleted`) without polling.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<ThreadStreamEvent> {
+        self.inner.event_tx.subscribe()
+    }
+
+    fn emit_thread_updated(&self, thread: &ConversationThread, latest_message: Option<ThreadMessage>) {
+        let _ = self.inner.event_tx.send(ThreadStreamEvent::Updated {
+            thread: Box::new(thread_to_summary(thread)),
+            latest_message: latest_message.map(Box::new),
+        });
+    }
+
+    fn emit_thread_deleted(&self, thread_id: &str) {
+        let _ = self.inner.event_tx.send(ThreadStreamEvent::Deleted {
+            thread_id: thread_id.to_string(),
+        });
     }
 
     fn read_threads_file(path: &Path) -> Option<Vec<ConversationThread>> {
@@ -607,6 +643,7 @@ impl ThreadStore {
             Self::enforce_caps(&mut guard, host_id);
         }
         self.bump_revision();
+        self.emit_thread_updated(&thread, None);
         Ok(thread)
     }
 
@@ -697,6 +734,7 @@ impl ThreadStore {
             out
         };
         self.bump_revision();
+        self.emit_thread_updated(&updated, None);
         Ok(updated)
     }
 
@@ -733,6 +771,7 @@ impl ThreadStore {
         };
         if removed {
             self.bump_revision();
+            self.emit_thread_deleted(thread_id);
         }
         removed
     }
@@ -830,11 +869,13 @@ impl ThreadStore {
                 thread.messages.drain(0..drop_n);
             }
             thread.updated_at = now;
+            let thread_snap = thread.clone();
             Self::sort_newest_first(&mut guard);
-            msg
+            (msg, thread_snap)
         };
         self.bump_revision();
-        Ok(msg)
+        self.emit_thread_updated(&msg.1, Some(msg.0.clone()));
+        Ok(msg.0)
     }
 
     /// Creates or updates the assistant message linked to `run.run_id` inside `thread_id`.
@@ -936,16 +977,20 @@ impl ThreadStore {
 
             if !run.status.is_live() || thread.updated_at.is_empty() {
                 thread.updated_at = now;
+            }
+            let thread_snap = thread.clone();
+            if !run.status.is_live() || thread_snap.updated_at.is_empty() {
                 Self::sort_newest_first(&mut guard);
             }
-            msg
+            (msg, thread_snap)
         };
 
         self.bump_revision();
+        self.emit_thread_updated(&msg.1, Some(msg.0.clone()));
         if persist {
             self.persist_now();
         }
-        Some(msg)
+        Some(msg.0)
     }
 
     /// Creates a new branched conversation starting from `parent_message_id` inside
@@ -1045,6 +1090,7 @@ impl ThreadStore {
             branched
         };
         self.bump_revision();
+        self.emit_thread_updated(&branched, None);
         Ok(branched)
     }
 

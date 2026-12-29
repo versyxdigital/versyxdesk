@@ -26,6 +26,21 @@ macro_rules! define_msg_keys {
             pub const fn index(self) -> usize {
                 self as usize
             }
+
+            /// O(1) dot-key lookup used by cross-platform FFI callers (Swift/Kotlin) to resolve
+            /// catalog keys without duplicating the full `MsgKey` enum across language boundaries.
+            pub fn from_key_str(key: &str) -> Option<MsgKey> {
+                static KEY_INDEX: std::sync::OnceLock<std::collections::HashMap<&'static str, MsgKey>> =
+                    std::sync::OnceLock::new();
+                let map = KEY_INDEX.get_or_init(|| {
+                    let mut m = std::collections::HashMap::with_capacity(MsgKey::ALL.len());
+                    for &variant in MsgKey::ALL {
+                        m.insert(variant.key(), variant);
+                    }
+                    m
+                });
+                map.get(key).copied()
+            }
         }
     };
 }
@@ -2801,4 +2816,93 @@ define_msg_keys! {
     HostCardExpiryHours => "host.card.expiry.hours",
     HostCardExpiryHoursMins => "host.card.expiry.hours_mins",
     HostCardExpiryDays => "host.card.expiry.days",
+
+    // ==================== Host Card QR Pairing & Virtual Gamepad (Milestone 25) ====================
+    HostCardBtnShowQr => "host.card.btn.show_qr",
+    HostCardQrTitle => "host.card.qr.title",
+    HostCardQrSubtitle => "host.card.qr.subtitle",
+    HostCardQrAddrLabel => "host.card.qr.addr_label",
+    HostCardQrAddrLan => "host.card.qr.addr_lan",
+    HostCardQrAddrTailscale => "host.card.qr.addr_tailscale",
+    HostCardQrAddrOther => "host.card.qr.addr_other",
+    HostCardQrAddrLoopbackWarn => "host.card.qr.addr_loopback_warn",
+    HostCardQrScopeOwner => "host.card.qr.scope_owner",
+    HostCardQrScopeScoped => "host.card.qr.scope_scoped",
+    HostCardQrTokenWarning => "host.card.qr.token_warning",
+    HostCardQrOwnerTip => "host.card.qr.owner_tip",
+    HostCardQrEncodeErr => "host.card.qr.encode_err",
+    HostCardQrClosedExpired => "host.card.qr.closed_expired",
+    HostCardSettingsGamepad => "host.card.settings.gamepad",
+    HostCardSettingsGamepadSubReady => "host.card.settings.gamepad_sub_ready",
+    HostCardSettingsGamepadSubMissing => "host.card.settings.gamepad_sub_missing",
+    HostCardSettingsGamepadActive => "host.card.settings.gamepad_active",
+    HostCardToastGamepadDisabled => "host.card.toast.gamepad_disabled",
+
+    // ==================== Mobile AI Co-Pilot Companion Bridge (Milestone 25) ====================
+    ModalVaultTabCompanion => "modal.vault.tab.companion",
+    ModalCompanionStatusTitle => "modal.companion.status.title",
+    ModalCompanionStatusEnabled => "modal.companion.status.enabled",
+    ModalCompanionStatusDisabled => "modal.companion.status.disabled",
+    ModalCompanionStatusError => "modal.companion.status.error",
+    ModalCompanionStatusDesc => "modal.companion.status.desc",
+    ModalCompanionToggleEnable => "modal.companion.toggle.enable",
+    ModalCompanionNetworkTitle => "modal.companion.network.title",
+    ModalCompanionBindLabel => "modal.companion.bind.label",
+    ModalCompanionBindLoopback => "modal.companion.bind.loopback",
+    ModalCompanionBindLan => "modal.companion.bind.lan",
+    ModalCompanionBindTailscale => "modal.companion.bind.tailscale",
+    ModalCompanionPortLabel => "modal.companion.port.label",
+    ModalCompanionPortPlaceholder => "modal.companion.port.placeholder",
+    ModalCompanionBtnApplyNetwork => "modal.companion.btn.apply_network",
+    ModalCompanionFpLabel => "modal.companion.fp.label",
+    ModalCompanionBtnCopyFp => "modal.companion.btn.copy_fp",
+    ModalCompanionBtnRotateCert => "modal.companion.btn.rotate_cert",
+    ModalCompanionBtnRotateCertConfirm => "modal.companion.btn.rotate_cert_confirm",
+    ModalCompanionPairTitle => "modal.companion.pair.title",
+    ModalCompanionDeviceLabel => "modal.companion.device.label",
+    ModalCompanionDevicePlaceholder => "modal.companion.device.placeholder",
+    ModalCompanionQrAddrLabel => "modal.companion.qr.addr_label",
+    ModalCompanionQrSshHint => "modal.companion.qr.ssh_hint",
+    ModalCompanionBtnGenerateQr => "modal.companion.btn.generate_qr",
+    ModalCompanionQrTokenWarning => "modal.companion.qr.token_warning",
+    ModalCompanionBtnCopyLink => "modal.companion.btn.copy_link",
+    ModalCompanionBtnDone => "modal.companion.btn.done",
+    ModalCompanionDevicesTitle => "modal.companion.devices.title",
+    ModalCompanionDevicesEmpty => "modal.companion.devices.empty",
+    ModalCompanionDeviceConnected => "modal.companion.device.connected",
+    ModalCompanionDeviceLastSeen => "modal.companion.device.last_seen",
+    ModalCompanionDeviceNeverUsed => "modal.companion.device.never_used",
+    ModalCompanionBtnRevoke => "modal.companion.btn.revoke",
+    ModalCompanionBtnRevokeConfirm => "modal.companion.btn.revoke_confirm",
+    ModalCompanionBtnRevokeAll => "modal.companion.btn.revoke_all",
+    ModalCompanionBtnRevokeAllConfirm => "modal.companion.btn.revoke_all_confirm",
+    ModalCompanionVaultLockedNotice => "modal.companion.vault_locked_notice",
+    HelpMcpCompanionLink => "help.mcp.companion_link",
+    CmdCompanionBridge => "cmd.companion_bridge",
+    CmdCompanionBridgeDesc => "cmd.companion_bridge_desc",
+    TopbarSecurityCompanionActive => "topbar.security.companion_active",
+    ToastCompanionCopied => "toast.companion.copied",
+    ToastCompanionCertRotated => "toast.companion.cert_rotated",
+    ToastCompanionRevoked => "toast.companion.revoked",
+    ToastCompanionInvalidPort => "toast.companion.invalid_port",
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MsgKey;
+
+    #[test]
+    fn from_key_str_resolves_all_keys_in_o1_and_rejects_unknown() {
+        for &variant in MsgKey::ALL {
+            assert_eq!(
+                MsgKey::from_key_str(variant.key()),
+                Some(variant),
+                "MsgKey::from_key_str failed for {}",
+                variant.key()
+            );
+        }
+        assert_eq!(MsgKey::from_key_str(""), None);
+        assert_eq!(MsgKey::from_key_str("nonexistent.key.path"), None);
+        assert_eq!(MsgKey::from_key_str("COMMON.ON"), None);
+    }
 }

@@ -6,7 +6,8 @@ use crate::desktop::power::{
 };
 use crate::desktop::reachability::{MAX_REACHABILITY_HOSTS, probe_hosts_reachability};
 use crate::desktop::ssh_tunnel::{
-    parse_and_normalize_ssh_host_key_pin, probe_host_transport, probe_ssh_host_key,
+    MAX_SSH_PRIVATE_KEY_BYTES, parse_and_normalize_ssh_host_key_pin, probe_host_transport,
+    probe_ssh_host_key,
 };
 use crate::store::config::{
     CONFIG_STORE, ConfigStore, KeyDeckStoreError, UpsertHostInput,
@@ -130,7 +131,7 @@ pub fn router() -> Router<()> {
         )
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SshTunnelBody {
     #[serde(default)]
@@ -143,10 +144,35 @@ struct SshTunnelBody {
     #[serde(default)]
     auth_method: SshAuthMethod,
     private_key_path: Option<String>,
+    private_key_pem: Option<String>,
     key_passphrase: Option<String>,
     password: Option<String>,
     pinned_host_key_sha256: Option<String>,
     use_known_hosts: Option<bool>,
+}
+
+impl std::fmt::Debug for SshTunnelBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshTunnelBody")
+            .field("enabled", &self.enabled)
+            .field("jump_host", &self.jump_host)
+            .field("jump_port", &self.jump_port)
+            .field("username", &self.username)
+            .field("auth_method", &self.auth_method)
+            .field("private_key_path", &self.private_key_path)
+            .field(
+                "private_key_pem",
+                &self.private_key_pem.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "key_passphrase",
+                &self.key_passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("pinned_host_key_sha256", &self.pinned_host_key_sha256)
+            .field("use_known_hosts", &self.use_known_hosts)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,6 +299,14 @@ impl HostBody {
                         );
                     }
                 }
+                if let Some(ref pem) = ssh.private_key_pem
+                    && pem.len() > MAX_SSH_PRIVATE_KEY_BYTES as usize
+                {
+                    return Err(format!(
+                        "SSH privateKeyPem exceeds maximum supported size ({} bytes).",
+                        MAX_SSH_PRIVATE_KEY_BYTES
+                    ));
+                }
                 let pinned_host_key_sha256 = match ssh.pinned_host_key_sha256 {
                     None => None,
                     Some(raw) => {
@@ -294,6 +328,7 @@ impl HostBody {
                         .private_key_path
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty()),
+                    private_key_pem: ssh.private_key_pem,
                     key_passphrase: ssh.key_passphrase,
                     password: ssh.password,
                     pinned_host_key_sha256,
@@ -829,3 +864,83 @@ async fn probe_hosts_reachability_handler(
 // Keep State import alive cleanly if future hooks need it
 #[allow(dead_code)]
 fn _unused_markers(_: State<()>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_tunnel_body_debug_redacts_secrets_and_rejects_oversized_pem() {
+        let secret_pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nDEMO-HOSTBODY-PEM\n-----END OPENSSH PRIVATE KEY-----";
+        let secret_passphrase = "demo-hostbody-passphrase";
+        let secret_password = "demo-hostbody-password";
+        let ssh_body = SshTunnelBody {
+            enabled: true,
+            jump_host: "198.51.100.10".into(),
+            jump_port: Some(22),
+            username: "ops".into(),
+            auth_method: SshAuthMethod::PrivateKey,
+            private_key_path: None,
+            private_key_pem: Some(secret_pem.into()),
+            key_passphrase: Some(secret_passphrase.into()),
+            password: Some(secret_password.into()),
+            pinned_host_key_sha256: None,
+            use_known_hosts: Some(true),
+        };
+        let rendered = format!("{ssh_body:?}");
+        assert!(!rendered.contains("DEMO-HOSTBODY-PEM"));
+        assert!(!rendered.contains(secret_passphrase));
+        assert!(!rendered.contains(secret_password));
+        assert!(rendered.contains("[REDACTED]"));
+
+        let oversized_pem = "A".repeat(MAX_SSH_PRIVATE_KEY_BYTES as usize + 1);
+        let body: HostBody = serde_json::from_value(json!({
+            "name": "Oversized PEM Host",
+            "protocol": "native",
+            "hostname": "192.0.2.40",
+            "port": 4685,
+            "sshTunnel": {
+                "enabled": true,
+                "jumpHost": "198.51.100.10",
+                "username": "ops",
+                "authMethod": "private_key",
+                "privateKeyPem": oversized_pem
+            }
+        }))
+        .expect("deserialize HostBody");
+        let err = body
+            .into_input(None, None)
+            .expect_err("oversized privateKeyPem must be rejected");
+        assert!(
+            err.contains("privateKeyPem"),
+            "unexpected error message: {err}"
+        );
+
+        let exact_limit_pem = "A".repeat(MAX_SSH_PRIVATE_KEY_BYTES as usize);
+        let ok_body: HostBody = serde_json::from_value(json!({
+            "name": "Exact Limit PEM Host",
+            "protocol": "native",
+            "hostname": "192.0.2.40",
+            "port": 4685,
+            "sshTunnel": {
+                "enabled": true,
+                "jumpHost": "198.51.100.10",
+                "username": "ops",
+                "authMethod": "private_key",
+                "privateKeyPem": exact_limit_pem
+            }
+        }))
+        .expect("deserialize valid HostBody");
+        let input = ok_body
+            .into_input(None, None)
+            .expect("1 MiB privateKeyPem must be accepted");
+        assert_eq!(
+            input
+                .ssh_tunnel
+                .as_ref()
+                .and_then(|s| s.private_key_pem.as_deref())
+                .map(str::len),
+            Some(MAX_SSH_PRIVATE_KEY_BYTES as usize)
+        );
+    }
+}

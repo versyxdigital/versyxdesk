@@ -820,6 +820,7 @@ pub async fn probe_local_mcp_engine_with_token(
     api_token: Option<&str>,
 ) -> Result<LocalMcpProbeResult, String> {
     let base = format_local_http_base_url(bind_host, port);
+    crate::ensure_rustls_crypto_provider();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
         .no_proxy()
@@ -1041,6 +1042,7 @@ mod tests {
             updates: UpdatePreferences::default(),
             ui: UiPreferences::default(),
             key_deck: Vec::new(),
+            companion_bridge: Default::default(),
         }
     }
 

@@ -2347,7 +2347,8 @@ async fn direct_native_tls_end_to_end_live_session() {
             | DirectNativeEvent::PowerActionsPolicy(_)
             | DirectNativeEvent::RemoteShellPolicy { .. }
             | DirectNativeEvent::FileBrowserPolicy(_)
-            | DirectNativeEvent::VideoCodecStatus(_) => {}
+            | DirectNativeEvent::VideoCodecStatus(_)
+            | DirectNativeEvent::GamepadStatus(_) => {}
             DirectNativeEvent::Error(e) => panic!("Unexpected native error: {e}"),
             DirectNativeEvent::DecoderDiag(_) => {}
             DirectNativeEvent::Closed => break,
@@ -19489,6 +19490,7 @@ async fn m10_p4_ssh_bastion_end_to_end_native_tls_pin_and_secret_sealing() {
         username: "ops".into(),
         auth_method: SshAuthMethod::PrivateKey,
         private_key_path: Some(client_key_path.to_string_lossy().to_string()),
+        private_key_pem: None,
         key_passphrase: None,
         password: None,
         pinned_host_key_sha256: Some("00".repeat(32)),
@@ -19533,6 +19535,7 @@ async fn m10_p4_ssh_bastion_end_to_end_native_tls_pin_and_secret_sealing() {
         username: "ops".into(),
         auth_method: SshAuthMethod::Password,
         private_key_path: None,
+        private_key_pem: None,
         key_passphrase: None,
         password: Some("bastion-pass-2026".into()),
         pinned_host_key_sha256: None,
@@ -19557,6 +19560,7 @@ async fn m10_p4_ssh_bastion_end_to_end_native_tls_pin_and_secret_sealing() {
         username: "ops".into(),
         auth_method: SshAuthMethod::Password,
         private_key_path: None,
+        private_key_pem: None,
         key_passphrase: None,
         password: Some("bastion-pass-2026".into()),
         pinned_host_key_sha256: Some(expected_bastion_fp.clone()),
@@ -19575,6 +19579,7 @@ async fn m10_p4_ssh_bastion_end_to_end_native_tls_pin_and_secret_sealing() {
         username: "ops".into(),
         auth_method: SshAuthMethod::PrivateKey,
         private_key_path: Some(client_key_path.to_string_lossy().to_string()),
+        private_key_pem: None,
         key_passphrase: None,
         password: None,
         pinned_host_key_sha256: Some(expected_bastion_fp.clone()),
@@ -19614,6 +19619,7 @@ async fn m10_p4_ssh_bastion_end_to_end_native_tls_pin_and_secret_sealing() {
             username: "ops".into(),
             auth_method: SshAuthMethod::PrivateKey,
             private_key_path: Some("~/.ssh/id_ed25519".into()),
+            private_key_pem: None,
             key_passphrase: Some("super-secret-key-pass".into()),
             password: Some("super-secret-ssh-pw".into()),
             pinned_host_key_sha256: Some(expected_bastion_fp.clone()),
@@ -28340,6 +28346,7 @@ async fn hdr_video_codec_payloads_and_monitor_info_are_backward_compatible() {
         max_bitrate_kbps: 25_000,
         lossless_text_refinement: true,
         hdr_tone_map: HdrToneMapOperator::Reinhard,
+        ..Default::default()
     };
     let mut buf = Vec::new();
     write_native_message(&mut buf, &NativeMessage::VideoCodecConfig(hdr_cfg))
@@ -28364,6 +28371,7 @@ async fn hdr_video_codec_payloads_and_monitor_info_are_backward_compatible() {
         hdr_active: true,
         hdr_tone_map: HdrToneMapOperator::Reinhard,
         message: None,
+        ..Default::default()
     };
     let mut st_buf = Vec::new();
     write_native_message(
@@ -28475,6 +28483,7 @@ async fn phase2_zero_copy_and_multi_monitor_video_capability_backward_compat_and
         zero_copy_gpu: true,
         active_video_monitors: 4,
         message: Some("警告メッセージ⚠️".repeat(40)),
+        ..Default::default()
     }
     .sanitized();
     let json_bytes = serde_json::to_vec(&huge_utf8).expect("serialize fitted VideoCodecStatus");
@@ -28629,6 +28638,7 @@ async fn direct_native_multi_monitor_video_frames_route_only_when_negotiated_and
                 zero_copy_gpu: true,
                 active_video_monitors: 2,
                 message: None,
+                ..Default::default()
             }),
         )
         .await
@@ -34919,6 +34929,7 @@ async fn m16_phase2_client_quic_modes_fallback_pin_ssh_guard_audio_and_lane_allo
         username: "demo".into(),
         auth_method: SshAuthMethod::Password,
         private_key_path: None,
+        private_key_pem: None,
         key_passphrase: None,
         password: Some("demo".into()),
         pinned_host_key_sha256: None,
@@ -35428,6 +35439,7 @@ async fn m16_phase2_quic_input_media_tiles_suppression_and_legacy_bulk_lazy_open
                 hdr_tone_map: versyxdesk_core::desktop::hdr::HdrToneMapOperator::Aces,
                 active_video_monitors: 0,
                 message: None,
+                ..Default::default()
             }),
         )
         .await
@@ -36641,4 +36653,1996 @@ async fn test_m21_http_config_ui_language_endpoints_and_security_guards() {
     assert_eq!(mcp_resp.status(), StatusCode::OK);
     let mcp_json: serde_json::Value = mcp_resp.json().await.unwrap();
     assert_eq!(mcp_json["result"]["tools"].as_array().unwrap().len(), 25);
+}
+
+// ================================================================================================
+// Milestone 25 Phase 3: Opt-In TLS 1.3 Mobile AI Co-Pilot Companion Bridge Tests
+// ================================================================================================
+
+fn m25_temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "versyxdesk-m25-{tag}-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Custom rustls verifier used ONLY in negative tests to observe raw TLS 1.2 handshake rejection
+/// or inspect raw pre-auth HTTP headers over a self-signed test cert.
+#[derive(Debug)]
+struct M25AcceptAnyCertVerifier;
+impl rustls::client::danger::ServerCertVerifier for M25AcceptAnyCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::CryptoProvider::get_default()
+            .expect("rustls crypto provider installed")
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+async fn m25_raw_tls13_http(
+    addr: std::net::SocketAddr,
+    method: http::Method,
+    path: &str,
+    body: Option<Vec<u8>>,
+    extra_headers: &[(&str, &str)],
+) -> (http::StatusCode, http::HeaderMap, bytes::Bytes) {
+    use http_body_util::{BodyExt as _, Full};
+    use hyper_util::rt::TokioIo;
+    use rustls::pki_types::ServerName;
+
+    versyxdesk_core::ensure_rustls_crypto_provider();
+    let tls_cfg =
+        versyxdesk_core::desktop::native_proto::build_client_tls_config_with_alpn(&[b"http/1.1"]);
+    let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let tls = connector
+        .connect(
+            ServerName::try_from("versyxdesk-companion.local").unwrap(),
+            tcp,
+        )
+        .await
+        .unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let mut req_b = http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header(http::header::HOST, addr.to_string());
+    if body.is_some() {
+        req_b = req_b.header(http::header::CONTENT_TYPE, "application/json");
+    }
+    for (k, v) in extra_headers {
+        req_b = req_b.header(*k, *v);
+    }
+    let req = req_b
+        .body(Full::new(bytes::Bytes::from(body.unwrap_or_default())))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    conn_task.abort();
+    (status, headers, bytes)
+}
+
+#[tokio::test]
+async fn test_m25_companion_tls13_pinning_and_cert_rotation() {
+    use rustls::pki_types::ServerName;
+    use std::sync::Arc;
+    use versyxdesk_core::companion::client::{
+        CompanionBridgeClient, CompanionClientConfig, CompanionClientError, CompanionWsFrame,
+    };
+    use versyxdesk_core::companion::proto::{CompanionDisconnectReason, CompanionStreamEvent};
+    use versyxdesk_core::server::companion::{
+        CompanionConfigHandle, rotate_companion_cert, start_companion_bridge_server,
+    };
+
+    versyxdesk_core::ensure_rustls_crypto_provider();
+    let dir = m25_temp_dir("tls-pin");
+    let store = Arc::new(ConfigStore::new_at(dir.clone()));
+    let (_dev_info, dev_token) = store.add_companion_device("Pixel 9 Pro").unwrap();
+
+    let mut handle = start_companion_bridge_server(
+        CompanionConfigHandle::Custom(store.clone()),
+        "127.0.0.1",
+        0,
+        None,
+    )
+    .await
+    .unwrap();
+    let addr = handle.local_addr;
+    let orig_fp = handle.cert.sha256_hex.clone();
+
+    // 1. Strict TLS 1.3 enforcement: a TLS 1.2-only client MUST fail the TLS handshake.
+    let tls12_cfg = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::CryptoProvider::get_default()
+            .expect("rustls crypto provider installed")
+            .clone(),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS12])
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(M25AcceptAnyCertVerifier))
+    .with_no_client_auth();
+    let tcp12 = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let tls12_res = tokio_rustls::TlsConnector::from(Arc::new(tls12_cfg))
+        .connect(
+            ServerName::try_from("versyxdesk-companion.local").unwrap(),
+            tcp12,
+        )
+        .await;
+    assert!(
+        tls12_res.is_err(),
+        "Companion Bridge must reject TLS 1.2 downgrade attempts"
+    );
+
+    // 2. Wrong / tampered SHA-256 certificate pin MUST fail pre-auth before HTTP bytes.
+    let bad_fp = "aa".repeat(32);
+    assert_ne!(bad_fp, orig_fp);
+    let bad_pin_err = CompanionBridgeClient::connect(CompanionClientConfig {
+        host: "127.0.0.1".into(),
+        port: addr.port(),
+        pinned_cert_sha256: bad_fp,
+        device_token: dev_token.clone(),
+        device_name: Some("Pixel 9 Pro".into()),
+        ssh_tunnel: None,
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(bad_pin_err, CompanionClientError::CertPinMismatch(_)),
+        "Expected CertPinMismatch, got {bad_pin_err:?}"
+    );
+
+    // 3. Valid pin connects and receives live CompanionHello over WS.
+    let client = CompanionBridgeClient::connect(CompanionClientConfig {
+        host: "127.0.0.1".into(),
+        port: addr.port(),
+        pinned_cert_sha256: orig_fp.clone(),
+        device_token: dev_token.clone(),
+        device_name: Some("Pixel 9 Pro".into()),
+        ssh_tunnel: None,
+    })
+    .await
+    .unwrap();
+    let mut ws = client.connect_events_ws().await.unwrap();
+    let hello = tokio::time::timeout(Duration::from_secs(5), ws.next_event())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(hello, CompanionStreamEvent::CompanionHello { .. }));
+
+    // 4. Certificate rotation disconnects live streams and invalidates the old SHA-256 pin.
+    let rotated = rotate_companion_cert(&dir).unwrap();
+    assert_ne!(rotated.sha256_hex, orig_fp);
+    handle.shutdown(CompanionDisconnectReason::CertRotated);
+
+    let mut saw_disconnect = false;
+    for _ in 0..4 {
+        match tokio::time::timeout(Duration::from_secs(3), ws.next_event_or_close()).await {
+            Ok(Ok(CompanionWsFrame::Event(ev)))
+                if matches!(
+                    ev.as_ref(),
+                    CompanionStreamEvent::BridgeDisconnect {
+                        reason: CompanionDisconnectReason::CertRotated,
+                    }
+                ) =>
+            {
+                saw_disconnect = true;
+                break;
+            }
+            Ok(Ok(CompanionWsFrame::Closed { .. })) => {
+                saw_disconnect = true;
+                break;
+            }
+            Ok(Ok(CompanionWsFrame::Event(_))) => continue,
+            _ => break,
+        }
+    }
+    assert!(saw_disconnect, "Expected WS disconnect after cert rotation");
+
+    let mut handle2 = start_companion_bridge_server(
+        CompanionConfigHandle::Custom(store.clone()),
+        "127.0.0.1",
+        0,
+        Some(rotated.clone()),
+    )
+    .await
+    .unwrap();
+
+    // Old pin MUST fail against rotated server.
+    let old_pin_err = CompanionBridgeClient::connect(CompanionClientConfig {
+        host: "127.0.0.1".into(),
+        port: handle2.local_addr.port(),
+        pinned_cert_sha256: orig_fp,
+        device_token: dev_token.clone(),
+        device_name: None,
+        ssh_tunnel: None,
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        old_pin_err,
+        CompanionClientError::CertPinMismatch(_)
+    ));
+
+    // New pin authenticates cleanly.
+    let client2 = CompanionBridgeClient::connect(CompanionClientConfig {
+        host: "127.0.0.1".into(),
+        port: handle2.local_addr.port(),
+        pinned_cert_sha256: rotated.sha256_hex,
+        device_token: dev_token,
+        device_name: Some("Pixel 9 Pro".into()),
+        ssh_tunnel: None,
+    })
+    .await
+    .unwrap();
+    assert!(client2.summary().await.is_ok());
+
+    handle2.shutdown(CompanionDisconnectReason::BridgeDisabled);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_m25_companion_mutual_hmac_zero_preauth_and_rogue_server() {
+    use axum::{Json, Router, routing::post};
+    use http::{Method, StatusCode};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use versyxdesk_core::companion::client::{
+        CompanionBridgeClient, CompanionClientConfig, CompanionClientError,
+    };
+    use versyxdesk_core::companion::proto::{
+        COMPANION_PROTOCOL_VERSION, CompanionChallengeResponse, CompanionDisconnectReason,
+        CompanionVerifyRequest, CompanionVerifyResponse, compute_companion_client_hmac,
+        decode_hex32, encode_hex32,
+    };
+    use versyxdesk_core::desktop::native_proto::build_server_tls_config_with_alpn;
+    use versyxdesk_core::server::companion::{
+        CompanionBridgeState, CompanionConfigHandle, CompanionPeerInfo,
+        auth::CompanionAuthState, load_or_generate_companion_cert, serve_companion_tls_stream,
+        start_companion_bridge_server,
+    };
+
+    let dir = m25_temp_dir("hmac-preauth");
+    let store = Arc::new(ConfigStore::new_at(dir.clone()));
+    let (_dev_info, dev_token) = store.add_companion_device("iPhone Test").unwrap();
+
+    let mut handle = start_companion_bridge_server(
+        CompanionConfigHandle::Custom(store.clone()),
+        "127.0.0.1",
+        0,
+        None,
+    )
+    .await
+    .unwrap();
+    let addr = handle.local_addr;
+    let cert_bytes = handle.cert.sha256_bytes;
+
+    // 1. Pre-auth /auth/challenge exposes strictly ZERO desktop/host/session metadata + security headers.
+    let (ch_status, ch_headers, ch_body) = m25_raw_tls13_http(
+        addr,
+        Method::POST,
+        "/companion/v1/auth/challenge",
+        Some(br#"{"protocolVersion":1}"#.to_vec()),
+        &[],
+    )
+    .await;
+    assert_eq!(ch_status, StatusCode::OK);
+    assert_eq!(
+        ch_headers
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        ch_headers
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        ch_headers
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    let ch_val: Value = serde_json::from_slice(&ch_body).unwrap();
+    let ch_obj = ch_val.as_object().unwrap();
+    assert_eq!(
+        ch_obj.len(),
+        3,
+        "Challenge payload must contain ONLY protocolVersion, challengeId, serverNonce: {ch_obj:?}"
+    );
+    assert!(ch_obj.contains_key("protocolVersion"));
+    assert!(ch_obj.contains_key("challengeId"));
+    assert!(ch_obj.contains_key("serverNonce"));
+    let ch: CompanionChallengeResponse = serde_json::from_value(ch_val).unwrap();
+    let server_nonce = decode_hex32(&ch.server_nonce).unwrap();
+
+    // 2. All-zero clientNonce MUST be rejected (400/401).
+    let zero_nonce = [0u8; 32];
+    let zero_hmac =
+        compute_companion_client_hmac(dev_token.as_str(), &cert_bytes, &server_nonce, &zero_nonce);
+    let bad_zero_body = serde_json::to_vec(&CompanionVerifyRequest {
+        challenge_id: ch.challenge_id.clone(),
+        client_nonce: encode_hex32(&zero_nonce),
+        client_hmac: encode_hex32(&zero_hmac),
+        device_name: None,
+    })
+    .unwrap();
+    let (z_status, _, _) = m25_raw_tls13_http(
+        addr,
+        Method::POST,
+        "/companion/v1/auth/verify",
+        Some(bad_zero_body),
+        &[],
+    )
+    .await;
+    assert_eq!(z_status, StatusCode::UNAUTHORIZED);
+
+    // 3. Valid verify succeeds ONCE; replaying the exact same challengeId fails (401).
+    let (_, _, ch2_body) = m25_raw_tls13_http(
+        addr,
+        Method::POST,
+        "/companion/v1/auth/challenge",
+        Some(br#"{"protocolVersion":1}"#.to_vec()),
+        &[],
+    )
+    .await;
+    let ch2: CompanionChallengeResponse = serde_json::from_slice(&ch2_body).unwrap();
+    let sn2 = decode_hex32(&ch2.server_nonce).unwrap();
+    let cn2 = [0x42u8; 32];
+    let good_hmac = compute_companion_client_hmac(dev_token.as_str(), &cert_bytes, &sn2, &cn2);
+    let good_req = serde_json::to_vec(&CompanionVerifyRequest {
+        challenge_id: ch2.challenge_id.clone(),
+        client_nonce: encode_hex32(&cn2),
+        client_hmac: encode_hex32(&good_hmac),
+        device_name: Some("iPhone Test".into()),
+    })
+    .unwrap();
+    let (ok_status, _, ok_body) = m25_raw_tls13_http(
+        addr,
+        Method::POST,
+        "/companion/v1/auth/verify",
+        Some(good_req.clone()),
+        &[],
+    )
+    .await;
+    assert_eq!(ok_status, StatusCode::OK);
+    let verified: CompanionVerifyResponse = serde_json::from_slice(&ok_body).unwrap();
+    assert!(verified.ok && !verified.session_token.is_empty());
+
+    // Replay MUST fail (single-use challenge).
+    let (replay_status, _, _) = m25_raw_tls13_http(
+        addr,
+        Method::POST,
+        "/companion/v1/auth/verify",
+        Some(good_req),
+        &[],
+    )
+    .await;
+    assert_eq!(replay_status, StatusCode::UNAUTHORIZED);
+
+    // 4. Cross-IP challenge binding MUST fail (challenge issued to 192.0.2.10 rejected from 192.0.2.20).
+    let auth_unit = Arc::new(CompanionAuthState::new());
+    let unit_state =
+        CompanionBridgeState::new(CompanionConfigHandle::Custom(store.clone()), auth_unit.clone());
+    let ip_a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+    let ip_b = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20));
+    let cross_ch = auth_unit.issue_challenge(ip_a, cert_bytes).unwrap();
+    let cross_sn = decode_hex32(&cross_ch.server_nonce).unwrap();
+    let cross_cn = [0x55u8; 32];
+    let cross_hmac =
+        compute_companion_client_hmac(dev_token.as_str(), &cert_bytes, &cross_sn, &cross_cn);
+    let cross_res = auth_unit.verify_and_create_session(
+        &unit_state,
+        CompanionPeerInfo {
+            peer_addr: SocketAddr::new(ip_b, 50000),
+            cert_sha256: cert_bytes,
+        },
+        CompanionVerifyRequest {
+            challenge_id: cross_ch.challenge_id,
+            client_nonce: encode_hex32(&cross_cn),
+            client_hmac: encode_hex32(&cross_hmac),
+            device_name: None,
+        },
+    );
+    assert!(
+        cross_res.is_err(),
+        "Challenge verified from a different peer IP must fail closed"
+    );
+
+    // 5. Rogue server returning valid cert pin + tampered `serverHmac` MUST be rejected by client!
+    let rogue_dir = m25_temp_dir("rogue-server");
+    let rogue_cert = load_or_generate_companion_cert(&rogue_dir).unwrap();
+    let rogue_tls = build_server_tls_config_with_alpn(
+        rogue_cert.cert_der.clone(),
+        rogue_cert.key_der.to_vec(),
+        &[b"http/1.1"],
+    )
+    .unwrap();
+    let rogue_acceptor = tokio_rustls::TlsAcceptor::from(rogue_tls);
+    let rogue_router = Router::new()
+        .route(
+            "/companion/v1/auth/challenge",
+            post(|| async {
+                Json(CompanionChallengeResponse {
+                    protocol_version: COMPANION_PROTOCOL_VERSION,
+                    challenge_id: "rogue-ch-1".into(),
+                    server_nonce: "11".repeat(32),
+                })
+            }),
+        )
+        .route(
+            "/companion/v1/auth/verify",
+            post(|| async {
+                Json(CompanionVerifyResponse {
+                    ok: true,
+                    server_hmac: "ff".repeat(32), // Forged server proof!
+                    session_token: "fake-session-token".into(),
+                    expires_in_secs: 3600,
+                    device_id: "cdev-rogue".into(),
+                    device_label: "Rogue".into(),
+                    desktop_version: "0.2.0".into(),
+                    desktop_name: "ROGUE-PC".into(),
+                })
+            }),
+        );
+    let rogue_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rogue_addr = rogue_listener.local_addr().unwrap();
+    let rogue_fp = rogue_cert.sha256_hex.clone();
+    let rogue_sha = rogue_cert.sha256_bytes;
+    let rogue_task = tokio::spawn(async move {
+        if let Ok((stream, peer)) = rogue_listener.accept().await {
+            serve_companion_tls_stream(stream, peer, rogue_acceptor, rogue_sha, rogue_router).await;
+        }
+    });
+
+    let rogue_err = CompanionBridgeClient::connect(CompanionClientConfig {
+        host: "127.0.0.1".into(),
+        port: rogue_addr.port(),
+        pinned_cert_sha256: rogue_fp,
+        device_token: dev_token,
+        device_name: None,
+        ssh_tunnel: None,
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(rogue_err, CompanionClientError::Unauthorized(_)),
+        "Client must reject rogue server with bad serverHmac, got {rogue_err:?}"
+    );
+    rogue_task.abort();
+
+    handle.shutdown(CompanionDisconnectReason::BridgeDisabled);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&rogue_dir);
+}
+
+#[tokio::test]
+async fn test_m25_companion_rate_limit_and_origin_guard() {
+    use http::{Method, StatusCode};
+    use std::sync::Arc;
+    use versyxdesk_core::companion::proto::{
+        CompanionChallengeResponse, CompanionDisconnectReason, CompanionVerifyRequest,
+    };
+    use versyxdesk_core::server::companion::{
+        CompanionConfigHandle, start_companion_bridge_server,
+    };
+
+    let dir = m25_temp_dir("ratelimit");
+    let store = Arc::new(ConfigStore::new_at(dir.clone()));
+    let (_dev, _tok) = store.add_companion_device("Tablet").unwrap();
+    let mut handle = start_companion_bridge_server(
+        CompanionConfigHandle::Custom(store.clone()),
+        "127.0.0.1",
+        0,
+        None,
+    )
+    .await
+    .unwrap();
+    let addr = handle.local_addr;
+
+    // 1. Browser `Origin` header MUST be rejected fail-closed with 403 Forbidden (zero CORS).
+    let (orig_status, orig_headers, _) = m25_raw_tls13_http(
+        addr,
+        Method::POST,
+        "/companion/v1/auth/challenge",
+        Some(br#"{"protocolVersion":1}"#.to_vec()),
+        &[("origin", "https://evil.example")],
+    )
+    .await;
+    assert_eq!(orig_status, StatusCode::FORBIDDEN);
+    assert!(orig_headers.get("access-control-allow-origin").is_none());
+
+    // 2. Five failed verifications trigger per-IP 429 Too Many Requests + Retry-After header.
+    let mut saw_429 = false;
+    for attempt in 0..5 {
+        let (c_status, _, c_body) = m25_raw_tls13_http(
+            addr,
+            Method::POST,
+            "/companion/v1/auth/challenge",
+            Some(br#"{"protocolVersion":1}"#.to_vec()),
+            &[],
+        )
+        .await;
+        assert_eq!(c_status, StatusCode::OK);
+        let ch: CompanionChallengeResponse = serde_json::from_slice(&c_body).unwrap();
+        let bad_verify = serde_json::to_vec(&CompanionVerifyRequest {
+            challenge_id: ch.challenge_id,
+            client_nonce: "22".repeat(32),
+            client_hmac: "33".repeat(32),
+            device_name: None,
+        })
+        .unwrap();
+        let (v_status, v_headers, _) = m25_raw_tls13_http(
+            addr,
+            Method::POST,
+            "/companion/v1/auth/verify",
+            Some(bad_verify),
+            &[],
+        )
+        .await;
+        if attempt < 4 {
+            assert_eq!(v_status, StatusCode::UNAUTHORIZED);
+        } else {
+            assert_eq!(v_status, StatusCode::TOO_MANY_REQUESTS);
+            assert!(v_headers.get("retry-after").is_some());
+            saw_429 = true;
+        }
+    }
+    assert!(saw_429);
+
+    // Subsequent challenge during lockout MUST also return 429 + Retry-After.
+    let (locked_ch_status, locked_ch_headers, _) = m25_raw_tls13_http(
+        addr,
+        Method::POST,
+        "/companion/v1/auth/challenge",
+        Some(br#"{"protocolVersion":1}"#.to_vec()),
+        &[],
+    )
+    .await;
+    assert_eq!(locked_ch_status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(locked_ch_headers.get("retry-after").is_some());
+
+    handle.shutdown(CompanionDisconnectReason::BridgeDisabled);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_m25_companion_token_vault_backup_and_revocation() {
+    use std::sync::Arc;
+    use versyxdesk_core::companion::client::{
+        CompanionBridgeClient, CompanionClientConfig, CompanionClientError, CompanionWsFrame,
+    };
+    use versyxdesk_core::companion::proto::{CompanionDisconnectReason, CompanionStreamEvent};
+    use versyxdesk_core::server::companion::{
+        CompanionConfigHandle, start_companion_bridge_server,
+    };
+    use versyxdesk_core::store::backup::{
+        BackupExportOptions, BackupImportMode, decrypt_and_preview_backup, export_backup_bytes,
+    };
+
+    let dir_a = m25_temp_dir("tok-a");
+    let dir_b = m25_temp_dir("tok-b");
+    let store_a = Arc::new(ConfigStore::new_at(dir_a.clone()));
+    store_a
+        .set_companion_bridge_settings(true, "127.0.0.1", 4686)
+        .unwrap();
+    let (dev_info, dev_token) = store_a.add_companion_device("iPad Pro").unwrap();
+
+    // 1. On-disk config.json must NEVER store the raw VXDC-... token plaintext (DPAPI-sealed).
+    let raw_disk = std::fs::read_to_string(dir_a.join("config.json")).unwrap();
+    assert!(
+        !raw_disk.contains(dev_token.as_str()),
+        "Raw companion token leaked in plaintext on disk!"
+    );
+    assert!(
+        raw_disk.contains("vxd-dpapi-v1:"),
+        "Expected DPAPI-sealed companion token in config.json"
+    );
+
+    // Reload from disk recovers the exact secret while sanitized config masks it.
+    let reloaded = ConfigStore::new_at(dir_a.clone());
+    let recovered = reloaded.list_active_companion_device_tokens();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].2.as_str(), dev_token.as_str());
+    let sanitized = reloaded.get_sanitized_config();
+    assert_eq!(sanitized.companion_bridge.devices.len(), 1);
+    assert!(sanitized.companion_bridge.devices[0]
+        .token_preview
+        .starts_with("VXDC-"));
+    assert_ne!(
+        sanitized.companion_bridge.devices[0].token_preview,
+        dev_token.as_str()
+    );
+
+    // 2. Passphrase Vault seals companion tokens with vxd-pass-v1: and wipes locked RAM.
+    let vault_pass = "StrongCompVault#2026!";
+    store_a
+        .configure_vault_passphrase(vault_pass, false, None, false)
+        .unwrap();
+    let pass_disk = std::fs::read_to_string(dir_a.join("config.json")).unwrap();
+    assert!(!pass_disk.contains(dev_token.as_str()));
+    assert!(pass_disk.contains("vxd-pass-v1:"));
+
+    store_a.lock_vault().unwrap();
+    assert!(
+        store_a.list_active_companion_device_tokens().is_empty(),
+        "Locked Vault RAM must hold zero companion device tokens"
+    );
+    store_a.unlock_vault_with_passphrase(vault_pass).unwrap();
+    assert_eq!(
+        store_a.list_active_companion_device_tokens()[0].2.as_str(),
+        dev_token.as_str()
+    );
+
+    // 3. `.vxdbackup` MUST NOT export or import companion_bridge tokens or enabled flag!
+    let backup_bytes = export_backup_bytes(
+        &store_a,
+        &BackupExportOptions {
+            include_host_secrets: true,
+            include_ai_providers: true,
+            include_playbooks: true,
+            include_preferences: true,
+        },
+        "BackupPass#2026!",
+    )
+    .unwrap();
+    let store_b = ConfigStore::new_at(dir_b.clone());
+    let preview = decrypt_and_preview_backup(&store_b, &backup_bytes, "BackupPass#2026!").unwrap();
+    store_b
+        .apply_backup(preview.payload, BackupImportMode::Replace)
+        .unwrap();
+    let b_cfg = store_b.get_companion_bridge_config();
+    assert!(!b_cfg.enabled, "Restored backup must keep Companion Bridge disabled");
+    assert!(b_cfg.devices.is_empty(), "Restored backup must contain zero companion devices");
+
+    // 4. Instant revocation invalidates bearer token AND terminates active WS stream.
+    let mut handle = start_companion_bridge_server(
+        CompanionConfigHandle::Custom(store_a.clone()),
+        "127.0.0.1",
+        0,
+        None,
+    )
+    .await
+    .unwrap();
+    let client = CompanionBridgeClient::connect(CompanionClientConfig {
+        host: "127.0.0.1".into(),
+        port: handle.local_addr.port(),
+        pinned_cert_sha256: handle.cert.sha256_hex.clone(),
+        device_token: dev_token.clone(),
+        device_name: Some("iPad Pro".into()),
+        ssh_tunnel: None,
+    })
+    .await
+    .unwrap();
+    let mut ws = client.connect_events_ws().await.unwrap();
+    let hello = tokio::time::timeout(Duration::from_secs(5), ws.next_event())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(hello, CompanionStreamEvent::CompanionHello { .. }));
+
+    // Revoke device in store & live auth state.
+    assert!(store_a.revoke_companion_device(&dev_info.id).unwrap());
+    handle.auth.revoke_device_sessions(&dev_info.id);
+
+    let mut saw_revoked_ws = false;
+    for _ in 0..4 {
+        match tokio::time::timeout(Duration::from_secs(3), ws.next_event_or_close()).await {
+            Ok(Ok(CompanionWsFrame::Event(ev)))
+                if matches!(
+                    ev.as_ref(),
+                    CompanionStreamEvent::BridgeDisconnect {
+                        reason: CompanionDisconnectReason::DeviceRevoked,
+                    }
+                ) =>
+            {
+                saw_revoked_ws = true;
+                break;
+            }
+            Ok(Ok(CompanionWsFrame::Closed {
+                code: Some(4401), ..
+            })) => {
+                saw_revoked_ws = true;
+                break;
+            }
+            Ok(Ok(CompanionWsFrame::Event(_))) => continue,
+            _ => break,
+        }
+    }
+    assert!(saw_revoked_ws, "Expected instant WS close on device revocation");
+
+    // Existing bearer session MUST fail immediately with 401.
+    assert!(matches!(
+        client.summary().await,
+        Err(CompanionClientError::Unauthorized(_))
+    ));
+
+    // Re-authenticating with revoked token MUST fail with 401.
+    assert!(matches!(
+        CompanionBridgeClient::connect(CompanionClientConfig {
+            host: "127.0.0.1".into(),
+            port: handle.local_addr.port(),
+            pinned_cert_sha256: handle.cert.sha256_hex.clone(),
+            device_token: dev_token,
+            device_name: None,
+            ssh_tunnel: None,
+        })
+        .await,
+        Err(CompanionClientError::Unauthorized(_))
+    ));
+
+    handle.shutdown(CompanionDisconnectReason::BridgeDisabled);
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[tokio::test]
+async fn test_m25_companion_vault_lock_fail_closed_423() {
+    use http::{Method, StatusCode};
+    use std::sync::Arc;
+    use versyxdesk_core::companion::client::{
+        CompanionBridgeClient, CompanionClientConfig, CompanionClientError, CompanionWsFrame,
+    };
+    use versyxdesk_core::companion::proto::{CompanionDisconnectReason, CompanionStreamEvent};
+    use versyxdesk_core::server::companion::{
+        CompanionConfigHandle, start_companion_bridge_server,
+    };
+
+    let dir = m25_temp_dir("vault-423");
+    let store = Arc::new(ConfigStore::new_at(dir.clone()));
+    let vault_pass = "StrongLock423#2026!";
+    store
+        .configure_vault_passphrase(vault_pass, false, None, false)
+        .unwrap();
+    let (_dev, dev_token) = store.add_companion_device("Phone 423").unwrap();
+
+    let mut handle = start_companion_bridge_server(
+        CompanionConfigHandle::Custom(store.clone()),
+        "127.0.0.1",
+        0,
+        None,
+    )
+    .await
+    .unwrap();
+    let addr = handle.local_addr;
+
+    let client = CompanionBridgeClient::connect(CompanionClientConfig {
+        host: "127.0.0.1".into(),
+        port: addr.port(),
+        pinned_cert_sha256: handle.cert.sha256_hex.clone(),
+        device_token: dev_token.clone(),
+        device_name: Some("Phone 423".into()),
+        ssh_tunnel: None,
+    })
+    .await
+    .unwrap();
+    assert!(client.summary().await.is_ok());
+
+    let mut ws = client.connect_events_ws().await.unwrap();
+    let hello = tokio::time::timeout(Duration::from_secs(5), ws.next_event())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(hello, CompanionStreamEvent::CompanionHello { .. }));
+
+    // Lock the Vault -> live WS terminates with 4423 / VaultLocked and ALL routes fail closed 423.
+    store.lock_vault().unwrap();
+
+    let mut saw_vault_locked_ws = false;
+    for _ in 0..4 {
+        match tokio::time::timeout(Duration::from_secs(3), ws.next_event_or_close()).await {
+            Ok(Ok(CompanionWsFrame::Event(ev)))
+                if matches!(
+                    ev.as_ref(),
+                    CompanionStreamEvent::BridgeDisconnect {
+                        reason: CompanionDisconnectReason::VaultLocked,
+                    }
+                ) =>
+            {
+                saw_vault_locked_ws = true;
+                break;
+            }
+            Ok(Ok(CompanionWsFrame::Closed {
+                code: Some(4423), ..
+            })) => {
+                saw_vault_locked_ws = true;
+                break;
+            }
+            Ok(Ok(CompanionWsFrame::Event(_))) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        saw_vault_locked_ws,
+        "Expected live WS stream to terminate with VaultLocked (4423)"
+    );
+
+    assert!(matches!(
+        client.summary().await,
+        Err(CompanionClientError::VaultLocked(_))
+    ));
+
+    let (ch_423, _, _) = m25_raw_tls13_http(
+        addr,
+        Method::POST,
+        "/companion/v1/auth/challenge",
+        Some(br#"{"protocolVersion":1}"#.to_vec()),
+        &[],
+    )
+    .await;
+    assert_eq!(ch_423, StatusCode::LOCKED);
+
+    let (ver_423, _, _) = m25_raw_tls13_http(
+        addr,
+        Method::POST,
+        "/companion/v1/auth/verify",
+        Some(br#"{"challengeId":"x","clientNonce":"00","clientHmac":"00"}"#.to_vec()),
+        &[],
+    )
+    .await;
+    assert_eq!(ver_423, StatusCode::LOCKED);
+
+    // Unlock Vault -> old evicted session stays unauthorized (401); fresh handshake succeeds!
+    store.unlock_vault_with_passphrase(vault_pass).unwrap();
+    assert!(matches!(
+        client.summary().await,
+        Err(CompanionClientError::Unauthorized(_))
+    ));
+    let client_fresh = CompanionBridgeClient::connect(CompanionClientConfig {
+        host: "127.0.0.1".into(),
+        port: addr.port(),
+        pinned_cert_sha256: handle.cert.sha256_hex.clone(),
+        device_token: dev_token,
+        device_name: Some("Phone 423".into()),
+        ssh_tunnel: None,
+    })
+    .await
+    .unwrap();
+    assert!(client_fresh.summary().await.is_ok());
+
+    handle.shutdown(CompanionDisconnectReason::BridgeDisabled);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_m25_companion_loopback_isolation_and_least_privilege() {
+    use http::{Method, StatusCode};
+    use std::sync::Arc;
+    use versyxdesk_core::companion::client::{CompanionBridgeClient, CompanionClientConfig};
+    use versyxdesk_core::companion::proto::CompanionDisconnectReason;
+    use versyxdesk_core::server::companion::{
+        CompanionConfigHandle, start_companion_bridge_server,
+    };
+    use versyxdesk_core::types::{COMPANION_DEFAULT_PORT, CompanionBridgeConfig};
+
+    // 1. Default config is disabled-by-default and loopback-bound on 4686.
+    let def_cfg = CompanionBridgeConfig::default();
+    assert!(!def_cfg.enabled);
+    assert_eq!(def_cfg.bind, "127.0.0.1");
+    assert_eq!(def_cfg.port, COMPANION_DEFAULT_PORT);
+    assert_eq!(COMPANION_DEFAULT_PORT, 4686);
+
+    let dir = m25_temp_dir("isolation");
+    let store = Arc::new(ConfigStore::new_at(dir.clone()));
+    let (_dev, dev_token) = store.add_companion_device("Scope Audit").unwrap();
+
+    // 2. Run local loopback HTTP/MCP server AND separate TLS 1.3 Companion Bridge simultaneously.
+    let local_srv = start_server("127.0.0.1", 0, None).await.unwrap();
+    let local_base = format!("http://127.0.0.1:{}", local_srv.local_addr.port());
+    let mut comp_srv = start_companion_bridge_server(
+        CompanionConfigHandle::Custom(store.clone()),
+        "127.0.0.1",
+        0,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_ne!(local_srv.local_addr.port(), comp_srv.local_addr.port());
+
+    // 3. Companion Bridge rejects ALL excluded desktop-admin / MCP / raw-input routes with 404.
+    let comp_client = CompanionBridgeClient::connect(CompanionClientConfig {
+        host: "127.0.0.1".into(),
+        port: comp_srv.local_addr.port(),
+        pinned_cert_sha256: comp_srv.cert.sha256_hex.clone(),
+        device_token: dev_token,
+        device_name: None,
+        ssh_tunnel: None,
+    })
+    .await
+    .unwrap();
+
+    let excluded_routes: [(Method, &str); 7] = [
+        (Method::POST, "/mcp"),
+        (Method::GET, "/api/vault/status"),
+        (Method::POST, "/api/backup/export"),
+        (Method::GET, "/api/providers"),
+        (Method::GET, "/api/hosts"),
+        (Method::POST, "/api/sessions/x/action"),
+        (Method::POST, "/api/playbooks/x/fleet-run"),
+    ];
+    for (method, path) in excluded_routes {
+        let resp = comp_client
+            .raw_request(method.clone(), path, None, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status,
+            StatusCode::NOT_FOUND,
+            "Excluded route {method} {path} must NOT exist on Companion Bridge"
+        );
+    }
+
+    // 4. Standard loopback 127.0.0.1 HTTP server & security_guard_middleware remain 100% untouched.
+    let http_client = reqwest::Client::new();
+    let health = http_client
+        .get(format!("{local_base}/api/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), reqwest::StatusCode::OK);
+
+    let dns_rebinding = http_client
+        .get(format!("{local_base}/api/health"))
+        .header("Host", "evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dns_rebinding.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let mcp_resp = http_client
+        .post(format!("{local_base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_resp.status(), reqwest::StatusCode::OK);
+    let mcp_json: Value = mcp_resp.json().await.unwrap();
+    let tools = mcp_json["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 25, "MCP surface must remain strictly 25 tools");
+    assert!(
+        !tools
+            .iter()
+            .any(|t| t["name"].as_str().unwrap_or("").contains("companion")),
+        "MCP must never expose companion management tools"
+    );
+
+    local_srv.shutdown();
+    comp_srv.shutdown(CompanionDisconnectReason::BridgeDisabled);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_m25_companion_e2e_threads_approvals_playbook_takeover_and_duplex() {
+    use axum::{Json, Router, routing::post};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use versyxdesk_core::agent::runner::AGENT_RUNNER;
+    use versyxdesk_core::companion::client::{
+        BoxedTransportStream, CompanionBridgeClient, CompanionClientConfig, TransportConnectorFn,
+    };
+    use versyxdesk_core::companion::proto::{
+        CompanionDisconnectReason, CompanionPostCoopNoteRequest, CompanionResolveApprovalRequest,
+        CompanionRunPlaybookRequest, CompanionSendThreadMessageRequest, CompanionStopRunRequest,
+        CompanionStreamEvent,
+    };
+    use versyxdesk_core::desktop::native_proto::build_server_tls_config_with_alpn;
+    use versyxdesk_core::playbooks::UpsertPlaybookInput;
+    use versyxdesk_core::server::companion::{
+        CompanionBridgeState, CompanionConfigHandle, auth::CompanionAuthState,
+        routes::build_companion_router, serve_companion_tls_stream, start_companion_bridge_server,
+    };
+    use versyxdesk_core::store::config::SANDBOX_HOST_ID;
+    use versyxdesk_core::types::{
+        AutonomyMode, ControlMode, PlaybookKind, PlaybookParam, ProviderId,
+    };
+
+    let _agent_lock = GLOBAL_AGENT_TEST_LOCK.lock().await;
+    let orig_cfg = CONFIG_STORE.get_config();
+    let _cfg_guard = M12ConfigRestoreGuard(orig_cfg);
+
+    let dir = m25_temp_dir("e2e");
+    let store = Arc::new(ConfigStore::new_at(dir.clone()));
+    let (_dev, dev_token) = store.add_companion_device("Companion E2E").unwrap();
+
+    // Add a saved Playbook with a `secret: true` param in the isolated Companion ConfigStore.
+    let secret_pb = store
+        .upsert_playbook(UpsertPlaybookInput {
+            id: None,
+            name: "Deploy Secret Token".into(),
+            description: Some("Tests secret parameter masking over Companion Bridge".into()),
+            host_id: Some(SANDBOX_HOST_ID.into()),
+            tags: Vec::new(),
+            params: vec![PlaybookParam {
+                name: "deploy_token".into(),
+                label: Some("Deploy Token".into()),
+                description: None,
+                default_value: None,
+                required: true,
+                secret: true,
+            }],
+            kind: PlaybookKind::Prompt {
+                prompt: "Run deploy with token {{deploy_token}}".into(),
+                autonomy_mode: Some(AutonomyMode::Autonomous),
+                max_steps: Some(2),
+            },
+        })
+        .unwrap();
+
+    // Mock OpenAI-compat LLM:
+    // - On goal containing "TRIGGER_APPROVAL": emits a `click(320, 240)` on step 1, then finishes.
+    // - On goal containing "HOLD_FOR_TAKEOVER": emits a `click(400, 260)` on step 1 (blocks in Confirm).
+    // - On any other goal (including secret playbook): finishes immediately without actions.
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let user_text = body["messages"][1]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("");
+            let step1 = user_text.contains("Step 1 of");
+            if step1 && user_text.contains("TRIGGER_APPROVAL") {
+                return Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Clicking target button",
+                            "tool_calls": [{
+                                "id": "call_m25_approve",
+                                "type": "function",
+                                "function": {
+                                    "name": "click",
+                                    "arguments": "{\"x\":320,\"y\":240}"
+                                }
+                            }]
+                        }
+                    }]
+                }));
+            }
+            if step1 && user_text.contains("HOLD_FOR_TAKEOVER") {
+                return Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Waiting for takeover",
+                            "tool_calls": [{
+                                "id": "call_m25_takeover",
+                                "type": "function",
+                                "function": {
+                                    "name": "click",
+                                    "arguments": "{\"x\":400,\"y\":260}"
+                                }
+                            }]
+                        }
+                    }]
+                }));
+            }
+            Json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "Completed cleanly.",
+                        "tool_calls": []
+                    }
+                }]
+            }))
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_srv = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    CONFIG_STORE
+        .update_provider_config(
+            ProviderId::OpenAICompat,
+            json!({
+                "baseUrl": format!("http://127.0.0.1:{}/v1", mock_addr.port()),
+                "apiKey": "sk-test-m25",
+                "model": "mock-vision",
+                "supportsTools": true
+            }),
+        )
+        .unwrap();
+    CONFIG_STORE.update_agent_defaults(json!({
+        "activeProvider": "openai_compat",
+        "stepDelayMs": 50,
+        "maxAgentsPerSession": 4
+    }));
+
+    // Launch live Windows 11 Sandbox session.
+    let session = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, None, None)
+        .unwrap();
+    let sid = session.id.clone();
+
+    let mut comp_srv = start_companion_bridge_server(
+        CompanionConfigHandle::Custom(store.clone()),
+        "127.0.0.1",
+        0,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let client = CompanionBridgeClient::connect(CompanionClientConfig {
+        host: "127.0.0.1".into(),
+        port: comp_srv.local_addr.port(),
+        pinned_cert_sha256: comp_srv.cert.sha256_hex.clone(),
+        device_token: dev_token.clone(),
+        device_name: Some("Companion E2E".into()),
+        ssh_tunnel: None,
+    })
+    .await
+    .unwrap();
+
+    // 1. Open real-time WS & verify CompanionHello + summary + session detail + JPEG snapshot.
+    let mut ws = client.connect_events_ws().await.unwrap();
+    let hello = tokio::time::timeout(Duration::from_secs(5), ws.next_event())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    match hello {
+        CompanionStreamEvent::CompanionHello { sessions, .. } => {
+            assert!(sessions.iter().any(|s| s.session_id == sid));
+        }
+        other => panic!("Expected CompanionHello, got {other:?}"),
+    }
+
+    let summary = client.summary().await.unwrap();
+    assert!(summary.sessions.iter().any(|s| s.session_id == sid));
+    let detail = client.session_detail(&sid).await.unwrap();
+    assert_eq!(detail.session.session_id, sid);
+
+    let snap = client
+        .get_snapshot(&sid, Some(640), Some("jpeg"), false)
+        .await
+        .unwrap();
+    assert_eq!(snap.content_type, "image/jpeg");
+    assert!(snap.bytes.len() > 100 && snap.bytes[0] == 0xFF && snap.bytes[1] == 0xD8);
+    assert!(snap.desktop_width > 0 && snap.desktop_height > 0);
+
+    // 2. Thread CRUD & branching over Companion Bridge.
+    let thread = client
+        .create_thread(SANDBOX_HOST_ID, Some("Mobile Co-Pilot Thread"))
+        .await
+        .unwrap();
+    let listed = client
+        .list_threads(Some(SANDBOX_HOST_ID), false)
+        .await
+        .unwrap();
+    assert!(listed.iter().any(|t| t.id == thread.id));
+
+    let patched = client
+        .patch_thread(&thread.id, Some("Renamed Mobile Thread"), None)
+        .await
+        .unwrap();
+    assert_eq!(patched.title, "Renamed Mobile Thread");
+
+    // 3. Send prompt in Confirm mode -> triggers Ghost Action Preview pending approval -> Approve!
+    let run1 = client
+        .send_thread_message(
+            &thread.id,
+            &CompanionSendThreadMessageRequest {
+                session_id: Some(sid.clone()),
+                goal: "TRIGGER_APPROVAL click the center button".into(),
+                autonomy_mode: Some(AutonomyMode::Confirm),
+                max_steps: Some(3),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Poll `/companion/v1/approvals` until the pending Ghost Action Preview arrives.
+    let approval_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let pending = loop {
+        let items = client.list_approvals().await.unwrap();
+        if let Some(found) = items
+            .into_iter()
+            .find(|a| a.session_id == sid && a.run_id.as_deref() == Some(run1.run_id.as_str()))
+        {
+            break found;
+        }
+        assert!(
+            tokio::time::Instant::now() < approval_deadline,
+            "Timed out waiting for Ghost Action Preview pending approval"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(!pending.action_summary.is_empty());
+    assert!(pending.action_meta.is_some(), "Expected Ghost Action Preview metadata");
+    assert!(pending.snapshot_path.contains(&sid));
+
+    // Verify WS delivered ThreadUpdated / AgentRunUpdate / ApprovalQueueUpdate events!
+    let mut saw_approval_event = false;
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < drain_deadline {
+        match tokio::time::timeout(Duration::from_millis(150), ws.next_event()).await {
+            Ok(Ok(Some(CompanionStreamEvent::ApprovalQueueUpdate { approvals })))
+                if !approvals.is_empty() =>
+            {
+                saw_approval_event = true;
+                break;
+            }
+            Ok(Ok(Some(_))) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        saw_approval_event,
+        "Expected live ApprovalQueueUpdate over Companion WS"
+    );
+
+    // Approve the Ghost Action Preview and wait for run1 completion.
+    client
+        .resolve_approval(&CompanionResolveApprovalRequest {
+            kind: pending.kind,
+            session_id: Some(sid.clone()),
+            item_id: pending.item_id.clone(),
+            approved: true,
+        })
+        .await
+        .unwrap();
+    let finished1 = wait_for_agent_run_history(&run1.run_id, Duration::from_secs(10)).await;
+    assert_eq!(finished1.status, versyxdesk_core::types::AgentRunStatus::Completed);
+
+    // Branch the thread from its first recorded message.
+    let fetched_thread = client.get_thread(&thread.id).await.unwrap();
+    let first_msg_id = fetched_thread.messages[0].id.clone();
+    let branched = client
+        .branch_thread(&thread.id, &first_msg_id, Some("Mobile Branch"))
+        .await
+        .unwrap();
+    assert_eq!(branched.parent_thread_id.as_deref(), Some(thread.id.as_str()));
+
+    // 4. Shared Board operator note over Companion Bridge.
+    client
+        .post_coop_note(
+            &sid,
+            &CompanionPostCoopNoteRequest {
+                text: "Focus on status bar first".into(),
+                author: Some("Mobile Operator".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let coop = client.get_coop(&sid).await.unwrap();
+    assert!(
+        coop.board
+            .notes
+            .iter()
+            .any(|n| n.message.contains("Focus on status bar first"))
+    );
+
+    // 5. Playbook execution with `secret: true` parameter MUST mask `display_goal` and set `skip_thread`.
+    let playbooks = client.list_playbooks(Some(SANDBOX_HOST_ID)).await.unwrap();
+    assert!(playbooks.iter().any(|p| p.id == secret_pb.id));
+    let mut pb_params = HashMap::new();
+    pb_params.insert("deploy_token".into(), "SUPER_SECRET_DEPLOY_999".into());
+    let pb_resp = client
+        .run_playbook(
+            &secret_pb.id,
+            &CompanionRunPlaybookRequest {
+                session_id: Some(sid.clone()),
+                thread_id: Some(thread.id.clone()),
+                params: pb_params,
+                autonomy_mode: Some(AutonomyMode::Autonomous),
+                max_steps: Some(2),
+                allow_cross_host: false,
+            },
+        )
+        .await
+        .unwrap();
+    let pb_run_id = pb_resp["run"]["runId"].as_str().unwrap().to_string();
+    let pb_finished = wait_for_agent_run_history(&pb_run_id, Duration::from_secs(10)).await;
+    assert!(
+        !pb_finished.goal.contains("SUPER_SECRET_DEPLOY_999"),
+        "Secret playbook parameter leaked into persisted run goal: {}",
+        pb_finished.goal
+    );
+    let thread_after_pb = client.get_thread(&thread.id).await.unwrap();
+    assert!(
+        !thread_after_pb
+            .messages
+            .iter()
+            .any(|m| m.content.contains("SUPER_SECRET_DEPLOY_999")),
+        "Secret playbook parameter leaked into conversation thread history!"
+    );
+
+    // 6. Take Over preempts active runs, bumps `input_epoch`, and switches control mode to Human.
+    let epoch_before = session.coop().input_epoch();
+    let run2 = client
+        .send_thread_message(
+            &thread.id,
+            &CompanionSendThreadMessageRequest {
+                session_id: Some(sid.clone()),
+                goal: "HOLD_FOR_TAKEOVER wait on confirmation".into(),
+                autonomy_mode: Some(AutonomyMode::Confirm),
+                max_steps: Some(3),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let wait_hold = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if client
+            .list_approvals()
+            .await
+            .unwrap()
+            .iter()
+            .any(|a| a.run_id.as_deref() == Some(run2.run_id.as_str()))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < wait_hold);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let takeover = client.take_over_session(&sid).await.unwrap();
+    assert!(takeover.ok);
+    assert_eq!(takeover.control_mode, ControlMode::Human);
+    assert!(takeover.input_epoch > epoch_before);
+    assert!(!takeover.stopped_runs.is_empty());
+
+    // Stop All endpoint succeeds cleanly.
+    let stop_all = client
+        .stop_runs(&CompanionStopRunRequest {
+            all: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(stop_all["ok"], Value::Bool(true));
+
+    // Delete both test threads cleanly.
+    client.delete_thread(&branched.id).await.unwrap();
+    client.delete_thread(&thread.id).await.unwrap();
+
+    // 7. In-memory `tokio::io::duplex` TLS 1.3 + mutual HMAC transport verification
+    //    (proves identical security over SSH jump-host `direct-tcpip` async streams!).
+    let duplex_cert = comp_srv.cert.clone();
+    let duplex_tls = build_server_tls_config_with_alpn(
+        duplex_cert.cert_der.clone(),
+        duplex_cert.key_der.to_vec(),
+        &[b"http/1.1"],
+    )
+    .unwrap();
+    let duplex_acceptor = tokio_rustls::TlsAcceptor::from(duplex_tls);
+    let duplex_auth = Arc::new(CompanionAuthState::new());
+    let duplex_state =
+        CompanionBridgeState::new(CompanionConfigHandle::Custom(store.clone()), duplex_auth);
+    let duplex_router = build_companion_router(duplex_state);
+    let duplex_sha = duplex_cert.sha256_bytes;
+    let duplex_connector: TransportConnectorFn = Arc::new(move || {
+        let acceptor = duplex_acceptor.clone();
+        let router = duplex_router.clone();
+        Box::pin(async move {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(async move {
+                serve_companion_tls_stream(
+                    server_io,
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 44686),
+                    acceptor,
+                    duplex_sha,
+                    router,
+                )
+                .await;
+            });
+            Ok(Box::new(client_io) as BoxedTransportStream)
+        })
+    });
+    let duplex_client = CompanionBridgeClient::connect_with_connector(
+        "127.0.0.1:4686".into(),
+        duplex_cert.sha256_hex.clone(),
+        dev_token,
+        Some("Duplex SSH Tunnel Device".into()),
+        duplex_connector,
+    )
+    .await
+    .unwrap();
+    let duplex_summary = duplex_client.summary().await.unwrap();
+    assert!(duplex_summary.sessions.iter().any(|s| s.session_id == sid));
+
+    // Teardown
+    ws.close().await;
+    let _ = AGENT_RUNNER.stop_all_runs();
+    let _ = SESSION_MANAGER.delete_session(&sid);
+    mock_srv.abort();
+    comp_srv.shutdown(CompanionDisconnectReason::BridgeDisabled);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_m25_companion_sse_connect_disconnect_and_vault_lock() {
+    use http::{Method, Request, StatusCode, header};
+    use http_body_util::{BodyExt as _, Full};
+    use hyper_util::rt::TokioIo;
+    use rustls::pki_types::ServerName;
+    use std::sync::Arc;
+    use versyxdesk_core::companion::proto::{
+        CompanionChallengeResponse, CompanionDisconnectReason, CompanionVerifyRequest,
+        CompanionVerifyResponse, compute_companion_client_hmac, decode_hex32, encode_hex32,
+    };
+    use versyxdesk_core::desktop::native_proto::build_client_tls_config_with_alpn;
+    use versyxdesk_core::server::companion::{
+        CompanionConfigHandle, start_companion_bridge_server,
+    };
+
+    versyxdesk_core::ensure_rustls_crypto_provider();
+    let dir = m25_temp_dir("sse-lifecycle");
+    let store = Arc::new(ConfigStore::new_at(dir.clone()));
+    let vault_pass = "StrongSseVault#2026!";
+    store
+        .configure_vault_passphrase(vault_pass, false, None, false)
+        .unwrap();
+    let (_dev, dev_token) = store.add_companion_device("SSE Client").unwrap();
+
+    let mut handle = start_companion_bridge_server(
+        CompanionConfigHandle::Custom(store.clone()),
+        "127.0.0.1",
+        0,
+        None,
+    )
+    .await
+    .unwrap();
+    let addr = handle.local_addr;
+
+    // Authenticate once to obtain a valid session bearer token.
+    let (_, _, ch_body) = m25_raw_tls13_http(
+        addr,
+        Method::POST,
+        "/companion/v1/auth/challenge",
+        Some(br#"{"protocolVersion":1}"#.to_vec()),
+        &[],
+    )
+    .await;
+    let ch: CompanionChallengeResponse = serde_json::from_slice(&ch_body).unwrap();
+    let sn = decode_hex32(&ch.server_nonce).unwrap();
+    let cn = [0x77u8; 32];
+    let hmac = compute_companion_client_hmac(
+        dev_token.as_str(),
+        &handle.cert.sha256_bytes,
+        &sn,
+        &cn,
+    );
+    let ver_req = serde_json::to_vec(&CompanionVerifyRequest {
+        challenge_id: ch.challenge_id,
+        client_nonce: encode_hex32(&cn),
+        client_hmac: encode_hex32(&hmac),
+        device_name: Some("SSE Client".into()),
+    })
+    .unwrap();
+    let (v_status, _, v_body) = m25_raw_tls13_http(
+        addr,
+        Method::POST,
+        "/companion/v1/auth/verify",
+        Some(ver_req),
+        &[],
+    )
+    .await;
+    assert_eq!(v_status, StatusCode::OK);
+    let verified: CompanionVerifyResponse = serde_json::from_slice(&v_body).unwrap();
+    let bearer = format!("Bearer {}", verified.session_token);
+
+    let open_sse = |bearer_hdr: String| async move {
+        let tls_cfg = build_client_tls_config_with_alpn(&[b"http/1.1"]);
+        let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tls = connector
+            .connect(
+                ServerName::try_from("versyxdesk-companion.local").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .unwrap();
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/companion/v1/events")
+            .header(header::HOST, addr.to_string())
+            .header(header::AUTHORIZATION, bearer_hdr)
+            .body(Full::new(bytes::Bytes::new()))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        (resp, conn_task)
+    };
+
+    // 1. Connect SSE stream, verify `companion_hello` + live stream counter + revision bump.
+    let rev_before = handle.auth.revision();
+    let (mut sse_resp1, conn_task1) = open_sse(bearer.clone()).await;
+    assert_eq!(sse_resp1.status(), StatusCode::OK);
+    let first_frame = tokio::time::timeout(Duration::from_secs(5), sse_resp1.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let first_text = String::from_utf8_lossy(first_frame.data_ref().unwrap());
+    assert!(
+        first_text.contains("companion_hello"),
+        "Expected initial SSE companion_hello event, got: {first_text}"
+    );
+    assert_eq!(handle.auth.connected_stream_count(), 1);
+    assert!(handle.auth.revision() > rev_before);
+
+    // 2. Abruptly drop SSE stream -> `AbortOnDrop` + `ev_tx.closed()` must clean up cleanly.
+    drop(sse_resp1);
+    conn_task1.abort();
+    let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while handle.auth.connected_stream_count() != 0 {
+        assert!(
+            tokio::time::Instant::now() < cleanup_deadline,
+            "Disconnected SSE stream leaked active stream guard / producer task"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 3. Open second SSE stream -> lock Vault -> verify `bridge_disconnect` (`vault_locked`) + EOF!
+    let (mut sse_resp2, conn_task2) = open_sse(bearer).await;
+    assert_eq!(sse_resp2.status(), StatusCode::OK);
+    let _hello2 = tokio::time::timeout(Duration::from_secs(5), sse_resp2.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(handle.auth.connected_stream_count(), 1);
+
+    store.lock_vault().unwrap();
+
+    let mut saw_vault_locked_sse = false;
+    let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < lock_deadline {
+        match tokio::time::timeout(Duration::from_millis(300), sse_resp2.body_mut().frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    let txt = String::from_utf8_lossy(data);
+                    if txt.contains("bridge_disconnect") && txt.contains("vault_locked") {
+                        saw_vault_locked_sse = true;
+                        break;
+                    }
+                }
+            }
+            Ok(None) => break,
+            _ => continue,
+        }
+    }
+    assert!(
+        saw_vault_locked_sse,
+        "Expected SSE stream to emit bridge_disconnect(vault_locked) on Vault lock"
+    );
+    drop(sse_resp2);
+    conn_task2.abort();
+
+    let cleanup_deadline2 = tokio::time::Instant::now() + Duration::from_secs(4);
+    while handle.auth.connected_stream_count() != 0 {
+        assert!(
+            tokio::time::Instant::now() < cleanup_deadline2,
+            "SSE stream count did not return to 0 after Vault lock"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    handle.shutdown(CompanionDisconnectReason::BridgeDisabled);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_m25_companion_client_oversized_body_limit_and_keepalive_reuse() {
+    use axum::body::Body;
+    use axum::{Json, Router, routing::{get, post}};
+    use http::Method;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use versyxdesk_core::companion::client::{
+        CompanionBridgeClient, CompanionClientConfig, CompanionClientError,
+    };
+    use versyxdesk_core::companion::proto::{
+        COMPANION_PROTOCOL_VERSION, CompanionChallengeResponse, CompanionSummaryResponse,
+        CompanionVerifyRequest, CompanionVerifyResponse, compute_companion_server_hmac,
+        decode_hex32, encode_hex32,
+    };
+    use versyxdesk_core::desktop::native_proto::build_server_tls_config_with_alpn;
+    use versyxdesk_core::server::companion::{
+        load_or_generate_companion_cert, serve_companion_tls_stream,
+    };
+
+    versyxdesk_core::ensure_rustls_crypto_provider();
+    let dir = m25_temp_dir("limit-keepalive");
+    let cert = load_or_generate_companion_cert(&dir).unwrap();
+    let cert_sha = cert.sha256_bytes;
+    let cert_hex = cert.sha256_hex.clone();
+    let tls_cfg = build_server_tls_config_with_alpn(
+        cert.cert_der.clone(),
+        cert.key_der.to_vec(),
+        &[b"http/1.1"],
+    )
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
+
+    let token = "VXDC-DEMO-LIMT-1234-5678-ABCD";
+    let server_nonce = [0x19u8; 32];
+    let server_nonce_hex = encode_hex32(&server_nonce);
+    let sn_for_ch = server_nonce_hex.clone();
+    let token_owned = token.to_string();
+
+    let router = Router::new()
+        .route(
+            "/companion/v1/auth/challenge",
+            post(move || {
+                let sn = sn_for_ch.clone();
+                async move {
+                    Json(CompanionChallengeResponse {
+                        protocol_version: COMPANION_PROTOCOL_VERSION,
+                        challenge_id: "ch-limit-1".into(),
+                        server_nonce: sn,
+                    })
+                }
+            }),
+        )
+        .route(
+            "/companion/v1/auth/verify",
+            post(move |Json(req): Json<CompanionVerifyRequest>| {
+                let tok = token_owned.clone();
+                async move {
+                    let cn = decode_hex32(&req.client_nonce).unwrap();
+                    let s_hmac = compute_companion_server_hmac(&tok, &cert_sha, &server_nonce, &cn);
+                    Json(CompanionVerifyResponse {
+                        ok: true,
+                        server_hmac: encode_hex32(&s_hmac),
+                        session_token: "sess-keepalive-test".into(),
+                        expires_in_secs: 3600,
+                        device_id: "cdev-limit".into(),
+                        device_label: "Limit Test".into(),
+                        desktop_version: "0.2.0".into(),
+                        desktop_name: "TEST-PC".into(),
+                    })
+                }
+            }),
+        )
+        .route(
+            "/companion/v1/summary",
+            get(|| async {
+                Json(CompanionSummaryResponse {
+                    desktop_version: "0.2.0".into(),
+                    desktop_name: "TEST-PC".into(),
+                    vault_locked: false,
+                    hosts: Vec::new(),
+                    sessions: Vec::new(),
+                    active_runs: Vec::new(),
+                    pending_approvals: Vec::new(),
+                    watchers: Vec::new(),
+                    recent_alerts: Vec::new(),
+                })
+            }),
+        )
+        .route(
+            "/companion/v1/oversized",
+            get(|| async {
+                // Stream 9 MiB in 256 KiB chunks (> 8 MiB MAX_COMPANION_RESPONSE_BYTES cap).
+                let chunks = (0..36).map(|_| {
+                    Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(vec![b'A'; 256 * 1024]))
+                });
+                Body::from_stream(futures_util::stream::iter(chunks))
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tls_accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_counter = tls_accept_count.clone();
+    let srv_task = tokio::spawn(async move {
+        while let Ok((stream, peer)) = listener.accept().await {
+            accept_counter.fetch_add(1, Ordering::AcqRel);
+            let acc = acceptor.clone();
+            let r = router.clone();
+            tokio::spawn(async move {
+                serve_companion_tls_stream(stream, peer, acc, cert_sha, r).await;
+            });
+        }
+    });
+
+    let client = CompanionBridgeClient::connect(CompanionClientConfig {
+        host: "127.0.0.1".into(),
+        port: addr.port(),
+        pinned_cert_sha256: cert_hex,
+        device_token: zeroize::Zeroizing::new(token.into()),
+        device_name: Some("Limit Test".into()),
+        ssh_tunnel: None,
+    })
+    .await
+    .unwrap();
+
+    // 1. Multiple sequential REST calls reuse the single pinned TLS 1.3 HTTP/1.1 keep-alive connection.
+    for _ in 0..3 {
+        let s = client.summary().await.unwrap();
+        assert_eq!(s.desktop_name, "TEST-PC");
+    }
+    assert_eq!(
+        tls_accept_count.load(Ordering::Acquire),
+        1,
+        "Expected HTTP/1.1 keep-alive reuse over the single authenticated TLS 1.3 connection"
+    );
+
+    // 2. Streaming > 8 MiB response is aborted immediately by `http_body_util::Limited` as Protocol error.
+    let err = client
+        .raw_request(Method::GET, "/companion/v1/oversized", None, &[])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CompanionClientError::Protocol(_)),
+        "Expected CompanionClientError::Protocol for > 8 MiB response, got {err:?}"
+    );
+
+    // 3. Subsequent request transparently reconnects and succeeds!
+    let s_after = client.summary().await.unwrap();
+    assert_eq!(s_after.desktop_name, "TEST-PC");
+
+    srv_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_m25_companion_client_get_retries_stale_conn_but_post_never_replays() {
+    use http::{Method, StatusCode, header};
+    use http_body_util::{BodyExt as _, Full};
+    use hyper_util::rt::TokioIo;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use versyxdesk_core::companion::client::{
+        CompanionBridgeClient, CompanionClientConfig, CompanionClientError,
+    };
+    use versyxdesk_core::companion::proto::{
+        COMPANION_PROTOCOL_VERSION, CompanionChallengeResponse, CompanionSummaryResponse,
+        CompanionVerifyRequest, CompanionVerifyResponse, compute_companion_server_hmac,
+        decode_hex32, encode_hex32,
+    };
+    use versyxdesk_core::desktop::native_proto::build_server_tls_config_with_alpn;
+    use versyxdesk_core::server::companion::load_or_generate_companion_cert;
+
+    versyxdesk_core::ensure_rustls_crypto_provider();
+    let dir = m25_temp_dir("retry-policy");
+    let cert = load_or_generate_companion_cert(&dir).unwrap();
+    let cert_sha = cert.sha256_bytes;
+    let cert_hex = cert.sha256_hex.clone();
+    let tls_cfg = build_server_tls_config_with_alpn(
+        cert.cert_der.clone(),
+        cert.key_der.to_vec(),
+        &[b"http/1.1"],
+    )
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
+
+    let token = "VXDC-DEMO-RTRY-1234-5678-ABCD";
+    let server_nonce = [0x29u8; 32];
+    let post_attempts = Arc::new(AtomicUsize::new(0));
+    let get_attempts = Arc::new(AtomicUsize::new(0));
+    let get_successes = Arc::new(AtomicUsize::new(0));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let post_attempts_srv = post_attempts.clone();
+    let get_attempts_srv = get_attempts.clone();
+    let get_successes_srv = get_successes.clone();
+    let srv_task = tokio::spawn(async move {
+        let mut conn_id = 0usize;
+        while let Ok((stream, _peer)) = listener.accept().await {
+            conn_id += 1;
+            let my_conn_id = conn_id;
+            let acc = acceptor.clone();
+            let post_attempts = post_attempts_srv.clone();
+            let get_attempts = get_attempts_srv.clone();
+            let get_successes = get_successes_srv.clone();
+
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(stream).await else {
+                    return;
+                };
+                let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+                let kill_tx = Arc::new(std::sync::Mutex::new(Some(kill_tx)));
+
+                let svc = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let post_attempts = post_attempts.clone();
+                        let get_attempts = get_attempts.clone();
+                        let get_successes = get_successes.clone();
+                        let kill_tx = kill_tx.clone();
+                        async move {
+                            let method = req.method().clone();
+                            let path = req.uri().path().to_string();
+                            let body_bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes())
+                                .unwrap_or_default();
+
+                            if path == "/companion/v1/auth/challenge" {
+                                let json_bytes = serde_json::to_vec(&CompanionChallengeResponse {
+                                    protocol_version: COMPANION_PROTOCOL_VERSION,
+                                    challenge_id: "ch-rtry-1".into(),
+                                    server_nonce: encode_hex32(&server_nonce),
+                                })
+                                .unwrap();
+                                return Ok::<_, std::convert::Infallible>(
+                                    http::Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(bytes::Bytes::from(json_bytes)))
+                                        .unwrap(),
+                                );
+                            }
+                            if path == "/companion/v1/auth/verify" {
+                                let parsed: CompanionVerifyRequest =
+                                    serde_json::from_slice(&body_bytes).unwrap();
+                                let cn = decode_hex32(&parsed.client_nonce).unwrap();
+                                let s_hmac = compute_companion_server_hmac(
+                                    token,
+                                    &cert_sha,
+                                    &server_nonce,
+                                    &cn,
+                                );
+                                let json_bytes = serde_json::to_vec(&CompanionVerifyResponse {
+                                    ok: true,
+                                    server_hmac: encode_hex32(&s_hmac),
+                                    session_token: "sess-retry-test".into(),
+                                    expires_in_secs: 3600,
+                                    device_id: "cdev-retry".into(),
+                                    device_label: "Retry Test".into(),
+                                    desktop_version: "0.2.0".into(),
+                                    desktop_name: "RETRY-PC".into(),
+                                })
+                                .unwrap();
+                                return Ok(http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(bytes::Bytes::from(json_bytes)))
+                                    .unwrap());
+                            }
+                            if method == Method::POST && path == "/companion/v1/threads" {
+                                post_attempts.fetch_add(1, Ordering::AcqRel);
+                                // Simulate abrupt pre-response socket drop on cached conn 1.
+                                if let Some(tx) = kill_tx.lock().unwrap().take() {
+                                    let _ = tx.send(());
+                                }
+                                std::future::pending::<()>().await;
+                            }
+                            if method == Method::GET && path == "/companion/v1/summary" {
+                                let attempt = get_attempts.fetch_add(1, Ordering::AcqRel) + 1;
+                                // First GET on conn 2 succeeds & keeps conn 2 alive; second GET on
+                                // cached conn 2 simulates a stale keep-alive drop before headers!
+                                if my_conn_id == 2 && attempt == 2 {
+                                    if let Some(tx) = kill_tx.lock().unwrap().take() {
+                                        let _ = tx.send(());
+                                    }
+                                    std::future::pending::<()>().await;
+                                }
+                                get_successes.fetch_add(1, Ordering::AcqRel);
+                                let json_bytes = serde_json::to_vec(&CompanionSummaryResponse {
+                                    desktop_version: "0.2.0".into(),
+                                    desktop_name: "RETRY-PC".into(),
+                                    vault_locked: false,
+                                    hosts: Vec::new(),
+                                    sessions: Vec::new(),
+                                    active_runs: Vec::new(),
+                                    pending_approvals: Vec::new(),
+                                    watchers: Vec::new(),
+                                    recent_alerts: Vec::new(),
+                                })
+                                .unwrap();
+                                return Ok(http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(bytes::Bytes::from(json_bytes)))
+                                    .unwrap());
+                            }
+
+                            Ok(http::Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(bytes::Bytes::new()))
+                                .unwrap())
+                        }
+                    },
+                );
+
+                let conn_fut = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), svc);
+                tokio::select! {
+                    _ = conn_fut => {}
+                    _ = kill_rx => {}
+                }
+            });
+        }
+    });
+
+    let client = CompanionBridgeClient::connect(CompanionClientConfig {
+        host: "127.0.0.1".into(),
+        port: addr.port(),
+        pinned_cert_sha256: cert_hex,
+        device_token: zeroize::Zeroizing::new(token.into()),
+        device_name: Some("Retry Test".into()),
+        ssh_tunnel: None,
+    })
+    .await
+    .unwrap();
+
+    // 1. Non-idempotent POST hitting a mid-flight socket drop on cached conn 1 MUST NOT replay!
+    let post_err = client
+        .create_thread("sandbox-win11", Some("Must Not Replay"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(post_err, CompanionClientError::Network(_)),
+        "Expected Network error on dropped POST, got {post_err:?}"
+    );
+    assert_eq!(
+        post_attempts.load(Ordering::Acquire),
+        1,
+        "Non-idempotent POST must NEVER be automatically replayed on keep-alive error"
+    );
+
+    // 2. First GET opens conn 2 and caches it.
+    let s1 = client.summary().await.unwrap();
+    assert_eq!(s1.desktop_name, "RETRY-PC");
+    assert_eq!(get_attempts.load(Ordering::Acquire), 1);
+    assert_eq!(get_successes.load(Ordering::Acquire), 1);
+
+    // 3. Second GET reuses conn 2, hits stale-socket drop, transparently opens conn 3, and succeeds!
+    let s2 = client.summary().await.unwrap();
+    assert_eq!(s2.desktop_name, "RETRY-PC");
+    assert_eq!(
+        get_attempts.load(Ordering::Acquire),
+        3,
+        "Expected 1 stale-socket failure + 1 transparent reconnect retry for idempotent GET"
+    );
+    assert_eq!(get_successes.load(Ordering::Acquire), 2);
+
+    srv_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
 }

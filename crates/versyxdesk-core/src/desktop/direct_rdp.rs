@@ -2506,6 +2506,7 @@ async fn run_rdp_session(
             ));
         }
 
+        crate::ensure_rustls_crypto_provider();
         let (tls_stream, tls_cert) = ironrdp_tls::upgrade_with_certificate_validation(
             raw_stream,
             &host.hostname,

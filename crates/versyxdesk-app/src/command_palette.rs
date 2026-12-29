@@ -99,6 +99,7 @@ pub enum PaletteAction {
     SelectSidebarTab(SidebarTab),
     RefreshReachability,
     OpenVaultModal,
+    OpenCompanionBridge,
     SetLanguagePreference(LanguagePreference),
     CheckUpdates,
     OpenHelpDocs,
@@ -1104,6 +1105,17 @@ pub fn build_palette_items(
         action: PaletteAction::OpenVaultModal,
     });
     items.push(PaletteItem {
+        id: "wb:companion".into(),
+        category: PaletteCategory::Workbench,
+        title: i18n::t(lang, MsgKey::CmdCompanionBridge).into_owned(),
+        subtitle: i18n::t(lang, MsgKey::CmdCompanionBridgeDesc).into_owned(),
+        keywords: "mobile companion bridge qr tls pair ios android copilot approvals revoke".into(),
+        shortcut_hint: None,
+        badge_override: None,
+        reachability: None,
+        action: PaletteAction::OpenCompanionBridge,
+    });
+    items.push(PaletteItem {
         id: "wb:updates".into(),
         category: PaletteCategory::Workbench,
         title: i18n::t(lang, MsgKey::PaletteUpdatesTitle).into_owned(),
@@ -1575,6 +1587,10 @@ pub fn execute_palette_action(
         }
         PaletteAction::OpenVaultModal => {
             wb.open_vault_modal(VaultModalTab::VaultLock, window, cx);
+            deferred_restore_focus = false;
+        }
+        PaletteAction::OpenCompanionBridge => {
+            wb.open_vault_modal(VaultModalTab::MobileCompanion, window, cx);
             deferred_restore_focus = false;
         }
         PaletteAction::SetLanguagePreference(pref) => {

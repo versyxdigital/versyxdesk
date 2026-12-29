@@ -9,7 +9,7 @@ This document is the primary engineering contract for AI coding agents (Claude C
 
 ## 1. Repository & Workspace Map
 
-VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC target):
+VersyxDesk is a 4-crate Cargo workspace (Rust 2024 edition; Windows 10/11 MSVC desktop binaries plus cross-platform mobile core & UniFFI SDK):
 
 ```text
 .
@@ -26,46 +26,52 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
 │   ├── ci.yml                         # PR checks: cargo clippy (-D warnings) + cargo test
 │   └── release.yml                    # Main push: release builds, SHA256SUMS, GitHub Release
 ├── docs/
-│   ├── ARCHITECTURE.md                # 3-crate architecture, threading, storage, testing
-│   ├── AGENT-API.md                   # MCP server (25 tools, Prompts & Resources/SSE), REST API, WebSockets, AI providers
-│   ├── NATIVE-PROTOCOL.md             # Versyx Native v2 TLS 1.3 + DXGI protocol & host agent
+│   ├── ARCHITECTURE.md                # 4-crate architecture, feature split, threading, storage, testing
+│   ├── AGENT-API.md                   # MCP server (25 tools, Prompts & Resources/SSE), REST API, Companion Bridge, AI providers
+│   ├── NATIVE-PROTOCOL.md             # Versyx Native v2 TLS 1.3 + DXGI protocol, QR pairing & host agent
 │   ├── UI-GUIDE.md                    # Versyx monochrome design system & GPUI/Taffy cookbook
 │   ├── ROADMAP.md                     # Tracked feature & release roadmap (keep updated)
 │   ├── history/plans/                 # Archived finalized (accepted) implementation plans & README index
 │   └── assets/                        # Sanitized documentation screenshots & app logo
 └── crates/
-    ├── versyxdesk-core/               # Pure-Rust engine (zero GUI deps) + headless server
+    ├── versyxdesk-core/               # Pure-Rust engine (zero GUI deps; default `desktop-engine` + cross-platform `--no-default-features`) + headless server
     │   ├── src/
-    │   │   ├── bin/versyxdesk-server.rs # Headless REST/WS/MCP binary
+    │   │   ├── bin/versyxdesk-server.rs # Headless REST/WS/MCP + opt-in Companion Bridge binary
+    │   │   ├── companion/             # Cross-platform Mobile AI Co-Pilot Companion client & wire DTOs (mod, proto, client; VXDC-AUTH-V1/VXDC-SERVER-V1)
     │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/DIB/DIBv5/SHA-256), coop (FIFO lease,
-    │   │   │  # freshness barrier & Shared Board), discovery (mDNS/Tailscale/URI), hdr (scRGB FP16/PQ10 ACES & Reinhard),
-    │   │   │  # native_proto, power (WoL), quic_transport (quinn/ring UDP + TLS 1.3), rdp_drive (RDPDR \\tsclient\VersyxDesk),
-    │   │   │  # reachability, ssh_tunnel (russh/ring), terminal_emu (VT100/ANSI/UTF-8 ConPTY), ui_tree (UIA/redaction),
-    │   │   │  # ocr (WinRT), video_codec (Win MF H.264/HEVC + BT.709 NV12), direct_native, direct_rdp (ironrdp + RDPSND/CLIPRDR/RDPDR/multi-monitor),
-    │   │   │  # direct_vnc, sandbox, framebuffer, canvas, dvr_cache (two-tier 1920px), dvr_export (WebP/GIF/MP4/MD),
-    │   │   │  # session_recorder (MP4/MKV muxer), keysyms, protocol, visual_diff, watchers (Region Watchers/OCR), guardrails, session_manager
+    │   │   │  # freshness barrier & Shared Board), discovery (mDNS/Tailscale/versyxdesk://pair & companion URIs), hdr (scRGB FP16/PQ10 ACES & Reinhard),
+    │   │   │  # native_proto (incl. 0x3E/0x3F/0x4C & cellular ABR), power (WoL), qr (pure-Rust qrcodegen matrix & spans), quic_transport (quinn/ring UDP + TLS 1.3),
+    │   │   │  # rdp_drive (RDPDR \\tsclient\VersyxDesk), reachability, reconnect (backoff & error classifier), ssh_tunnel (russh/ring + in-memory PEM),
+    │   │   │  # terminal_emu (VT100/ANSI/UTF-8 ConPTY), ui_tree (UIA/redaction), ocr (WinRT), video_codec (Win MF H.264/HEVC + BT.709 NV12),
+    │   │   │  # direct_native, direct_rdp (ironrdp + RDPSND/CLIPRDR/RDPDR/multi-monitor), direct_vnc, sandbox, framebuffer, canvas,
+    │   │   │  # dvr_cache (two-tier 1920px), dvr_export (WebP/GIF/MP4/MD), session_recorder (MP4/MKV muxer), keysyms, protocol, visual_diff, watchers, guardrails, session_manager
     │   │   ├── agent/                 # runner, threads (per-host threads, replies & branching), tools, providers/{anthropic,openai_sub,gemini,openai_compat,ollama,harness}
     │   │   ├── diagnostics.rs         # Zero-secret Markdown diagnostics builder, MCP setup snippets, local probe
-    │   │   ├── i18n/                  # Pure-Rust 12-locale engine (mod.rs, keys.rs, names.rs, catalog.rs) + 12 embedded locales/*.json (EN + 8 European + 3 CJK)
+    │   │   ├── i18n/                  # Pure-Rust 12-locale engine (mod.rs, keys.rs [2,755 keys], names.rs, catalog.rs) + 12 embedded locales/*.json (EN + 8 European + 3 CJK)
     │   │   ├── fleet.rs               # Multi-host Fleet Playbook dispatcher (Prompt & ActionSequence fan-out, human-only)
     │   │   ├── playbooks.rs           # Reusable Prompt & ActionSequence workflows (up to 24 steps), {{param}} interpolation, built-ins
     │   │   ├── recorder.rs            # Pure-Rust Record-to-Playbook workflow recorder, UIA snap & password masking compiler
+    │   │   ├── semver.rs              # Pure-Rust SemVer 2.0.0 comparator & release binary size bound (shared across desktop & mobile)
     │   │   ├── mcp/                   # mod.rs (25 MCP tools, Prompts, Resources) + sse.rs (Streamable HTTP SSE registry)
-    │   │   ├── server/                # Axum HTTP/WS/SSE router (/api/*, /api/threads/*, /api/backup/*, /api/vault/*, /mcp) + security_guard_middleware
+    │   │   ├── server/                # Axum HTTP/WS/SSE router (/api/*, /api/threads/*, /api/backup/*, /api/vault/*, /mcp) + security_guard_middleware + companion/ (opt-in TLS 1.3 Mobile Bridge)
     │   │   ├── store/                 # config.rs (atomic JSON, masking, ACLs), vault.rs (DPAPI, Hello, Argon2id+XChaCha20), backup.rs (.vxdbackup)
     │   │   ├── types.rs               # Shared domain types
     │   │   └── updater.rs             # GitHub Releases updater, SHA-256 verification, scriptless swap
     │   └── tests/engine_tests.rs      # Unit & integration test suite
+    ├── versyxdesk-mobile-core/        # Cross-platform UniFFI Swift & Kotlin FFI bridge (`versyxdesk-core` with `default-features = false`)
+    │   ├── src/                       # lib, error, types, session, audio, terminal, companion, utils, bin/uniffi-bindgen
+    │   └── tests/mobile_core_tests.rs # Mobile SDK loopback, Companion Bridge, terminal, backup & 12-locale tests
     ├── versyxdesk-host/               # Zero-config Windows streaming agent (versyxdesk-host.exe)
     │   └── src/                       # main, annotations (layered laser/draw overlay), assets, audio (WASAPI loopback), audit (session audit ring),
     │      # capture (DXGI+GDI zero-copy GPU video), curtain (WDA_EXCLUDEFROMCAPTURE + LL input filter), d3d11_video (IMFDXGIDeviceManager + BGRA→NV12),
     │      # discovery (IOCP mDNS), display (mode/DPI + VDD detect), file_browser (opt-in Owner-only impersonated browser & WalkFolder),
-    │      # hdr_gpu (D3D11 HDR→SDR + SDR white level), input (SendInput), shell (opt-in Owner-only ConPTY + Job Object), ui_automation (COM MTA),
-    │      # video_encode (Win MF H.264/HW-HEVC zero-copy + multi-monitor + ABR), clipboard (text+PNG), telemetry (CPU/RAM), desktop_switch, service, ipc, tray, ui, update_ui
+    │      # gamepad (opt-in Owner-only Xbox 360 via ViGEmBus IOCTLs), hdr_gpu (D3D11 HDR→SDR + SDR white level), input (SendInput + PT_PEN/PT_TOUCH),
+    │      # shell (opt-in Owner-only ConPTY + Job Object), ui_automation (COM MTA), video_encode (Win MF H.264/HW-HEVC zero-copy + multi-monitor + cellular ABR),
+    │      # clipboard (text+PNG), telemetry (CPU/RAM), desktop_switch, service, ipc, tray, ui (incl. monochrome QR modal), update_ui
     └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
         └── src/                       # main, assets, audio (cpal), clipboard (auto-sync), command_palette (Ctrl+K), file_browser (opt-in Remote File Browser),
            # keyboard_grab (WH_KEYBOARD_LL), language_picker (monochrome 12-locale dropdown), relative_mouse (WM_INPUT + ClipCursor), pen_input (WM_POINTER PT_PEN), monitor_window (pop-out GPUI windows),
-           # notifications (Win32 STA toasts), shell_drawer (focus-isolated ConPTY drawer), state, theme, topbar, viewport, launcher, host_modal, vault_modal,
+           # notifications (Win32 STA toasts), shell_drawer (focus-isolated ConPTY drawer), state, theme, topbar, viewport, launcher, host_modal, vault_modal (Vault Lock, Backup & Mobile Companion),
            # help_drawer, update_modal, color_picker, markdown, mermaid, sidebar/{agent/{mod,chat_view,activity_view,board_view,playbooks_view},dvr_tab,controls_tab,providers_tab}
 ```
 
@@ -89,13 +95,15 @@ This repository integrates [`project-skills`](.agents/plugins/project-skills) wi
 ## 3. Standard Commands (Run from Repo Root)
 
 ```powershell
-# Typecheck entire workspace
+# Typecheck entire workspace & cross-platform mobile-core feature split
+cargo check --locked -p versyxdesk-core --no-default-features
 cargo check --locked --workspace
 
 # Run full unit & integration test suite
 cargo test --locked --workspace
 
 # Run strict linter (matches CI — must pass with 0 warnings)
+cargo clippy --locked -p versyxdesk-core --no-default-features -- -D warnings
 cargo clippy --locked --workspace --all-targets -- -D warnings
 
 # Verify dependency license compliance & THIRD_PARTY_LICENSES.txt sync (matches CI)
@@ -165,20 +173,22 @@ These invariants were established from real bugs discovered during live Windows 
    - Strictly enforce TLS 1.3 (never allow TLS 1.2 or plaintext downgrade).
    - Never disclose host name, monitor list, resolutions, or MAC address in `ServerHello` or `0x41 AuthPending` prior to successful HMAC-SHA256 client authentication + Knock approval (`AuthResultPayload` carries post-auth metadata only when `ok == true`).
    - Enforce `MAX_PREAUTH_PACKET_BYTES` (8 KB) before auth, constant-time HMAC verification (`subtle::ConstantTimeEq`), per-IP rate limiting / lockout, post-HMAC Knock-to-Connect gating (denying pending knocks immediately on token rotation), and filename/junction/reparse-tag sanitization + SHA-256 integrity on all file transfers (max 25 MiB legacy single-shot, max 2 GiB chunked v2, zero path traversal or `SYSTEM` junction escape).
-   - Keep destructive/host-physical/filesystem/shell capabilities strictly opt-in (default `false` in `host.json`), primary `Owner`-scoped, and strictly human-only (never exposed via MCP or autonomous AI): Remote Updates (`allow_remote_update`), Remote Power (`allow_power_actions`), Dynamic Display Resize (`allow_display_resize`, non-registry `ChangeDisplaySettingsExW` with `CDS_TEST` validation + 15s revert + disconnect auto-restore), Privacy Curtain (`allow_privacy_curtain`, fail-closed `WDA_EXCLUDEFROMCAPTURE` verified via `GetWindowDisplayAffinity` + unconditional `Ctrl+Alt+Del` & local `Ctrl+Alt+Esc` escape), Attended Knock to Connect (`require_approval_to_connect`), Integrated Remote Shell (`allow_remote_shell`, ConPTY + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + fail-closed interactive user token in `SYSTEM` mode, zero command/output logging), and Remote File Browser (`allow_file_browser`, fail-closed `ActiveUserImpersonationGuard` + reparse/junction safety).
+   - Keep destructive/host-physical/filesystem/shell/gamepad capabilities strictly opt-in (default `false` in `host.json`), primary `Owner`-scoped, and strictly human-only (never exposed via MCP or autonomous AI): Remote Updates (`allow_remote_update`), Remote Power (`allow_power_actions`), Dynamic Display Resize (`allow_display_resize`, non-registry `ChangeDisplaySettingsExW` with `CDS_TEST` validation + 15s revert + disconnect auto-restore), Privacy Curtain (`allow_privacy_curtain`, fail-closed `WDA_EXCLUDEFROMCAPTURE` verified via `GetWindowDisplayAffinity` + unconditional `Ctrl+Alt+Del` & local `Ctrl+Alt+Esc` escape), Attended Knock to Connect (`require_approval_to_connect`), Integrated Remote Shell (`allow_remote_shell`, ConPTY + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + fail-closed interactive user token in `SYSTEM` mode, zero command/output logging), Remote File Browser (`allow_file_browser`, fail-closed `ActiveUserImpersonationGuard` + reparse/junction safety), and Virtual Xbox 360 Gamepad (`allow_gamepad`, `0x3E GamepadEvent` / `0x4C GamepadStatus`, optional runtime ViGEmBus IOCTL detection with zero hard driver dependency, 3-state `Vacant`/`Plugging`/`Active` slot ownership + live `SeqCst` atomic fencing, and neutral-report + unplug on disconnect/disable). Keep native multi-touch (`0x3F TouchEvent`, `1..=10` contacts via lazy `PT_TOUCH` with Secure Desktop mouse fallback) strictly human-only (`TokenRole::AiAgent` blocked, zero MCP exposure) and keep cellular ABR bounds (`0x34`/`0x45`, `300 kbps` floor) backward-compatible with desktop defaults.
 10. **Windows Media Foundation COM drop-order, non-blocking async MFT & WinRT `FactoryCache` MTA invariants (`video_codec.rs`, `video_encode.rs`, `ocr.rs`, `vault.rs`):**
     - In any struct owning COM/Media Foundation interfaces (`IMFTransform`, `ICodecAPI`, `IMFMediaEventGenerator`) alongside `MfRuntimeGuard` (`MFShutdown()` + `CoUninitialize()`), `_mf: MfRuntimeGuard` **MUST ALWAYS be the last declared field** so Rust drops COM interfaces *before* shutting down MF/COM (otherwise teardown triggers `STATUS_ACCESS_VIOLATION`).
     - Never wrap `windows-rs` WinRT calls (`OcrEngine`, `SoftwareBitmap`, `DataWriter`, `UserConsentVerifier`) in scoped `CoInitializeEx(MTA)` + `CoUninitialize()` or `RoInitialize` + `RoUninitialize()`. `windows-core`'s `FactoryCache` leaks agile activation factories into process-global statics; uninitializing the last MTA thread tears down the apartment and turns cached factories into dangling pointers (`0xc0000005 STATUS_ACCESS_VIOLATION`). Always pin the process-wide MTA once via `ensure_winrt_mta()` (`CoIncrementMTAUsage()`).
     - Never call blocking `IMFMediaEventGenerator::GetEvent(0)` on async GPU MFTs; always track `METransformNeedInput` tokens (`pending_need_input`), drain `METransformHaveOutput` immediately while waiting with a bounded non-blocking timeout (`80 ms` decoder / `200 ms` host encoder), skip `MFT_MESSAGE_NOTIFY_END_OF_STREAM` on faulted/timed-out encoder teardown, and never discard `METransformNeedInput` during output draining so NVIDIA/QSV/AMF async MFTs run hardware-accelerated without `MF_E_NOTACCEPTING` and stalled GPU drivers retry once then fall back cleanly (`HEVC HW → H.264 HW → H.264 SW → LZ4/JPEG Tiles`).
     - In `DxgiCapturer`, `owner_lease: DxgiOwnerLease` **MUST ALWAYS be the last declared field** so `IDXGIOutputDuplication` and all D3D11 COM objects release *before* waiting `SharedDxgiCapturer` followers wake to promote.
     - Keep `VideoDecodeWorker` on a dedicated lazy OS thread (zero threads in Tile mode or idle) and never drop encoded H.264/HEVC P-frames silently on full channels.
-11. **Local HTTP/MCP server security (`server/mod.rs`):**
-    Preserve `security_guard_middleware` (loopback `Host` header DNS-rebinding guard, cross-origin `Origin` guard on mutating routes and WebSockets, optional constant-time `VERSYXDESK_API_TOKEN` bearer auth, and fail-closed `423 Locked` Vault gate on all `/api/*` except `/api/health`, `/mcp`, and `/ws/*`). Keep Vault lock/configure, `.vxdbackup` export/import, and SSH bastion/probe endpoints strictly human-only (never exposed on MCP).
-12. **Secrets, Vault, SSH Tunnels, ACLs & Config Hygiene:**
+11. **Local HTTP/MCP server & Mobile Companion Bridge security (`server/mod.rs`, `server/companion/`):**
+    - Preserve `127.0.0.1:4680`'s `security_guard_middleware` untouched (loopback `Host` header DNS-rebinding guard, cross-origin `Origin` guard on mutating routes and WebSockets, optional constant-time `VERSYXDESK_API_TOKEN` bearer auth, and fail-closed `423 Locked` Vault gate on all `/api/*` except `/api/health`, `/mcp`, and `/ws/*`). Keep Vault lock/configure, `.vxdbackup` export/import, Companion Bridge pairing/revocation, and SSH bastion/probe endpoints strictly human-only (never exposed on MCP).
+    - Keep the opt-in **Mobile AI Co-Pilot Companion Bridge** (`server/companion/`) disabled by default (`enabled: false`, `127.0.0.1:4686`, zero sockets/tasks when off), strictly TLS 1.3 (`ring`, no 0-RTT/tickets, DPAPI-sealed `companion-key.sealed`), enforcing mandatory pre-auth SHA-256 cert pinning, zero pre-auth metadata in `/companion/v1/auth/challenge`, channel-bound mutual HMAC (`VXDC-AUTH-V1`/`VXDC-SERVER-V1`), non-short-circuiting constant-time device scan, single-use peer-IP challenges, `Origin` `403`, per-IP `429` lockout, synchronous `COMPANION_BRIDGE.on_vault_locked()` teardown on `ConfigStore::lock_vault()` (`423 Locked` + WS `4423`), least-privilege `/companion/v1/*` routing (`404` on `/mcp*`, `/api/*`, Fleet, Playbook CRUD), RAII secret-Playbook param zeroization, and exclusion of `companionBridge` device tokens from `/mcp` and `.vxdbackup`.
+12. **Cross-Platform Core, Secrets, Vault, SSH Tunnels, ACLs & Config Hygiene:**
     - Never commit `.versyxdesk/`, API keys, OAuth tokens, access tokens, VNC/RDP/SSH passwords, or real private IPs/hostnames.
-    - Keep transparent Windows DPAPI (`vxd-dpapi-v1:`) / Passphrase (`vxd-pass-v1:` Argon2id + XChaCha20-Poly1305) at-rest encryption active for all saved secrets in `config.json` and `host.json`, always mask secrets in `ConfigStore::get_sanitized_config()` and host public views, and keep `russh` strictly on `ring` (zero `aws-lc-rs`/OpenSSL/CMake, zero local listening TCP ports, fail-closed host key verification).
+    - Keep `versyxdesk-core` cleanly compilable under `--no-default-features` (gating desktop server/MCP/agent/DVR/updater modules behind `default = ["desktop-engine"]`, target-gating non-Windows `ironrdp-tls` on `rustls-ring` and `reqwest` on `rustls-no-provider`, and keeping Windows DPAPI/WinRT/Media Foundation strictly under `#[cfg(windows)]`) so `versyxdesk-mobile-core` cross-compiles to iOS/Android with zero OpenSSL/CMake.
+    - Keep transparent Windows DPAPI (`vxd-dpapi-v1:`) / Passphrase (`vxd-pass-v1:` Argon2id + XChaCha20-Poly1305) at-rest encryption active for all saved secrets in `config.json` and `host.json` (including `companionBridge.devices[].token`), always mask secrets in `ConfigStore::get_sanitized_config()` and host public views, and keep `russh` strictly on `ring` (zero `aws-lc-rs`/OpenSSL/CMake, zero local listening TCP ports, fail-closed host key verification, `MAX_SSH_PRIVATE_KEY_BYTES = 1 MiB` + `Zeroizing` on in-memory `private_key_pem`).
     - Keep `restrict_path_to_owner(...)` on host and client data directories and use atomic temp-file + rename writes for configs.
-    - Use RFC-5737 documentation IPs (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`) and placeholder tokens (`VXD-DEMO-...`) in tests, docs, and screenshots.
+    - Use RFC-5737 documentation IPs (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`) and placeholder tokens (`VXD-DEMO-...`, `VXDC-DEMO-...`) in tests, docs, and screenshots.
 
 ### Build, Release, Plan History & Disk Space Hygiene
 

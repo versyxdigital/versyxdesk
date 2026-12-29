@@ -2,16 +2,19 @@ use crate::assets::VersyxIcon;
 use crate::state::{VaultModalTab, VersyxDeskWorkbench};
 use crate::theme;
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    AnyElement, Bounds, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea,
-    div, prelude::FluentBuilder as _, px, rgba,
+    canvas, div, fill, point, prelude::FluentBuilder as _, px, rgba, size,
 };
 use gpui_component::checkbox::Checkbox;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Disableable as _, Icon, IconName};
+use std::sync::Arc;
+use versyxdesk_core::desktop::discovery::PairingAddressKind;
+use versyxdesk_core::desktop::qr::{QR_QUIET_ZONE_MODULES, QrMatrix};
 use versyxdesk_core::i18n::{MsgKey, ResolvedLanguage, format_integer, t, t_fmt, t_plural};
 use versyxdesk_core::store::backup::BackupImportMode;
-use versyxdesk_core::types::{VaultLockMode, WindowsHelloAvailability};
+use versyxdesk_core::types::{MAX_COMPANION_DEVICES, VaultLockMode, WindowsHelloAvailability};
 
 const AUTO_LOCK_PRESET_MINUTES: [Option<u32>; 5] = [None, Some(5), Some(15), Some(30), Some(60)];
 
@@ -412,7 +415,7 @@ pub fn render_vault_modal(
 
     let lang = wb.resolved_language;
     let active_tab = wb.vault_modal_tab;
-    let tabs: [(VaultModalTab, String); 2] = [
+    let tabs: [(VaultModalTab, String); 3] = [
         (
             VaultModalTab::VaultLock,
             t(lang, MsgKey::ModalVaultTabLock).into_owned(),
@@ -421,11 +424,16 @@ pub fn render_vault_modal(
             VaultModalTab::BackupRestore,
             t(lang, MsgKey::ModalVaultTabBackup).into_owned(),
         ),
+        (
+            VaultModalTab::MobileCompanion,
+            t(lang, MsgKey::ModalVaultTabCompanion).into_owned(),
+        ),
     ];
 
     let tab_body = match active_tab {
         VaultModalTab::VaultLock => render_vault_lock_tab(wb, cx),
         VaultModalTab::BackupRestore => render_backup_restore_tab(wb, cx),
+        VaultModalTab::MobileCompanion => render_companion_bridge_tab(wb, cx),
     };
 
     Some(
@@ -566,14 +574,17 @@ pub fn render_vault_modal(
                             .border_b_1()
                             .border_color(theme::border_hairline())
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(16.))
+                            .gap_x(px(16.))
+                            .gap_y(px(2.))
                             .children(tabs.into_iter().map(|(tab, label)| {
                                 let selected = tab == active_tab;
                                 div()
                                     .id(match tab {
                                         VaultModalTab::VaultLock => "vault-tab-lock",
                                         VaultModalTab::BackupRestore => "vault-tab-backup",
+                                        VaultModalTab::MobileCompanion => "vault-tab-companion",
                                     })
                                     .py(px(10.))
                                     .border_b_2()
@@ -597,6 +608,9 @@ pub fn render_vault_modal(
                                     .hover(|s| s.text_color(theme::text_white()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.vault_modal_tab = tab;
+                                        if tab == VaultModalTab::MobileCompanion {
+                                            this.refresh_companion_tab_data_async(cx);
+                                        }
                                         cx.notify();
                                     }))
                                     .child(label)
@@ -1722,4 +1736,954 @@ fn render_backup_restore_tab(
                 ),
         )
         .into_any_element()
+}
+
+fn render_qr_canvas(matrix: Arc<QrMatrix>, size_px: f32) -> impl IntoElement {
+    canvas(
+        |bounds, _window, _cx| bounds,
+        move |bounds, _, window, _cx| {
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let dim = w.min(h).max(1.0);
+
+            window.paint_quad(fill(bounds, rgba(0xffffffff)));
+
+            let mod_count = matrix.size();
+            if mod_count == 0 {
+                return;
+            }
+            let total_mods = mod_count.saturating_add(QR_QUIET_ZONE_MODULES.saturating_mul(2));
+            let cell = (dim / total_mods as f32).floor().max(1.0);
+            let symbol_px = cell * (total_mods as f32);
+            let start_x = ox + ((w - symbol_px) * 0.5).floor();
+            let start_y = oy + ((h - symbol_px) * 0.5).floor();
+            let qz_px = cell * (QR_QUIET_ZONE_MODULES as f32);
+
+            for (y, x_start, run_len) in matrix.dark_row_spans() {
+                let rx = start_x + qz_px + (x_start as f32) * cell;
+                let ry = start_y + qz_px + (y as f32) * cell;
+                let rw = (run_len as f32) * cell;
+                window.paint_quad(fill(
+                    Bounds::new(point(px(rx), px(ry)), size(px(rw), px(cell))),
+                    rgba(0x000000ff),
+                ));
+            }
+        },
+    )
+    .size(px(size_px))
+    .flex_none()
+}
+
+fn format_companion_timestamp(iso: &str) -> String {
+    let trimmed = iso.trim();
+    if trimmed.len() >= 16 {
+        trimmed[..16].replace('T', " ")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn render_companion_bridge_tab(
+    wb: &VersyxDeskWorkbench,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> AnyElement {
+    let lang = wb.resolved_language;
+    if wb.vault_status.locked {
+        return div()
+            .w_full()
+            .p(px(14.))
+            .rounded(px(theme::RADIUS_SM))
+            .bg(theme::amber_bg_dark())
+            .border_1()
+            .border_color(theme::amber_border())
+            .text_size(px(theme::TEXT_XS))
+            .text_color(theme::amber_200())
+            .child(t(lang, MsgKey::ModalCompanionVaultLockedNotice).into_owned())
+            .into_any_element();
+    }
+
+    let cfg = &wb.companion_config;
+    let status = &wb.companion_status;
+    let busy = wb.companion_busy;
+    let draft_bind = wb.companion_draft_bind.as_str();
+    let tailscale_ip = wb
+        .companion_pairing_addresses
+        .iter()
+        .find(|a| a.kind == PairingAddressKind::Tailscale)
+        .map(|a| a.ip.clone());
+
+    let (status_dot, status_text, status_color) = if let Some(ref err) = status.last_error {
+        (
+            theme::rose_500(),
+            t_fmt(lang, MsgKey::ModalCompanionStatusError, &[("error", err)]),
+            theme::rose_200(),
+        )
+    } else if status.running {
+        let addr_s = status
+            .bound_addr
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| format!("{}:{}", cfg.bind, cfg.port));
+        (
+            theme::signal_live(),
+            t_fmt(lang, MsgKey::ModalCompanionStatusEnabled, &[("addr", &addr_s)]),
+            theme::signal_live_text(),
+        )
+    } else {
+        (
+            theme::text_dim(),
+            t(lang, MsgKey::ModalCompanionStatusDisabled).into_owned(),
+            theme::text_muted(),
+        )
+    };
+
+    let saved_is_loopback = cfg.bind == "127.0.0.1" || cfg.bind == "::1";
+    let saved_is_wildcard = cfg.bind == "0.0.0.0" || cfg.bind == "::";
+    let selectable_addrs: Vec<_> = wb
+        .companion_pairing_addresses
+        .iter()
+        .filter(|a| a.kind != PairingAddressKind::Loopback)
+        .cloned()
+        .collect();
+    let at_device_limit = cfg.devices.len() >= MAX_COMPANION_DEVICES;
+    let count_s = format_integer(lang.locale, cfg.devices.len() as u64);
+    let max_s = format_integer(lang.locale, MAX_COMPANION_DEVICES as u64);
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .when_some(wb.companion_error.as_ref(), |col, err| {
+            col.child(
+                div()
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(rgba(0x1f0c10ff))
+                    .border_1()
+                    .border_color(theme::rose_border())
+                    .text_size(px(theme::TEXT_XS))
+                    .text_color(theme::rose_200())
+                    .child(err.clone()),
+            )
+        })
+        // 1. Status & Opt-In Toggle Card
+        .child(
+            div()
+                .w_full()
+                .p(px(14.))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(theme::bg_card())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(7.))
+                                        .rounded_full()
+                                        .bg(status_dot),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(theme::TEXT_SM))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_white())
+                                        .child(
+                                            t(lang, MsgKey::ModalCompanionStatusTitle).into_owned(),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(theme::bg_app())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(status_color)
+                                .child(status_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_XS))
+                        .text_color(theme::text_muted())
+                        .child(t(lang, MsgKey::ModalCompanionStatusDesc).into_owned()),
+                )
+                .child(
+                    div()
+                        .pt(px(2.))
+                        .child(
+                            Checkbox::new("companion-enable-toggle")
+                                .checked(cfg.enabled)
+                                .disabled(busy)
+                                .label(t(lang, MsgKey::ModalCompanionToggleEnable).into_owned())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.companion_toggle_enabled(cx);
+                                })),
+                        ),
+                ),
+        )
+        // 2. Network & TLS 1.3 Identity Card
+        .child(
+            div()
+                .w_full()
+                .p(px(14.))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(theme::bg_card())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(theme::TEXT_2XS))
+                        .text_color(theme::text_dim())
+                        .child(t(lang, MsgKey::ModalCompanionNetworkTitle).into_owned()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_XS))
+                                .text_color(theme::text_secondary())
+                                .child(t(lang, MsgKey::ModalCompanionBindLabel).into_owned()),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .child(render_companion_pill(
+                                    "companion-bind-loopback",
+                                    t(lang, MsgKey::ModalCompanionBindLoopback).into_owned(),
+                                    draft_bind == "127.0.0.1",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.companion_select_bind("127.0.0.1".to_string(), cx);
+                                    }),
+                                ))
+                                .child(render_companion_pill(
+                                    "companion-bind-lan",
+                                    t(lang, MsgKey::ModalCompanionBindLan).into_owned(),
+                                    draft_bind == "0.0.0.0",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.companion_select_bind("0.0.0.0".to_string(), cx);
+                                    }),
+                                ))
+                                .when_some(tailscale_ip, |row, ts_ip| {
+                                    let active = draft_bind == ts_ip;
+                                    let label = t_fmt(
+                                        lang,
+                                        MsgKey::ModalCompanionBindTailscale,
+                                        &[("ip", &ts_ip)],
+                                    );
+                                    row.child(render_companion_pill(
+                                        "companion-bind-tailscale",
+                                        label,
+                                        active,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.companion_select_bind(ts_ip.clone(), cx);
+                                        }),
+                                    ))
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_end()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .w(px(120.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_secondary())
+                                        .child(
+                                            t(lang, MsgKey::ModalCompanionPortLabel).into_owned(),
+                                        ),
+                                )
+                                .child(theme::styled_compact_input(&wb.companion_port_input)),
+                        )
+                        .child(
+                            div()
+                                .id("companion-apply-network-btn")
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::bg_pill())
+                                .border_1()
+                                .border_color(theme::border_strong())
+                                .when(!busy, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.bg(theme::bg_pill_hover()))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.companion_apply_network(window, cx);
+                                        }))
+                                })
+                                .when(busy, |d| d.opacity(0.6))
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_white())
+                                .child(
+                                    t(lang, MsgKey::ModalCompanionBtnApplyNetwork).into_owned(),
+                                ),
+                        ),
+                )
+                .child(div().w_full().h(px(1.)).bg(theme::border_subtle()))
+                // TLS 1.3 Certificate Fingerprint + Rotate
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_XS))
+                                .text_color(theme::text_secondary())
+                                .child(t(lang, MsgKey::ModalCompanionFpLabel).into_owned()),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::bg_app())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(theme::text_secondary())
+                                .child(
+                                    status
+                                        .cert_sha256_colon
+                                        .clone()
+                                        .unwrap_or_else(|| "—".to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .id("companion-copy-fp-btn")
+                                        .px(px(10.))
+                                        .py(px(5.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::bg_app())
+                                        .border_1()
+                                        .border_color(theme::border_hairline())
+                                        .when(status.cert_sha256_colon.is_some(), |d| {
+                                            d.cursor_pointer()
+                                                .hover(|s| s.bg(theme::bg_hover()))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.companion_copy_fingerprint(cx);
+                                                }))
+                                        })
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_primary())
+                                        .child(
+                                            t(lang, MsgKey::ModalCompanionBtnCopyFp).into_owned(),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("companion-rotate-cert-btn")
+                                        .px(px(10.))
+                                        .py(px(5.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if wb.companion_rotate_armed {
+                                            theme::amber_bg_dark()
+                                        } else {
+                                            theme::bg_app()
+                                        })
+                                        .border_1()
+                                        .border_color(if wb.companion_rotate_armed {
+                                            theme::amber_border()
+                                        } else {
+                                            theme::border_hairline()
+                                        })
+                                        .when(!busy, |d| {
+                                            d.cursor_pointer()
+                                                .hover(|s| s.bg(theme::bg_hover()))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.companion_rotate_certificate(cx);
+                                                }))
+                                        })
+                                        .when(busy, |d| d.opacity(0.6))
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(if wb.companion_rotate_armed {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if wb.companion_rotate_armed {
+                                            theme::amber_200()
+                                        } else {
+                                            theme::text_secondary()
+                                        })
+                                        .child(
+                                            t(
+                                                lang,
+                                                if wb.companion_rotate_armed {
+                                                    MsgKey::ModalCompanionBtnRotateCertConfirm
+                                                } else {
+                                                    MsgKey::ModalCompanionBtnRotateCert
+                                                },
+                                            )
+                                            .into_owned(),
+                                        ),
+                                ),
+                        ),
+                ),
+        )
+        // 3. Pair New Mobile Device Card
+        .child(
+            div()
+                .w_full()
+                .p(px(14.))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(theme::bg_card())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(theme::TEXT_2XS))
+                        .text_color(theme::text_dim())
+                        .child(t(lang, MsgKey::ModalCompanionPairTitle).into_owned()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_XS))
+                                .text_color(theme::text_secondary())
+                                .child(t(lang, MsgKey::ModalCompanionDeviceLabel).into_owned()),
+                        )
+                        .child(theme::styled_input(&wb.companion_device_label_input)),
+                )
+                .when(saved_is_loopback, |card| {
+                    card.child(
+                        div()
+                            .w_full()
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(theme::bg_app())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .text_size(px(theme::TEXT_XS))
+                            .text_color(theme::text_muted())
+                            .child(t(lang, MsgKey::ModalCompanionQrSshHint).into_owned()),
+                    )
+                })
+                .when(saved_is_wildcard && !selectable_addrs.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(theme::TEXT_XS))
+                                    .text_color(theme::text_secondary())
+                                    .child(
+                                        t(lang, MsgKey::ModalCompanionQrAddrLabel).into_owned(),
+                                    ),
+                            )
+                            .child(div().w_full().flex().flex_wrap().gap(px(6.)).children(
+                                selectable_addrs.iter().enumerate().map(|(idx, addr)| {
+                                    let selected =
+                                        wb.companion_selected_qr_ip.as_deref() == Some(addr.ip.as_str());
+                                    let ip_click = addr.ip.clone();
+                                    let label = if addr.kind == PairingAddressKind::Tailscale {
+                                        format!("Tailscale · {}", addr.ip)
+                                    } else {
+                                        format!("LAN · {}", addr.ip)
+                                    };
+                                    render_companion_pill(
+                                        ("companion-qr-ip", idx),
+                                        label,
+                                        selected,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.companion_select_qr_address(ip_click.clone(), cx);
+                                        }),
+                                    )
+                                }),
+                            )),
+                    )
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("companion-generate-qr-btn")
+                                .px(px(12.))
+                                .py(px(7.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::bg_pill())
+                                .border_1()
+                                .border_color(theme::border_strong())
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .when(!busy && !at_device_limit, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.bg(theme::bg_pill_hover()))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.companion_generate_qr(window, cx);
+                                        }))
+                                })
+                                .when(busy || at_device_limit, |d| d.opacity(0.5))
+                                .child(
+                                    Icon::new(VersyxIcon::QrCode)
+                                        .size(px(14.))
+                                        .text_color(theme::text_white()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_white())
+                                        .child(
+                                            t(lang, MsgKey::ModalCompanionBtnGenerateQr)
+                                                .into_owned(),
+                                        ),
+                                ),
+                        ),
+                )
+                // Active one-time QR Display
+                .when_some(wb.companion_qr_matrix.as_ref(), |card, matrix| {
+                    card.child(
+                        div()
+                            .w_full()
+                            .p(px(14.))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(theme::bg_app())
+                            .border_1()
+                            .border_color(theme::border_hairline())
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(10.))
+                            .when_some(wb.companion_qr_device_label.as_ref(), |qr_box, label| {
+                                qr_box.child(
+                                    div()
+                                        .text_size(px(theme::TEXT_SM))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_white())
+                                        .child(label.clone()),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .p(px(8.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(rgba(0xffffffff))
+                                    .child(render_qr_canvas(matrix.clone(), 220.0)),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px(px(10.))
+                                    .py(px(7.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(theme::amber_bg_dark())
+                                    .border_1()
+                                    .border_color(theme::amber_border())
+                                    .text_size(px(theme::TEXT_XS))
+                                    .text_color(theme::amber_200())
+                                    .child(
+                                        t(lang, MsgKey::ModalCompanionQrTokenWarning).into_owned(),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .id("companion-copy-uri-btn")
+                                            .px(px(12.))
+                                            .py(px(6.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(theme::bg_card())
+                                            .border_1()
+                                            .border_color(theme::border_hairline())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::bg_hover()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.companion_copy_qr_uri(cx);
+                                            }))
+                                            .text_size(px(theme::TEXT_XS))
+                                            .text_color(theme::text_primary())
+                                            .child(
+                                                t(lang, MsgKey::ModalCompanionBtnCopyLink)
+                                                    .into_owned(),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("companion-qr-done-btn")
+                                            .px(px(12.))
+                                            .py(px(6.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(theme::bg_pill())
+                                            .border_1()
+                                            .border_color(theme::border_strong())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::bg_pill_hover()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.companion_clear_qr(cx);
+                                            }))
+                                            .text_size(px(theme::TEXT_XS))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_white())
+                                            .child(
+                                                t(lang, MsgKey::ModalCompanionBtnDone).into_owned(),
+                                            ),
+                                    ),
+                            ),
+                    )
+                }),
+        )
+        // 4. Paired Mobile Devices Card
+        .child(
+            div()
+                .w_full()
+                .p(px(14.))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(theme::bg_card())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(theme::text_dim())
+                                .child(t_fmt(
+                                    lang,
+                                    MsgKey::ModalCompanionDevicesTitle,
+                                    &[("count", &count_s), ("max", &max_s)],
+                                )),
+                        )
+                        .when(!cfg.devices.is_empty(), |hdr| {
+                            hdr.child(
+                                div()
+                                    .id("companion-revoke-all-btn")
+                                    .px(px(9.))
+                                    .py(px(4.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(if wb.companion_revoke_all_armed {
+                                        rgba(0x2a0f14ff).into()
+                                    } else {
+                                        theme::bg_app()
+                                    })
+                                    .border_1()
+                                    .border_color(if wb.companion_revoke_all_armed {
+                                        theme::rose_border()
+                                    } else {
+                                        theme::border_hairline()
+                                    })
+                                    .when(!busy, |d| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.bg(theme::bg_hover()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.companion_revoke_all(cx);
+                                            }))
+                                    })
+                                    .when(busy, |d| d.opacity(0.6))
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .font_weight(if wb.companion_revoke_all_armed {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if wb.companion_revoke_all_armed {
+                                        theme::rose_200()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
+                                    .child(
+                                        t(
+                                            lang,
+                                            if wb.companion_revoke_all_armed {
+                                                MsgKey::ModalCompanionBtnRevokeAllConfirm
+                                            } else {
+                                                MsgKey::ModalCompanionBtnRevokeAll
+                                            },
+                                        )
+                                        .into_owned(),
+                                    ),
+                            )
+                        }),
+                )
+                .when(cfg.devices.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .w_full()
+                            .py(px(10.))
+                            .text_size(px(theme::TEXT_XS))
+                            .text_color(theme::text_muted())
+                            .child(t(lang, MsgKey::ModalCompanionDevicesEmpty).into_owned()),
+                    )
+                })
+                .children(cfg.devices.iter().enumerate().map(|(idx, dev)| {
+                    let is_connected = status.connected_device_ids.contains(&dev.id);
+                    let armed = wb.companion_revoke_armed_id.as_deref() == Some(dev.id.as_str());
+                    let dev_id = dev.id.clone();
+                    let last_seen_str = match dev.last_used_at.as_deref() {
+                        Some(ts) => {
+                            let short_ts = format_companion_timestamp(ts);
+                            t_fmt(
+                                lang,
+                                MsgKey::ModalCompanionDeviceLastSeen,
+                                &[("time", &short_ts)],
+                            )
+                        }
+                        None => t(lang, MsgKey::ModalCompanionDeviceNeverUsed).into_owned(),
+                    };
+
+                    div()
+                        .w_full()
+                        .p(px(10.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::bg_app())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(theme::TEXT_SM))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::text_white())
+                                                .child(dev.label.clone()),
+                                        )
+                                        .when(is_connected, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(px(6.))
+                                                    .py(px(1.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::signal_live_bg())
+                                                    .border_1()
+                                                    .border_color(theme::signal_live_border())
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(theme::TEXT_2XS))
+                                                    .text_color(theme::signal_live_text())
+                                                    .child(
+                                                        t(
+                                                            lang,
+                                                            MsgKey::ModalCompanionDeviceConnected,
+                                                        )
+                                                        .into_owned(),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .text_color(theme::text_dim())
+                                        .child(dev.token_preview.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .text_color(theme::text_muted())
+                                        .child(last_seen_str),
+                                )
+                                .child(
+                                    div()
+                                        .id(("companion-revoke-dev", idx))
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .bg(if armed {
+                                            rgba(0x2a0f14ff).into()
+                                        } else {
+                                            theme::bg_card()
+                                        })
+                                        .border_1()
+                                        .border_color(if armed {
+                                            theme::rose_border()
+                                        } else {
+                                            theme::border_hairline()
+                                        })
+                                        .when(!busy, |d| {
+                                            d.cursor_pointer()
+                                                .hover(|s| s.bg(theme::bg_hover()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.companion_revoke_device(
+                                                        dev_id.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                        })
+                                        .when(busy, |d| d.opacity(0.6))
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .font_weight(if armed {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if armed {
+                                            theme::rose_200()
+                                        } else {
+                                            theme::text_secondary()
+                                        })
+                                        .child(
+                                            t(
+                                                lang,
+                                                if armed {
+                                                    MsgKey::ModalCompanionBtnRevokeConfirm
+                                                } else {
+                                                    MsgKey::ModalCompanionBtnRevoke
+                                                },
+                                            )
+                                            .into_owned(),
+                                        ),
+                                ),
+                        )
+                })),
+        )
+        .into_any_element()
+}
+
+fn render_companion_pill(
+    id: impl Into<gpui::ElementId>,
+    label: String,
+    active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(9.))
+        .py(px(5.))
+        .rounded(px(theme::RADIUS_SM))
+        .bg(if active {
+            theme::bg_pill()
+        } else {
+            theme::bg_app()
+        })
+        .border_1()
+        .border_color(if active {
+            theme::border_strong()
+        } else {
+            theme::border_hairline()
+        })
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::bg_pill_hover()))
+        .on_click(on_click)
+        .text_size(px(theme::TEXT_XS))
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active {
+            theme::text_white()
+        } else {
+            theme::text_secondary()
+        })
+        .child(label)
 }

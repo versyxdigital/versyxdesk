@@ -475,72 +475,19 @@ pub fn is_spatial_ghost_action(action: Option<&DesktopAction>) -> bool {
     )
 }
 
-/// Evaluates `check_action_guardrails` on a prepared preview action, re-checking newline shortcuts
-/// (`enter` / `shift+enter`) if `meta.has_newline` indicates a newline existed past the 240-char cap.
+/// Evaluates `check_action_guardrails` on a prepared preview action using the shared core helper.
 fn evaluate_preview_guardrails(
     clamped_action: &DesktopAction,
     meta: &ActionPreviewMeta,
     guardrails: &HostGuardrails,
     lang: ResolvedLanguage,
 ) -> Option<String> {
-    if let Some(v) = check_action_guardrails(clamped_action, Some(guardrails)) {
-        return Some(v);
-    }
-    if meta.hotkey_has_unrecognized_key && !guardrails.blocked_hotkeys.is_empty() {
-        return Some(i18n::t(lang, MsgKey::ViewportGuardrailUnrecognizedHotkey).into_owned());
-    }
-    if meta.has_newline {
-        match clamped_action {
-            DesktopAction::TypeText {
-                submit,
-                newline_mode,
-                method,
-                restore_clipboard,
-                ..
-            } => {
-                let newline_probe = DesktopAction::TypeText {
-                    text: "\n".to_string(),
-                    submit: *submit,
-                    newline_mode: *newline_mode,
-                    method: *method,
-                    restore_clipboard: *restore_clipboard,
-                };
-                return check_action_guardrails(&newline_probe, Some(guardrails));
-            }
-            DesktopAction::TypeElement {
-                target,
-                clear_first,
-                submit,
-                newline_mode,
-                method,
-                restore_clipboard,
-                resolved_x,
-                resolved_y,
-                resolved_rect,
-                resolved_label,
-                resolved_is_password,
-                ..
-            } => {
-                let newline_probe = DesktopAction::TypeElement {
-                    target: target.clone(),
-                    text: "\n".to_string(),
-                    clear_first: *clear_first,
-                    submit: *submit,
-                    newline_mode: *newline_mode,
-                    method: *method,
-                    restore_clipboard: *restore_clipboard,
-                    resolved_x: *resolved_x,
-                    resolved_y: *resolved_y,
-                    resolved_rect: *resolved_rect,
-                    resolved_label: resolved_label.clone(),
-                    resolved_is_password: *resolved_is_password,
-                };
-                return check_action_guardrails(&newline_probe, Some(guardrails));
-            }
-            _ => {}
-        }
-    }
-    None
+    versyxdesk_core::desktop::guardrails::evaluate_preview_guardrails(
+        clamped_action,
+        meta,
+        guardrails,
+        || i18n::t(lang, MsgKey::ViewportGuardrailUnrecognizedHotkey).into_owned(),
+    )
 }
 
 /// Resolves the highest-priority pending approval action for the active session

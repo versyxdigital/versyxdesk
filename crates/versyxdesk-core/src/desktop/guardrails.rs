@@ -1,5 +1,5 @@
 use crate::desktop::keysyms::resolve_keysym;
-use crate::types::{DesktopAction, HostGuardrails, NewlineMode, TypeMethod};
+use crate::types::{ActionPreviewMeta, DesktopAction, HostGuardrails, NewlineMode, TypeMethod};
 use std::collections::HashSet;
 
 pub fn normalize_key_token(raw: &str) -> String {
@@ -418,4 +418,110 @@ pub fn check_action_guardrails(
     }
 
     None
+}
+
+/// Evaluates `check_action_guardrails` on an already-prepared Ghost Action Preview action,
+/// re-checking newline shortcuts (`enter` / `shift+enter`) if `meta.has_newline` indicates a
+/// newline existed past the preview text cap, and flagging unrecognized hotkey tokens when
+/// blocked hotkeys are configured.
+///
+/// Shared between desktop `viewport.rs` and the Mobile Companion Bridge so both surfaces render
+/// identical guardrail annotations without double-truncating prepared preview actions.
+pub fn evaluate_preview_guardrails(
+    clamped_action: &DesktopAction,
+    meta: &ActionPreviewMeta,
+    guardrails: &HostGuardrails,
+    unrecognized_hotkey_message: impl FnOnce() -> String,
+) -> Option<String> {
+    if let Some(v) = check_action_guardrails(clamped_action, Some(guardrails)) {
+        return Some(v);
+    }
+    if meta.hotkey_has_unrecognized_key && !guardrails.blocked_hotkeys.is_empty() {
+        return Some(unrecognized_hotkey_message());
+    }
+    if meta.has_newline {
+        match clamped_action {
+            DesktopAction::TypeText {
+                submit,
+                newline_mode,
+                method,
+                restore_clipboard,
+                ..
+            } => {
+                let newline_probe = DesktopAction::TypeText {
+                    text: "\n".to_string(),
+                    submit: *submit,
+                    newline_mode: *newline_mode,
+                    method: *method,
+                    restore_clipboard: *restore_clipboard,
+                };
+                return check_action_guardrails(&newline_probe, Some(guardrails));
+            }
+            DesktopAction::TypeElement {
+                target,
+                clear_first,
+                submit,
+                newline_mode,
+                method,
+                restore_clipboard,
+                resolved_x,
+                resolved_y,
+                resolved_rect,
+                resolved_label,
+                resolved_is_password,
+                ..
+            } => {
+                let newline_probe = DesktopAction::TypeElement {
+                    target: target.clone(),
+                    text: "\n".to_string(),
+                    clear_first: *clear_first,
+                    submit: *submit,
+                    newline_mode: *newline_mode,
+                    method: *method,
+                    restore_clipboard: *restore_clipboard,
+                    resolved_x: *resolved_x,
+                    resolved_y: *resolved_y,
+                    resolved_rect: *resolved_rect,
+                    resolved_label: resolved_label.clone(),
+                    resolved_is_password: *resolved_is_password,
+                };
+                return check_action_guardrails(&newline_probe, Some(guardrails));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Prepares a sanitized, bounds-clamped Ghost Action Preview tuple `(action, meta, guardrail_violation)`
+/// from either an unsanitized full `DesktopAction` (`already_prepared_meta == None`) or an
+/// already-prepared `McpActivityRecord` preview (`already_prepared_meta == Some(...)`) without
+/// ever double-truncating display text.
+pub fn build_ghost_action_preview_parts(
+    action: Option<&DesktopAction>,
+    already_prepared_meta: Option<&ActionPreviewMeta>,
+    guardrails: &HostGuardrails,
+    remote_w: u32,
+    remote_h: u32,
+    unrecognized_hotkey_message: impl FnOnce() -> String,
+) -> (Option<DesktopAction>, ActionPreviewMeta, Option<String>) {
+    match (action, already_prepared_meta) {
+        (Some(act), Some(existing_meta)) => {
+            let clamped = act.clamp_to_desktop(remote_w, remote_h);
+            let violation = evaluate_preview_guardrails(
+                &clamped,
+                existing_meta,
+                guardrails,
+                unrecognized_hotkey_message,
+            );
+            (Some(clamped), existing_meta.clone(), violation)
+        }
+        (Some(act), None) => {
+            let clamped = act.clamp_to_desktop(remote_w, remote_h);
+            let violation = check_action_guardrails(&clamped, Some(guardrails));
+            let (sanitized, derived_meta) = clamped.prepare_for_preview();
+            (Some(sanitized), derived_meta, violation)
+        }
+        (None, existing_meta) => (None, existing_meta.cloned().unwrap_or_default(), None),
+    }
 }

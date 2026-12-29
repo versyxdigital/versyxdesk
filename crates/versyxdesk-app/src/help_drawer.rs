@@ -1179,6 +1179,64 @@ fn render_mcp_setup_tab(
                         ),
                 ),
         ))
+        // Subtle Mobile Companion Bridge note & quick link (keeps 127.0.0.1:4680 loopback-only)
+        .child(
+            div()
+                .w_full()
+                .p(px(12.))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(theme::bg_card())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.))
+                        .text_size(px(theme::TEXT_XS))
+                        .text_color(theme::text_muted())
+                        .child(t(lang, MsgKey::ModalCompanionStatusDesc).into_owned()),
+                )
+                .child(
+                    div()
+                        .id("help-mcp-open-companion")
+                        .flex_none()
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::bg_app())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_hover()))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_vault_modal(
+                                crate::state::VaultModalTab::MobileCompanion,
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            Icon::new(VersyxIcon::QrCode)
+                                .size(px(12.))
+                                .text_color(theme::text_secondary()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .child(t(lang, MsgKey::HelpMcpCompanionLink).into_owned()),
+                        ),
+                ),
+        )
         .into_any_element()
 }
 

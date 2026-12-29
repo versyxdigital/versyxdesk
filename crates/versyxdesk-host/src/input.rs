@@ -4,8 +4,9 @@ use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 use versyxdesk_core::desktop::direct_rdp::keysym_to_rdp_scancode;
 use versyxdesk_core::desktop::native_proto::{
-    NativePenEvent, NativePinchGestureEvent, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED,
-    PEN_PRESSURE_MAX, PEN_ROTATION_MAX, PEN_TILT_MAX, PenPhase, PinchPhase, PinchWheelAccumulator,
+    MAX_TOUCH_CONTACTS_PER_EVENT, NativePenEvent, NativePinchGestureEvent, PEN_FLAG_BARREL,
+    PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_PRESSURE_MAX, PEN_ROTATION_MAX, PEN_TILT_MAX,
+    PenPhase, PinchPhase, PinchWheelAccumulator, TOUCH_PRESSURE_MAX, TouchEventPayload, TouchPhase,
 };
 use versyxdesk_core::types::MonitorInfo;
 
@@ -40,7 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, PEN_FLAG_BARREL as WIN_PEN_FLAG_BARREL, PEN_FLAG_ERASER as WIN_PEN_FLAG_ERASER,
     PEN_FLAG_INVERTED as WIN_PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION,
     PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, TOUCH_MASK_CONTACTAREA, XBUTTON1, XBUTTON2,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_PRESSURE, XBUTTON1,
+    XBUTTON2,
 };
 
 const MAX_ACTIVE_KEYS: usize = 64;
@@ -568,6 +570,10 @@ enum InputCommand {
         monitor: MonitorInfo,
         event: NativePinchGestureEvent,
     },
+    Touch {
+        monitor: MonitorInfo,
+        event: TouchEventPayload,
+    },
     Key {
         keysym: u32,
         pressed: bool,
@@ -638,6 +644,9 @@ impl InputThreadHandle {
                         }
                         InputCommand::Pinch { monitor, event } => {
                             injector.inject_pinch(&monitor, event, on_secure_desktop);
+                        }
+                        InputCommand::Touch { monitor, event } => {
+                            injector.inject_touch(&monitor, event, on_secure_desktop);
                         }
                         InputCommand::Key { keysym, pressed } => {
                             // Real Ctrl+Alt+Del triggers Windows SAS (`SendSAS(FALSE)`) when running as SYSTEM!
@@ -713,6 +722,10 @@ impl InputThreadHandle {
         let _ = self.tx.try_send(InputCommand::Pinch { monitor, event });
     }
 
+    pub fn send_touch(&self, monitor: MonitorInfo, event: TouchEventPayload) {
+        let _ = self.tx.try_send(InputCommand::Touch { monitor, event });
+    }
+
     pub fn send_key(&self, keysym: u32, pressed: bool) {
         let _ = self.tx.try_send(InputCommand::Key { keysym, pressed });
     }
@@ -733,12 +746,18 @@ pub struct InputInjector {
     touch_pinch_state: TouchPinchState,
     touch_pinch_fallback_latched: bool,
     touch_device_retry_after: Option<Instant>,
+    multitouch_state: MultiTouchInjectionState,
+    multitouch_fallback_down: bool,
+    multitouch_stroke_mouse_fallback: bool,
+    multitouch_device_retry_after: Option<Instant>,
     pinch_wheel_acc: PinchWheelAccumulator,
     pinch_ctrl_held: bool,
     #[cfg(target_os = "windows")]
     pen_device: Option<SyntheticPointerDeviceGuard>,
     #[cfg(target_os = "windows")]
     touch_device: Option<SyntheticPointerDeviceGuard>,
+    #[cfg(target_os = "windows")]
+    multitouch_device: Option<SyntheticPointerDeviceGuard>,
 }
 
 impl InputInjector {
@@ -937,10 +956,35 @@ impl InputInjector {
         self.cancel_active_pen_and_pinch();
         self.pen_device_retry_after = None;
         self.touch_device_retry_after = None;
+        self.multitouch_device_retry_after = None;
         #[cfg(target_os = "windows")]
         {
             self.pen_device = None;
             self.touch_device = None;
+            self.multitouch_device = None;
+        }
+    }
+
+    /// Pure-Rust state update when clearing `multitouch_fallback_down`: returns `true` when host
+    /// `MOUSEEVENTF_LEFTUP` must be emitted because bit `0x01` was held by touch fallback.
+    fn take_multitouch_fallback_left_release(&mut self) -> bool {
+        if self.multitouch_fallback_down {
+            self.multitouch_fallback_down = false;
+            if (self.held_buttons & 0x01) != 0 {
+                self.held_buttons &= !0x01;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn release_multitouch_fallback_left_button(&mut self) {
+        if self.take_multitouch_fallback_left_release() {
+            #[cfg(target_os = "windows")]
+            {
+                let up = relative_mouse_action_to_win32(RelativeMouseAction::LeftUp);
+                send_win32_inputs(&[up]);
+            }
         }
     }
 
@@ -990,6 +1034,23 @@ impl InputInjector {
             let _ = step;
         }
         self.touch_pinch_fallback_latched = false;
+
+        let mt_frame = self.multitouch_state.release_all_frame();
+        if !mt_frame.is_empty() {
+            #[cfg(target_os = "windows")]
+            if let Some(ref dev) = self.multitouch_device {
+                let infos: Vec<POINTER_TYPE_INFO> = mt_frame
+                    .iter()
+                    .copied()
+                    .map(multitouch_entry_to_pointer_type_info)
+                    .collect();
+                let _ = unsafe { InjectSyntheticPointerInput(dev.0, &infos) };
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = mt_frame;
+        }
+        self.multitouch_stroke_mouse_fallback = false;
+        self.release_multitouch_fallback_left_button();
 
         self.release_pinch_virtual_ctrl();
         self.pinch_wheel_acc.reset();
@@ -1098,6 +1159,98 @@ impl InputInjector {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = (on_secure_desktop, steps);
+        }
+    }
+
+    /// Injects a mobile multi-touch contact frame (`0x3F TouchEvent`, 1..=10 contacts) via a
+    /// dedicated lazy `CreateSyntheticPointerDevice(PT_TOUCH, 10, POINTER_FEEDBACK_DEFAULT)`
+    /// device (kept separate from the 2-contact pinch device), with automatic primary-finger
+    /// mouse fallback on Secure Desktop (`Winlogon`) or when synthetic touch creation fails.
+    pub fn inject_touch(
+        &mut self,
+        monitor: &MonitorInfo,
+        event: TouchEventPayload,
+        on_secure_desktop: bool,
+    ) {
+        const RETRY_COOLDOWN: Duration = Duration::from_secs(2);
+
+        if !self.multitouch_state.is_active() && !self.multitouch_fallback_down {
+            self.multitouch_stroke_mouse_fallback = false;
+        }
+
+        let (frame, primary_fallback_pos) = self.multitouch_state.transition(monitor, &event);
+        if frame.is_empty() {
+            return;
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let retry_ok = self
+                .multitouch_device_retry_after
+                .is_none_or(|deadline| Instant::now() >= deadline);
+            if !on_secure_desktop && !self.multitouch_stroke_mouse_fallback && retry_ok {
+                if self.multitouch_device.is_none() {
+                    match unsafe {
+                        CreateSyntheticPointerDevice(
+                            PT_TOUCH,
+                            MAX_TOUCH_CONTACTS_PER_EVENT as u32,
+                            POINTER_FEEDBACK_DEFAULT,
+                        )
+                    } {
+                        Ok(h) => {
+                            self.multitouch_device = Some(SyntheticPointerDeviceGuard(h));
+                            self.multitouch_device_retry_after = None;
+                        }
+                        Err(err) => {
+                            self.multitouch_device_retry_after =
+                                Some(Instant::now() + RETRY_COOLDOWN);
+                            tracing::debug!(
+                                "CreateSyntheticPointerDevice(PT_TOUCH, 10) unavailable ({err}); using primary-finger mouse fallback"
+                            );
+                        }
+                    }
+                }
+                if let Some(ref dev) = self.multitouch_device {
+                    let infos: Vec<POINTER_TYPE_INFO> = frame
+                        .iter()
+                        .copied()
+                        .map(multitouch_entry_to_pointer_type_info)
+                        .collect();
+                    if unsafe { InjectSyntheticPointerInput(dev.0, &infos) }.is_ok() {
+                        self.release_multitouch_fallback_left_button();
+                        return;
+                    }
+                    tracing::debug!(
+                        "InjectSyntheticPointerInput(PT_TOUCH, multi) failed; falling back to mouse"
+                    );
+                    self.multitouch_device = None;
+                    self.multitouch_device_retry_after = Some(Instant::now() + RETRY_COOLDOWN);
+                }
+            }
+
+            // Graceful primary-finger mouse fallback on Secure Desktop (`Winlogon`) or when
+            // synthetic touch is unavailable. Latch for the remainder of the active touch gesture
+            // so secondary fingers never inject illegal mid-gesture `UPDATE|INCONTACT` frames.
+            let want_down = self.multitouch_state.is_active();
+            self.multitouch_stroke_mouse_fallback = want_down;
+            if let Some((lx, ly)) = primary_fallback_pos {
+                if want_down || self.multitouch_fallback_down {
+                    let mask = if want_down {
+                        (self.held_buttons & 0x07) | 0x01
+                    } else {
+                        self.held_buttons & 0x06
+                    };
+                    self.multitouch_fallback_down = want_down;
+                    self.inject_mouse(monitor, lx, ly, mask, 0, 0);
+                }
+            } else if !want_down {
+                self.release_multitouch_fallback_left_button();
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (on_secure_desktop, frame, primary_fallback_pos);
         }
     }
 
@@ -1645,6 +1798,335 @@ fn touch_pinch_step_to_pointer_type_infos(step: TouchPinchStep) -> [POINTER_TYPE
     [make(1, x1, y1, true), make(2, x2, y2, false)]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MultiTouchContactFlags {
+    Down,
+    Update,
+    Up,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MultiTouchFrameEntry {
+    pub pointer_id: u32,
+    pub gx: i32,
+    pub gy: i32,
+    pub contact_w: u16,
+    pub contact_h: u16,
+    pub pressure: u16,
+    pub flags: MultiTouchContactFlags,
+    pub primary: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveTouchContact {
+    pointer_id: u32,
+    gx: i32,
+    gy: i32,
+    lx: i32,
+    ly: i32,
+    contact_w: u16,
+    contact_h: u16,
+    pressure: u16,
+}
+
+/// Pure-Rust Win32 multi-touch contact state machine (`1..=10` simultaneous fingers).
+///
+/// Enforces Windows `InjectSyntheticPointerInput` invariants:
+/// - Maps arbitrary client `contact_id: u32` values into compact Win32 `pointerId` slots `1..=10`.
+/// - Deduplicates duplicate `contact_id` entries within a single wire packet.
+/// - Emits EVERY currently active contact in EVERY frame (unmentioned active contacts are carried
+///   forward as `UPDATE | INRANGE | INCONTACT`).
+/// - Prevents illegal duplicate `DOWN`, promotes unseen `Move` to `DOWN`, ignores orphan `Up`/`Cancel`,
+///   and reassigns `POINTER_FLAG_PRIMARY` cleanly when the primary finger lifts.
+#[derive(Debug, Default)]
+pub(crate) struct MultiTouchInjectionState {
+    contacts: HashMap<u32, ActiveTouchContact>,
+    used_pointer_ids: [bool; MAX_TOUCH_CONTACTS_PER_EVENT + 1],
+    primary_contact_id: Option<u32>,
+}
+
+impl MultiTouchInjectionState {
+    pub fn is_active(&self) -> bool {
+        !self.contacts.is_empty()
+    }
+
+    fn alloc_pointer_id(&mut self) -> Option<u32> {
+        for (pid, used) in self.used_pointer_ids.iter_mut().enumerate().skip(1) {
+            if !*used {
+                *used = true;
+                return Some(pid as u32);
+            }
+        }
+        None
+    }
+
+    fn free_pointer_id(&mut self, pid: u32) {
+        let idx = pid as usize;
+        if (1..=MAX_TOUCH_CONTACTS_PER_EVENT).contains(&idx) {
+            self.used_pointer_ids[idx] = false;
+        }
+    }
+
+    /// Processes one `TouchEventPayload` and returns:
+    /// 1. The full synchronized Win32 `POINTER_TYPE_INFO` frame (sorted by `pointer_id`), and
+    /// 2. The primary finger's monitor-local `(lx, ly)` position (when updated or lifted) for
+    ///    Secure Desktop / unsupported-OS mouse fallback.
+    pub fn transition(
+        &mut self,
+        monitor: &MonitorInfo,
+        event: &TouchEventPayload,
+    ) -> (Vec<MultiTouchFrameEntry>, Option<(i32, i32)>) {
+        if event.contacts.is_empty() {
+            return (Vec::new(), None);
+        }
+
+        let max_x = monitor.width.saturating_sub(1) as i32;
+        let max_y = monitor.height.saturating_sub(1) as i32;
+
+        // Deduplicate duplicate `contact_id` entries within one packet (last entry wins) and
+        // sanitize each contact so `InjectSyntheticPointerInput` never sees duplicate `pointerId`s.
+        let mut deduped: Vec<versyxdesk_core::desktop::native_proto::TouchContact> =
+            Vec::with_capacity(event.contacts.len().min(MAX_TOUCH_CONTACTS_PER_EVENT));
+        for raw_c in event.contacts.iter().copied().take(MAX_TOUCH_CONTACTS_PER_EVENT) {
+            let c = raw_c.sanitized();
+            if let Some(pos) = deduped.iter().position(|e| e.contact_id == c.contact_id) {
+                deduped[pos] = c;
+            } else {
+                deduped.push(c);
+            }
+        }
+
+        let mut mentioned: HashMap<u32, MultiTouchContactFlags> =
+            HashMap::with_capacity(deduped.len());
+        let mut to_remove: Vec<u32> = Vec::new();
+        let mut primary_pos: Option<(i32, i32)> = None;
+
+        for c in deduped {
+            let lx = c.x.clamp(0, max_x);
+            let ly = c.y.clamp(0, max_y);
+            let gx = monitor.x.saturating_add(lx);
+            let gy = monitor.y.saturating_add(ly);
+            let cw = c.contact_width.max(4);
+            let ch = c.contact_height.max(4);
+            let pressure = c.pressure.min(TOUCH_PRESSURE_MAX);
+
+            match c.phase {
+                TouchPhase::Down => {
+                    if let Some(existing) = self.contacts.get_mut(&c.contact_id) {
+                        existing.gx = gx;
+                        existing.gy = gy;
+                        existing.lx = lx;
+                        existing.ly = ly;
+                        existing.contact_w = cw;
+                        existing.contact_h = ch;
+                        existing.pressure = pressure;
+                        mentioned.insert(c.contact_id, MultiTouchContactFlags::Update);
+                    } else if let Some(pid) = self.alloc_pointer_id() {
+                        if self.primary_contact_id.is_none() {
+                            self.primary_contact_id = Some(c.contact_id);
+                        }
+                        self.contacts.insert(
+                            c.contact_id,
+                            ActiveTouchContact {
+                                pointer_id: pid,
+                                gx,
+                                gy,
+                                lx,
+                                ly,
+                                contact_w: cw,
+                                contact_h: ch,
+                                pressure,
+                            },
+                        );
+                        mentioned.insert(c.contact_id, MultiTouchContactFlags::Down);
+                    }
+                }
+                TouchPhase::Move => {
+                    if let Some(existing) = self.contacts.get_mut(&c.contact_id) {
+                        existing.gx = gx;
+                        existing.gy = gy;
+                        existing.lx = lx;
+                        existing.ly = ly;
+                        existing.contact_w = cw;
+                        existing.contact_h = ch;
+                        existing.pressure = pressure;
+                        mentioned.insert(c.contact_id, MultiTouchContactFlags::Update);
+                    } else if let Some(pid) = self.alloc_pointer_id() {
+                        if self.primary_contact_id.is_none() {
+                            self.primary_contact_id = Some(c.contact_id);
+                        }
+                        self.contacts.insert(
+                            c.contact_id,
+                            ActiveTouchContact {
+                                pointer_id: pid,
+                                gx,
+                                gy,
+                                lx,
+                                ly,
+                                contact_w: cw,
+                                contact_h: ch,
+                                pressure,
+                            },
+                        );
+                        mentioned.insert(c.contact_id, MultiTouchContactFlags::Down);
+                    }
+                }
+                TouchPhase::Up | TouchPhase::Cancel => {
+                    if let Some(existing) = self.contacts.get_mut(&c.contact_id) {
+                        existing.gx = gx;
+                        existing.gy = gy;
+                        existing.lx = lx;
+                        existing.ly = ly;
+                        existing.contact_w = cw;
+                        existing.contact_h = ch;
+                        existing.pressure = 0;
+                        mentioned.insert(
+                            c.contact_id,
+                            if c.phase == TouchPhase::Cancel {
+                                MultiTouchContactFlags::Cancel
+                            } else {
+                                MultiTouchContactFlags::Up
+                            },
+                        );
+                        to_remove.push(c.contact_id);
+                    }
+                }
+            }
+        }
+
+        if mentioned.is_empty() {
+            return (Vec::new(), None);
+        }
+
+        if let Some(prim_id) = self.primary_contact_id
+            && let Some(c) = self.contacts.get(&prim_id)
+        {
+            primary_pos = Some((c.lx, c.ly));
+        }
+
+        // Emit EVERY active contact (both mentioned and unmentioned active contacts).
+        let mut frame: Vec<MultiTouchFrameEntry> = Vec::with_capacity(self.contacts.len());
+        for (&cid, contact) in &self.contacts {
+            let flags = mentioned
+                .get(&cid)
+                .copied()
+                .unwrap_or(MultiTouchContactFlags::Update);
+            frame.push(MultiTouchFrameEntry {
+                pointer_id: contact.pointer_id,
+                gx: contact.gx,
+                gy: contact.gy,
+                contact_w: contact.contact_w,
+                contact_h: contact.contact_h,
+                pressure: contact.pressure,
+                flags,
+                primary: self.primary_contact_id == Some(cid),
+            });
+        }
+        frame.sort_by_key(|e| e.pointer_id);
+
+        // Remove lifted/canceled contacts and reassign primary if needed.
+        for cid in to_remove {
+            if let Some(removed) = self.contacts.remove(&cid) {
+                self.free_pointer_id(removed.pointer_id);
+            }
+            if self.primary_contact_id == Some(cid) {
+                self.primary_contact_id = None;
+            }
+        }
+        if self.primary_contact_id.is_none() && !self.contacts.is_empty() {
+            self.primary_contact_id = self
+                .contacts
+                .iter()
+                .min_by_key(|(_, c)| c.pointer_id)
+                .map(|(&cid, _)| cid);
+        }
+
+        (frame, primary_pos)
+    }
+
+    /// Emits `Cancel` (`POINTER_FLAG_UP | POINTER_FLAG_CANCELED`) for every active contact and
+    /// resets the multi-touch table cleanly (called on disconnect, input lock, or desktop switch).
+    pub fn release_all_frame(&mut self) -> Vec<MultiTouchFrameEntry> {
+        if self.contacts.is_empty() {
+            return Vec::new();
+        }
+        let mut frame: Vec<MultiTouchFrameEntry> = self
+            .contacts
+            .iter()
+            .map(|(&cid, contact)| MultiTouchFrameEntry {
+                pointer_id: contact.pointer_id,
+                gx: contact.gx,
+                gy: contact.gy,
+                contact_w: contact.contact_w,
+                contact_h: contact.contact_h,
+                pressure: 0,
+                flags: MultiTouchContactFlags::Cancel,
+                primary: self.primary_contact_id == Some(cid),
+            })
+            .collect();
+        frame.sort_by_key(|e| e.pointer_id);
+        self.contacts.clear();
+        self.used_pointer_ids = [false; MAX_TOUCH_CONTACTS_PER_EVENT + 1];
+        self.primary_contact_id = None;
+        frame
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn multitouch_entry_to_pointer_type_info(entry: MultiTouchFrameEntry) -> POINTER_TYPE_INFO {
+    let base_flags: POINTER_FLAGS = match entry.flags {
+        MultiTouchContactFlags::Down => {
+            POINTER_FLAG_DOWN
+                | POINTER_FLAG_INRANGE
+                | POINTER_FLAG_INCONTACT
+                | POINTER_FLAG_CONFIDENCE
+        }
+        MultiTouchContactFlags::Update => {
+            POINTER_FLAG_UPDATE
+                | POINTER_FLAG_INRANGE
+                | POINTER_FLAG_INCONTACT
+                | POINTER_FLAG_CONFIDENCE
+        }
+        MultiTouchContactFlags::Up => POINTER_FLAG_UP,
+        MultiTouchContactFlags::Cancel => POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
+    };
+    let half_w = i32::from(entry.contact_w / 2).max(2);
+    let half_h = i32::from(entry.contact_h / 2).max(2);
+    let mut info = POINTER_TYPE_INFO {
+        r#type: PT_TOUCH,
+        Anonymous: POINTER_TYPE_INFO_0::default(),
+    };
+    info.Anonymous.touchInfo = POINTER_TOUCH_INFO {
+        pointerInfo: POINTER_INFO {
+            pointerType: PT_TOUCH,
+            pointerId: entry.pointer_id,
+            pointerFlags: if entry.primary {
+                base_flags | POINTER_FLAG_PRIMARY
+            } else {
+                base_flags
+            },
+            ptPixelLocation: POINT {
+                x: entry.gx,
+                y: entry.gy,
+            },
+            ..Default::default()
+        },
+        touchFlags: 0,
+        touchMask: TOUCH_MASK_CONTACTAREA | TOUCH_MASK_PRESSURE,
+        rcContact: RECT {
+            left: entry.gx.saturating_sub(half_w),
+            top: entry.gy.saturating_sub(half_h),
+            right: entry.gx.saturating_add(half_w),
+            bottom: entry.gy.saturating_add(half_h),
+        },
+        rcContactRaw: RECT::default(),
+        orientation: 90,
+        pressure: u32::from(entry.pressure.min(TOUCH_PRESSURE_MAX)),
+    };
+    info
+}
+
 #[cfg(target_os = "windows")]
 fn send_win32_inputs(inputs: &[INPUT]) {
     if inputs.is_empty() {
@@ -1974,5 +2456,164 @@ mod tests {
         assert_eq!(inj.held_buttons, 0x04, "only left bit 0x01 cleared");
         // Calling a second time is an idempotent no-op.
         assert!(!inj.take_pen_fallback_left_release());
+    }
+
+    #[test]
+    fn multitouch_state_enforces_active_set_primary_reassignment_and_release() {
+        use versyxdesk_core::desktop::native_proto::TouchContact;
+
+        let mon = MonitorInfo {
+            index: 0,
+            name: "DISPLAY1".into(),
+            width: 1920,
+            height: 1080,
+            x: -1920,
+            y: 100,
+            primary: false,
+            hdr: false,
+        };
+        let mut st = MultiTouchInjectionState::default();
+
+        // Orphan Up/Cancel while idle emit nothing.
+        let (empty_up, _) = st.transition(
+            &mon,
+            &TouchEventPayload {
+                monitor_index: 0,
+                contacts: vec![TouchContact {
+                    contact_id: 99,
+                    phase: TouchPhase::Up,
+                    flags: 0,
+                    x: 100,
+                    y: 100,
+                    contact_width: 24,
+                    contact_height: 24,
+                    pressure: 0,
+                }],
+            },
+        );
+        assert!(empty_up.is_empty());
+        assert!(!st.is_active());
+
+        // Finger A (id=100) Down + Finger B (id=200) Move (promoted to Down).
+        let (f1, prim1) = st.transition(
+            &mon,
+            &TouchEventPayload {
+                monitor_index: 0,
+                contacts: vec![
+                    TouchContact {
+                        contact_id: 100,
+                        phase: TouchPhase::Down,
+                        flags: 0,
+                        x: 500,
+                        y: 400,
+                        contact_width: 30,
+                        contact_height: 30,
+                        pressure: 600,
+                    },
+                    TouchContact {
+                        contact_id: 200,
+                        phase: TouchPhase::Move,
+                        flags: 0,
+                        x: 800,
+                        y: 400,
+                        contact_width: 28,
+                        contact_height: 28,
+                        pressure: 500,
+                    },
+                ],
+            },
+        );
+        assert_eq!(f1.len(), 2);
+        assert_eq!(f1[0].pointer_id, 1);
+        assert_eq!(f1[0].flags, MultiTouchContactFlags::Down);
+        assert!(f1[0].primary);
+        assert_eq!((f1[0].gx, f1[0].gy), (-1420, 500));
+        assert_eq!(f1[1].pointer_id, 2);
+        assert_eq!(f1[1].flags, MultiTouchContactFlags::Down);
+        assert!(!f1[1].primary);
+        assert_eq!(prim1, Some((500, 400)));
+
+        // Only Finger B moves -> frame MUST still carry Finger A as Update (Windows full active-set invariant).
+        let (f2, _) = st.transition(
+            &mon,
+            &TouchEventPayload {
+                monitor_index: 0,
+                contacts: vec![TouchContact {
+                    contact_id: 200,
+                    phase: TouchPhase::Move,
+                    flags: 0,
+                    x: 820,
+                    y: 410,
+                    contact_width: 28,
+                    contact_height: 28,
+                    pressure: 520,
+                }],
+            },
+        );
+        assert_eq!(f2.len(), 2);
+        assert_eq!(f2[0].pointer_id, 1);
+        assert_eq!(f2[0].flags, MultiTouchContactFlags::Update);
+        assert!(f2[0].primary);
+        assert_eq!(f2[1].pointer_id, 2);
+        assert_eq!(f2[1].flags, MultiTouchContactFlags::Update);
+        assert_eq!((f2[1].gx, f2[1].gy), (-1100, 510));
+
+        // Duplicate Down for Finger A downgrades to Update, and duplicate contact_id in same packet deduplicates.
+        let (f3, _) = st.transition(
+            &mon,
+            &TouchEventPayload {
+                monitor_index: 0,
+                contacts: vec![
+                    TouchContact {
+                        contact_id: 100,
+                        phase: TouchPhase::Down,
+                        flags: 0,
+                        x: 510,
+                        y: 400,
+                        contact_width: 30,
+                        contact_height: 30,
+                        pressure: 610,
+                    },
+                    TouchContact {
+                        contact_id: 100,
+                        phase: TouchPhase::Up,
+                        flags: 0,
+                        x: 515,
+                        y: 405,
+                        contact_width: 30,
+                        contact_height: 30,
+                        pressure: 0,
+                    },
+                ],
+            },
+        );
+        assert_eq!(f3.len(), 2);
+        assert_eq!(f3[0].pointer_id, 1);
+        assert_eq!(f3[0].flags, MultiTouchContactFlags::Up);
+        assert!(f3[0].primary);
+        assert_eq!(f3[1].pointer_id, 2);
+        assert_eq!(f3[1].flags, MultiTouchContactFlags::Update);
+
+        // Finger B is now promoted to primary; release_all_frame cancels it cleanly.
+        let rel = st.release_all_frame();
+        assert_eq!(rel.len(), 1);
+        assert_eq!(rel[0].pointer_id, 2);
+        assert_eq!(rel[0].flags, MultiTouchContactFlags::Cancel);
+        assert!(rel[0].primary);
+        assert!(!st.is_active());
+        assert!(st.release_all_frame().is_empty());
+    }
+
+    #[test]
+    fn multitouch_fallback_release_clears_only_held_left_button() {
+        let mut inj = InputInjector {
+            held_buttons: 0x05,
+            multitouch_fallback_down: true,
+            ..Default::default()
+        };
+        assert!(inj.take_multitouch_fallback_left_release());
+        assert!(!inj.multitouch_fallback_down);
+        assert_eq!(inj.held_buttons, 0x04);
+        assert!(!inj.take_multitouch_fallback_left_release());
     }
 }

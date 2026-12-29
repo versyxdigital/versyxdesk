@@ -40,6 +40,7 @@ const MAXIMIZE_2_SVG: &[u8] = include_bytes!("../assets/icons/maximize-2.svg");
 const MINIMIZE_2_SVG: &[u8] = include_bytes!("../assets/icons/minimize-2.svg");
 const WIFI_OFF_SVG: &[u8] = include_bytes!("../assets/icons/wifi-off.svg");
 const CIRCLE_STOP_SVG: &[u8] = include_bytes!("../assets/icons/circle-stop.svg");
+const QR_CODE_SVG: &[u8] = include_bytes!("../assets/icons/qr-code.svg");
 
 const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/circle-help.svg", CIRCLE_HELP_SVG),
@@ -80,6 +81,7 @@ const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/minimize-2.svg", MINIMIZE_2_SVG),
     ("icons/wifi-off.svg", WIFI_OFF_SVG),
     ("icons/circle-stop.svg", CIRCLE_STOP_SVG),
+    ("icons/qr-code.svg", QR_CODE_SVG),
 ];
 
 /// Composite GPUI asset source serving VersyxDesk's bundled Lucide SVG icons
@@ -151,6 +153,7 @@ pub enum VersyxIcon {
     Minimize2,
     WifiOff,
     CircleStop,
+    QrCode,
 }
 
 impl IconNamed for VersyxIcon {
@@ -194,6 +197,7 @@ impl IconNamed for VersyxIcon {
             Self::Minimize2 => "icons/minimize-2.svg".into(),
             Self::WifiOff => "icons/wifi-off.svg".into(),
             Self::CircleStop => "icons/circle-stop.svg".into(),
+            Self::QrCode => "icons/qr-code.svg".into(),
         }
     }
 }
@@ -243,6 +247,7 @@ mod tests {
             (VersyxIcon::Minimize2, "icons/minimize-2.svg"),
             (VersyxIcon::WifiOff, "icons/wifi-off.svg"),
             (VersyxIcon::CircleStop, "icons/circle-stop.svg"),
+            (VersyxIcon::QrCode, "icons/qr-code.svg"),
         ];
 
         for (icon, expected_path) in icons {

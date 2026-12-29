@@ -204,7 +204,9 @@ pub fn client_outbound_lane_for_message(msg: &NativeMessage) -> Option<QuicLaneI
         | NativeMessage::PenEvent(_)
         | NativeMessage::PinchGestureEvent(_)
         | NativeMessage::KeyEvent { .. }
-        | NativeMessage::AnnotationEvent(_) => Some(QuicLaneId::Input),
+        | NativeMessage::AnnotationEvent(_)
+        | NativeMessage::TouchEvent(_)
+        | NativeMessage::GamepadEvent(_) => Some(QuicLaneId::Input),
 
         NativeMessage::ShellControl(_) | NativeMessage::ShellInput(_) => Some(QuicLaneId::Shell),
 
@@ -242,7 +244,8 @@ pub fn client_outbound_lane_for_message(msg: &NativeMessage) -> Option<QuicLaneI
         | NativeMessage::SupportChatEvent(_)
         | NativeMessage::ShellOutput(_)
         | NativeMessage::ShellEvent(_)
-        | NativeMessage::FileBrowserResponse(_) => None,
+        | NativeMessage::FileBrowserResponse(_)
+        | NativeMessage::GamepadStatus(_) => None,
     }
 }
 
@@ -284,7 +287,8 @@ pub fn host_outbound_lane_for_message(msg: &NativeMessage) -> Option<QuicLaneId>
         | NativeMessage::AnnotationStatus(_)
         | NativeMessage::SupportChatEvent(_)
         | NativeMessage::ShellEvent(ShellEventPayload::PolicyChanged { .. })
-        | NativeMessage::FileBrowserResponse(_) => Some(QuicLaneId::Control),
+        | NativeMessage::FileBrowserResponse(_)
+        | NativeMessage::GamepadStatus(_) => Some(QuicLaneId::Control),
 
         NativeMessage::FileTransferEvent(ev)
             if ev.direction == FileTransferDirection::Download
@@ -341,7 +345,9 @@ pub fn host_outbound_lane_for_message(msg: &NativeMessage) -> Option<QuicLaneId>
         | NativeMessage::SupportChatMessage(_)
         | NativeMessage::ShellControl(_)
         | NativeMessage::ShellInput(_)
-        | NativeMessage::FileBrowserRequest(_) => None,
+        | NativeMessage::FileBrowserRequest(_)
+        | NativeMessage::TouchEvent(_)
+        | NativeMessage::GamepadEvent(_) => None,
     }
 }
 
@@ -520,6 +526,7 @@ pub fn build_quic_server_config_with_mtu_cap(
     key_der: Vec<u8>,
     mtu_upper_bound: Option<u16>,
 ) -> Result<quinn::ServerConfig, String> {
+    crate::ensure_rustls_crypto_provider();
     let tls_cfg = build_server_tls_config_with_alpn(cert_der, key_der, &[QUIC_ALPN])?;
     let crypto = QuicServerConfig::try_from(tls_cfg)
         .map_err(|e| format!("Failed creating QUIC server crypto config: {e}"))?;
@@ -542,6 +549,7 @@ pub fn build_quic_client_config() -> Result<quinn::ClientConfig, String> {
 pub fn build_quic_client_config_with_mtu_cap(
     mtu_upper_bound: Option<u16>,
 ) -> Result<quinn::ClientConfig, String> {
+    crate::ensure_rustls_crypto_provider();
     let tls_cfg = build_client_tls_config_with_alpn(&[QUIC_ALPN]);
     let crypto = QuicClientConfig::try_from(tls_cfg)
         .map_err(|e| format!("Failed creating QUIC client crypto config: {e}"))?;
@@ -744,8 +752,9 @@ mod tests {
     use super::*;
     use crate::desktop::native_proto::{
         AuthResultPayload, ClientAuthPayload, FileChunkPayload, FileTransferBeginPayload,
-        FileTransferDirection, NativeFrameUpdate, NativePenEvent, NativePinchGestureEvent,
-        PenPhase, PinchPhase, ServerHelloPayload, ShellControlPayload, ShellIoPayload,
+        FileTransferDirection, GamepadEventPayload, GamepadStatusPayload, NativeFrameUpdate,
+        NativePenEvent, NativePinchGestureEvent, PenPhase, PinchPhase, ServerHelloPayload,
+        ShellControlPayload, ShellIoPayload, TouchContact, TouchEventPayload, TouchPhase,
         compute_client_auth_hmac, compute_server_auth_hmac, load_or_generate_host_cert,
         read_native_message_with_limit, verify_client_auth_hmac, verify_server_auth_hmac,
         write_native_message,
@@ -878,6 +887,32 @@ mod tests {
                 }),
             ),
             (
+                QuicLaneId::Input,
+                NativeMessage::TouchEvent(TouchEventPayload {
+                    monitor_index: 0,
+                    contacts: vec![TouchContact {
+                        contact_id: 1,
+                        phase: TouchPhase::Down,
+                        flags: 0x03,
+                        x: 100,
+                        y: 200,
+                        contact_width: 12,
+                        contact_height: 12,
+                        pressure: 512,
+                    }],
+                }),
+            ),
+            (
+                QuicLaneId::Input,
+                NativeMessage::GamepadEvent(GamepadEventPayload {
+                    slot: 0,
+                    connected: true,
+                    buttons: 0x1000,
+                    seq: 1,
+                    ..Default::default()
+                }),
+            ),
+            (
                 QuicLaneId::Shell,
                 NativeMessage::ShellControl(ShellControlPayload::Close { shell_id: 1 }),
             ),
@@ -944,6 +979,10 @@ mod tests {
 
         let host_msgs = vec![
             (QuicLaneId::Control, NativeMessage::Pong(1)),
+            (
+                QuicLaneId::Control,
+                NativeMessage::GamepadStatus(GamepadStatusPayload::default()),
+            ),
             (
                 QuicLaneId::Control,
                 NativeMessage::ShellEvent(ShellEventPayload::PolicyChanged {

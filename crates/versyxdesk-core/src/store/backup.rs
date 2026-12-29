@@ -213,6 +213,7 @@ fn sanitize_host_for_backup(mut host: HostConfig, include_host_secrets: bool) ->
         if let Some(ref mut ssh) = host.ssh_tunnel {
             ssh.password = None;
             ssh.key_passphrase = None;
+            ssh.private_key_pem = None;
         }
     } else {
         if let Some(ref pw) = host.password
@@ -235,6 +236,13 @@ fn sanitize_host_for_backup(mut host: HostConfig, include_host_secrets: bool) ->
                 .is_some_and(|p| p.is_empty() || is_any_sealed(p))
             {
                 ssh.key_passphrase = None;
+            }
+            if ssh.private_key_pem.as_deref().is_some_and(|p| {
+                p.is_empty()
+                    || is_any_sealed(p)
+                    || p.len() > crate::desktop::ssh_tunnel::MAX_SSH_PRIVATE_KEY_BYTES as usize
+            }) {
+                ssh.private_key_pem = None;
             }
         }
     }
@@ -290,6 +298,10 @@ fn sanitize_playbooks_for_backup(playbooks: Vec<Playbook>) -> Vec<Playbook> {
 }
 
 fn build_backup_payload(cfg: AppConfig, options: &BackupExportOptions) -> BackupPayloadV1 {
+    // Security invariant: `cfg.companion_bridge` (paired mobile device tokens, bind/port, and
+    // enablement) is intentionally NEVER exported into `.vxdbackup` archives. Companion tokens are
+    // bound to a specific desktop PC's TLS 1.3 certificate (`companion-cert.der`) and must never
+    // be copied across machines or silently open a network listener upon backup restore.
     let hosts: Vec<HostConfig> = cfg
         .hosts
         .into_iter()
@@ -444,6 +456,31 @@ pub fn write_backup_file_safe(path: &Path, bytes: &[u8]) -> Result<(), String> {
     atomic_write_bytes(path, bytes).map_err(|e| format!("Failed writing backup file: {e}"))
 }
 
+/// Pure in-memory decryption and dry-run validation of a `.vxdbackup` archive byte slice with zero
+/// `ConfigStore` / filesystem I/O (suitable for sandboxed mobile targets such as iOS & Android).
+/// Leaves `overlapping_host_ids` empty because no local desktop store is consulted.
+pub fn decrypt_and_preview_backup_stateless(
+    raw_bytes: &[u8],
+    passphrase: &str,
+) -> Result<DecryptedBackup, String> {
+    if raw_bytes.is_empty() {
+        return Err("Backup file is empty.".into());
+    }
+    if raw_bytes.len() as u64 > MAX_BACKUP_FILE_BYTES {
+        return Err(format!(
+            "Backup archive exceeds maximum supported size of {} MiB.",
+            MAX_BACKUP_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    if passphrase.is_empty() {
+        return Err("Enter the backup passphrase to decrypt this archive.".into());
+    }
+
+    let envelope: EncryptedBackupEnvelope = serde_json::from_slice(raw_bytes)
+        .map_err(|e| format!("Not a valid .vxdbackup file: {e}"))?;
+    decrypt_and_preview_envelope_inner(&envelope, passphrase, None)
+}
+
 /// Decrypts and validates a `.vxdbackup` archive byte slice (from local file disk read) without
 /// mutating `ConfigStore`, returning a structured dry-run preview alongside the validated payload.
 pub fn decrypt_and_preview_backup(
@@ -469,7 +506,7 @@ pub fn decrypt_and_preview_backup(
 
     let envelope: EncryptedBackupEnvelope = serde_json::from_slice(raw_bytes)
         .map_err(|e| format!("Not a valid .vxdbackup file: {e}"))?;
-    decrypt_and_preview_envelope(store, &envelope, passphrase)
+    decrypt_and_preview_envelope_inner(&envelope, passphrase, Some(store))
 }
 
 /// Decrypts and validates an already-parsed [`EncryptedBackupEnvelope`] without mutating
@@ -483,6 +520,14 @@ pub fn decrypt_and_preview_envelope(
     if store.is_vault_locked() {
         return Err("Unlock the Security Vault before restoring a backup.".into());
     }
+    decrypt_and_preview_envelope_inner(envelope, passphrase, Some(store))
+}
+
+fn decrypt_and_preview_envelope_inner(
+    envelope: &EncryptedBackupEnvelope,
+    passphrase: &str,
+    store: Option<&ConfigStore>,
+) -> Result<DecryptedBackup, String> {
     if passphrase.is_empty() {
         return Err("Enter the backup passphrase to decrypt this archive.".into());
     }
@@ -649,6 +694,13 @@ pub fn decrypt_and_preview_envelope(
             {
                 ssh.key_passphrase = None;
             }
+            if ssh.private_key_pem.as_deref().is_some_and(|p| {
+                p.is_empty()
+                    || is_any_sealed(p)
+                    || p.len() > crate::desktop::ssh_tunnel::MAX_SSH_PRIVATE_KEY_BYTES as usize
+            }) {
+                ssh.private_key_pem = None;
+            }
         }
         clean_hosts.push(h);
         if clean_hosts.len() >= MAX_BACKUP_HOSTS {
@@ -668,18 +720,23 @@ pub fn decrypt_and_preview_envelope(
     }
     payload.playbooks = sanitize_playbooks_for_backup(payload.playbooks);
 
-    let existing_ids: HashSet<String> = store
-        .list_hosts()
-        .into_iter()
-        .filter(|h| h.id != SANDBOX_HOST_ID)
-        .map(|h| h.id)
-        .collect();
-    let overlapping_host_ids: Vec<String> = payload
-        .hosts
-        .iter()
-        .filter(|h| existing_ids.contains(&h.id))
-        .map(|h| h.id.clone())
-        .collect();
+    let overlapping_host_ids: Vec<String> = match store {
+        Some(store) => {
+            let existing_ids: HashSet<String> = store
+                .list_hosts()
+                .into_iter()
+                .filter(|h| h.id != SANDBOX_HOST_ID)
+                .map(|h| h.id)
+                .collect();
+            payload
+                .hosts
+                .iter()
+                .filter(|h| existing_ids.contains(&h.id))
+                .map(|h| h.id.clone())
+                .collect()
+        }
+        None => Vec::new(),
+    };
     let hosts_with_secrets = payload
         .hosts
         .iter()
@@ -688,6 +745,7 @@ pub fn decrypt_and_preview_envelope(
                 || h.ssh_tunnel.as_ref().is_some_and(|s| {
                     s.password.as_deref().is_some_and(|p| !p.is_empty())
                         || s.key_passphrase.as_deref().is_some_and(|p| !p.is_empty())
+                        || s.private_key_pem.as_deref().is_some_and(|p| !p.is_empty())
                 })
         })
         .count();
@@ -1213,6 +1271,87 @@ mod tests {
             serde_json::from_value(pre_m16_json).expect("pre-M16 backup payload compat");
         assert_eq!(legacy_parsed.hosts[0].transport_mode, None);
         assert_eq!(legacy_parsed.hosts[0].rdp_drive_redirection, None);
+
+        // 5. Oversized ssh_tunnel.private_key_pem (> 1 MiB) is dropped in preview AND apply_backup
+        let mut oversized_host = quic_full.clone();
+        oversized_host.id = "oversized-ssh-pem-host".into();
+        oversized_host.ssh_tunnel = Some(crate::types::SshTunnelConfig {
+            enabled: true,
+            jump_host: "198.51.100.33".into(),
+            jump_port: 22,
+            username: "ops".into(),
+            auth_method: crate::types::SshAuthMethod::PrivateKey,
+            private_key_path: None,
+            private_key_pem: Some(
+                "Z".repeat(crate::desktop::ssh_tunnel::MAX_SSH_PRIVATE_KEY_BYTES as usize + 1),
+            ),
+            key_passphrase: None,
+            password: None,
+            pinned_host_key_sha256: None,
+            use_known_hosts: false,
+        });
+        let oversized_payload = BackupPayloadV1 {
+            include_host_secrets: true,
+            include_ai_providers: false,
+            include_playbooks: false,
+            include_preferences: false,
+            hosts: vec![oversized_host],
+            providers: None,
+            playbooks: Vec::new(),
+            agent_defaults: None,
+            ui: None,
+            updates: None,
+            key_deck: None,
+        };
+        let oversized_pt = serde_json::to_vec(&oversized_payload).unwrap();
+        let kdf2 = VaultKdfParams::generate_default();
+        let salt2 = kdf2.validate_and_decode_salt().unwrap();
+        let kek2 = derive_kek_argon2id(passphrase, &kdf2).unwrap();
+        let created_at2 = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let app_ver2 = crate::core_version().to_string();
+        let aad2 = build_backup_aad(BACKUP_VERSION, &kdf2, &salt2, &created_at2, &app_ver2);
+        let nonce2: [u8; 24] = rand::rng().random();
+        let ct2 = XChaCha20Poly1305::new((&*kek2).into())
+            .encrypt(
+                XNonce::from_slice(&nonce2),
+                Payload {
+                    msg: oversized_pt.as_slice(),
+                    aad: &aad2,
+                },
+            )
+            .unwrap();
+        let env2 = EncryptedBackupEnvelope {
+            format: BACKUP_FORMAT.into(),
+            version: BACKUP_VERSION,
+            created_at: created_at2,
+            app_version: app_ver2,
+            kdf: kdf2,
+            cipher: BACKUP_CIPHER.into(),
+            nonce_b64: STANDARD.encode(nonce2),
+            ciphertext_b64: STANDARD.encode(ct2),
+        };
+        let dec_oversized =
+            decrypt_and_preview_backup(&dst, &serde_json::to_vec(&env2).unwrap(), passphrase)
+                .expect("preview oversized pem backup");
+        assert!(
+            dec_oversized.payload.hosts[0]
+                .ssh_tunnel
+                .as_ref()
+                .unwrap()
+                .private_key_pem
+                .is_none()
+        );
+        dst.apply_backup(oversized_payload, BackupImportMode::Merge)
+            .expect("direct apply_backup strips oversized pem");
+        assert!(
+            dst.get_host("oversized-ssh-pem-host")
+                .unwrap()
+                .ssh_tunnel
+                .as_ref()
+                .unwrap()
+                .private_key_pem
+                .is_none()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

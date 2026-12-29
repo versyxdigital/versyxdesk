@@ -1509,85 +1509,10 @@ pub fn parse_strict_sequence_action(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SubmitKind {
-    TypeSubmit,
-    KeySubmit,
-    HotkeySubmit,
-}
+pub use crate::types::SubmitKind;
 
 pub fn classify_submit_action(action: &DesktopAction) -> Option<SubmitKind> {
-    match action {
-        DesktopAction::TypeText {
-            text,
-            submit,
-            newline_mode,
-            method,
-            ..
-        }
-        | DesktopAction::TypeElement {
-            text,
-            submit,
-            newline_mode,
-            method,
-            ..
-        } => {
-            if *submit == Some(true) {
-                return Some(SubmitKind::TypeSubmit);
-            }
-            let has_newline = text.contains('\n') || text.contains('\r');
-            if has_newline
-                && (*newline_mode == Some(NewlineMode::Enter)
-                    || *method == Some(TypeMethod::Paste))
-            {
-                return Some(SubmitKind::TypeSubmit);
-            }
-            None
-        }
-        DesktopAction::PressKey { key } => {
-            let k: String = key
-                .trim()
-                .to_lowercase()
-                .chars()
-                .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
-                .collect();
-            if k == "enter" || k == "return" {
-                Some(SubmitKind::KeySubmit)
-            } else {
-                None
-            }
-        }
-        DesktopAction::Hotkey { keys } => {
-            let normalized: Vec<String> = keys
-                .iter()
-                .map(|k| {
-                    k.trim()
-                        .to_lowercase()
-                        .chars()
-                        .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
-                        .collect()
-                })
-                .collect();
-            let has_enter = normalized.iter().any(|k| k == "enter" || k == "return");
-            if !has_enter {
-                return None;
-            }
-            let non_enter: Vec<&String> = normalized
-                .iter()
-                .filter(|k| k.as_str() != "enter" && k.as_str() != "return")
-                .collect();
-            let is_shift_only = !non_enter.is_empty()
-                && non_enter
-                    .iter()
-                    .all(|k| matches!(k.as_str(), "shift" | "shiftleft" | "shiftright"));
-            if is_shift_only {
-                None
-            } else {
-                Some(SubmitKind::HotkeySubmit)
-            }
-        }
-        _ => None,
-    }
+    crate::types::classify_submit_action(action)
 }
 
 pub fn parse_json_action_from_text(

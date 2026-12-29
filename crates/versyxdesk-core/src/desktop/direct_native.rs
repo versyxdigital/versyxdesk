@@ -4,21 +4,24 @@ use crate::desktop::native_proto::{
     ClientAuthPayload, DisplayModeOp, DisplayModeRequestPayload, DisplayModeResponsePayload,
     FileBrowserOp, FileBrowserRequestPayload, FileBrowserResponsePayload, FileChunkPayload,
     FileListRequestPayload, FileListResponsePayload, FileTransferBeginPayload,
-    FileTransferCancelPayload, FileTransferEventPayload, FrameDecodeScratch,
-    HeadlessDisplayStatus, HostInstallMode, HostTelemetryPayload, HostUpdateRequestPayload,
-    HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS,
-    MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH, MAX_NATIVE_PACKET_BYTES, MAX_PREAUTH_PACKET_BYTES,
-    MAX_SHELL_IO_BYTES, MAX_SUBSCRIBED_MONITORS, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION,
-    NativeClipboardImage, NativeMessage, NativePenEvent, NativePinchGestureEvent, PenPhase,
-    PinchPhase, PowerActionKind, PowerActionRequestPayload, PowerActionResultPayload,
-    PrivacyCurtainRequestPayload, PrivacyCurtainStatusPayload, RELATIVE_MOUSE_BUTTON_MASK,
-    RELATIVE_MOUSE_DELTA_MAX, RemoteCursorShape, RemoteShellKind, ShellControlPayload,
-    ShellEventPayload, ShellIoPayload, SubscribeMonitorsPayload, SupportChatEventPayload,
-    SupportChatMessagePayload, TokenRole, VideoCodecConfigPayload, VideoCodecMode,
-    VideoCodecStatusPayload, WindowControlRequestPayload, WindowControlResponsePayload,
-    apply_frame_update_to_rgba_with_scratch, build_client_tls_config, cert_sha256_bytes,
-    coalesce_pinch_scale_ppm, coalesce_relative_mouse_deltas, compute_client_auth_hmac,
-    decode_cursor_shape_update, read_native_message_or_eof_with_size,
+    FileTransferCancelPayload, FileTransferEventPayload, FrameDecodeScratch, GamepadEventPayload,
+    GamepadStatusKind, GamepadStatusPayload, HeadlessDisplayStatus, HostInstallMode,
+    HostTelemetryPayload, HostUpdateRequestPayload, HostUpdateStatusPayload,
+    MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS, MAX_NATIVE_FB_HEIGHT,
+    MAX_NATIVE_FB_WIDTH, MAX_NATIVE_MOVES_PER_FRAME, MAX_NATIVE_PACKET_BYTES,
+    MAX_NATIVE_TILES_PER_FRAME, MAX_PREAUTH_PACKET_BYTES, MAX_SHELL_IO_BYTES,
+    MAX_SUBSCRIBED_MONITORS, MoveRect, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION,
+    NativeClipboardImage, NativeFrameUpdate, NativeMessage, NativePenEvent,
+    NativePinchGestureEvent, PenPhase, PinchPhase, PowerActionKind, PowerActionRequestPayload,
+    PowerActionResultPayload, PrivacyCurtainRequestPayload, PrivacyCurtainStatusPayload,
+    RELATIVE_MOUSE_BUTTON_MASK, RELATIVE_MOUSE_DELTA_MAX, RemoteCursorShape, RemoteShellKind,
+    ShellControlPayload, ShellEventPayload, ShellIoPayload, SubscribeMonitorsPayload,
+    SupportChatEventPayload, SupportChatMessagePayload, TokenRole, TouchEventPayload,
+    VideoCodecConfigPayload, VideoCodecMode, VideoCodecStatusPayload, WindowControlRequestPayload,
+    WindowControlResponsePayload, apply_frame_update_to_rgba_with_scratch,
+    build_client_tls_config, cert_sha256_bytes, coalesce_pinch_scale_ppm,
+    coalesce_relative_mouse_deltas, compute_client_auth_hmac, decode_cursor_shape_update,
+    decode_dirty_tile_to_rgba, read_native_message_or_eof_with_size,
     read_native_message_with_limit, verify_server_auth_hmac, write_clipboard_image_set,
     write_native_message,
 };
@@ -255,6 +258,365 @@ impl ShellSinkSlot {
     }
 }
 
+/// Raw Annex-B H.264 / HEVC access unit delivered straight to an external hardware decoder
+/// (e.g. iOS VideoToolbox / Android MediaCodec) bypassing Windows Media Foundation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawVideoFrame {
+    pub monitor_index: u32,
+    pub codec: ActiveVideoCodec,
+    pub width: u32,
+    pub height: u32,
+    pub seq: u64,
+    pub is_keyframe: bool,
+    pub bitrate_kbps: u32,
+    pub annex_b: Vec<u8>,
+}
+
+/// Lock-minimal, connection-scoped sink delivering raw Annex-B `0x44 VideoFrame` access units
+/// to an external hardware decoder without dropping P-frames silently on full channels.
+#[derive(Clone, Default)]
+pub struct RawVideoSinkSlot {
+    inner: Arc<Mutex<Option<mpsc::Sender<RawVideoFrame>>>>,
+    conn_gate: Option<(Arc<AtomicU64>, u64)>,
+}
+
+impl RawVideoSinkSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_sender(tx: mpsc::Sender<RawVideoFrame>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Some(tx))),
+            conn_gate: None,
+        }
+    }
+
+    pub fn scoped(&self, active_conn_id: Arc<AtomicU64>, expected_conn_id: u64) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            conn_gate: Some((active_conn_id, expected_conn_id)),
+        }
+    }
+
+    pub fn attach(&self, tx: mpsc::Sender<RawVideoFrame>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = Some(tx);
+        }
+    }
+
+    pub fn detach(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Awaits bounded channel capacity to deliver `frame` (preserving H.264/HEVC P-frame DPB
+    /// continuity). Returns `false` if detached, superseded by a newer connection, or closed.
+    pub async fn send(&self, frame: RawVideoFrame) -> bool {
+        if let Some((ref active, expected)) = self.conn_gate
+            && active.load(Ordering::Acquire) != expected
+        {
+            return false;
+        }
+        let tx = self.inner.lock().ok().and_then(|guard| guard.clone());
+        match tx {
+            Some(tx) => tx.send(frame).await.is_ok(),
+            None => false,
+        }
+    }
+}
+
+/// Single decoded RGBA8888 dirty rectangle extracted from a `0x10 FrameUpdate` while external
+/// hardware video decoding is active (lossless RGB444 text refinement patch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedTilePatch {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Decoded dirty-rectangle overlay batch emitted to an external GPU compositor (Metal / Vulkan)
+/// while hardware H.264 / HEVC video decoding is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedTileOverlay {
+    pub monitor_index: u32,
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub seq: u64,
+    pub is_full_frame: bool,
+    pub moves: Vec<MoveRect>,
+    pub tiles: Vec<DecodedTilePatch>,
+}
+
+/// Lock-minimal, connection-scoped sink delivering decoded lossless tile overlays to an external
+/// GPU compositor during hardware video streaming.
+#[derive(Clone, Default)]
+pub struct TileOverlaySinkSlot {
+    inner: Arc<Mutex<Option<mpsc::Sender<DecodedTileOverlay>>>>,
+    conn_gate: Option<(Arc<AtomicU64>, u64)>,
+}
+
+impl TileOverlaySinkSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_sender(tx: mpsc::Sender<DecodedTileOverlay>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Some(tx))),
+            conn_gate: None,
+        }
+    }
+
+    pub fn scoped(&self, active_conn_id: Arc<AtomicU64>, expected_conn_id: u64) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            conn_gate: Some((active_conn_id, expected_conn_id)),
+        }
+    }
+
+    pub fn attach(&self, tx: mpsc::Sender<DecodedTileOverlay>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = Some(tx);
+        }
+    }
+
+    pub fn detach(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn try_push(&self, overlay: DecodedTileOverlay) -> bool {
+        if let Some((ref active, expected)) = self.conn_gate
+            && active.load(Ordering::Acquire) != expected
+        {
+            return false;
+        }
+        if let Ok(guard) = self.inner.lock()
+            && let Some(ref tx) = *guard
+        {
+            return tx.try_send(overlay).is_ok();
+        }
+        false
+    }
+
+    pub async fn send(&self, overlay: DecodedTileOverlay) -> bool {
+        if let Some((ref active, expected)) = self.conn_gate
+            && active.load(Ordering::Acquire) != expected
+        {
+            return false;
+        }
+        let tx = self.inner.lock().ok().and_then(|guard| guard.clone());
+        match tx {
+            Some(tx) => tx.send(overlay).await.is_ok(),
+            None => false,
+        }
+    }
+}
+
+/// Lock-minimal, connection-scoped sink for high-frequency `0x4C GamepadStatus` updates
+/// (including up to 30 Hz rumble haptic feedback) bypassing the 4-slot video UI event queue.
+#[derive(Clone, Default)]
+pub struct GamepadStatusSinkSlot {
+    inner: Arc<Mutex<Option<mpsc::Sender<GamepadStatusPayload>>>>,
+    conn_gate: Option<(Arc<AtomicU64>, u64)>,
+}
+
+impl GamepadStatusSinkSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_sender(tx: mpsc::Sender<GamepadStatusPayload>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Some(tx))),
+            conn_gate: None,
+        }
+    }
+
+    pub fn scoped(&self, active_conn_id: Arc<AtomicU64>, expected_conn_id: u64) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            conn_gate: Some((active_conn_id, expected_conn_id)),
+        }
+    }
+
+    pub fn attach(&self, tx: mpsc::Sender<GamepadStatusPayload>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = Some(tx);
+        }
+    }
+
+    pub fn detach(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn try_push(&self, status: GamepadStatusPayload) -> bool {
+        if let Some((ref active, expected)) = self.conn_gate
+            && active.load(Ordering::Acquire) != expected
+        {
+            return false;
+        }
+        if let Ok(guard) = self.inner.lock()
+            && let Some(ref tx) = *guard
+        {
+            return tx.try_send(status).is_ok();
+        }
+        false
+    }
+}
+
+/// Configures external hardware H.264 / HEVC video decoding (e.g. iOS VideoToolbox / Android
+/// MediaCodec) for [`connect_direct_native_with_options`], bypassing `MfVideoDecoder`.
+#[derive(Clone)]
+pub struct ExternalVideoConfig {
+    pub h264_capable: bool,
+    pub hevc_capable: bool,
+    pub multi_monitor_video_capable: bool,
+    pub raw_video_sink: RawVideoSinkSlot,
+    pub tile_overlay_sink: Option<TileOverlaySinkSlot>,
+}
+
+/// Extended client connection options for [`connect_direct_native_with_options`].
+/// `Default::default()` preserves 100% unchanged Windows desktop behavior.
+#[derive(Clone, Default)]
+pub struct NativeClientOptions {
+    /// Optional override for `ClientAuthPayload::client_name` (defaults to `"VersyxDesk"`).
+    pub client_name: Option<String>,
+    /// Optional external hardware video decoder & lossless tile overlay hooks (mobile FFI).
+    pub external_video: Option<ExternalVideoConfig>,
+    /// Optional dedicated high-rate sink for `0x4C GamepadStatus` (policy / slot / 30 Hz rumble).
+    pub gamepad_status_sink: Option<GamepadStatusSinkSlot>,
+    /// Advertise `0x3F TouchEvent` native multi-touch support in `ClientAuthPayload`.
+    pub touch_input_capable: bool,
+    /// Advertise `0x3E GamepadEvent` / `0x4C GamepadStatus` virtual controller support.
+    pub gamepad_capable: bool,
+    /// Advertise cellular-friendly ABR bounds (`0x34` / `0x45`) in `ClientAuthPayload`.
+    pub mobile_abr_capable: bool,
+    /// Optional initial `0x34 VideoCodecConfig` sent automatically post-auth when video is supported.
+    pub initial_video_config: Option<VideoCodecConfigPayload>,
+}
+
+/// Decodes a `0x10 NativeFrameUpdate` into standalone RGBA8888 dirty-rect patches suitable for
+/// direct GPU texture compositing over an external hardware video surface.
+pub fn decode_frame_update_to_tile_overlay(
+    update: &NativeFrameUpdate,
+) -> Result<DecodedTileOverlay, String> {
+    if update.width == 0
+        || update.height == 0
+        || update.width > MAX_NATIVE_FB_WIDTH
+        || update.height > MAX_NATIVE_FB_HEIGHT
+    {
+        return Err(format!(
+            "Invalid native framebuffer dimensions {}x{}",
+            update.width, update.height
+        ));
+    }
+    if update.moves.len() > MAX_NATIVE_MOVES_PER_FRAME {
+        return Err(format!(
+            "FrameUpdate move count {} exceeds limit {}",
+            update.moves.len(),
+            MAX_NATIVE_MOVES_PER_FRAME
+        ));
+    }
+    if update.tiles.len() > MAX_NATIVE_TILES_PER_FRAME {
+        return Err(format!(
+            "FrameUpdate tile count {} exceeds limit {}",
+            update.tiles.len(),
+            MAX_NATIVE_TILES_PER_FRAME
+        ));
+    }
+    let mut moves = Vec::with_capacity(update.moves.len());
+    for m in &update.moves {
+        if m.w == 0 || m.h == 0 || m.src_x < 0 || m.src_y < 0 || m.dst_x < 0 || m.dst_y < 0 {
+            continue;
+        }
+        let sx = m.src_x as u32;
+        let sy = m.src_y as u32;
+        let dx = m.dst_x as u32;
+        let dy = m.dst_y as u32;
+        if sx >= update.width
+            || sy >= update.height
+            || dx >= update.width
+            || dy >= update.height
+        {
+            continue;
+        }
+        let cw = m.w.min(update.width - sx).min(update.width - dx);
+        let ch = m.h.min(update.height - sy).min(update.height - dy);
+        if cw == 0 || ch == 0 || (sx == dx && sy == dy) {
+            continue;
+        }
+        moves.push(MoveRect {
+            src_x: m.src_x,
+            src_y: m.src_y,
+            dst_x: m.dst_x,
+            dst_y: m.dst_y,
+            w: cw,
+            h: ch,
+        });
+    }
+    let mut cumulative_decoded = 0usize;
+    let mut tiles = Vec::with_capacity(update.tiles.len());
+    for tile in &update.tiles {
+        if let Some((width, height, rgba)) =
+            decode_dirty_tile_to_rgba(tile, update.width, update.height, &mut cumulative_decoded)?
+        {
+            tiles.push(DecodedTilePatch {
+                x: tile.x,
+                y: tile.y,
+                width,
+                height,
+                rgba,
+            });
+        }
+    }
+    Ok(DecodedTileOverlay {
+        monitor_index: update.monitor_index,
+        frame_width: update.width,
+        frame_height: update.height,
+        seq: update.seq,
+        is_full_frame: is_full_screen_polish_update(update),
+        moves,
+        tiles,
+    })
+}
+
+fn sanitize_client_name_override(raw: Option<&str>) -> String {
+    let cleaned = raw
+        .map(|s| {
+            s.chars()
+                .filter(|c| {
+                    !c.is_control()
+                        && !matches!(
+                            c,
+                            '\u{061C}'
+                                | '\u{200E}'
+                                | '\u{200F}'
+                                | '\u{202A}'..='\u{202E}'
+                                | '\u{2066}'..='\u{2069}'
+                        )
+                })
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(64)
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    if cleaned.is_empty() {
+        "VersyxDesk".to_string()
+    } else {
+        cleaned
+    }
+}
+
 fn normalize_host_version(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .trim()
@@ -333,6 +695,11 @@ pub enum DirectNativeEvent {
         remote_shell_allowed: bool,
         file_browser_supported: bool,
         file_browser_allowed: bool,
+        touch_input_supported: bool,
+        gamepad_supported: bool,
+        gamepad_allowed: bool,
+        gamepad_driver_available: bool,
+        mobile_abr_supported: bool,
         active_transport: ActiveTransportKind,
     },
     Frame(Arc<RgbaFrame>),
@@ -374,6 +741,7 @@ pub enum DirectNativeEvent {
     },
     FileBrowserPolicy(bool),
     PowerActionsPolicy(bool),
+    GamepadStatus(GamepadStatusPayload),
     VideoCodecStatus(VideoCodecStatusPayload),
     DecoderDiag(String),
     Error(String),
@@ -434,6 +802,8 @@ enum NativeOutbound {
     WindowControlRequest(WindowControlRequestPayload),
     ShellControl(ShellControlPayload),
     FileBrowserRequest(FileBrowserRequestPayload),
+    TouchEvent(TouchEventPayload),
+    GamepadEvent(GamepadEventPayload),
     Close,
 }
 
@@ -588,6 +958,9 @@ pub struct DirectNativeHandle {
     support_chat_supported: Arc<AtomicBool>,
     remote_shell_supported: Arc<AtomicBool>,
     file_browser_supported: Arc<AtomicBool>,
+    touch_input_supported: Arc<AtomicBool>,
+    gamepad_supported: Arc<AtomicBool>,
+    mobile_abr_supported: Arc<AtomicBool>,
     next_ui_req_id: Arc<AtomicU64>,
     pending_ui_reqs: PendingUiReqMap,
     next_window_control_req_id: Arc<AtomicU64>,
@@ -708,6 +1081,48 @@ impl DirectNativeHandle {
         self.tx
             .send(NativeOutbound::PinchGesture(event.sanitized()))
             .is_ok()
+    }
+
+    pub fn touch_input_supported(&self) -> bool {
+        self.touch_input_supported.load(Ordering::Acquire)
+    }
+
+    pub fn gamepad_supported(&self) -> bool {
+        self.gamepad_supported.load(Ordering::Acquire)
+    }
+
+    pub fn mobile_abr_supported(&self) -> bool {
+        self.mobile_abr_supported.load(Ordering::Acquire)
+    }
+
+    /// Sends a native multi-touch frame (`0x3F TouchEvent`, strictly human-only).
+    /// Never transmits `0x3F` to legacy `<= v0.2.0` hosts (`!touch_input_supported`).
+    pub fn send_touch_event(&self, event: TouchEventPayload) -> Result<(), String> {
+        if !self.touch_input_supported.load(Ordering::Acquire) {
+            return Err(
+                "Remote host does not support native multi-touch input (upgrade VersyxDesk Host to v0.2.1+)."
+                    .into(),
+            );
+        }
+        let clean = event.validated()?;
+        self.tx
+            .send(NativeOutbound::TouchEvent(clean))
+            .map_err(|_| "Versyx Native connection is closed.".to_string())
+    }
+
+    /// Sends a virtual Xbox 360 gamepad report (`0x3E GamepadEvent`, opt-in Owner-only).
+    /// Never transmits `0x3E` to legacy `<= v0.2.0` or non-Owner connections (`!gamepad_supported`).
+    pub fn send_gamepad_event(&self, event: GamepadEventPayload) -> Result<(), String> {
+        if !self.gamepad_supported.load(Ordering::Acquire) {
+            return Err(
+                "Remote host does not support virtual gamepad forwarding (requires Owner token and VersyxDesk Host v0.2.1+)."
+                    .into(),
+            );
+        }
+        let clean = event.validated()?;
+        self.tx
+            .send(NativeOutbound::GamepadEvent(clean))
+            .map_err(|_| "Versyx Native connection is closed.".to_string())
     }
 
     /// Sends an attended support laser pointer or freehand annotation event (`0x39 AnnotationEvent`).
@@ -1375,6 +1790,26 @@ pub fn connect_direct_native_full(
     recording_tap: Option<RecordingTapSlot>,
     shell_sink: Option<ShellSinkSlot>,
 ) -> (DirectNativeHandle, mpsc::Receiver<DirectNativeEvent>) {
+    connect_direct_native_with_options(
+        host,
+        initial_audio_enabled,
+        audio_sink,
+        cursor_sink,
+        recording_tap,
+        shell_sink,
+        NativeClientOptions::default(),
+    )
+}
+
+pub fn connect_direct_native_with_options(
+    host: HostConfig,
+    initial_audio_enabled: bool,
+    audio_sink: Option<AudioSinkSlot>,
+    cursor_sink: Option<CursorSinkSlot>,
+    recording_tap: Option<RecordingTapSlot>,
+    shell_sink: Option<ShellSinkSlot>,
+    options: NativeClientOptions,
+) -> (DirectNativeHandle, mpsc::Receiver<DirectNativeEvent>) {
     let (ev_tx, ev_rx) = mpsc::channel(NATIVE_EVENT_CHANNEL_CAPACITY);
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (shell_in_tx, shell_in_rx) = mpsc::channel(CLIENT_SHELL_IN_QUEUE_CAPACITY);
@@ -1398,6 +1833,9 @@ pub fn connect_direct_native_full(
     let support_chat_supported = Arc::new(AtomicBool::new(false));
     let remote_shell_supported = Arc::new(AtomicBool::new(false));
     let file_browser_supported = Arc::new(AtomicBool::new(false));
+    let touch_input_supported = Arc::new(AtomicBool::new(false));
+    let gamepad_supported = Arc::new(AtomicBool::new(false));
+    let mobile_abr_supported = Arc::new(AtomicBool::new(false));
     let next_ui_req_id = Arc::new(AtomicU64::new(1));
     let pending_ui_reqs: PendingUiReqMap = Arc::new(Mutex::new(HashMap::new()));
     let next_window_control_req_id = Arc::new(AtomicU64::new(1));
@@ -1430,6 +1868,9 @@ pub fn connect_direct_native_full(
     let loop_support_chat_supported = support_chat_supported.clone();
     let loop_remote_shell_supported = remote_shell_supported.clone();
     let loop_file_browser_supported = file_browser_supported.clone();
+    let loop_touch_input_supported = touch_input_supported.clone();
+    let loop_gamepad_supported = gamepad_supported.clone();
+    let loop_mobile_abr_supported = mobile_abr_supported.clone();
     let loop_out_tx = out_tx.clone();
     let loop_pending_ui = pending_ui_reqs.clone();
     let loop_pending_window_control = pending_window_control_reqs.clone();
@@ -1452,6 +1893,7 @@ pub fn connect_direct_native_full(
             cursor_sink,
             recording_tap,
             shell_sink,
+            options,
             ev_tx.clone(),
             out_rx,
             shell_in_rx,
@@ -1473,6 +1915,9 @@ pub fn connect_direct_native_full(
             loop_support_chat_supported.clone(),
             loop_remote_shell_supported.clone(),
             loop_file_browser_supported.clone(),
+            loop_touch_input_supported.clone(),
+            loop_gamepad_supported.clone(),
+            loop_mobile_abr_supported.clone(),
             loop_out_tx.clone(),
             loop_pending_ui.clone(),
             loop_pending_window_control.clone(),
@@ -1506,6 +1951,9 @@ pub fn connect_direct_native_full(
         loop_support_chat_supported.store(false, Ordering::Release);
         loop_remote_shell_supported.store(false, Ordering::Release);
         loop_file_browser_supported.store(false, Ordering::Release);
+        loop_touch_input_supported.store(false, Ordering::Release);
+        loop_gamepad_supported.store(false, Ordering::Release);
+        loop_mobile_abr_supported.store(false, Ordering::Release);
         loop_pending_ui
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1561,6 +2009,9 @@ pub fn connect_direct_native_full(
             support_chat_supported,
             remote_shell_supported,
             file_browser_supported,
+            touch_input_supported,
+            gamepad_supported,
+            mobile_abr_supported,
             next_ui_req_id,
             pending_ui_reqs,
             next_window_control_req_id,
@@ -1868,6 +2319,9 @@ struct OutboundCapabilityMask {
     support_chat: bool,
     remote_shell_and_owner: bool,
     file_browser: bool,
+    touch_input: bool,
+    gamepad_and_owner: bool,
+    mobile_abr: bool,
 }
 
 enum ConvertedOutbound {
@@ -2002,6 +2456,24 @@ fn coalesce_native_outbound(
             break;
         }
         cmd = NativeOutbound::PinchGesture(pg0);
+    } else if let NativeOutbound::GamepadEvent(mut gp0) = cmd
+        && gp0.connected
+    {
+        // Coalesce consecutive analog stick / trigger reports for the same slot & button state
+        // while preserving exact button presses/releases and connect/unplug transitions.
+        while let Ok(next_cmd) = out_rx.try_recv() {
+            if let NativeOutbound::GamepadEvent(gp2) = next_cmd
+                && gp2.connected
+                && gp2.slot == gp0.slot
+                && gp2.buttons == gp0.buttons
+            {
+                gp0 = gp2;
+                continue;
+            }
+            trailing_cmd = Some(next_cmd);
+            break;
+        }
+        cmd = NativeOutbound::GamepadEvent(gp0);
     }
     [Some(cmd), trailing_cmd]
 }
@@ -2012,7 +2484,7 @@ fn convert_outbound_to_wire(
     last_rel_button_mask: &mut u8,
     subscribed_list: &Arc<Mutex<Vec<u32>>>,
     subscribed_gen: &Arc<AtomicU64>,
-    max_bitrate_kbps: &Arc<AtomicU32>,
+    last_video_cfg: &Arc<Mutex<VideoCodecConfigPayload>>,
 ) -> ConvertedOutbound {
     let msg = match item {
         NativeOutbound::Mouse {
@@ -2185,12 +2657,21 @@ fn convert_outbound_to_wire(
             }
             NativeMessage::PrivacyCurtainRequest(req)
         }
-        NativeOutbound::VideoCodecConfig(cfg) => {
+        NativeOutbound::VideoCodecConfig(mut cfg) => {
             if !caps.video_codec {
                 return ConvertedOutbound::Skip;
             }
-            max_bitrate_kbps.store(cfg.max_bitrate_kbps, Ordering::Release);
-            NativeMessage::VideoCodecConfig(cfg)
+            if !caps.mobile_abr {
+                cfg.min_bitrate_kbps = 0;
+                cfg.max_fps = 0;
+                cfg.keyframe_interval_secs = 0;
+                cfg.low_bandwidth_profile = false;
+            }
+            let clean = cfg.sanitized();
+            *last_video_cfg
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = clean;
+            NativeMessage::VideoCodecConfig(clean)
         }
         NativeOutbound::WindowControlRequest(req) => {
             if !caps.window_control {
@@ -2209,6 +2690,24 @@ fn convert_outbound_to_wire(
                 return ConvertedOutbound::Skip;
             }
             NativeMessage::FileBrowserRequest(req)
+        }
+        NativeOutbound::TouchEvent(ev) => {
+            if !caps.touch_input {
+                return ConvertedOutbound::Skip;
+            }
+            let Ok(clean) = ev.validated() else {
+                return ConvertedOutbound::Skip;
+            };
+            NativeMessage::TouchEvent(clean)
+        }
+        NativeOutbound::GamepadEvent(ev) => {
+            if !caps.gamepad_and_owner {
+                return ConvertedOutbound::Skip;
+            }
+            let Ok(clean) = ev.validated() else {
+                return ConvertedOutbound::Skip;
+            };
+            NativeMessage::GamepadEvent(clean)
         }
         NativeOutbound::Close => return ConvertedOutbound::Close,
     };
@@ -2482,6 +2981,7 @@ async fn run_direct_native_loop(
     cursor_sink: Option<CursorSinkSlot>,
     recording_tap: Option<RecordingTapSlot>,
     shell_sink: Option<ShellSinkSlot>,
+    options: NativeClientOptions,
     ev_tx: mpsc::Sender<DirectNativeEvent>,
     mut out_rx: mpsc::UnboundedReceiver<NativeOutbound>,
     mut shell_in_rx: mpsc::Receiver<ShellIoPayload>,
@@ -2503,6 +3003,9 @@ async fn run_direct_native_loop(
     support_chat_supported_flag: Arc<AtomicBool>,
     remote_shell_supported_flag: Arc<AtomicBool>,
     file_browser_supported_flag: Arc<AtomicBool>,
+    touch_input_supported_flag: Arc<AtomicBool>,
+    gamepad_supported_flag: Arc<AtomicBool>,
+    mobile_abr_supported_flag: Arc<AtomicBool>,
     internal_out_tx: mpsc::UnboundedSender<NativeOutbound>,
     pending_ui_reqs: PendingUiReqMap,
     pending_window_control_reqs: PendingWindowControlReqMap,
@@ -2621,15 +3124,30 @@ async fn run_direct_native_loop(
     let mut client_nonce = [0u8; 32];
     rand::rng().fill_bytes(&mut client_nonce);
     let proof = compute_client_auth_hmac(secret, &server_cert_sha256, &hello.nonce, &client_nonce);
-    // Lazily probe Windows Media Foundation decoder MFTs off the async executor (cached per process).
-    let client_video_caps = tokio::task::spawn_blocking(|| probe_client_video_capabilities().clone())
-        .await
-        .unwrap_or_default();
+    let client_name = sanitize_client_name_override(options.client_name.as_deref());
+    let (client_h264_capable, client_hevc_capable, client_mm_video_capable) =
+        if let Some(ref ext) = options.external_video {
+            (
+                ext.h264_capable,
+                ext.hevc_capable,
+                ext.multi_monitor_video_capable && (ext.h264_capable || ext.hevc_capable),
+            )
+        } else {
+            // Lazily probe Windows Media Foundation decoder MFTs off the async executor (cached per process).
+            let caps = tokio::task::spawn_blocking(|| probe_client_video_capabilities().clone())
+                .await
+                .unwrap_or_default();
+            (
+                caps.h264_decoder,
+                caps.hevc_decoder,
+                caps.h264_decoder || caps.hevc_decoder,
+            )
+        };
     writer
         .write_msg(&NativeMessage::ClientAuth(ClientAuthPayload {
             hmac_sha256: proof,
             client_nonce,
-            client_name: "VersyxDesk".to_string(),
+            client_name,
             preferred_quality: 82,
             audio_capable: true,
             enable_audio: initial_audio_enabled,
@@ -2644,16 +3162,18 @@ async fn run_direct_native_loop(
             display_mode_capable: true,
             privacy_curtain_capable: true,
             auth_pending_capable: true,
-            video_h264_capable: client_video_caps.h264_decoder,
-            video_hevc_capable: client_video_caps.hevc_decoder,
-            multi_monitor_video_capable: client_video_caps.h264_decoder
-                || client_video_caps.hevc_decoder,
+            video_h264_capable: client_h264_capable,
+            video_hevc_capable: client_hevc_capable,
+            multi_monitor_video_capable: client_mm_video_capable,
             relative_mouse_capable: true,
             pen_input_capable: true,
             precision_gesture_capable: true,
             attended_support_capable: true,
             remote_shell_capable: true,
             file_browser_capable: true,
+            touch_input_capable: options.touch_input_capable,
+            gamepad_capable: options.gamepad_capable,
+            mobile_abr_capable: options.mobile_abr_capable,
         }))
         .await?;
 
@@ -2704,7 +3224,7 @@ async fn run_direct_native_loop(
         return Err(if msg.is_empty() {
             "Authentication rejected by VersyxDesk Native host (check access token/password)."
                 .into()
-        } else if crate::desktop::session_manager::is_non_recoverable_disconnect_error(msg) {
+        } else if crate::desktop::reconnect::is_non_recoverable_disconnect_error(msg) {
             msg.to_string()
         } else {
             format!("Authentication rejected by host: {msg}")
@@ -2761,12 +3281,13 @@ async fn run_direct_native_loop(
         auth.privacy_curtain_supported && auth.privacy_curtain_active;
     let host_privacy_curtain_local_input_locked =
         host_privacy_curtain_active && auth.privacy_curtain_local_input_locked;
-    let host_video_h264_supported = auth.video_h264_supported && client_video_caps.h264_decoder;
-    let host_video_hevc_supported = auth.video_hevc_supported && client_video_caps.hevc_decoder;
+    let host_video_h264_supported = auth.video_h264_supported && client_h264_capable;
+    let host_video_hevc_supported = auth.video_hevc_supported && client_hevc_capable;
     let host_video_codec_supported = host_video_h264_supported || host_video_hevc_supported;
     let host_multi_monitor_video_supported = auth.multi_monitor_video_supported
         && host_multi_monitor_supported
-        && host_video_codec_supported;
+        && host_video_codec_supported
+        && client_mm_video_capable;
     let host_video_encoder_name = auth.video_encoder_name.as_deref().and_then(|s| {
         let cleaned: String = s
             .chars()
@@ -2831,6 +3352,12 @@ async fn run_direct_native_loop(
     let host_file_browser_supported = auth.file_browser_supported;
     let host_file_browser_allowed =
         auth.file_browser_supported && auth.file_browser_allowed && host_is_owner_token;
+    let host_touch_input_supported = auth.touch_input_supported && options.touch_input_capable;
+    let host_gamepad_supported =
+        auth.gamepad_supported && options.gamepad_capable && host_is_owner_token;
+    let host_gamepad_allowed = host_gamepad_supported && auth.gamepad_allowed;
+    let host_gamepad_driver_available = host_gamepad_supported && auth.gamepad_driver_available;
+    let host_mobile_abr_supported = auth.mobile_abr_supported && options.mobile_abr_capable;
     ui_automation_supported_flag.store(host_ui_automation_supported, Ordering::Release);
     remote_update_supported_flag.store(host_remote_update_supported, Ordering::Release);
     file_transfer_v2_supported_flag.store(host_file_transfer_v2_supported, Ordering::Release);
@@ -2847,6 +3374,9 @@ async fn run_direct_native_loop(
     support_chat_supported_flag.store(host_support_chat_supported, Ordering::Release);
     remote_shell_supported_flag.store(host_remote_shell_supported, Ordering::Release);
     file_browser_supported_flag.store(host_file_browser_supported, Ordering::Release);
+    touch_input_supported_flag.store(host_touch_input_supported, Ordering::Release);
+    gamepad_supported_flag.store(host_gamepad_supported, Ordering::Release);
+    mobile_abr_supported_flag.store(host_mobile_abr_supported, Ordering::Release);
 
     // Prefer post-auth metadata from AuthResult (falls back to ServerHello for mock servers).
     let (init_w, init_h, init_name, init_monitors, init_active_mon) =
@@ -2887,7 +3417,11 @@ async fn run_direct_native_loop(
         .checked_mul(cur_h as usize)
         .and_then(|p| p.checked_mul(4))
         .ok_or_else(|| "Native display dimensions overflow".to_string())?;
-    let mut rgba_buf = Arc::new(vec![0u8; fb_bytes]);
+    let mut rgba_buf = if options.external_video.is_some() {
+        Arc::new(Vec::new())
+    } else {
+        Arc::new(vec![0u8; fb_bytes])
+    };
     let mut spare_video_buf: Option<Arc<Vec<u8>>> = None;
     let mut frame_seq: u64 = 0;
 
@@ -2943,16 +3477,38 @@ async fn run_direct_native_loop(
             remote_shell_allowed: host_remote_shell_allowed,
             file_browser_supported: host_file_browser_supported,
             file_browser_allowed: host_file_browser_allowed,
+            touch_input_supported: host_touch_input_supported,
+            gamepad_supported: host_gamepad_supported,
+            gamepad_allowed: host_gamepad_allowed,
+            gamepad_driver_available: host_gamepad_driver_available,
+            mobile_abr_supported: host_mobile_abr_supported,
             active_transport: active_transport_kind,
         })
         .await;
+
+    let initial_video_cfg_sanitized = options.initial_video_config.map(|mut c| {
+        if !host_mobile_abr_supported {
+            c.min_bitrate_kbps = 0;
+            c.max_fps = 0;
+            c.keyframe_interval_secs = 0;
+            c.low_bandwidth_profile = false;
+        }
+        c.sanitized()
+    });
+    if host_video_codec_supported
+        && let Some(init_cfg) = initial_video_cfg_sanitized
+    {
+        let _ = internal_out_tx.send(NativeOutbound::VideoCodecConfig(init_cfg));
+    }
 
     let conn_epoch = Instant::now();
     let last_ping_us = Arc::new(AtomicU64::new(0));
     let active_primary_mon = Arc::new(AtomicU32::new(init_active_mon));
     let subscribed_monitors_list: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
     let subscribed_monitors_gen = Arc::new(AtomicU64::new(0));
-    let last_configured_max_bitrate_kbps = Arc::new(AtomicU32::new(0));
+    let last_configured_video_cfg: Arc<Mutex<VideoCodecConfigPayload>> = Arc::new(Mutex::new(
+        initial_video_cfg_sanitized.unwrap_or_default(),
+    ));
 
     // When running over QUIC, eagerly open the `Bulk` bidi lane (`0x06`, priority -10) right after
     // auth if the host supports v2 chunked transfers so downloads & uploads never wait on lazy
@@ -2998,6 +3554,9 @@ async fn run_direct_native_loop(
         support_chat: host_support_chat_supported,
         remote_shell_and_owner: host_remote_shell_supported && host_is_owner_token,
         file_browser: host_file_browser_supported,
+        touch_input: host_touch_input_supported,
+        gamepad_and_owner: host_gamepad_supported && host_is_owner_token,
+        mobile_abr: host_mobile_abr_supported,
     };
 
     // Dedicated writer task (never shares select! with read_native_message so large multi-chunk
@@ -3008,7 +3567,7 @@ async fn run_direct_native_loop(
     let writer_last_ping_us = last_ping_us.clone();
     let writer_subscribed_list = subscribed_monitors_list.clone();
     let writer_subscribed_gen = subscribed_monitors_gen.clone();
-    let writer_max_bitrate_kbps = last_configured_max_bitrate_kbps.clone();
+    let writer_video_cfg = last_configured_video_cfg.clone();
     let writer_quic_conn = quic_conn.clone();
     let writer_task = tokio::spawn(async move {
         // Send an initial ping quickly (~250ms) so live RTT populates immediately, then every 2s.
@@ -3047,7 +3606,7 @@ async fn run_direct_native_loop(
                                     &mut last_rel_button_mask,
                                     &writer_subscribed_list,
                                     &writer_subscribed_gen,
-                                    &writer_max_bitrate_kbps,
+                                    &writer_video_cfg,
                                 ) {
                                     ConvertedOutbound::Message(wire_msg) => {
                                         write_native_message(&mut tcp_writer, &wire_msg).await?;
@@ -3412,7 +3971,7 @@ async fn run_direct_native_loop(
                                     &mut last_rel_button_mask,
                                     &writer_subscribed_list,
                                     &writer_subscribed_gen,
-                                    &writer_max_bitrate_kbps,
+                                    &writer_video_cfg,
                                 ) {
                                     ConvertedOutbound::Skip => true,
                                     ConvertedOutbound::Close => {
@@ -3527,7 +4086,9 @@ async fn run_direct_native_loop(
     let reader_primary_mon = active_primary_mon.clone();
     let reader_subscribed_list = subscribed_monitors_list.clone();
     let reader_subscribed_gen = subscribed_monitors_gen.clone();
-    let reader_max_bitrate_kbps = last_configured_max_bitrate_kbps.clone();
+    let reader_video_cfg = last_configured_video_cfg.clone();
+    let external_video = options.external_video;
+    let gamepad_status_sink = options.gamepad_status_sink;
     let reader_quic_conn = quic_conn.clone();
     let reader_extra_rx_bytes = quic_extra_rx_bytes.clone();
     let reader_extra_audio_bytes = quic_extra_audio_bytes.clone();
@@ -4148,7 +4709,39 @@ async fn run_direct_native_loop(
                             compute_allowed_secondaries(&reader_subscribed_list, primary_mon);
                         secondary_states.retain(|m, _| allowed_secondaries.contains(m));
                     }
-                    if !host_multi_monitor_supported || update.monitor_index == primary_mon {
+                    let is_primary =
+                        !host_multi_monitor_supported || update.monitor_index == primary_mon;
+                    // External hardware video path (mobile VideoToolbox / MediaCodec): when video
+                    // mode is active and a tile-overlay sink is registered, decode lossless text
+                    // refinement tiles directly to GPU overlay patches without CPU compositing.
+                    if let Some(ref ext) = external_video
+                        && let Some(ref tile_sink) = ext.tile_overlay_sink
+                        && matches!(
+                            last_active_video_codec,
+                            Some(ActiveVideoCodec::H264 | ActiveVideoCodec::Hevc)
+                        )
+                    {
+                        let mon_allowed = is_primary
+                            || compute_allowed_secondaries(&reader_subscribed_list, primary_mon)
+                                .contains(&update.monitor_index);
+                        if mon_allowed {
+                            let overlay = decode_frame_update_to_tile_overlay(&update)?;
+                            if is_primary {
+                                cur_w = overlay.frame_width;
+                                cur_h = overlay.frame_height;
+                                frame_seq += 1;
+                                win_frames = win_frames.saturating_add(1);
+                            }
+                            let mut stop_rx = reader_shutdown.clone();
+                            tokio::select! {
+                                biased;
+                                _ = wait_watch_true_or_closed(&mut stop_rx) => return Ok(()),
+                                _ = tile_sink.send(overlay) => {}
+                            }
+                        }
+                        continue;
+                    }
+                    if is_primary {
                         let dst_buf = Arc::make_mut(&mut rgba_buf);
                         apply_frame_update_to_rgba_with_scratch(
                             dst_buf,
@@ -4591,6 +5184,26 @@ async fn run_direct_native_loop(
                         }
                     }
                 }
+                NativeMessage::GamepadStatus(status) => {
+                    if host_gamepad_supported && host_is_owner_token {
+                        let clean = status.sanitized();
+                        if clean.kind == GamepadStatusKind::Rumble {
+                            if let Some(ref sink) = gamepad_status_sink {
+                                sink.try_push(clean);
+                            } else {
+                                let _ = reader_ev_tx
+                                    .try_send(DirectNativeEvent::GamepadStatus(clean));
+                            }
+                        } else {
+                            if let Some(ref sink) = gamepad_status_sink {
+                                sink.try_push(clean.clone());
+                            }
+                            let _ = reader_ev_tx
+                                .send(DirectNativeEvent::GamepadStatus(clean))
+                                .await;
+                        }
+                    }
+                }
                 NativeMessage::VideoCodecStatus(status) => {
                     if host_video_codec_supported {
                         let mut clean = status.sanitized();
@@ -4701,6 +5314,46 @@ async fn run_direct_native_loop(
                         }
                     }
 
+                    // External hardware video decoder hook (mobile VideoToolbox / MediaCodec):
+                    // deliver raw Annex-B NAL access units directly without spawning `VideoDecodeWorker`.
+                    if let Some(ref ext) = external_video {
+                        if is_primary
+                            && let Some(ref tap) = recording_tap
+                        {
+                            tap.try_push_video(
+                                vf.monitor_index,
+                                vf.codec,
+                                vf.width,
+                                vf.height,
+                                vf.is_keyframe,
+                                &vf.data,
+                            );
+                        }
+                        if is_primary {
+                            cur_w = vf.width;
+                            cur_h = vf.height;
+                            frame_seq += 1;
+                            win_frames = win_frames.saturating_add(1);
+                        }
+                        let raw_frame = RawVideoFrame {
+                            monitor_index: vf.monitor_index,
+                            codec: vf.codec,
+                            width: vf.width,
+                            height: vf.height,
+                            seq: vf.seq,
+                            is_keyframe: vf.is_keyframe,
+                            bitrate_kbps: vf.bitrate_kbps,
+                            annex_b: vf.data,
+                        };
+                        let mut stop_rx = reader_shutdown.clone();
+                        tokio::select! {
+                            biased;
+                            _ = wait_watch_true_or_closed(&mut stop_rx) => return Ok(()),
+                            _ = ext.raw_video_sink.send(raw_frame) => {}
+                        }
+                        continue;
+                    }
+
                     if !is_primary {
                         // Secondary monitor hardware/OS video decode with isolated DPB slot &
                         // independent error tracking (never disturbs primary monitor 0).
@@ -4736,15 +5389,17 @@ async fn run_direct_native_loop(
                                     );
                                     if !video_fallback_requested {
                                         video_fallback_requested = true;
+                                        let saved_cfg = *reader_video_cfg
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
                                         let _ = internal_out_tx.send(
                                             NativeOutbound::VideoCodecConfig(
                                                 VideoCodecConfigPayload {
                                                     mode: VideoCodecMode::Tiles,
-                                                    max_bitrate_kbps: reader_max_bitrate_kbps
-                                                        .load(Ordering::Acquire),
                                                     lossless_text_refinement:
                                                         last_lossless_refinement,
                                                     hdr_tone_map: last_hdr_tone_map,
+                                                    ..saved_cfg
                                                 },
                                             ),
                                         );
@@ -4825,8 +5480,9 @@ async fn run_direct_native_loop(
                                     && !video_fallback_requested
                                 {
                                     entry.consecutive_video_errs = 0;
-                                    let saved_max_bitrate =
-                                        reader_max_bitrate_kbps.load(Ordering::Acquire);
+                                    let saved_cfg = *reader_video_cfg
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
                                     if vf.codec == ActiveVideoCodec::Hevc
                                         && host_video_h264_supported
                                         && !hevc_stepdown_requested
@@ -4839,10 +5495,10 @@ async fn run_direct_native_loop(
                                             NativeOutbound::VideoCodecConfig(
                                                 VideoCodecConfigPayload {
                                                     mode: VideoCodecMode::H264,
-                                                    max_bitrate_kbps: saved_max_bitrate,
                                                     lossless_text_refinement:
                                                         last_lossless_refinement,
                                                     hdr_tone_map: last_hdr_tone_map,
+                                                    ..saved_cfg
                                                 },
                                             ),
                                         );
@@ -4858,10 +5514,10 @@ async fn run_direct_native_loop(
                                             NativeOutbound::VideoCodecConfig(
                                                 VideoCodecConfigPayload {
                                                     mode: VideoCodecMode::Tiles,
-                                                    max_bitrate_kbps: saved_max_bitrate,
                                                     lossless_text_refinement:
                                                         last_lossless_refinement,
                                                     hdr_tone_map: last_hdr_tone_map,
+                                                    ..saved_cfg
                                                 },
                                             ),
                                         );
@@ -4917,13 +5573,15 @@ async fn run_direct_native_loop(
                                 tracing::warn!("Failed spawning video decoder worker: {err}");
                                 if !video_fallback_requested {
                                     video_fallback_requested = true;
+                                    let saved_cfg = *reader_video_cfg
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
                                     let _ = internal_out_tx.send(NativeOutbound::VideoCodecConfig(
                                         VideoCodecConfigPayload {
                                             mode: VideoCodecMode::Tiles,
-                                            max_bitrate_kbps: reader_max_bitrate_kbps
-                                                .load(Ordering::Acquire),
                                             lossless_text_refinement: last_lossless_refinement,
                                             hdr_tone_map: last_hdr_tone_map,
+                                            ..saved_cfg
                                         },
                                     ));
                                 }
@@ -5040,13 +5698,15 @@ async fn run_direct_native_loop(
                                     tracing::warn!(
                                         "Persistent HEVC decode errors; stepping down to H.264"
                                     );
+                                    let saved_cfg = *reader_video_cfg
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
                                     let _ = internal_out_tx.send(NativeOutbound::VideoCodecConfig(
                                         VideoCodecConfigPayload {
                                             mode: VideoCodecMode::H264,
-                                            max_bitrate_kbps: reader_max_bitrate_kbps
-                                                .load(Ordering::Acquire),
                                             lossless_text_refinement: last_lossless_refinement,
                                             hdr_tone_map: last_hdr_tone_map,
+                                            ..saved_cfg
                                         },
                                     ));
                                 } else {
@@ -5055,13 +5715,15 @@ async fn run_direct_native_loop(
                                     tracing::warn!(
                                         "Persistent video decode errors; falling back to lossless LZ4/JPEG Tiles"
                                     );
+                                    let saved_cfg = *reader_video_cfg
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
                                     let _ = internal_out_tx.send(NativeOutbound::VideoCodecConfig(
                                         VideoCodecConfigPayload {
                                             mode: VideoCodecMode::Tiles,
-                                            max_bitrate_kbps: reader_max_bitrate_kbps
-                                                .load(Ordering::Acquire),
                                             lossless_text_refinement: last_lossless_refinement,
                                             hdr_tone_map: last_hdr_tone_map,
+                                            ..saved_cfg
                                         },
                                     ));
                                 }
@@ -5608,5 +6270,704 @@ mod tests {
             after_prune.is_ok(),
             "after prune_monitors([0]), a new monitor slot must succeed cleanly (got {after_prune:?})"
         );
+    }
+
+    #[tokio::test]
+    async fn external_video_and_gamepad_sink_slots_respect_conn_gate_and_decode_tile_overlays() {
+        use super::{
+            GamepadStatusSinkSlot, NativeOutbound, RawVideoFrame, RawVideoSinkSlot,
+            TileOverlaySinkSlot, coalesce_native_outbound, decode_frame_update_to_tile_overlay,
+        };
+        use crate::desktop::native_proto::{
+            ActiveVideoCodec, GamepadEventPayload, GamepadStatusKind, GamepadStatusPayload,
+            NativeFrameUpdate, encode_dirty_tile_from_rgba,
+        };
+
+        let active_conn = Arc::new(AtomicU64::new(1));
+
+        // 1. RawVideoSinkSlot connection-gated delivery
+        let (vtx, mut vrx) = tokio::sync::mpsc::channel(4);
+        let root_v = RawVideoSinkSlot::with_sender(vtx);
+        let v1 = root_v.scoped(active_conn.clone(), 1);
+        let v2 = root_v.scoped(active_conn.clone(), 2);
+        let mk_raw = |seq| RawVideoFrame {
+            monitor_index: 0,
+            codec: ActiveVideoCodec::H264,
+            width: 1920,
+            height: 1080,
+            seq,
+            is_keyframe: seq == 1,
+            bitrate_kbps: 2_000,
+            annex_b: vec![0, 0, 0, 1, 0x67],
+        };
+        assert!(v1.send(mk_raw(1)).await);
+        assert_eq!(vrx.try_recv().unwrap().seq, 1);
+        active_conn.store(2, Ordering::SeqCst);
+        assert!(!v1.send(mk_raw(2)).await);
+        assert!(vrx.try_recv().is_err());
+        assert!(v2.send(mk_raw(3)).await);
+        assert_eq!(vrx.try_recv().unwrap().seq, 3);
+
+        // 2. GamepadStatusSinkSlot connection-gated delivery
+        let (gtx, mut grx) = tokio::sync::mpsc::channel(4);
+        let root_g = GamepadStatusSinkSlot::with_sender(gtx);
+        let g1 = root_g.scoped(active_conn.clone(), 1);
+        let g2 = root_g.scoped(active_conn.clone(), 2);
+        let rumble = GamepadStatusPayload {
+            kind: GamepadStatusKind::Rumble,
+            slot: Some(0),
+            large_motor: 120,
+            small_motor: 60,
+            ..Default::default()
+        };
+        assert!(!g1.try_push(rumble.clone()));
+        assert!(g2.try_push(rumble));
+        assert_eq!(grx.try_recv().unwrap().large_motor, 120);
+
+        // 3. decode_frame_update_to_tile_overlay (with move filtering/clamping) + TileOverlaySinkSlot
+        let fb_w = 16u32;
+        let fb_h = 8u32;
+        let src = vec![0xAAu8; (fb_w * fb_h * 4) as usize];
+        let tile = encode_dirty_tile_from_rgba(&src, fb_w, fb_h, 0, 0, fb_w, fb_h, 100)
+            .expect("encode full lossless tile");
+        let update = NativeFrameUpdate {
+            seq: 9,
+            width: fb_w,
+            height: fb_h,
+            monitor_index: 0,
+            moves: vec![
+                // Negative / OOB / zero / no-op moves must all be dropped
+                crate::desktop::native_proto::MoveRect {
+                    src_x: -1,
+                    src_y: 0,
+                    dst_x: 1,
+                    dst_y: 0,
+                    w: 4,
+                    h: 4,
+                },
+                crate::desktop::native_proto::MoveRect {
+                    src_x: 0,
+                    src_y: 0,
+                    dst_x: 16,
+                    dst_y: 0,
+                    w: 4,
+                    h: 4,
+                },
+                crate::desktop::native_proto::MoveRect {
+                    src_x: 2,
+                    src_y: 2,
+                    dst_x: 2,
+                    dst_y: 2,
+                    w: 4,
+                    h: 4,
+                },
+                crate::desktop::native_proto::MoveRect {
+                    src_x: 0,
+                    src_y: 0,
+                    dst_x: 4,
+                    dst_y: 0,
+                    w: 0,
+                    h: 4,
+                },
+                // Valid move whose w/h overflows destination right/bottom edge must be clamped
+                crate::desktop::native_proto::MoveRect {
+                    src_x: 2,
+                    src_y: 1,
+                    dst_x: 10,
+                    dst_y: 4,
+                    w: 12,
+                    h: 10,
+                },
+            ],
+            tiles: vec![tile],
+        };
+        let overlay = decode_frame_update_to_tile_overlay(&update).expect("decode overlay");
+        assert!(overlay.is_full_frame);
+        assert_eq!(overlay.tiles.len(), 1);
+        assert_eq!(overlay.tiles[0].rgba.len(), src.len());
+        assert_eq!(
+            overlay.moves,
+            vec![crate::desktop::native_proto::MoveRect {
+                src_x: 2,
+                src_y: 1,
+                dst_x: 10,
+                dst_y: 4,
+                w: 6, // min(12, 16-2=14, 16-10=6)
+                h: 4, // min(10, 8-1=7, 8-4=4)
+            }]
+        );
+
+        let (otx, mut orx) = tokio::sync::mpsc::channel(4);
+        let root_o = TileOverlaySinkSlot::with_sender(otx);
+        assert!(root_o.scoped(active_conn.clone(), 2).send(overlay).await);
+        assert_eq!(orx.try_recv().unwrap().seq, 9);
+
+        // 4. GamepadEvent coalescing merges pure analog updates while preserving button transitions
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let g_a = GamepadEventPayload {
+            slot: 0,
+            connected: true,
+            buttons: 0x1000,
+            thumb_lx: 100,
+            seq: 1,
+            ..Default::default()
+        };
+        let g_b = GamepadEventPayload {
+            thumb_lx: 500,
+            seq: 2,
+            ..g_a
+        };
+        let g_c = GamepadEventPayload {
+            buttons: 0x3000, // button changed -> must NOT coalesce!
+            thumb_lx: 700,
+            seq: 3,
+            ..g_a
+        };
+        out_tx.send(NativeOutbound::GamepadEvent(g_b)).unwrap();
+        out_tx.send(NativeOutbound::GamepadEvent(g_c)).unwrap();
+        let [first, second] = coalesce_native_outbound(
+            NativeOutbound::GamepadEvent(g_a),
+            &mut out_rx,
+            0,
+        );
+        assert!(matches!(first, Some(NativeOutbound::GamepadEvent(g)) if g.seq == 2 && g.thumb_lx == 500));
+        assert!(matches!(second, Some(NativeOutbound::GamepadEvent(g)) if g.seq == 3 && g.buttons == 0x3000));
+    }
+
+    #[tokio::test]
+    async fn connect_direct_native_with_options_routes_external_video_strips_legacy_abr_and_gates_mobile_inputs() {
+        use super::{
+            DirectNativeEvent, ExternalVideoConfig, GamepadStatusSinkSlot, NativeClientOptions,
+            RawVideoSinkSlot, TileOverlaySinkSlot, connect_direct_native_with_options,
+        };
+        use crate::desktop::native_proto::{
+            ActiveVideoCodec, AuthResultPayload, GamepadDriverState, GamepadEventPayload,
+            GamepadStatusKind, GamepadStatusPayload, NativeFrameUpdate, NativeMessage,
+            NativeVideoFrame, ServerHelloPayload, TouchContact, TouchEventPayload, TouchPhase,
+            VideoCodecConfigPayload, VideoCodecMode, VideoCodecStatusPayload,
+            build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+            encode_dirty_tile_from_rgba, load_or_generate_host_cert, read_native_message,
+            read_native_message_with_limit, verify_client_auth_hmac, write_native_message,
+        };
+        use crate::types::{HostConfig, HostProtocol, NativeTransportMode};
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "versyxdesk-m25-direct-native-loopback-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let (cert_der, key_der, _fp) =
+            load_or_generate_host_cert(&tmp).expect("generate loopback host cert");
+        let cert_sha = cert_sha256_bytes(&cert_der);
+        let tls_acceptor = TlsAcceptor::from(
+            build_server_tls_config(cert_der, key_der).expect("build loopback server tls"),
+        );
+        let secret = "VXD-DEMO-M25-LOOPBACK";
+
+        let make_host_cfg = |port: u16| HostConfig {
+            id: "loopback-m25".into(),
+            name: "Loopback Host".into(),
+            description: None,
+            protocol: HostProtocol::Native,
+            hostname: "127.0.0.1".into(),
+            port,
+            username: None,
+            password: Some(secret.into()),
+            domain: None,
+            security: None,
+            ignore_cert: None,
+            pinned_cert_sha256: None,
+            mac_address: None,
+            wol_broadcast: None,
+            width: None,
+            height: None,
+            dpi: None,
+            resize_method: None,
+            monitor_preset: None,
+            enable_wallpaper: None,
+            enable_font_smoothing: None,
+            enable_desktop_composition: None,
+            enable_audio: Some(false),
+            color_depth: None,
+            saved_regions: None,
+            guardrails: None,
+            key_deck: None,
+            ssh_tunnel: None,
+            transport_mode: Some(NativeTransportMode::Tcp),
+            rdp_monitor_layout: None,
+            rdp_drive_redirection: None,
+            rdp_shared_dir: None,
+            rdp_drive_read_only: None,
+            tags: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        // --- Case 1: External hardware video + active-video tile overlay + unsubscribed secondary
+        //     0x44 filtering + legacy !mobile_abr_supported stripping + Rumble exclusive sink + 0x3F/0x3E ---
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp");
+        let port = listener.local_addr().unwrap().port();
+        let acceptor1 = tls_acceptor.clone();
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept tcp");
+            let mut tls = acceptor1.accept(tcp).await.expect("accept tls");
+            let server_nonce = [0x42u8; 32];
+            write_native_message(
+                &mut tls,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: 2,
+                    host_name: String::new(),
+                    nonce: server_nonce,
+                    monitors: vec![],
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+
+            let auth = match read_native_message_with_limit(&mut tls, 8192).await.unwrap() {
+                NativeMessage::ClientAuth(a) => a,
+                other => panic!("expected ClientAuth, got {other:?}"),
+            };
+            assert_eq!(auth.client_name, "VersyxDesk Mobile QA");
+            assert!(auth.video_h264_capable);
+            assert!(!auth.video_hevc_capable);
+            assert!(!auth.multi_monitor_video_capable);
+            assert!(auth.touch_input_capable);
+            assert!(auth.gamepad_capable);
+            assert!(auth.mobile_abr_capable);
+            assert!(verify_client_auth_hmac(
+                secret,
+                &cert_sha,
+                &server_nonce,
+                &auth.client_nonce,
+                &auth.hmac_sha256,
+            ));
+
+            let server_hmac =
+                compute_server_auth_hmac(secret, &cert_sha, &server_nonce, &auth.client_nonce);
+            write_native_message(
+                &mut tls,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "ok".into(),
+                    server_hmac,
+                    host_name: "Studio".into(),
+                    width: 1280,
+                    height: 720,
+                    multi_monitor_supported: true,
+                    video_h264_supported: true,
+                    video_hevc_supported: true,
+                    multi_monitor_video_supported: true,
+                    touch_input_supported: true,
+                    gamepad_supported: true,
+                    gamepad_allowed: true,
+                    gamepad_driver_available: true,
+                    mobile_abr_supported: false, // legacy host: client MUST strip cellular ABR fields
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+            // Verify auto-sent initial VideoCodecConfig stripped cellular ABR fields for legacy host
+            let cfg_msg = loop {
+                match tokio::time::timeout(Duration::from_secs(5), read_native_message(&mut tls))
+                    .await
+                    .expect("read initial VideoCodecConfig timeout")
+                    .unwrap()
+                {
+                    NativeMessage::Ping(_) => continue,
+                    other => break other,
+                }
+            };
+            match cfg_msg {
+                NativeMessage::VideoCodecConfig(cfg) => {
+                    assert_eq!(cfg.mode, VideoCodecMode::H264);
+                    assert_eq!(cfg.max_bitrate_kbps, 2_000);
+                    assert_eq!(cfg.min_bitrate_kbps, 0);
+                    assert_eq!(cfg.max_fps, 0);
+                    assert_eq!(cfg.keyframe_interval_secs, 0);
+                    assert!(!cfg.low_bandwidth_profile);
+                }
+                other => panic!("expected stripped VideoCodecConfig, got {other:?}"),
+            }
+
+            // Transition to active H.264 video mode
+            write_native_message(
+                &mut tls,
+                &NativeMessage::VideoCodecStatus(VideoCodecStatusPayload {
+                    active_codec: ActiveVideoCodec::H264,
+                    hardware_accelerated: true,
+                    h264_supported: true,
+                    target_bitrate_kbps: 2_000,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+            // Send unsubscribed secondary monitor 0x44 frame FIRST (MUST be dropped by Blocker fix!)
+            write_native_message(
+                &mut tls,
+                &NativeMessage::VideoFrame(NativeVideoFrame {
+                    seq: 99,
+                    monitor_index: 1,
+                    width: 1280,
+                    height: 720,
+                    codec: ActiveVideoCodec::H264,
+                    is_keyframe: true,
+                    bitrate_kbps: 2_000,
+                    data: vec![0, 0, 0, 1, 0x67, 0x99],
+                }),
+            )
+            .await
+            .unwrap();
+
+            // Send primary monitor 0x44 frame (MUST reach raw_video_sink)
+            write_native_message(
+                &mut tls,
+                &NativeMessage::VideoFrame(NativeVideoFrame {
+                    seq: 42,
+                    monitor_index: 0,
+                    width: 1280,
+                    height: 720,
+                    codec: ActiveVideoCodec::H264,
+                    is_keyframe: true,
+                    bitrate_kbps: 2_000,
+                    data: vec![0, 0, 0, 1, 0x65, 0x42],
+                }),
+            )
+            .await
+            .unwrap();
+
+            // Send active-video lossless 0x10 FrameUpdate (MUST reach tile_overlay_sink, NOT ev_rx)
+            let fb_rgba = vec![0xCCu8; 16 * 16 * 4];
+            let tile = encode_dirty_tile_from_rgba(&fb_rgba, 16, 16, 0, 0, 8, 8, 100).unwrap();
+            write_native_message(
+                &mut tls,
+                &NativeMessage::FrameUpdate(NativeFrameUpdate {
+                    seq: 43,
+                    width: 16,
+                    height: 16,
+                    monitor_index: 0,
+                    moves: vec![],
+                    tiles: vec![tile],
+                }),
+            )
+            .await
+            .unwrap();
+
+            // Send Rumble (exclusive to gamepad_status_sink) then SlotState (both sink & ev_rx)
+            write_native_message(
+                &mut tls,
+                &NativeMessage::GamepadStatus(GamepadStatusPayload {
+                    kind: GamepadStatusKind::Rumble,
+                    allowed: true,
+                    driver_state: GamepadDriverState::Ready,
+                    slot: Some(0),
+                    connected: true,
+                    active_slots_mask: 0x01,
+                    large_motor: 210,
+                    small_motor: 45,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            write_native_message(
+                &mut tls,
+                &NativeMessage::GamepadStatus(GamepadStatusPayload {
+                    kind: GamepadStatusKind::SlotState,
+                    allowed: true,
+                    driver_state: GamepadDriverState::Ready,
+                    slot: Some(0),
+                    connected: true,
+                    active_slots_mask: 0x01,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+            // Expect validated TouchEvent (0x3F) and GamepadEvent (0x3E) from client
+            let mut got_touch = false;
+            let mut got_gamepad = false;
+            while !(got_touch && got_gamepad) {
+                match tokio::time::timeout(Duration::from_secs(5), read_native_message(&mut tls))
+                    .await
+                    .expect("read mobile input timeout")
+                    .unwrap()
+                {
+                    NativeMessage::Ping(_) => continue,
+                    NativeMessage::TouchEvent(te) => {
+                        assert_eq!(te.monitor_index, 0);
+                        assert_eq!(te.contacts.len(), 1);
+                        assert_eq!(te.contacts[0].contact_id, 5);
+                        got_touch = true;
+                    }
+                    NativeMessage::GamepadEvent(ge) => {
+                        assert_eq!(ge.slot, 0);
+                        assert!(ge.connected);
+                        assert_eq!(ge.buttons, 0x1000);
+                        got_gamepad = true;
+                    }
+                    other => panic!("unexpected client message {other:?}"),
+                }
+            }
+        });
+
+        let (raw_tx, mut raw_rx) = tokio::sync::mpsc::channel(4);
+        let (tile_tx, mut tile_rx) = tokio::sync::mpsc::channel(4);
+        let (gp_tx, mut gp_rx) = tokio::sync::mpsc::channel(4);
+        let opts = NativeClientOptions {
+            client_name: Some("VersyxDesk Mobile QA".into()),
+            external_video: Some(ExternalVideoConfig {
+                h264_capable: true,
+                hevc_capable: false,
+                multi_monitor_video_capable: false,
+                raw_video_sink: RawVideoSinkSlot::with_sender(raw_tx),
+                tile_overlay_sink: Some(TileOverlaySinkSlot::with_sender(tile_tx)),
+            }),
+            gamepad_status_sink: Some(GamepadStatusSinkSlot::with_sender(gp_tx)),
+            touch_input_capable: true,
+            gamepad_capable: true,
+            mobile_abr_capable: true,
+            initial_video_config: Some(VideoCodecConfigPayload {
+                mode: VideoCodecMode::H264,
+                max_bitrate_kbps: 2_000,
+                min_bitrate_kbps: 300,
+                max_fps: 30,
+                keyframe_interval_secs: 4,
+                low_bandwidth_profile: true,
+                ..Default::default()
+            }),
+        };
+
+        let (handle, mut ev_rx) = connect_direct_native_with_options(
+            make_host_cfg(port),
+            false,
+            None,
+            None,
+            None,
+            None,
+            opts,
+        );
+
+        let ready = tokio::time::timeout(Duration::from_secs(5), ev_rx.recv())
+            .await
+            .expect("ready timeout")
+            .expect("ready event");
+        match ready {
+            DirectNativeEvent::Ready {
+                video_h264_supported,
+                video_hevc_supported,
+                touch_input_supported,
+                gamepad_supported,
+                gamepad_allowed,
+                gamepad_driver_available,
+                mobile_abr_supported,
+                ..
+            } => {
+                assert!(video_h264_supported);
+                assert!(!video_hevc_supported);
+                assert!(touch_input_supported);
+                assert!(gamepad_supported);
+                assert!(gamepad_allowed);
+                assert!(gamepad_driver_available);
+                assert!(!mobile_abr_supported);
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
+        // Raw video frame must be primary monitor 0 (seq 42) — unsubscribed monitor 1 (seq 99) dropped!
+        let raw_frame = tokio::time::timeout(Duration::from_secs(5), raw_rx.recv())
+            .await
+            .expect("raw video timeout")
+            .expect("raw video frame");
+        assert_eq!(raw_frame.monitor_index, 0);
+        assert_eq!(raw_frame.seq, 42);
+        assert_eq!(raw_frame.annex_b, vec![0, 0, 0, 1, 0x65, 0x42]);
+
+        // Active-video FrameUpdate routed straight to tile_overlay_sink
+        let overlay = tokio::time::timeout(Duration::from_secs(5), tile_rx.recv())
+            .await
+            .expect("tile overlay timeout")
+            .expect("tile overlay");
+        assert_eq!(overlay.seq, 43);
+        assert_eq!(overlay.tiles.len(), 1);
+        assert_eq!((overlay.tiles[0].width, overlay.tiles[0].height), (8, 8));
+
+        // GamepadStatus sink receives Rumble first, then SlotState
+        let gp1 = tokio::time::timeout(Duration::from_secs(5), gp_rx.recv())
+            .await
+            .expect("gp rumble timeout")
+            .expect("gp rumble");
+        assert_eq!(gp1.kind, GamepadStatusKind::Rumble);
+        assert_eq!(gp1.large_motor, 210);
+        let gp2 = tokio::time::timeout(Duration::from_secs(5), gp_rx.recv())
+            .await
+            .expect("gp slot timeout")
+            .expect("gp slot");
+        assert_eq!(gp2.kind, GamepadStatusKind::SlotState);
+
+        // Drain ev_rx until SlotState arrives and assert neither Frame nor Rumble polluted ev_rx!
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), ev_rx.recv())
+                .await
+                .expect("ev_rx timeout")
+                .expect("ev_rx item")
+            {
+                DirectNativeEvent::VideoCodecStatus(_) | DirectNativeEvent::Telemetry(_) => {}
+                DirectNativeEvent::GamepadStatus(gs) => {
+                    assert_eq!(
+                        gs.kind,
+                        GamepadStatusKind::SlotState,
+                        "Rumble must bypass ev_rx when gamepad_status_sink is attached"
+                    );
+                    break;
+                }
+                DirectNativeEvent::Frame(_) => {
+                    panic!("active-video FrameUpdate must route to tile_overlay_sink, not ev_rx")
+                }
+                other => panic!("unexpected ev_rx event {other:?}"),
+            }
+        }
+
+        handle
+            .send_touch_event(TouchEventPayload {
+                monitor_index: 0,
+                contacts: vec![TouchContact {
+                    contact_id: 5,
+                    phase: TouchPhase::Down,
+                    flags: 0x03,
+                    x: 100,
+                    y: 200,
+                    contact_width: 12,
+                    contact_height: 12,
+                    pressure: 512,
+                }],
+            })
+            .expect("send touch");
+        handle
+            .send_gamepad_event(GamepadEventPayload {
+                slot: 0,
+                connected: true,
+                buttons: 0x1000,
+                seq: 1,
+                ..Default::default()
+            })
+            .expect("send gamepad");
+        server_task.await.expect("mock server 1 finished cleanly");
+        handle.close();
+        let _ = handle.wait_closed_async(Duration::from_secs(2)).await;
+
+        // --- Case 2: Legacy host (!touch_input_supported, !gamepad_supported) gates sends locally ---
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp 2");
+        let port2 = listener2.local_addr().unwrap().port();
+        let server_task2 = tokio::spawn(async move {
+            let (tcp, _) = listener2.accept().await.unwrap();
+            let mut tls = tls_acceptor.accept(tcp).await.unwrap();
+            let server_nonce = [0x99u8; 32];
+            write_native_message(
+                &mut tls,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: 2,
+                    host_name: String::new(),
+                    nonce: server_nonce,
+                    monitors: vec![],
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+            let auth = match read_native_message_with_limit(&mut tls, 8192).await.unwrap() {
+                NativeMessage::ClientAuth(a) => a,
+                other => panic!("expected ClientAuth, got {other:?}"),
+            };
+            let server_hmac =
+                compute_server_auth_hmac(secret, &cert_sha, &server_nonce, &auth.client_nonce);
+            write_native_message(
+                &mut tls,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "ok".into(),
+                    server_hmac,
+                    width: 1280,
+                    height: 720,
+                    touch_input_supported: false,
+                    gamepad_supported: false,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            // Keep socket open until client disconnects cleanly
+            while read_native_message(&mut tls).await.is_ok() {}
+        });
+
+        let (handle2, mut ev_rx2) = connect_direct_native_with_options(
+            make_host_cfg(port2),
+            false,
+            None,
+            None,
+            None,
+            None,
+            NativeClientOptions {
+                touch_input_capable: true,
+                gamepad_capable: true,
+                ..Default::default()
+            },
+        );
+        let ready2 = tokio::time::timeout(Duration::from_secs(5), ev_rx2.recv())
+            .await
+            .expect("ready2 timeout")
+            .expect("ready2 event");
+        assert!(matches!(
+            ready2,
+            DirectNativeEvent::Ready {
+                touch_input_supported: false,
+                gamepad_supported: false,
+                ..
+            }
+        ));
+        assert!(!handle2.touch_input_supported());
+        assert!(!handle2.gamepad_supported());
+        assert!(
+            handle2
+                .send_touch_event(TouchEventPayload {
+                    monitor_index: 0,
+                    contacts: vec![TouchContact {
+                        contact_id: 1,
+                        phase: TouchPhase::Down,
+                        flags: 0x01,
+                        x: 10,
+                        y: 10,
+                        contact_width: 4,
+                        contact_height: 4,
+                        pressure: 512,
+                    }],
+                })
+                .is_err()
+        );
+        assert!(
+            handle2
+                .send_gamepad_event(GamepadEventPayload {
+                    slot: 0,
+                    connected: true,
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        handle2.close();
+        let _ = handle2.wait_closed_async(Duration::from_secs(2)).await;
+        let _ = server_task2.await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

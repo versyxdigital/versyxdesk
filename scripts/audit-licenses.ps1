@@ -28,6 +28,7 @@ if (-not $Update -and -not $Check) {
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $TargetTriple = 'x86_64-pc-windows-msvc'
 $WorkspacePackages = @('versyxdesk-core', 'versyxdesk-host', 'versyxdesk-app')
+$MobileWorkspacePackages = @('versyxdesk-mobile-core')
 $ExpectedWorkspaceLicense = 'Apache-2.0'
 
 # Explicit allowlist of SPDX license IDs compatible with VersyxDesk's Apache-2.0 license.
@@ -56,6 +57,37 @@ foreach ($id in @(
 # NOTICE and THIRD_PARTY_LICENSES.txt. Adding any new MPL-2.0 crate intentionally fails until documented.
 $DocumentedMpl2Crates = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
 [void]$DocumentedMpl2Crates.Add('option-ext')
+
+# Documented weak-copyleft (MPL-2.0) crates allowed specifically in versyxdesk-mobile-core (documented
+# in root NOTICE Section 8 under MPL-2.0 Section 3.2/3.3; not linked into desktop Windows EXEs).
+$DocumentedMobileMpl2Crates = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+foreach ($mc in @(
+    'option-ext',
+    'uniffi',
+    'uniffi_core',
+    'uniffi_internal_macros',
+    'uniffi_macros',
+    'uniffi_meta',
+    'uniffi_pipeline',
+    'uniffi_bindgen',
+    'uniffi_udl'
+)) {
+    [void]$DocumentedMobileMpl2Crates.Add($mc)
+}
+
+# Desktop-only or non-pure-Rust crates that must NEVER leak into versyxdesk-mobile-core normal deps.
+$ForbiddenMobileNormalCrates = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+foreach ($fc in @(
+    'reqwest',
+    'axum',
+    'aws-lc-rs',
+    'aws-lc-sys',
+    'openssl-sys',
+    'rustls-platform-verifier',
+    'rustls-platform-verifier-android'
+)) {
+    [void]$ForbiddenMobileNormalCrates.Add($fc)
+}
 
 # Crates whose upstream NOTICE files are already verbatim-included in THIRD_PARTY_LICENSES.txt.
 $DocumentedUpstreamNoticeCrates = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
@@ -206,9 +238,11 @@ function Evaluate-Spdx {
 function Get-CargoTreeCrates {
     param(
         [string]$Package,
-        [string]$Edges
+        [string]$Edges,
+        [string[]]$ExtraArgs = @()
     )
-    $raw = & cargo tree --locked -p $Package --target $TargetTriple --edges $Edges --prefix none --format '{p}' 2>&1
+    $treeArgs = @('tree', '--locked', '-p', $Package, '--target', $TargetTriple, '--edges', $Edges, '--prefix', 'none', '--format', '{p}') + $ExtraArgs
+    $raw = & cargo @treeArgs 2>&1
     if ($LASTEXITCODE -ne 0) {
         throw "cargo tree failed for $Package ($Edges): $($raw -join "`n")"
     }
@@ -281,7 +315,7 @@ Push-Location $RepoRoot
 try {
     Write-Host "Running VersyxDesk license audit (target: $TargetTriple)..."
 
-    $metaJson = & cargo metadata --locked --format-version 1 --filter-platform $TargetTriple
+    $metaJson = & cargo metadata --locked --format-version 1 --filter-platform $TargetTriple --all-features
     if ($LASTEXITCODE -ne 0) {
         throw "cargo metadata failed (exit code $LASTEXITCODE)"
     }
@@ -358,6 +392,59 @@ try {
     $buildOnlyCrates = @($buildOnlyCrates | Sort-Object { $_.name.ToLowerInvariant() }, version)
 
     Write-Host "Checked $($normalCrates.Count) active compiled crates + $($buildOnlyCrates.Count) build-only crates."
+
+    # 2b. Audit cross-platform mobile SDK crates (default normal+build + optional --features cli)
+    $mobileNormalKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $mobileAllKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($mobPkg in $MobileWorkspacePackages) {
+        foreach ($k in (Get-CargoTreeCrates -Package $mobPkg -Edges 'normal')) {
+            [void]$mobileNormalKeys.Add($k)
+            [void]$mobileAllKeys.Add($k)
+        }
+        foreach ($k in (Get-CargoTreeCrates -Package $mobPkg -Edges 'normal,build')) {
+            [void]$mobileAllKeys.Add($k)
+        }
+        foreach ($k in (Get-CargoTreeCrates -Package $mobPkg -Edges 'normal,build' -ExtraArgs @('--features', 'cli'))) {
+            [void]$mobileAllKeys.Add($k)
+        }
+    }
+
+    $mobileAuditedCount = 0
+    $uniffiPkg = $null
+    foreach ($k in ($mobileAllKeys | Sort-Object)) {
+        $p = $pkgMap[$k]
+        if ($null -eq $p) {
+            $errors.Add("Resolved mobile crate '$k' missing from cargo metadata.")
+            continue
+        }
+        if ($wsSet.Contains($p.id)) { continue }
+        $mobileAuditedCount++
+        if ($p.name -eq 'uniffi') { $uniffiPkg = $p }
+
+        if ($mobileNormalKeys.Contains($k) -and $ForbiddenMobileNormalCrates.Contains($p.name)) {
+            $errors.Add("Forbidden desktop/native-TLS dependency '$($p.name) $($p.version)' leaked into versyxdesk-mobile-core normal dependencies.")
+        }
+
+        $eval = Evaluate-Spdx -Expr $p.license
+        if (-not $eval.Ok) {
+            $errors.Add("Disallowed or missing license on mobile crate $($p.name) $($p.version): '$($p.license)' (disallowed: $($eval.Disallowed -join ', '))")
+        }
+        if ($eval.RequiresMpl -and -not $DocumentedMobileMpl2Crates.Contains($p.name)) {
+            $errors.Add("Undocumented MPL-2.0 mobile dependency '$($p.name) $($p.version)'. Document in NOTICE and `$DocumentedMobileMpl2Crates before approving.")
+        }
+        if ($mobileNormalKeys.Contains($k)) {
+            $mdir = Split-Path -Parent $p.manifest_path
+            if ((Test-Path $mdir) -and -not $DocumentedUpstreamNoticeCrates.Contains($p.name)) {
+                $noticeFile = Get-ChildItem -Path $mdir -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Name -match '^(?i)NOTICE(\.(txt|md))?$' } |
+                    Select-Object -First 1
+                if ($null -ne $noticeFile) {
+                    $errors.Add("Undocumented upstream NOTICE file in mobile crate '$($p.name) $($p.version)' ($($noticeFile.Name)).")
+                }
+            }
+        }
+    }
+    Write-Host "Checked $mobileAuditedCount mobile SDK crates (default + cli)."
 
     if ($Update) {
         Write-Host "Generating THIRD_PARTY_LICENSES.txt..."
@@ -750,6 +837,13 @@ PERFORMANCE OF THIS SOFTWARE.
         if ($null -ne $optExtCheck) {
             $noticeSnippets += "option-ext $($optExtCheck.version)"
         }
+        if ($null -ne $uniffiPkg) {
+            $noticeSnippets += @(
+                'https://github.com/mozilla/uniffi-rs',
+                "Mozilla UniFFI $($uniffiPkg.version)",
+                "https://crates.io/crates/uniffi/$($uniffiPkg.version)"
+            )
+        }
         foreach ($snip in $noticeSnippets) {
             if (-not $noticeText.Contains($snip)) {
                 $errors.Add("NOTICE is missing mandatory attribution text: '$snip'")
@@ -813,7 +907,7 @@ PERFORMANCE OF THIS SOFTWARE.
         exit 1
     }
 
-    Write-Host "LICENSE AUDIT PASSED: All workspace manifests, $($normalCrates.Count) compiled crates, $($buildOnlyCrates.Count) build crates, bundled fonts/icons, and THIRD_PARTY_LICENSES.txt are compliant." -ForegroundColor Green
+    Write-Host "LICENSE AUDIT PASSED: All workspace manifests, $($normalCrates.Count) compiled crates, $($buildOnlyCrates.Count) build crates, $mobileAuditedCount mobile SDK crates, bundled fonts/icons, and THIRD_PARTY_LICENSES.txt are compliant." -ForegroundColor Green
 }
 finally {
     Pop-Location

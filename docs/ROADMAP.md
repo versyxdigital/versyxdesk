@@ -328,15 +328,15 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 25. Mobile Core Engine, Cross-Platform Rust FFI & Host QR Pairing *(Next Up)*
+## 25. Mobile Core Engine, Cross-Platform Rust FFI & Host QR Pairing *(In Progress)*
 
-- `[ ]` **Cross-Platform Core Extraction & UniFFI Mobile SDK (`versyxdesk-mobile-core`)**
+- `[~]` **Cross-Platform Core Extraction & UniFFI Mobile SDK (`versyxdesk-mobile-core`)**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-mobile-core`
   - **Scope:** Make client-facing `versyxdesk-core` modules cleanly cross-compilable to `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `aarch64-linux-android`, and `x86_64-linux-android` (feature-gating mobile `ironrdp-tls` and `reqwest` onto pure-Rust `rustls` over `ring` for zero OpenSSL/CMake cross-compilation, while keeping Windows DPAPI, WinRT, and Media Foundation strictly under `#[cfg(windows)]`). Introduce `crates/versyxdesk-mobile-core` powered by **UniFFI** to generate typed Swift and Kotlin bindings covering Versyx Native v2 (TLS 1.3 + QUIC UDP with automatic TCP fallback, mutual HMAC-SHA256, pinned cert verification, Knock-to-Connect, auto-reconnect), Direct RDP and Direct VNC sessions, SSH jump-host tunnels (`russh`), raw Annex-B H.264/HEVC frame callbacks (for native hardware decoders) alongside hybrid LZ4/JPEG RGBA dirty-tile compositing, Opus/PCM audio streaming, Wake-on-LAN, LAN mDNS discovery, and the shared 12-locale `i18n` catalog.
-- `[ ]` **Host Card QR Code Pairing (`versyxdesk://pair`) & Mobile Protocol Extensions**
+- `[~]` **Host Card QR Code Pairing (`versyxdesk://pair`) & Mobile Protocol Extensions**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`
   - **Scope:** Add a 1-click monochrome **Show QR Code** popover alongside *Copy pairing link* on `versyxdesk-host`'s Overview and Access (scoped token / expiring guest link) tabs using a pure-Rust Apache-2.0-compatible QR encoder (with LAN/Tailscale IP selector, active scope/expiry badge, and token-exposure warning) encoding `versyxdesk://pair?...` with pinned TLS SHA-256 fingerprint for zero-typing camera onboarding. Extend Versyx Native v2 with capability-negotiated, strictly human-only mobile input opcodes: native multi-touch (`0x3F TouchEvent` via `CreateSyntheticPointerDevice(PT_TOUCH)` with Secure Desktop mouse fallback), opt-in virtual gamepad (`0x3E GamepadEvent` / `0x4C GamepadStatus`, gated on host `allow_gamepad` [default `false`] and optional ViGEmBus driver detection with zero hard driver dependency), and cellular-friendly adaptive bitrate bounds.
-- `[ ]` **Opt-In Mobile AI Co-Pilot Companion Bridge (Authenticated TLS 1.3)**
+- `[~]` **Opt-In Mobile AI Co-Pilot Companion Bridge (Authenticated TLS 1.3)**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Preserve `127.0.0.1:4680`'s strict loopback-only `security_guard_middleware` guarantee while adding an opt-in, disabled-by-default **Mobile Companion Bridge** on `versyxdesk-app` / `versyxdesk-server` secured by TLS 1.3 + channel-bound mutual HMAC-SHA256 pairing (`versyxdesk://companion?...` QR code + individually revocable mobile device tokens, fail-closed to `423 Locked` whenever the desktop Security Vault locks) or via SSH jump-host tunnel, exposing scoped real-time endpoints for mobile thread chat, multi-agent run telemetry, Ghost Action Preview snapshots, and human Approve/Deny/Take-Over/Stop controls.
 

@@ -328,7 +328,60 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 25. Windows Installer, Code Signing & Distribution *(Backlog)*
+## 25. Mobile Core Engine, Cross-Platform Rust FFI & Host QR Pairing *(Next Up)*
+
+- `[ ]` **Cross-Platform Core Extraction & UniFFI Mobile SDK (`versyxdesk-mobile-core`)**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-mobile-core`
+  - **Scope:** Make client-facing `versyxdesk-core` modules cleanly cross-compilable to `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `aarch64-linux-android`, and `x86_64-linux-android` (feature-gating mobile `ironrdp-tls` and `reqwest` onto pure-Rust `rustls` over `ring` for zero OpenSSL/CMake cross-compilation, while keeping Windows DPAPI, WinRT, and Media Foundation strictly under `#[cfg(windows)]`). Introduce `crates/versyxdesk-mobile-core` powered by **UniFFI** to generate typed Swift and Kotlin bindings covering Versyx Native v2 (TLS 1.3 + QUIC UDP with automatic TCP fallback, mutual HMAC-SHA256, pinned cert verification, Knock-to-Connect, auto-reconnect), Direct RDP and Direct VNC sessions, SSH jump-host tunnels (`russh`), raw Annex-B H.264/HEVC frame callbacks (for native hardware decoders) alongside hybrid LZ4/JPEG RGBA dirty-tile compositing, Opus/PCM audio streaming, Wake-on-LAN, LAN mDNS discovery, and the shared 12-locale `i18n` catalog.
+- `[ ]` **Host Card QR Code Pairing (`versyxdesk://pair`) & Mobile Protocol Extensions**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-host`
+  - **Scope:** Add a 1-click monochrome **Show QR Code** popover alongside *Copy pairing link* on `versyxdesk-host`'s Overview and Access (scoped token / expiring guest link) tabs using a pure-Rust Apache-2.0-compatible QR encoder (with LAN/Tailscale IP selector, active scope/expiry badge, and token-exposure warning) encoding `versyxdesk://pair?...` with pinned TLS SHA-256 fingerprint for zero-typing camera onboarding. Extend Versyx Native v2 with capability-negotiated, strictly human-only mobile input opcodes: native multi-touch (`0x3F TouchEvent` via `CreateSyntheticPointerDevice(PT_TOUCH)` with Secure Desktop mouse fallback), opt-in virtual gamepad (`0x3E GamepadEvent` / `0x4C GamepadStatus`, gated on host `allow_gamepad` [default `false`] and optional ViGEmBus driver detection with zero hard driver dependency), and cellular-friendly adaptive bitrate bounds.
+- `[ ]` **Opt-In Mobile AI Co-Pilot Companion Bridge (Authenticated TLS 1.3)**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Preserve `127.0.0.1:4680`'s strict loopback-only `security_guard_middleware` guarantee while adding an opt-in, disabled-by-default **Mobile Companion Bridge** on `versyxdesk-app` / `versyxdesk-server` secured by TLS 1.3 + channel-bound mutual HMAC-SHA256 pairing (`versyxdesk://companion?...` QR code + individually revocable mobile device tokens, fail-closed to `423 Locked` whenever the desktop Security Vault locks) or via SSH jump-host tunnel, exposing scoped real-time endpoints for mobile thread chat, multi-agent run telemetry, Ghost Action Preview snapshots, and human Approve/Deny/Take-Over/Stop controls.
+
+---
+
+## 26. Native iOS & Android Client Foundation, Hardware Media & Ergonomic Input
+
+- `[ ]` **Native iOS (SwiftUI + Metal) & Android (Jetpack Compose + SurfaceView) App Shells & Biometric Vault**
+  - **Target layers:** `mobile/ios`, `mobile/android`, `versyxdesk-mobile-core`
+  - **Scope:** Build the native monochrome iOS (`SwiftUI`) and Android (`Jetpack Compose`) client apps under `mobile/` following VersyxDesk's dark design system (`#060606` stage, `Geist` / `Geist Mono` typography, restrained functional accents). Implement Mission Control (search, tag groups, reachability dots, 1-click Wake-on-LAN, Add/Edit Target for Versyx Native v2, Direct RDP, Direct VNC, and SSH Jump Host), camera **QR Code Scanner** + `versyxdesk://pair` deep-link handler, native LAN discovery (Bonjour / Android NSD) and Tailscale IP presets, and hardware-backed secret storage (iOS Keychain + Face ID / Touch ID; Android Keystore + `BiometricPrompt`, with encrypted `.vxdbackup` import/export parity).
+- `[ ]` **Zero-Copy Hardware Video Decoding, Low-Latency Audio & Adaptive Viewport**
+  - **Target layers:** `mobile/ios`, `mobile/android`, `versyxdesk-mobile-core`
+  - **Scope:** Pipe incoming 60/120 FPS H.264 & hardware HEVC Annex-B frames from `versyxdesk-mobile-core` directly into **VideoToolbox** (`VTDecompressionSession` → zero-copy `CVPixelBuffer` → Metal) on iOS and **`MediaCodec`** (direct hardware `Surface` decode) on Android, compositing seamlessly with lossless LZ4 RGB444 text-refinement tiles, remote cursor shapes (`0x1C`), and Direct RDP/VNC framebuffers. Pair with low-latency 48 kHz Opus/PCM playback (`AVAudioEngine` / Oboe) with audio-session interruption hygiene, portrait and landscape rotation, pinch-to-zoom/pan, `Fit`/`Fill`/`1:1` scaling, a compact floating edge-docked session menu handle, live `QUIC`/`TCP`/`SSH` + RTT/FPS/bitrate HUD, and exponential-backoff auto-reconnect across Wi-Fi ↔ cellular handoffs.
+- `[ ]` **Touch Modes, Floating Virtual Mouse Overlay & 3-Mode Mobile Keyboard Bar**
+  - **Target layers:** `mobile/ios`, `mobile/android`, `versyxdesk-mobile-core`
+  - **Scope:** Deliver responsive desktop control on phones and tablets via switchable **Trackpad** (relative cursor with tap, two-finger right-click, drag-lock, and two-finger scroll), **Direct Touch** (absolute pointer + native Windows `PT_TOUCH` multi-touch), and a toggleable **Floating Virtual Mouse Overlay** (repositionable translucent Left-click, Right-click, and Middle-click/drag buttons paired with a right-edge vertical scroll strip). Pair with a unified **3-Mode Keyboard Bar** seamlessly switching between **`Input`** (native iOS/Android soft keyboard with full European/CJK IME and predictive text routed via Unicode key events), **`Shortcuts`** (one-tap PC combos such as `Ctrl+C`/`V`/`Z`, `Alt+Tab`, `Win+D`, `Ctrl+Alt+Del`, plus synced Custom Key Deck chords), and **`PC Keyboard`** (full tactile PC key layout with sticky `Ctrl`/`Alt`/`Shift`/`Win`, `Esc`, `Tab`, `F1–F12`, and arrows) with automatic cursor-safe viewport panning above the keyboard.
+
+---
+
+## 27. Gaming Keymap Editor, Physical Peripherals, Power-User Parity & Mobile AI Co-Pilot
+
+- `[ ]` **Customizable Virtual Gaming Keymap Overlay & Physical Peripherals (Controllers, KBM & Stylus)**
+  - **Target layers:** `mobile/ios`, `mobile/android`, `versyxdesk-core`, `versyxdesk-host`
+  - **Scope:** Build an interactive **Virtual Keymap Editor & Overlay** for PC gaming and 3D/creative workflows: place, drag, resize, set opacity, and bind translucent virtual controls — WASD / analog thumbstick, D-pads, circular/pill PC key buttons (`Tab`, `Ctrl`, `Alt`, `Shift`, `Space`, `F1–F12`, custom labels + chords), radial menus, and touch-look camera regions (`0x36 RelativeMouseEvent`) — persisted as switchable, importable/exportable per-game and per-host profiles. Add native peripheral support: Bluetooth/USB keyboard & mouse with pointer capture / relative mouse lock (`UIKit` pointer lock / Android `PointerCapture`), MFi/Xbox/DualSense controllers (`GCController` / Android `InputDevice` routed to `0x3E GamepadEvent` or keymap bindings), and Apple Pencil / S-Pen pressure & tilt (`0x37 PenEvent`).
+- `[ ]` **Full Versyx Native v2 Power-User Parity on Mobile**
+  - **Target layers:** `mobile/ios`, `mobile/android`, `versyxdesk-mobile-core`
+  - **Scope:** Bring VersyxDesk's full remote-administration toolset to mobile in touch-friendly sheets and drawers: fast **Multi-Monitor Switcher** and dynamic **Match Mobile Resolution/DPI** (with 15s Keep/Revert banner), bidirectional text and photo/screenshot clipboard sync, chunked **File Transfers** (iOS Files / Android SAF picker + OS Share Sheet upload and resumable pulls up to `2 GiB`) plus opt-in **Remote File Browser**, opt-in **Integrated Remote Shell** (ConPTY `0x3B`–`0x4A` mobile terminal drawer with `Esc`/`Tab`/`Ctrl` accessory bar), Attended **Knock-to-Connect** countdown HUD, **Privacy Curtain** toggle, **Laser Pointer / Screen Annotations** and **Host ↔ Client Support Chat**, two-step confirmed **Remote Power** (`Lock`/`Sleep`/`Restart`), and scoped-token badge / Watch-mode enforcement.
+- `[ ]` **Mobile AI Co-Pilot Companion & Full 12-Language Localization**
+  - **Target layers:** `mobile/ios`, `mobile/android`, `versyxdesk-core`, `versyxdesk-mobile-core`
+  - **Scope:** Add a dedicated **AI Co-Pilot Companion** view for paired desktop or headless `versyxdesk-server` instances: browse per-host conversation threads, send prompts or launch saved Playbooks, monitor concurrent multi-agent runs and viewport snapshots with **Ghost Action Previews**, and trigger **Approve / Deny / Take Over / Stop All** from mobile (with local notifications for pending approvals and Region Watcher alerts). Wire the shared `versyxdesk-core::i18n` catalog (all **12 locales** — `en`, `fr`, `it`, `de`, `pl`, `es`, `pt-BR`, `ru`, `uk`, `ja`, `zh-CN`, `ko` — plus mobile-specific keys with 100% parity tests and `<Native Name> (<Localized Name>)` picker) across SwiftUI and Jetpack Compose.
+
+---
+
+## 28. Mobile Store Packaging, Signing, CI Pipelines & Distribution
+
+- `[ ]` **Automated Mobile CI, Cross-Compilation & Hardware-Accelerated QA Suite**
+  - **Target layers:** `.github/workflows/`, `mobile/ios`, `mobile/android`, `versyxdesk-mobile-core`
+  - **Scope:** Add GitHub Actions CI workflows covering `versyxdesk-mobile-core` (`cargo clippy`/`cargo test`, iOS `XCFramework` builds on `macos-latest`, and Android `jniLibs` via `cargo-ndk` on `ubuntu-latest`), SwiftUI unit/UI tests on iOS Simulator, Jetpack Compose/Gradle unit and instrumented tests on Android Emulator, extended Apache-2.0 dependency license auditing (`scripts/audit-licenses.ps1`) across Rust/Swift/Gradle graphs, and an automated mobile-core-to-`versyxdesk-host` loopback soak suite verifying TLS 1.3 + QUIC failover, hardware decode recovery, and zero texture/memory leaks.
+- `[ ]` **App Store / TestFlight, Google Play & Signed GitHub APK Distribution**
+  - **Target layers:** `mobile/ios`, `mobile/android`, `.github/workflows/`
+  - **Scope:** Configure deterministic signing and release packaging across all three distribution channels: Apple App Store & TestFlight (signed `XCArchive`, `PrivacyInfo.xcprivacy`, camera/local-network/Bluetooth usage strings, automated TestFlight upload), Google Play Store (signed `.aab` App Bundle with Play App Signing and Data Safety metadata), and direct-install **signed universal/ABI-split GitHub Releases APKs** published with `SHA256SUMS.txt` alongside desktop releases — paired with synchronized documentation across `README.md`, `AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/NATIVE-PROTOCOL.md`, and `.agents/project-skills/plan.md`.
+
+---
+
+## 29. Windows Installer, Code Signing & Distribution *(Backlog)*
 
 - `[ ]` **Unified Windows Installer (`VersyxDesk-Setup.exe`) & OS Integration**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`, `.github/workflows/`
@@ -342,7 +395,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 26. Cross-Platform Reach *(Backlog)*
+## 30. Cross-Platform Reach *(Backlog)*
 
 - `[ ]` **macOS & Linux Desktop Client (`versyxdesk`)**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `.github/workflows/`

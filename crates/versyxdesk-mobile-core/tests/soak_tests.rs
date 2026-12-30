@@ -99,18 +99,49 @@ fn soak_host_config(port: u16, transport_mode: MobileTransportMode) -> MobileHos
 
 /// Bind a loopback QUIC UDP endpoint and TCP listener on the exact same port so tests exercise
 /// real `versyxdesk-host` dual-stack port sharing under `MobileTransportMode::Auto`.
+///
+/// Windows Hyper-V / WinNAT reserves disjoint ~700-port TCP vs. UDP exclusion blocks, so sequential
+/// OS-ephemeral `127.0.0.1:0` binds can all land inside a UDP exclusion range (`WSAEACCES`). We try
+/// a quick OS-ephemeral pass first, then fall back to wide prime-strided (`1009`) probing across
+/// `15000..=59000` so every step jumps well past any exclusion block.
 async fn bind_dual_loopback_listeners(
     quic_cfg: quinn::ServerConfig,
 ) -> (quinn::Endpoint, TcpListener, u16) {
-    for _ in 0..16 {
-        let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp");
-        let port = tcp.local_addr().unwrap().port();
-        let udp_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        if let Ok(endpoint) = quinn::Endpoint::server(quic_cfg.clone(), udp_addr) {
+    // Fast path: OS-assigned ephemeral TCP port + matching UDP port.
+    for _ in 0..4 {
+        if let Ok(tcp) = TcpListener::bind("127.0.0.1:0").await {
+            let port = tcp.local_addr().unwrap().port();
+            let udp_addr = SocketAddr::from(([127, 0, 0, 1], port));
+            if let Ok(endpoint) = quinn::Endpoint::server(quic_cfg.clone(), udp_addr) {
+                return (endpoint, tcp, port);
+            }
+        }
+    }
+
+    // Fallback: wide prime-strided probing across 15000..=59000 (stride 1009 > 700-port WinNAT ranges).
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    const PORT_MIN: u64 = 15_000;
+    const PORT_RANGE: u64 = 44_001; // 15_000..=59_000 inclusive; coprime to 1009
+    const PRIME_STRIDE: u64 = 1_009;
+
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seed = u64::from(std::process::id())
+        .wrapping_mul(31)
+        .wrapping_add(seq.wrapping_mul(131))
+        .wrapping_add(rand::random::<u64>());
+    let start_offset = seed % PORT_RANGE;
+
+    for step in 0..64u64 {
+        let port = (PORT_MIN + (start_offset + step.wrapping_mul(PRIME_STRIDE)) % PORT_RANGE) as u16;
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        if let Ok(tcp) = TcpListener::bind(addr).await
+            && let Ok(endpoint) = quinn::Endpoint::server(quic_cfg.clone(), addr)
+        {
             return (endpoint, tcp, port);
         }
     }
-    panic!("failed to bind shared TCP+UDP loopback port after 16 attempts");
+
+    panic!("failed to bind shared TCP+UDP loopback port after ephemeral + 64 strided attempts");
 }
 
 /// Lightweight bounded-RAM observer using atomic counters for high-frequency media bursts so soak

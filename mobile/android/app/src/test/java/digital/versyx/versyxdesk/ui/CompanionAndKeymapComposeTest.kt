@@ -1,10 +1,13 @@
 package digital.versyx.versyxdesk.ui
 
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.AnnotatedString
 import digital.versyx.versyxdesk.FakeDesktopSessionHandle
 import digital.versyx.versyxdesk.FakeMobileCoreBridge
 import digital.versyx.versyxdesk.companion.CompanionAgentRunDto
@@ -159,9 +162,22 @@ class CompanionAndKeymapComposeTest {
                 )
             }
         }
-        composeRule.onNodeWithTag("playbook_item_pb-deploy").performClick()
-        composeRule.onNodeWithTag("playbook_param_api_token").performTextInput("demo-secret-123")
-        composeRule.onNodeWithTag("playbook_run_confirm_btn").performClick()
+        composeRule.waitForIdle()
+        // Use semantics actions inside ModalBottomSheet under Robolectric to avoid Robolectric
+        // 4.14.1 + Material3 1.3.x Dialog pointer drop (Google Issue #372512084).
+        composeRule.onNodeWithTag("playbook_item_pb-deploy")
+            .assertHasClickAction()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("playbook_param_api_token")
+            .performSemanticsAction(SemanticsActions.SetText) {
+                it(AnnotatedString("demo-secret-123"))
+            }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("playbook_run_confirm_btn")
+            .assertHasClickAction()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
         assertEquals("demo-secret-123", dispatchedParams?.get("api_token"))
     }
 

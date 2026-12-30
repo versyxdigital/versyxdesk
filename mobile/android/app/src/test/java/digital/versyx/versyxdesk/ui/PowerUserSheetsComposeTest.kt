@@ -1,11 +1,13 @@
 package digital.versyx.versyxdesk.ui
 
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import digital.versyx.versyxdesk.core.DisplayModeEntryInfo
 import digital.versyx.versyxdesk.core.DisplayModeResponseInfo
 import digital.versyx.versyxdesk.core.FileBrowserEntryInfo
@@ -57,9 +59,19 @@ class PowerUserSheetsComposeTest {
             }
         }
 
-        composeRule.onNodeWithTag("power_restart_btn").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        // Use SemanticsActions.OnClick inside ModalBottomSheet/AlertDialog under Robolectric to
+        // avoid Robolectric 4.14.1 + Material3 1.3.x Dialog pointer drop (Google Issue #372512084).
+        composeRule.onNodeWithTag("power_restart_btn")
+            .performScrollTo()
+            .assertHasClickAction()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
         assertEquals(null, executed)
-        composeRule.onNodeWithTag("power_confirm_execute_btn").performClick()
+        composeRule.onNodeWithTag("power_confirm_execute_btn")
+            .assertHasClickAction()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
         assertEquals(RemotePowerActionKind.RESTART, executed)
     }
 
@@ -93,9 +105,14 @@ class PowerUserSheetsComposeTest {
             }
         }
 
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("monitor_chip_0").assertIsDisplayed()
         composeRule.onNodeWithText("Keep Mode").assertIsDisplayed()
-        composeRule.onNodeWithTag("match_mobile_display_btn").performClick()
+        composeRule.onNodeWithTag("match_mobile_display_btn")
+            .performScrollTo()
+            .assertHasClickAction()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
         assertEquals(true, matchedCalled)
     }
 
@@ -113,7 +130,12 @@ class PowerUserSheetsComposeTest {
                 )
             }
         }
-        composeRule.onNodeWithTag("lang_opt_ja").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("lang_opt_ja")
+            .performScrollTo()
+            .assertHasClickAction()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
         assertEquals("ja", pickedLocale)
     }
 

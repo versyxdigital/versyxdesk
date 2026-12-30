@@ -297,8 +297,8 @@ struct HostEditorSheet: View {
                 }
             } else if bonjour.hasCompletedInitialSweep {
                 HStack {
-                    Text("No nearby computers found")
-                        .font(.body)
+                    Text("No computers found on this Wi-Fi network")
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("Scan Again") {
@@ -336,6 +336,12 @@ struct HostEditorSheet: View {
                     .font(.footnote)
                     .textCase(nil)
                 }
+            }
+        } footer: {
+            if mergedNearbyHosts.isEmpty && bonjour.hasCompletedInitialSweep && bonjour.errorMessage == nil {
+                Text("Automatic discovery finds Windows PCs on the same Wi-Fi network with LAN Discovery turned on. For Tailscale or remote PCs, scan the QR code or enter the address below.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
         }
         .listRowBackground(VersyxTheme.groupedBackground)
@@ -429,35 +435,41 @@ struct HostEditorSheet: View {
                 inlineFieldRow("Domain", text: $domain, placeholder: "Optional", autocap: false)
             }
 
-            LabeledContent(selectedProtocol == .native ? "Access token" : "Password") {
-                HStack(spacing: 8) {
-                    Group {
-                        if showSecretFields {
-                            TextField(
-                                selectedProtocol == .native ? "VXD-…" : "Required",
-                                text: $passwordOrToken
-                            )
-                        } else {
-                            SecureField(
-                                selectedProtocol == .native ? "VXD-…" : "Required",
-                                text: $passwordOrToken
-                            )
-                        }
-                    }
-                    .multilineTextAlignment(.trailing)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                Text(selectedProtocol == .native ? "Access token" : "Password")
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: true, vertical: false)
 
-                    Button {
-                        showSecretFields.toggle()
-                    } label: {
-                        Image(systemName: showSecretFields ? "eye.slash" : "eye")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                Group {
+                    if showSecretFields {
+                        TextField(
+                            selectedProtocol == .native ? "VXD-…" : "Required",
+                            text: $passwordOrToken
+                        )
+                    } else {
+                        SecureField(
+                            selectedProtocol == .native ? "VXD-…" : "Required",
+                            text: $passwordOrToken
+                        )
                     }
-                    .buttonStyle(.plain)
                 }
+                .multilineTextAlignment(.trailing)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+
+                Button {
+                    showSecretFields.toggle()
+                } label: {
+                    Image(systemName: showSecretFields ? "eye.slash" : "eye")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(showSecretFields ? "Hide credential" : "Show credential")
             }
             .frame(minHeight: 34)
         } header: {
@@ -580,13 +592,17 @@ struct HostEditorSheet: View {
         autocap: Bool = true,
         keyboard: UIKeyboardType = .default
     ) -> some View {
-        LabeledContent(label) {
+        HStack(spacing: 10) {
+            Text(label)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: true, vertical: false)
             TextField(placeholder, text: text)
                 .multilineTextAlignment(.trailing)
                 .autocorrectionDisabled(!autocap)
                 .textInputAutocapitalization(autocap ? .words : .never)
                 .keyboardType(keyboard)
                 .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
         }
         .frame(minHeight: 34)
     }
@@ -596,7 +612,10 @@ struct HostEditorSheet: View {
         text: Binding<String>,
         placeholder: String
     ) -> some View {
-        LabeledContent(label) {
+        HStack(spacing: 10) {
+            Text(label)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: true, vertical: false)
             Group {
                 if showSecretFields {
                     TextField(placeholder, text: text)
@@ -608,6 +627,7 @@ struct HostEditorSheet: View {
             .autocorrectionDisabled()
             .textInputAutocapitalization(.never)
             .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
         }
         .frame(minHeight: 34)
     }

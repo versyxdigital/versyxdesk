@@ -37684,7 +37684,8 @@ async fn test_m25_companion_e2e_threads_approvals_playbook_takeover_and_duplex()
     let store = Arc::new(ConfigStore::new_at(dir.clone()));
     let (_dev, dev_token) = store.add_companion_device("Companion E2E").unwrap();
 
-    // Add a saved Playbook with a `secret: true` param in the isolated Companion ConfigStore.
+    // Add a saved Playbook with a `secret: true` param and a normal non-secret Prompt Playbook
+    // in the isolated Companion ConfigStore.
     let secret_pb = store
         .upsert_playbook(UpsertPlaybookInput {
             id: None,
@@ -37702,6 +37703,21 @@ async fn test_m25_companion_e2e_threads_approvals_playbook_takeover_and_duplex()
             }],
             kind: PlaybookKind::Prompt {
                 prompt: "Run deploy with token {{deploy_token}}".into(),
+                autonomy_mode: Some(AutonomyMode::Autonomous),
+                max_steps: Some(2),
+            },
+        })
+        .unwrap();
+    let report_pb = store
+        .upsert_playbook(UpsertPlaybookInput {
+            id: None,
+            name: "Event Viewer Report".into(),
+            description: Some("Tests dedicated thread creation for non-secret playbooks".into()),
+            host_id: Some(SANDBOX_HOST_ID.into()),
+            tags: Vec::new(),
+            params: Vec::new(),
+            kind: PlaybookKind::Prompt {
+                prompt: "Summarize Event Viewer errors cleanly.".into(),
                 autonomy_mode: Some(AutonomyMode::Autonomous),
                 max_steps: Some(2),
             },
@@ -37996,6 +38012,10 @@ async fn test_m25_companion_e2e_threads_approvals_playbook_takeover_and_duplex()
         .await
         .unwrap();
     let pb_run_id = pb_resp["run"]["runId"].as_str().unwrap().to_string();
+    assert!(
+        pb_resp["threadId"].is_null(),
+        "Secret playbook must never return or attach a threadId"
+    );
     let pb_finished = wait_for_agent_run_history(&pb_run_id, Duration::from_secs(20)).await;
     assert!(
         !pb_finished.goal.contains("SUPER_SECRET_DEPLOY_999"),
@@ -38010,6 +38030,41 @@ async fn test_m25_companion_e2e_threads_approvals_playbook_takeover_and_duplex()
             .any(|m| m.content.contains("SUPER_SECRET_DEPLOY_999")),
         "Secret playbook parameter leaked into conversation thread history!"
     );
+
+    // 5b. Non-secret Prompt Playbook without explicit threadId MUST create a dedicated thread
+    // titled after the playbook, return `threadId`, and record the assistant's final report.
+    let report_resp = client
+        .run_playbook(
+            &report_pb.id,
+            &CompanionRunPlaybookRequest {
+                session_id: Some(sid.clone()),
+                thread_id: None,
+                params: HashMap::new(),
+                autonomy_mode: Some(AutonomyMode::Autonomous),
+                max_steps: Some(2),
+                allow_cross_host: false,
+            },
+        )
+        .await
+        .unwrap();
+    let report_tid = report_resp["threadId"]
+        .as_str()
+        .expect("Non-secret Prompt Playbook must return a threadId")
+        .to_string();
+    let report_run_id = report_resp["run"]["runId"].as_str().unwrap().to_string();
+    let _ = wait_for_agent_run_history(&report_run_id, Duration::from_secs(20)).await;
+    let report_thread = client.get_thread(&report_tid).await.unwrap();
+    assert_eq!(report_thread.title, "Event Viewer Report");
+    assert!(
+        report_thread
+            .messages
+            .iter()
+            .any(|m| m.role == versyxdesk_core::types::ThreadMessageRole::Assistant
+                && m.content.contains("Completed cleanly.")),
+        "Non-secret Prompt Playbook thread must contain the assistant's final report: {:?}",
+        report_thread.messages
+    );
+    let _ = client.delete_thread(&report_tid).await;
 
     // 6. Take Over preempts active runs, bumps `input_epoch`, and switches control mode to Human.
     let epoch_before = session.coop().input_epoch();

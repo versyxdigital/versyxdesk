@@ -157,7 +157,11 @@ async fn run_host_mdns_loop(
         };
         shared.update_connect_ip_if_unspecified(lan_ip);
 
-        let std_sock = match bind_mdns_multicast_socket(Some(lan_ip)) {
+        let std_sock = match bind_mdns_multicast_socket(if shared.listen_addr.ip().is_unspecified() {
+            None
+        } else {
+            Some(lan_ip)
+        }) {
             Ok(s) => s,
             Err(err) => {
                 if !logged_bind_failure {
@@ -271,20 +275,24 @@ async fn run_host_mdns_loop(
                                 Some(&record.hostname_local),
                             ) && qm.wants_service_record
                             {
-                                // RFC 6762 §5.5: check reply eligibility & rate-limits FIRST so a
-                                // LAN query flood cannot trigger repeated IP-probe syscalls.
-                                let wants_unicast = qm.unicast_requested || src.port() != MDNS_PORT;
-                                let can_reply = if wants_unicast {
-                                    is_allowed_unicast_source(src)
-                                        && last_unicast_reply.is_none_or(|t| {
-                                            t.elapsed() >= MDNS_UNICAST_REPLY_MIN_INTERVAL
-                                        })
-                                } else {
-                                    last_multicast_reply.is_none_or(|t| {
+                                // RFC 6762 §5.4 / §5.5:
+                                // - Ephemeral-port one-shot queries (`src.port() != 5353`) receive
+                                //   strictly unicast replies to private LAN / loopback peers.
+                                // - Port-5353 `QU=1` queries (Apple Bonjour / `mDNSResponder` initial
+                                //   browse) receive BOTH a unicast reply and a rate-limited multicast
+                                //   reply so strict-unicast and multicast-cache-only clients both
+                                //   populate immediately.
+                                let ephemeral_unicast = src.port() != MDNS_PORT;
+                                let send_unicast = (qm.unicast_requested || ephemeral_unicast)
+                                    && is_allowed_unicast_source(src)
+                                    && last_unicast_reply.is_none_or(|t| {
+                                        t.elapsed() >= MDNS_UNICAST_REPLY_MIN_INTERVAL
+                                    });
+                                let send_multicast = !ephemeral_unicast
+                                    && last_multicast_reply.is_none_or(|t| {
                                         t.elapsed() >= MDNS_MULTICAST_REPLY_MIN_INTERVAL
-                                    })
-                                };
-                                if !can_reply {
+                                    });
+                                if !send_unicast && !send_multicast {
                                     continue;
                                 }
 
@@ -307,10 +315,11 @@ async fn run_host_mdns_loop(
                                     }
                                 }
 
-                                if wants_unicast {
+                                if send_unicast {
                                     last_unicast_reply = Some(Instant::now());
                                     let _ = sock.send_to(&announce_pkt, src).await;
-                                } else {
+                                }
+                                if send_multicast {
                                     last_multicast_reply = Some(Instant::now());
                                     let _ = sock.send_to(&announce_pkt, multicast_dest).await;
                                 }

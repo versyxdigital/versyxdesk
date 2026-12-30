@@ -2,11 +2,13 @@ import SwiftUI
 import UIKit
 import VersyxDeskLogic
 
-/// Opt-in Owner-only Integrated ConPTY Remote Shell Drawer backed by Rust `MobileTerminalEmulator`
-/// and `encodeTerminalKeystroke`. Renders ANSI/24-bit color style runs in `Geist Mono` with a
-/// tactile mobile terminal accessory bar (`Ctrl+C`, `Tab`, `Esc`, arrows, `Paste`, `Copy`).
+/// Edge-to-edge full-width ConPTY Remote Shell Drawer backed by Rust `MobileTerminalEmulator`
+/// and `encodeTerminalKeystroke`. Renders ANSI/24-bit color style runs flush top-left in
+/// `Geist Mono` with a tactile terminal accessory bar (`Ctrl+C`, `Tab`, `Esc`, arrows, `Paste`).
 struct RemoteShellDrawer: View {
     @ObservedObject var viewModel: SessionViewModel
+    let bottomSafeArea: CGFloat
+
     @EnvironmentObject private var l10n: LocalizationStore
     @EnvironmentObject private var vault: VaultCoordinator
 
@@ -16,9 +18,9 @@ struct RemoteShellDrawer: View {
     var body: some View {
         VStack(spacing: 0) {
             // Drawer header
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Image(systemName: "terminal")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(VersyxTheme.liveGreen)
 
                 Menu {
@@ -30,18 +32,18 @@ struct RemoteShellDrawer: View {
                 } label: {
                     HStack(spacing: 4) {
                         Text(viewModel.activeShellKind.label)
-                            .font(VersyxTheme.mono(12, weight: .semibold))
-                            .foregroundStyle(VersyxTheme.textPrimary)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 9))
-                            .foregroundStyle(VersyxTheme.textMuted)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
                     }
                 }
 
                 if let status = viewModel.shellStatusText {
                     Text(status)
                         .font(VersyxTheme.mono(10))
-                        .foregroundStyle(VersyxTheme.textMuted)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -52,45 +54,56 @@ struct RemoteShellDrawer: View {
                     viewModel.copyShellOutputToClipboard()
                 } label: {
                     Image(systemName: "doc.on.doc")
-                        .font(.system(size: 12))
-                        .foregroundStyle(VersyxTheme.textSecondary)
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Copy shell output")
 
                 Button {
                     viewModel.closeRemoteShell()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(VersyxTheme.textSecondary)
-                        .padding(4)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Close remote shell")
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 16)
             .padding(.vertical, 8)
-            .background(VersyxTheme.elevated)
+            .background(VersyxTheme.groupedBackground)
 
-            HairlineDivider()
+            Divider()
 
-            // Terminal viewport
+            // Full-width strictly top-left aligned terminal viewport
             GeometryReader { geo in
-                ScrollView([.vertical, .horizontal]) {
-                    VStack(alignment: .leading, spacing: 1) {
+                ScrollView([.vertical, .horizontal], showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 2) {
                         if let snap = viewModel.terminalSnapshot {
                             ForEach(Array(snap.visibleRows.enumerated()), id: \.offset) { _, row in
                                 Text(styledAttributedString(for: row))
-                                    .font(VersyxTheme.mono(11))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .font(VersyxTheme.mono(11.5))
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .textSelection(.enabled)
                             }
                         } else {
-                            Text(l10n.tr(.sessionRemoteShell, fallback: "Remote Shell"))
-                                .font(VersyxTheme.mono(11))
-                                .foregroundStyle(VersyxTheme.textMuted)
+                            Text("Starting \(viewModel.activeShellKind.label)…")
+                                .font(VersyxTheme.mono(11.5))
+                                .foregroundStyle(.secondary)
                         }
                     }
-                    .padding(8)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(
+                        minWidth: geo.size.width,
+                        minHeight: geo.size.height,
+                        alignment: .topLeading
+                    )
                 }
                 .background(VersyxTheme.stage)
                 .onAppear {
@@ -100,8 +113,9 @@ struct RemoteShellDrawer: View {
                     updateGrid(for: nextSize, openIfNeeded: false)
                 }
             }
+            .frame(height: 220)
 
-            HairlineDivider()
+            Divider()
 
             // Tactile terminal accessory bar
             ScrollView(.horizontal, showsIndicators: false) {
@@ -119,36 +133,52 @@ struct RemoteShellDrawer: View {
                         }
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
             }
-            .background(VersyxTheme.surface)
+            .background(VersyxTheme.groupedBackground)
 
             // Command entry bar
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 TextField("Type command…", text: $commandInput)
-                    .font(VersyxTheme.mono(12))
-                    .foregroundStyle(VersyxTheme.textPrimary)
+                    .font(VersyxTheme.mono(13))
+                    .foregroundStyle(.primary)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .submitLabel(.send)
                     .onSubmit(submitCommand)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(VersyxTheme.groupedElevated)
+                    )
 
                 Button("Send", action: submitCommand)
-                    .buttonStyle(VersyxChromeButtonStyle(variant: .primary, compact: true))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(VersyxTheme.input)
+            .padding(.horizontal, 14)
+            .padding(.top, 4)
+            .padding(.bottom, max(12, bottomSafeArea + 6))
+            .background(VersyxTheme.groupedBackground)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 310)
-        .background(VersyxTheme.stage)
-        .overlay(
-            RoundedRectangle(cornerRadius: VersyxTheme.radiusMD, style: .continuous)
-                .strokeBorder(VersyxTheme.hairlineStrong, lineWidth: 1)
+        .background(VersyxTheme.groupedBackground)
+        .clipShape(
+            UnevenRoundedRectangle(
+                topLeadingRadius: 16,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: 16,
+                style: .continuous
+            )
         )
-        .clipShape(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD, style: .continuous))
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(Color.white.opacity(0.14))
+                .frame(height: 0.5)
+        }
         .onChange(of: vault.isLocked) { _, locked in
             if locked { viewModel.closeRemoteShell() }
         }
@@ -158,11 +188,13 @@ struct RemoteShellDrawer: View {
         Button(action: action) {
             Text(title)
                 .font(VersyxTheme.mono(11, weight: .medium))
-                .foregroundStyle(VersyxTheme.textPrimary)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 5).fill(VersyxTheme.elevated))
-                .overlay(RoundedRectangle(cornerRadius: 5).stroke(VersyxTheme.hairline, lineWidth: 1))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(VersyxTheme.groupedElevated)
+                )
         }
         .buttonStyle(.plain)
     }
@@ -177,11 +209,13 @@ struct RemoteShellDrawer: View {
     }
 
     private func updateGrid(for size: CGSize, openIfNeeded: Bool) {
+        let usableWidth = max(120.0, Double(size.width) - 24.0)
+        let usableHeight = max(80.0, Double(size.height) - 20.0)
         let dims = TerminalGridLayout.compute(
-            availableWidth: Double(size.width),
-            availableHeight: Double(size.height),
-            cellWidth: 7.0,
-            cellHeight: 15.0
+            availableWidth: usableWidth,
+            availableHeight: usableHeight,
+            cellWidth: 7.2,
+            cellHeight: 15.5
         )
         lastGridDims = dims
         if openIfNeeded && viewModel.activeShellId == nil {

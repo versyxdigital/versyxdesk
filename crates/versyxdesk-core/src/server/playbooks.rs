@@ -212,6 +212,7 @@ async fn run_playbook(
             .into_response();
     }
 
+    let has_secret_param = playbook.params.iter().any(|p| p.secret);
     let rendered = match render_playbook_for_execution(&playbook, &body.params) {
         Ok(r) => r,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -224,22 +225,34 @@ async fn run_playbook(
             max_steps,
             display_summary,
         } => {
+            // Only pass `display_goal` when the playbook has secret parameters so normal prompt
+            // playbooks attach cleanly to a conversation thread while secret playbooks stay
+            // redacted and never persist to `agent-threads.json`.
             let input = StartAgentRunInput {
                 session_id: session.id.clone(),
                 goal: prompt,
-                display_goal: Some(display_summary),
+                display_goal: has_secret_param.then_some(display_summary),
                 provider: None,
                 autonomy_mode: body.autonomy_mode.or(autonomy_mode),
                 max_steps: body.max_steps.or(max_steps),
                 grid_overlay: None,
+                skip_thread: has_secret_param,
                 ..Default::default()
             };
             match AGENT_RUNNER.start_run(input) {
-                Ok(run) => (
-                    StatusCode::ACCEPTED,
-                    Json(json!({ "ok": true, "kind": "prompt", "run": run })),
-                )
-                    .into_response(),
+                Ok(run) => {
+                    let resolved_thread_id = run.thread_id.clone();
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(json!({
+                            "ok": true,
+                            "kind": "prompt",
+                            "threadId": resolved_thread_id,
+                            "run": run,
+                        })),
+                    )
+                        .into_response()
+                }
                 Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
             }
         }

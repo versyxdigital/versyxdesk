@@ -68,13 +68,29 @@ struct RemoteSessionView: View {
                     AnnotationOverlayView(viewModel: viewModel)
                 }
 
-                // Top compact telemetry HUD, status badges, and Display Revert countdown banner
+                // Top compact telemetry HUD, status badges, unified controls/disconnect buttons,
+                // and Display Revert countdown banner
                 if viewModel.state.isConnected {
                     VStack(spacing: 8) {
-                        HStack(spacing: 6) {
+                        HStack(alignment: .center, spacing: 8) {
                             SessionTelemetryHUD(viewModel: viewModel)
-                            Spacer()
-                            topRightStatusBadges
+                            Spacer(minLength: 6)
+                            if !viewModel.isKeymapEditMode {
+                                SessionTopControlsCluster(
+                                    viewModel: viewModel,
+                                    onDisconnect: {
+                                        viewModel.disconnect()
+                                        onDismiss()
+                                    }
+                                )
+                            }
+                        }
+
+                        if hasActiveStatusBadges {
+                            HStack(spacing: 5) {
+                                topRightStatusBadges
+                                Spacer()
+                            }
                         }
 
                         if let revertSecs = viewModel.displayRevertCountdownSeconds {
@@ -134,18 +150,6 @@ struct RemoteSessionView: View {
                     )
                 }
 
-                // Orientation-aware floating session controls pill (hidden while any modal sheet is open,
-                // kept mounted so custom dragged positions survive sheet presentation)
-                if !viewModel.isKeymapEditMode {
-                    SessionMenuHandle(
-                        viewModel: viewModel,
-                        containerSize: geo.size,
-                        safeAreaInsets: geo.safeAreaInsets
-                    )
-                    .opacity(viewModel.activeSheet == nil ? 1 : 0)
-                    .allowsHitTesting(viewModel.activeSheet == nil)
-                }
-
                 // Connecting / Knock-to-Connect / Reconnecting / Disconnected overlays
                 if !viewModel.state.isConnected {
                     SessionStateOverlay(
@@ -161,14 +165,16 @@ struct RemoteSessionView: View {
                     )
                 }
 
-                // Bottom-docked ConPTY Remote Shell Drawer
+                // Edge-to-edge full-width bottom-docked ConPTY Remote Shell Drawer
                 if viewModel.isShellDrawerPresented && viewModel.state.isConnected {
                     VStack(spacing: 0) {
                         Spacer()
-                        RemoteShellDrawer(viewModel: viewModel)
-                            .padding(.horizontal, 8)
-                            .padding(.bottom, max(8, geo.safeAreaInsets.bottom))
+                        RemoteShellDrawer(
+                            viewModel: viewModel,
+                            bottomSafeArea: geo.safeAreaInsets.bottom
+                        )
                     }
+                    .ignoresSafeArea(.container, edges: .bottom)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
@@ -256,6 +262,15 @@ struct RemoteSessionView: View {
                 viewModel.setKeymapEditMode(false)
             }
         }
+    }
+
+    private var hasActiveStatusBadges: Bool {
+        viewModel.privacyCurtainActive
+            || viewModel.isPointerLocked
+            || !viewModel.connectedControllers.isEmpty
+            || viewModel.stylusDetected
+            || (viewModel.capabilities.tokenRole?.isRestricted == true)
+            || viewModel.touchMode == .directTouch
     }
 
     @ViewBuilder

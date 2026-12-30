@@ -32,6 +32,7 @@ public final class CompanionStore: ObservableObject {
     @Published public private(set) var threads: [CompanionThreadSummaryDTO] = []
     @Published public private(set) var activeThread: CompanionThreadDetailDTO?
     @Published public private(set) var playbooks: [CompanionPlaybookDTO] = []
+    @Published public private(set) var recentCompletedRuns: [CompanionAgentRunDTO] = []
     @Published public private(set) var coopBySession: [String: CompanionCoopSnapshotDTO] = [:]
     @Published public private(set) var snapshotsBySession: [String: CompanionSnapshotModel] = [:]
     @Published public private(set) var isLoading: Bool = false
@@ -84,6 +85,21 @@ public final class CompanionStore: ObservableObject {
 
     public var recentAlerts: [CompanionWatcherAlertDTO] {
         summary?.recentAlerts ?? []
+    }
+
+    /// Prefers the host of a currently open remote desktop session so newly created threads
+    /// can dispatch AI runs immediately without a host/session mismatch.
+    public var preferredThreadHostId: String? {
+        summary?.sessions.first?.hostId ?? summary?.hosts.first?.id
+    }
+
+    public func sessionId(forHostId hostId: String) -> String? {
+        summary?.sessions.first(where: { $0.hostId == hostId })?.sessionId
+    }
+
+    public func hostName(forHostId hostId: String) -> String? {
+        summary?.sessions.first(where: { $0.hostId == hostId })?.hostName
+            ?? summary?.hosts.first(where: { $0.id == hostId })?.name
     }
 
     public func syncCompanionsFromCatalog(_ list: [SavedCompanionMetadata]) {
@@ -296,6 +312,7 @@ public final class CompanionStore: ObservableObject {
         threads = []
         activeThread = nil
         playbooks = []
+        recentCompletedRuns = []
         coopBySession.removeAll(keepingCapacity: false)
         snapshotsBySession.removeAll(keepingCapacity: false)
         seenApprovalIds.removeAll(keepingCapacity: false)
@@ -321,6 +338,16 @@ public final class CompanionStore: ObservableObject {
             let playbooksJson = try await client.listPlaybooksJson(hostId: nil)
             if let data = playbooksJson.data(using: .utf8) {
                 self.playbooks = (try? decoder.decode([CompanionPlaybookDTO].self, from: data)) ?? []
+            }
+            if let runsJson = try? await client.listRunsJson(sessionId: nil, includeHistory: true),
+               let data = runsJson.data(using: .utf8) {
+                struct RunsResponse: Decodable {
+                    var history: [CompanionAgentRunDTO]?
+                }
+                if let decoded = try? decoder.decode(RunsResponse.self, from: data),
+                   let history = decoded.history {
+                    self.recentCompletedRuns = Array(history.filter { !$0.isLive }.prefix(10))
+                }
             }
         } catch let err as CoreBridgeError {
             handleBridgeError(err)
@@ -387,9 +414,13 @@ public final class CompanionStore: ObservableObject {
         targetAgentLabel: String? = nil,
         autonomyMode: String? = nil
     ) async -> Bool {
-        guard let client = activeClient else { return false }
+        guard let client = activeClient else {
+            errorMessage = "Not connected to your VersyxDesk desktop."
+            return false
+        }
         let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
+        errorMessage = nil
         var body: [String: Any] = ["goal": trimmed]
         if let sessionId, !sessionId.isEmpty { body["sessionId"] = sessionId }
         if let replyToMessageId, !replyToMessageId.isEmpty { body["replyToMessageId"] = replyToMessageId }
@@ -398,8 +429,13 @@ public final class CompanionStore: ObservableObject {
         do {
             let reqData = try JSONSerialization.data(withJSONObject: body)
             guard let reqJson = String(data: reqData, encoding: .utf8) else { return false }
-            _ = try await client.sendThreadMessageJson(threadId: threadId, requestJson: reqJson)
+            let runJson = try await client.sendThreadMessageJson(threadId: threadId, requestJson: reqJson)
+            if let data = runJson.data(using: .utf8),
+               let run = try? decoder.decode(CompanionAgentRunDTO.self, from: data) {
+                recordRunUpdate(run)
+            }
             await loadThread(threadId: threadId)
+            await refreshThreadsOnly()
             return true
         } catch let err as CoreBridgeError {
             handleBridgeError(err)
@@ -412,13 +448,18 @@ public final class CompanionStore: ObservableObject {
 
     /// Runs a Playbook with parameterized values. Secret params are NEVER logged or persisted in
     /// `CompanionStore`, and the local copy is wiped immediately in a `defer` block.
+    @discardableResult
     public func runPlaybook(
         playbookId: String,
         sessionId: String? = nil,
         threadId: String? = nil,
         params: [String: String]
-    ) async -> Bool {
-        guard let client = activeClient else { return false }
+    ) async -> CompanionPlaybookRunResult? {
+        guard let client = activeClient else {
+            errorMessage = "Not connected to your VersyxDesk desktop."
+            return nil
+        }
+        errorMessage = nil
         var transientParams = params
         defer {
             for key in Array(transientParams.keys) {
@@ -431,15 +472,29 @@ public final class CompanionStore: ObservableObject {
         if let threadId, !threadId.isEmpty { payload["threadId"] = threadId }
         do {
             let data = try JSONSerialization.data(withJSONObject: payload)
-            guard let json = String(data: data, encoding: .utf8) else { return false }
-            _ = try await client.runPlaybookJson(playbookId: playbookId, requestJson: json)
-            return true
+            guard let json = String(data: data, encoding: .utf8) else { return nil }
+            let respJson = try await client.runPlaybookJson(playbookId: playbookId, requestJson: json)
+            let result: CompanionPlaybookRunResult
+            if let respData = respJson.data(using: .utf8),
+               let decoded = try? decoder.decode(CompanionPlaybookRunResult.self, from: respData) {
+                result = decoded
+            } else {
+                result = CompanionPlaybookRunResult(ok: true)
+            }
+            if let run = result.run {
+                recordRunUpdate(run)
+            }
+            if let tid = result.resolvedThreadId {
+                await loadThread(threadId: tid)
+                await refreshThreadsOnly()
+            }
+            return result
         } catch let err as CoreBridgeError {
             handleBridgeError(err)
-            return false
+            return nil
         } catch {
             errorMessage = error.localizedDescription
-            return false
+            return nil
         }
     }
 
@@ -584,17 +639,26 @@ public final class CompanionStore: ObservableObject {
         case "agent_run_update":
             struct Payload: Decodable { var sessionId: String; var run: CompanionAgentRunDTO }
             if let p = try? decoder.decode(Payload.self, from: data) {
-                var current = summary ?? CompanionSummaryDTO(desktopVersion: "", desktopName: selectedCompanion?.name ?? "", vaultLocked: false)
-                if let idx = current.activeRuns.firstIndex(where: { $0.runId == p.run.runId }) {
-                    if p.run.isLive {
-                        current.activeRuns[idx] = p.run
-                    } else {
-                        current.activeRuns.remove(at: idx)
+                recordRunUpdate(p.run)
+                if !p.run.isLive, let tid = p.run.threadId, activeThread?.id == tid {
+                    Task { @MainActor [weak self] in
+                        await self?.loadThread(threadId: tid)
                     }
-                } else if p.run.isLive {
-                    current.activeRuns.append(p.run)
                 }
-                summary = current
+            }
+        case "agent_step_update":
+            struct Payload: Decodable { var sessionId: String; var runId: String; var step: CompanionAgentStepDTO }
+            if let p = try? decoder.decode(Payload.self, from: data), var current = summary {
+                if let idx = current.activeRuns.firstIndex(where: { $0.runId == p.runId }) {
+                    var steps = current.activeRuns[idx].steps ?? []
+                    if let sIdx = steps.firstIndex(where: { $0.id == p.step.id }) {
+                        steps[sIdx] = p.step
+                    } else {
+                        steps.append(p.step)
+                    }
+                    current.activeRuns[idx].steps = steps
+                    summary = current
+                }
             }
         case "thread_updated":
             struct Payload: Decodable {
@@ -603,15 +667,19 @@ public final class CompanionStore: ObservableObject {
             }
             if let p = try? decoder.decode(Payload.self, from: data) {
                 if let idx = threads.firstIndex(where: { $0.id == p.thread.id }) {
-                    threads[idx] = p.thread
-                } else {
-                    threads.insert(p.thread, at: 0)
+                    threads.remove(at: idx)
                 }
-                if var active = activeThread, active.id == p.thread.id, let msg = p.latestMessage {
-                    if !active.messages.contains(where: { $0.id == msg.id }) {
-                        active.messages.append(msg)
-                        activeThread = active
+                threads.insert(p.thread, at: 0)
+                if var active = activeThread, active.id == p.thread.id {
+                    active.title = p.thread.title
+                    if let msg = p.latestMessage {
+                        if let mIdx = active.messages.firstIndex(where: { $0.id == msg.id }) {
+                            active.messages[mIdx] = msg
+                        } else {
+                            active.messages.append(msg)
+                        }
                     }
+                    activeThread = active
                 }
             }
         case "thread_deleted":
@@ -677,6 +745,28 @@ public final class CompanionStore: ObservableObject {
     }
 
     // MARK: - Helpers
+
+    private func recordRunUpdate(_ run: CompanionAgentRunDTO) {
+        var current = summary ?? CompanionSummaryDTO(desktopVersion: "", desktopName: selectedCompanion?.name ?? "", vaultLocked: false)
+        if let idx = current.activeRuns.firstIndex(where: { $0.runId == run.runId }) {
+            if run.isLive {
+                current.activeRuns[idx] = run
+            } else {
+                current.activeRuns.remove(at: idx)
+            }
+        } else if run.isLive {
+            current.activeRuns.append(run)
+        }
+        summary = current
+
+        if !run.isLive {
+            recentCompletedRuns.removeAll { $0.runId == run.runId }
+            recentCompletedRuns.insert(run, at: 0)
+            if recentCompletedRuns.count > 10 {
+                recentCompletedRuns = Array(recentCompletedRuns.prefix(10))
+            }
+        }
+    }
 
     private func applySummary(_ next: CompanionSummaryDTO, emitNotifications: Bool) {
         if next.vaultLocked {

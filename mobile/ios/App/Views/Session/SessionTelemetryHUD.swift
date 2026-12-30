@@ -40,8 +40,10 @@ struct SessionTelemetryHUD: View {
                         .font(VersyxTheme.mono(10, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
                 .padding(.horizontal, 11)
-                .padding(.vertical, 6)
+                .frame(height: 30)
                 .background(.ultraThinMaterial, in: Capsule())
                 .overlay(
                     Capsule()

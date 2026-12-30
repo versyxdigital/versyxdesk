@@ -20,7 +20,7 @@ struct VaultLockOverlayView: View {
                     Text("VersyxDesk")
                         .font(VersyxTheme.ui(22, weight: .semibold))
                         .foregroundStyle(VersyxTheme.textPrimary)
-                    Text(showUnlockPrompt ? "Security Vault Locked" : "Protected")
+                    Text(showUnlockPrompt ? "VersyxDesk Locked" : "Protected")
                         .font(VersyxTheme.mono(12, weight: .regular))
                         .foregroundStyle(VersyxTheme.textMuted)
                 }

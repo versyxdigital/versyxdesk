@@ -1848,16 +1848,46 @@ fn parse_mdns_response_detailed(packet: &[u8]) -> ParsedMdnsPacket {
     }
 }
 
+/// Pure physical-NIC-first selector for [`detect_primary_lan_ipv4`] so VirtualBox, WSL, Hyper-V,
+/// and Docker virtual adapters never shadow a real Wi-Fi/Ethernet LAN IPv4 address.
+pub(crate) fn select_primary_lan_ipv4(
+    route_candidates: &[Ipv4Addr],
+    adapters: &[crate::desktop::power::LocalIpv4Adapter],
+) -> Option<Ipv4Addr> {
+    let physical_lan: Vec<Ipv4Addr> = adapters
+        .iter()
+        .filter(|a| !a.is_virtual && is_discoverable_lan_ipv4(a.ipv4))
+        .map(|a| a.ipv4)
+        .collect();
+
+    // 1. Prefer a route-probed IP that matches a real non-virtual LAN adapter.
+    if !physical_lan.is_empty() {
+        if let Some(&ip) = route_candidates.iter().find(|ip| physical_lan.contains(ip)) {
+            return Some(ip);
+        }
+        // 2. Otherwise pick the first active non-virtual private LAN adapter (e.g. when a VPN
+        //    or virtual switch hijacks default route probes).
+        return Some(physical_lan[0]);
+    }
+
+    // 3. Fallback for non-Windows or bridged-only hypervisor setups: first valid LAN route probe.
+    route_candidates
+        .iter()
+        .copied()
+        .find(|ip| is_discoverable_lan_ipv4(*ip))
+}
+
 /// Detects the machine's preferred RFC 1918 / link-local LAN IPv4 address via OS route table lookup
-/// (`UdpSocket::connect` sends zero network packets). Probes private LAN ranges before public routes
-/// so VPN/Tailscale default gateways do not shadow the local Ethernet/Wi-Fi adapter.
+/// (`UdpSocket::connect` sends zero network packets) cross-checked against active physical adapters
+/// so VirtualBox/WSL/Docker/Tailscale virtual NICs do not shadow the real Wi-Fi/Ethernet adapter.
 pub fn detect_primary_lan_ipv4() -> Option<Ipv4Addr> {
+    let mut route_candidates: Vec<Ipv4Addr> = Vec::with_capacity(5);
     for probe in [
+        "1.1.1.1:80",
+        "192.0.2.1:80",
         "192.168.255.254:80",
         "10.255.255.254:80",
         "172.31.255.254:80",
-        "192.0.2.1:80",
-        "1.1.1.1:80",
     ] {
         let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
             continue;
@@ -1866,16 +1896,19 @@ pub fn detect_primary_lan_ipv4() -> Option<Ipv4Addr> {
             && let Ok(SocketAddr::V4(v4)) = sock.local_addr()
         {
             let ip = *v4.ip();
-            if is_discoverable_lan_ipv4(ip) {
-                return Some(ip);
+            if is_discoverable_lan_ipv4(ip) && !route_candidates.contains(&ip) {
+                route_candidates.push(ip);
             }
         }
     }
-    None
+    let adapters = crate::desktop::power::enumerate_local_ipv4_adapters();
+    select_primary_lan_ipv4(&route_candidates, &adapters)
 }
 
 /// Creates a `SO_REUSEADDR` UDP multicast socket bound to `0.0.0.0:5353` and joined to
-/// `224.0.0.251` for both the host mDNS responder and on-demand client discovery.
+/// `224.0.0.251` across all active physical LAN IPv4 adapters (plus `0.0.0.0` fallback) so
+/// multi-homed Windows machines with VirtualBox/WSL/Tailscale reliably receive and reply to
+/// Apple Bonjour & LAN mDNS queries on Wi-Fi and Ethernet.
 pub fn bind_mdns_multicast_socket(interface_ipv4: Option<Ipv4Addr>) -> Result<UdpSocket, String> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .map_err(|e| format!("Failed creating mDNS UDP socket: {e}"))?;
@@ -1890,12 +1923,31 @@ pub fn bind_mdns_multicast_socket(interface_ipv4: Option<Ipv4Addr>) -> Result<Ud
         .or_else(detect_primary_lan_ipv4);
 
     let mut joined = false;
+    let mut joined_ifaces: HashSet<Ipv4Addr> = HashSet::new();
     if let Some(iface) = primary_iface {
         if sock.join_multicast_v4(&MDNS_MULTICAST_V4, &iface).is_ok() {
             joined = true;
+            joined_ifaces.insert(iface);
         }
         let _ = sock.set_multicast_if_v4(&iface);
     }
+
+    // Join all other active non-virtual LAN adapters (e.g. Wi-Fi + Ethernet simultaneously)
+    // when binding wildcard discovery so queries on either physical NIC are always heard.
+    if interface_ipv4.is_none() {
+        for adapter in crate::desktop::power::enumerate_local_ipv4_adapters() {
+            if !adapter.is_virtual
+                && is_discoverable_lan_ipv4(adapter.ipv4)
+                && joined_ifaces.insert(adapter.ipv4)
+                && sock
+                    .join_multicast_v4(&MDNS_MULTICAST_V4, &adapter.ipv4)
+                    .is_ok()
+            {
+                joined = true;
+            }
+        }
+    }
+
     if sock
         .join_multicast_v4(&MDNS_MULTICAST_V4, &Ipv4Addr::UNSPECIFIED)
         .is_ok()
@@ -2962,5 +3014,43 @@ mod tests {
         assert_eq!(offline.len(), 1);
         assert_eq!(offline[0].ip, "127.0.0.1");
         assert_eq!(offline[0].kind, PairingAddressKind::Loopback);
+    }
+
+    #[test]
+    fn select_primary_lan_ipv4_prefers_physical_nic_over_virtualbox_and_wsl() {
+        let vbox = crate::desktop::power::LocalIpv4Adapter {
+            ipv4: Ipv4Addr::new(192, 168, 56, 1),
+            broadcast: Ipv4Addr::new(192, 168, 56, 255),
+            mac: None,
+            is_virtual: true,
+        };
+        let wsl = crate::desktop::power::LocalIpv4Adapter {
+            ipv4: Ipv4Addr::new(172, 18, 64, 1),
+            broadcast: Ipv4Addr::new(172, 18, 79, 255),
+            mac: None,
+            is_virtual: true,
+        };
+        let wifi = crate::desktop::power::LocalIpv4Adapter {
+            ipv4: Ipv4Addr::new(10, 200, 10, 42),
+            broadcast: Ipv4Addr::new(10, 200, 15, 255),
+            mac: Some([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]),
+            is_virtual: false,
+        };
+        let picked = select_primary_lan_ipv4(
+            &[vbox.ipv4, wsl.ipv4, wifi.ipv4],
+            &[vbox.clone(), wsl.clone(), wifi.clone()],
+        );
+        assert_eq!(picked, Some(wifi.ipv4));
+
+        let picked_vpn = select_primary_lan_ipv4(
+            &[vbox.ipv4],
+            &[vbox.clone(), wsl.clone(), wifi.clone()],
+        );
+        assert_eq!(picked_vpn, Some(wifi.ipv4));
+
+        assert_eq!(
+            select_primary_lan_ipv4(&[Ipv4Addr::new(192, 168, 1, 20)], &[]),
+            Some(Ipv4Addr::new(192, 168, 1, 20))
+        );
     }
 }

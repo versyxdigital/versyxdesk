@@ -26,6 +26,7 @@ struct MissionControlView: View {
 
     @State private var editorContext: EditorSheetContext?
     @State private var showVaultSheet: Bool = false
+    @State private var showBackupSheet: Bool = false
     @State private var showLanguagePicker: Bool = false
     @State private var pendingDeleteHost: SavedHostMetadata?
 
@@ -114,6 +115,12 @@ struct MissionControlView: View {
                             }
 
                             Button {
+                                showBackupSheet = true
+                            } label: {
+                                Label("Backup & Restore", systemImage: "archivebox")
+                            }
+
+                            Button {
                                 showLanguagePicker = true
                             } label: {
                                 Label(l10n.tr(.navLanguage, fallback: "Language"), systemImage: "globe")
@@ -143,7 +150,10 @@ struct MissionControlView: View {
             )
         }
         .sheet(isPresented: $showVaultSheet) {
-            VaultAndBackupSheet(store: store, vault: store.vault)
+            SecurityVaultSheet(store: store, vault: store.vault)
+        }
+        .sheet(isPresented: $showBackupSheet) {
+            BackupAndRestoreSheet(store: store, vault: store.vault)
         }
         .sheet(isPresented: $showLanguagePicker) {
             LanguagePickerSheet(store: store)
@@ -179,6 +189,7 @@ struct MissionControlView: View {
             if locked {
                 editorContext = nil
                 showVaultSheet = false
+                showBackupSheet = false
                 showLanguagePicker = false
                 pendingDeleteHost = nil
             }
@@ -345,9 +356,11 @@ struct MissionControlView: View {
                     .padding(.horizontal, 28)
             }
 
-            HStack(spacing: 12) {
+            VStack(spacing: 10) {
                 Button(action: onOpenQRScanner) {
                     Label(l10n.tr(.qrScanQr, fallback: "Scan QR Code"), systemImage: "qrcode.viewfinder")
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
@@ -356,11 +369,14 @@ struct MissionControlView: View {
                     editorContext = EditorSheetContext(editingHost: nil, pairingDraft: nil)
                 } label: {
                     Label("Add PC", systemImage: "plus")
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.large)
             }
-            .padding(.top, 4)
+            .frame(maxWidth: 280)
+            .padding(.top, 6)
 
             Spacer()
         }

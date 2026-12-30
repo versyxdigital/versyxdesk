@@ -2,8 +2,153 @@ import SwiftUI
 import UniformTypeIdentifiers
 import VersyxDeskLogic
 
-/// Native iOS Settings-style Security Vault & Backup form (`Form` with inset-grouped rows).
-struct VaultAndBackupSheet: View {
+/// Native iOS Settings-style Security Vault (App Lock) form.
+/// Focused strictly on Face ID / Touch ID locking and auto-lock settings, with plain-language
+/// explanations of what locking the app does.
+struct SecurityVaultSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var store: MissionControlStore
+    @ObservedObject var vault: VaultCoordinator
+
+    @State private var errorBanner: String?
+
+    private let timeoutOptions: [(label: String, seconds: Int)] = [
+        ("Immediately", 0),
+        ("1 minute", 60),
+        ("5 minutes", 300),
+        ("15 minutes", 900)
+    ]
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let err = errorBanner {
+                    Section {
+                        Label {
+                            Text(err)
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(VersyxTheme.errorRed)
+                        }
+                    }
+                    .listRowBackground(VersyxTheme.groupedBackground)
+                }
+
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { vault.biometricLockEnabled },
+                        set: { next in
+                            Task {
+                                do {
+                                    try await vault.setBiometricLockEnabled(next)
+                                    try store.persistCatalog()
+                                    errorBanner = nil
+                                } catch {
+                                    errorBanner = error.localizedDescription
+                                }
+                            }
+                        }
+                    )) {
+                        Text("Require \(vault.availableBiometry.displayName)")
+                    }
+                    .frame(minHeight: 34)
+
+                    if vault.biometricLockEnabled {
+                        Picker("Auto-lock", selection: Binding(
+                            get: { vault.idleTimeoutSeconds },
+                            set: { secs in
+                                vault.setIdleTimeoutSeconds(secs)
+                                do {
+                                    try store.persistCatalog()
+                                    errorBanner = nil
+                                } catch {
+                                    errorBanner = "Couldn't save auto-lock setting: \(error.localizedDescription)"
+                                }
+                            }
+                        )) {
+                            ForEach(timeoutOptions, id: \.seconds) { opt in
+                                Text(opt.label).tag(opt.seconds)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .tint(.secondary)
+                        .frame(minHeight: 34)
+
+                        Toggle("Disconnect active session", isOn: Binding(
+                            get: { vault.disconnectOnLock },
+                            set: { val in
+                                vault.setDisconnectOnLock(val)
+                                do {
+                                    try store.persistCatalog()
+                                    errorBanner = nil
+                                } catch {
+                                    errorBanner = "Couldn't save lock preference: \(error.localizedDescription)"
+                                }
+                            }
+                        ))
+                        .frame(minHeight: 34)
+                    }
+                } header: {
+                    sectionTitle("App lock")
+                } footer: {
+                    Text("Your saved access tokens, passwords, and SSH keys are stored securely on this device and aren't synced to iCloud. Turning on App Lock also hides your screen in the app switcher.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .listRowBackground(VersyxTheme.groupedBackground)
+
+                if vault.biometricLockEnabled {
+                    Section {
+                        Button {
+                            vault.lockNow()
+                            dismiss()
+                        } label: {
+                            Label("Lock App Now", systemImage: "lock.fill")
+                                .foregroundStyle(VersyxTheme.warningAmber)
+                        }
+                        .frame(minHeight: 34)
+                    } footer: {
+                        Text("Locks VersyxDesk right away and hides your saved computers until you unlock with \(vault.availableBiometry.displayName).")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .listRowBackground(VersyxTheme.groupedBackground)
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(VersyxTheme.stage)
+            .navigationTitle("Security Vault")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .overlay {
+            if vault.isLocked || vault.isAppPrivacyVeilActive {
+                VaultLockOverlayView(vault: vault, showUnlockPrompt: false)
+            }
+        }
+        .onChange(of: vault.isLocked) { _, locked in
+            if locked { dismiss() }
+        }
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(VersyxTheme.sectionHeaderFont)
+            .foregroundStyle(.secondary)
+            .textCase(nil)
+    }
+}
+
+/// Native iOS Settings-style Backup & Restore form for importing and exporting password-protected
+/// `.vxdbackup` archives compatible with VersyxDesk Desktop and Android.
+struct BackupAndRestoreSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var store: MissionControlStore
     @ObservedObject var vault: VaultCoordinator
@@ -33,13 +178,6 @@ struct VaultAndBackupSheet: View {
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter
     }()
-
-    private let timeoutOptions: [(label: String, seconds: Int)] = [
-        ("Immediately", 0),
-        ("1 minute", 60),
-        ("5 minutes", 300),
-        ("15 minutes", 900)
-    ]
 
     var body: some View {
         NavigationStack {
@@ -72,13 +210,12 @@ struct VaultAndBackupSheet: View {
                     .listRowBackground(VersyxTheme.groupedBackground)
                 }
 
-                vaultLockSection
                 importBackupSection
                 exportBackupSection
             }
             .scrollContentBackground(.hidden)
             .background(VersyxTheme.stage)
-            .navigationTitle("Security Vault")
+            .navigationTitle("Backup & Restore")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -132,82 +269,6 @@ struct VaultAndBackupSheet: View {
         }
     }
 
-    // MARK: - Protection & Vault Lock
-
-    private var vaultLockSection: some View {
-        Section {
-            Toggle(isOn: Binding(
-                get: { vault.biometricLockEnabled },
-                set: { next in
-                    Task {
-                        do {
-                            try await vault.setBiometricLockEnabled(next)
-                            try store.persistCatalog()
-                            errorBanner = nil
-                        } catch {
-                            errorBanner = error.localizedDescription
-                        }
-                    }
-                }
-            )) {
-                Text("Require \(vault.availableBiometry.displayName)")
-            }
-            .frame(minHeight: 34)
-
-            if vault.biometricLockEnabled {
-                Picker("Auto-lock", selection: Binding(
-                    get: { vault.idleTimeoutSeconds },
-                    set: { secs in
-                        vault.setIdleTimeoutSeconds(secs)
-                        do {
-                            try store.persistCatalog()
-                            errorBanner = nil
-                        } catch {
-                            errorBanner = "Couldn't save auto-lock setting: \(error.localizedDescription)"
-                        }
-                    }
-                )) {
-                    ForEach(timeoutOptions, id: \.seconds) { opt in
-                        Text(opt.label).tag(opt.seconds)
-                    }
-                }
-                .pickerStyle(.menu)
-                .tint(.secondary)
-                .frame(minHeight: 34)
-
-                Toggle("Disconnect active session", isOn: Binding(
-                    get: { vault.disconnectOnLock },
-                    set: { val in
-                        vault.setDisconnectOnLock(val)
-                        do {
-                            try store.persistCatalog()
-                            errorBanner = nil
-                        } catch {
-                            errorBanner = "Couldn't save vault preference: \(error.localizedDescription)"
-                        }
-                    }
-                ))
-                .frame(minHeight: 34)
-
-                Button {
-                    vault.lockNow()
-                    dismiss()
-                } label: {
-                    Label("Lock Vault Now", systemImage: "lock.fill")
-                        .foregroundStyle(VersyxTheme.warningAmber)
-                }
-                .frame(minHeight: 34)
-            }
-        } header: {
-            sectionTitle("Vault lock")
-        } footer: {
-            Text("Your saved access tokens, passwords, and SSH keys are stored securely on this device and aren't synced to iCloud. Enabling lock also hides your screen in the app switcher.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        }
-        .listRowBackground(VersyxTheme.groupedBackground)
-    }
-
     // MARK: - Import Backup
 
     private var importBackupSection: some View {
@@ -225,10 +286,14 @@ struct VaultAndBackupSheet: View {
             .frame(minHeight: 34)
 
             if pendingRawBackupData != nil {
-                LabeledContent("Password") {
+                HStack(spacing: 10) {
+                    Text("Password")
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: true, vertical: false)
                     SecureField("Required", text: $importPassphrase)
                         .multilineTextAlignment(.trailing)
                         .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
                 }
                 .frame(minHeight: 34)
 
@@ -294,17 +359,25 @@ struct VaultAndBackupSheet: View {
             Toggle("Include saved passwords and keys", isOn: $exportIncludeSecrets)
                 .frame(minHeight: 34)
 
-            LabeledContent("Password") {
+            HStack(spacing: 10) {
+                Text("Password")
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: true, vertical: false)
                 SecureField("Min 10 characters", text: $exportPassphrase)
                     .multilineTextAlignment(.trailing)
                     .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
             }
             .frame(minHeight: 34)
 
-            LabeledContent("Confirm") {
+            HStack(spacing: 10) {
+                Text("Confirm")
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: true, vertical: false)
                 SecureField("Re-enter password", text: $exportPassphraseConfirm)
                     .multilineTextAlignment(.trailing)
                     .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
             }
             .frame(minHeight: 34)
 

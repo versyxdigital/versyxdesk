@@ -200,4 +200,69 @@ final class CompanionStoreTests: XCTestCase {
         store.handleLocalVaultLocked()
         XCTAssertNil(store.pendingPairingDraft)
     }
+
+    @MainActor
+    func testThreadUpdatedUpsertsAssistantReportAndPrefersLiveSessionHost() async throws {
+        let keychain = InMemoryKeychainStore()
+        let bridge = MockCoreBridge()
+        let mockDriver = MockCompanionClientDriver()
+        bridge.companionDriverFactory = { _ in mockDriver }
+
+        let vault = VaultCoordinator(keychain: keychain, biometricAuth: StubBiometricAuth(), coreBridge: bridge)
+        let store = CompanionStore(coreBridge: bridge, vault: vault)
+
+        let saved = try store.savePairedCompanion(from: ParsedCompanionPairing(
+            host: "198.51.100.30",
+            port: 4686,
+            fingerprintSha256: String(repeating: "e", count: 64),
+            token: "VXDC-DEMO-THREAD-SYNC",
+            name: "Workstation"
+        ))
+        await store.connect(companionId: saved.id)
+
+        // Seed two hosts where the live session belongs to the SECOND host (`h2`).
+        store.handleWebSocketEvent(
+            eventType: "companion_hello",
+            payloadJson: """
+            {"type":"companion_hello","sessions":[{"sessionId":"sess-2","hostId":"h2","hostName":"HOMESERVER","protocol":"native","connected":true,"width":1920,"height":1080,"activeAgentRunCount":0,"pendingApprovalCount":0}],"activeRuns":[],"pendingApprovals":[],"recentAlerts":[]}
+            """
+        )
+        XCTAssertEqual(store.preferredThreadHostId, "h2")
+        XCTAssertEqual(store.sessionId(forHostId: "h2"), "sess-2")
+
+        // Load active thread `t1` and verify live assistant message updates upsert in place.
+        await store.loadThread(threadId: "t1")
+        store.handleWebSocketEvent(
+            eventType: "thread_updated",
+            payloadJson: """
+            {"type":"thread_updated","thread":{"id":"t1","hostId":"h2","title":"Event Viewer Report","messageCount":2},"latestMessage":{"id":"msg-a1","threadId":"t1","role":"assistant","content":"","runId":"run-99","agentLabel":"Agent 1","executionSummary":{"runId":"run-99","status":"running","stepCount":1}}}
+            """
+        )
+        XCTAssertEqual(store.activeThread?.title, "Event Viewer Report")
+        XCTAssertEqual(store.activeThread?.messages.last?.id, "msg-a1")
+        XCTAssertEqual(store.activeThread?.messages.last?.content, "")
+
+        // Final completion update arrives for the SAME message id (`msg-a1`) and MUST update in place!
+        store.handleWebSocketEvent(
+            eventType: "thread_updated",
+            payloadJson: """
+            {"type":"thread_updated","thread":{"id":"t1","hostId":"h2","title":"Event Viewer Report","messageCount":2,"lastMessagePreview":"Found 2 warnings."},"latestMessage":{"id":"msg-a1","threadId":"t1","role":"assistant","content":"Found 2 warnings.","runId":"run-99","agentLabel":"Agent 1","executionSummary":{"runId":"run-99","status":"completed","stepCount":3,"durationMs":4200}}}
+            """
+        )
+        let matching = store.activeThread?.messages.filter { $0.id == "msg-a1" } ?? []
+        XCTAssertEqual(matching.count, 1)
+        XCTAssertEqual(matching.first?.content, "Found 2 warnings.")
+        XCTAssertEqual(matching.first?.executionSummary?.status, "completed")
+        XCTAssertEqual(matching.first?.executionSummary?.stepCount, 3)
+
+        // Completed run transitions into `recentCompletedRuns`.
+        store.handleWebSocketEvent(
+            eventType: "agent_run_update",
+            payloadJson: """
+            {"type":"agent_run_update","sessionId":"sess-2","run":{"runId":"run-99","sessionId":"sess-2","goal":"Check logs","status":"completed","finalSummary":"Found 2 warnings.","threadId":"t1"}}
+            """
+        )
+        XCTAssertEqual(store.recentCompletedRuns.first?.runId, "run-99")
+        XCTAssertEqual(store.recentCompletedRuns.first?.finalSummary, "Found 2 warnings.")
+    }
 }

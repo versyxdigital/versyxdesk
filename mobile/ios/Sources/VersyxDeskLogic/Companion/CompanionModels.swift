@@ -403,6 +403,7 @@ public struct CompanionAgentRunDTO: Identifiable, Codable, Equatable, Sendable {
     public var error: String?
     public var pendingApprovalStepId: String?
     public var parentRunId: String?
+    public var threadId: String?
     public var steps: [CompanionAgentStepDTO]?
 
     public init(
@@ -421,6 +422,7 @@ public struct CompanionAgentRunDTO: Identifiable, Codable, Equatable, Sendable {
         error: String? = nil,
         pendingApprovalStepId: String? = nil,
         parentRunId: String? = nil,
+        threadId: String? = nil,
         steps: [CompanionAgentStepDTO]? = nil
     ) {
         self.runId = runId
@@ -438,6 +440,7 @@ public struct CompanionAgentRunDTO: Identifiable, Codable, Equatable, Sendable {
         self.error = error
         self.pendingApprovalStepId = pendingApprovalStepId
         self.parentRunId = parentRunId
+        self.threadId = threadId
         self.steps = steps
     }
 
@@ -550,6 +553,35 @@ public struct CompanionThreadSummaryDTO: Identifiable, Codable, Equatable, Senda
     }
 }
 
+public struct CompanionExecutionSummaryDTO: Codable, Equatable, Sendable {
+    public var runId: String
+    public var status: String
+    public var stepCount: UInt32?
+    public var toolCallCount: UInt32?
+    public var durationMs: UInt64?
+    public var error: String?
+
+    public init(
+        runId: String,
+        status: String,
+        stepCount: UInt32? = nil,
+        toolCallCount: UInt32? = nil,
+        durationMs: UInt64? = nil,
+        error: String? = nil
+    ) {
+        self.runId = runId
+        self.status = status
+        self.stepCount = stepCount
+        self.toolCallCount = toolCallCount
+        self.durationMs = durationMs
+        self.error = error
+    }
+
+    public var isLive: Bool {
+        status == "running" || status == "paused" || status == "awaiting_approval"
+    }
+}
+
 public struct CompanionMessageDTO: Identifiable, Codable, Equatable, Sendable {
     public var id: String
     public var threadId: String?
@@ -563,6 +595,7 @@ public struct CompanionMessageDTO: Identifiable, Codable, Equatable, Sendable {
     public var agentLabel: String?
     public var agentColor: String?
     public var model: String?
+    public var executionSummary: CompanionExecutionSummaryDTO?
 
     public init(
         id: String,
@@ -576,7 +609,8 @@ public struct CompanionMessageDTO: Identifiable, Codable, Equatable, Sendable {
         runId: String? = nil,
         agentLabel: String? = nil,
         agentColor: String? = nil,
-        model: String? = nil
+        model: String? = nil,
+        executionSummary: CompanionExecutionSummaryDTO? = nil
     ) {
         self.id = id
         self.threadId = threadId
@@ -590,6 +624,44 @@ public struct CompanionMessageDTO: Identifiable, Codable, Equatable, Sendable {
         self.agentLabel = agentLabel
         self.agentColor = agentColor
         self.model = model
+        self.executionSummary = executionSummary
+    }
+}
+
+public struct CompanionPlaybookRunResult: Codable, Equatable, Sendable {
+    public var ok: Bool
+    public var kind: String?
+    public var threadId: String?
+    public var run: CompanionAgentRunDTO?
+    public var status: String?
+    public var pausedBeforeSubmit: Bool?
+    public var completedSteps: Int?
+    public var totalSteps: Int?
+
+    public init(
+        ok: Bool = true,
+        kind: String? = nil,
+        threadId: String? = nil,
+        run: CompanionAgentRunDTO? = nil,
+        status: String? = nil,
+        pausedBeforeSubmit: Bool? = nil,
+        completedSteps: Int? = nil,
+        totalSteps: Int? = nil
+    ) {
+        self.ok = ok
+        self.kind = kind
+        self.threadId = threadId
+        self.run = run
+        self.status = status
+        self.pausedBeforeSubmit = pausedBeforeSubmit
+        self.completedSteps = completedSteps
+        self.totalSteps = totalSteps
+    }
+
+    public var resolvedThreadId: String? {
+        if let tid = threadId, !tid.isEmpty { return tid }
+        if let tid = run?.threadId, !tid.isEmpty { return tid }
+        return nil
     }
 }
 

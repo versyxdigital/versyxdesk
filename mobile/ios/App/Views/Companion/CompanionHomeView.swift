@@ -15,6 +15,7 @@ struct CompanionHomeView: View {
     @EnvironmentObject private var vault: VaultCoordinator
 
     @State private var selectedThreadId: String?
+    @State private var pendingThreadIdToOpen: String?
     @State private var selectedPlaybook: CompanionPlaybookDTO?
     @State private var selectedBoardSession: CompanionSessionDTO?
     @State private var showPairManualSheet: Bool = false
@@ -86,17 +87,28 @@ struct CompanionHomeView: View {
             if let tid = selectedThreadId {
                 CompanionThreadView(
                     companionStore: companionStore,
-                    threadId: tid,
-                    activeSessionId: companionStore.summary?.sessions.first?.sessionId
+                    threadId: tid
                 )
                 .environmentObject(vault)
             }
         }
-        .sheet(item: $selectedPlaybook) { pb in
+        .sheet(item: $selectedPlaybook, onDismiss: {
+            if let tid = pendingThreadIdToOpen {
+                pendingThreadIdToOpen = nil
+                if !vault.isLocked {
+                    selectedThreadId = tid
+                }
+            }
+        }) { pb in
+            let targetSessionId = pb.hostId.flatMap { companionStore.sessionId(forHostId: $0) }
+                ?? companionStore.summary?.sessions.first?.sessionId
             PlaybookRunnerSheet(
                 companionStore: companionStore,
                 playbook: pb,
-                defaultSessionId: companionStore.summary?.sessions.first?.sessionId
+                defaultSessionId: targetSessionId,
+                onOpenThread: { threadId in
+                    pendingThreadIdToOpen = threadId
+                }
             )
             .environmentObject(vault)
         }
@@ -111,6 +123,7 @@ struct CompanionHomeView: View {
         .onChange(of: vault.isLocked) { _, locked in
             if locked {
                 selectedThreadId = nil
+                pendingThreadIdToOpen = nil
                 selectedPlaybook = nil
                 selectedBoardSession = nil
                 companionStore.pendingPairingDraft = nil
@@ -146,9 +159,11 @@ struct CompanionHomeView: View {
                         .multilineTextAlignment(.center)
                     }
 
-                    HStack(spacing: 12) {
+                    VStack(spacing: 10) {
                         Button(action: onScanQR) {
                             Label(l10n.tr(.qrScanQr, fallback: "Scan QR Code"), systemImage: "qrcode.viewfinder")
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
@@ -158,11 +173,14 @@ struct CompanionHomeView: View {
                             showPairManualSheet = true
                         } label: {
                             Label("Paste Link", systemImage: "link")
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.large)
                     }
-                    .padding(.top, 4)
+                    .frame(maxWidth: 280)
+                    .padding(.top, 6)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 16)
@@ -208,10 +226,32 @@ struct CompanionHomeView: View {
             if companionStore.connectionState.isVaultLocked {
                 desktopVaultLockedSection
             } else if companionStore.connectionState.isConnected {
+                if let err = companionStore.errorMessage, !err.isEmpty {
+                    Section {
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(VersyxTheme.errorRed)
+                            Text(err)
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Button {
+                                companionStore.errorMessage = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .listRowBackground(VersyxTheme.groupedBackground)
+                }
                 approvalsSection
                 activeRunsSection
                 threadsSection
                 playbooksSection
+                recentRunsSection
                 alertsSection
             }
         }
@@ -455,47 +495,88 @@ struct CompanionHomeView: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(sessions) { sess in
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Circle()
-                                .fill(sess.connected ? VersyxTheme.liveGreen : Color(uiColor: .systemGray3))
-                                .frame(width: 8, height: 8)
-                            Text(sess.hostName)
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            if let mode = sess.controlMode {
-                                Text(mode.capitalized)
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-
-                        HStack(spacing: 10) {
-                            Button("Shared Board") {
-                                selectedBoardSession = sess
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-
-                            Button("Take Over") {
-                                Task { await companionStore.takeOverSession(sessionId: sess.sessionId) }
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(VersyxTheme.warningAmber)
-                            .controlSize(.small)
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(sess.connected ? VersyxTheme.liveGreen : Color(uiColor: .systemGray3))
+                            .frame(width: 8, height: 8)
+                        Text(sess.hostName)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if let mode = sess.controlMode {
+                            Text(mode.capitalized)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
                         }
                     }
-                    .padding(.vertical, 2)
+                    .frame(minHeight: 34)
+
+                    Button {
+                        selectedBoardSession = sess
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "note.text")
+                                .font(.body)
+                                .foregroundStyle(Color.accentColor)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Shared Board")
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
+                                Text("View notes and guide active agents")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .frame(minHeight: 38)
+
+                    Button {
+                        Task { await companionStore.takeOverSession(sessionId: sess.sessionId) }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "hand.raised.fill")
+                                .font(.body)
+                                .foregroundStyle(VersyxTheme.warningAmber)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Take Over Control")
+                                    .font(.body)
+                                    .foregroundStyle(VersyxTheme.warningAmber)
+                                Text("Pause agents and switch back to manual control")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .frame(minHeight: 38)
                 }
             }
 
             ForEach(runs) { run in
                 HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(run.agentLabel ?? "Agent")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(VersyxTheme.liveGreen)
+                        HStack(spacing: 6) {
+                            Text(run.agentLabel ?? "Agent")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(VersyxTheme.liveGreen)
+                            if run.stepCount > 0 {
+                                Text("Step \(run.stepCount)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                         if let goal = run.goal {
                             Text(goal)
                                 .font(.subheadline)
@@ -504,6 +585,13 @@ struct CompanionHomeView: View {
                         }
                     }
                     Spacer()
+                    if let tid = run.threadId, !tid.isEmpty {
+                        Button("Open") {
+                            selectedThreadId = tid
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                     Button("Stop", role: .destructive) {
                         Task { await companionStore.stopRuns(sessionId: run.sessionId, runId: run.runId, all: false) }
                     }
@@ -558,7 +646,7 @@ struct CompanionHomeView: View {
                 }
             }
 
-            if let hostId = companionStore.summary?.hosts.first?.id {
+            if let hostId = companionStore.preferredThreadHostId {
                 Button {
                     Task {
                         if let created = await companionStore.createThread(hostId: hostId, title: nil) {
@@ -574,6 +662,65 @@ struct CompanionHomeView: View {
             sectionTitle("Threads")
         }
         .listRowBackground(VersyxTheme.groupedBackground)
+    }
+
+    @ViewBuilder
+    private var recentRunsSection: some View {
+        let completed = companionStore.recentCompletedRuns
+        if !completed.isEmpty {
+            Section {
+                ForEach(completed.prefix(5)) { run in
+                    let hasThread = (run.threadId?.isEmpty == false)
+                    let rowContent = HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: run.status == "completed" ? "checkmark.circle.fill" : (run.status == "error" ? "exclamationmark.circle.fill" : "stop.circle.fill"))
+                            .font(.body)
+                            .foregroundStyle(run.status == "completed" ? VersyxTheme.liveGreen : (run.status == "error" ? VersyxTheme.errorRed : .secondary))
+                            .padding(.top, 2)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(run.goal ?? run.agentLabel ?? "Agent run")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if let summary = run.finalSummary, !summary.isEmpty {
+                                Text(summary)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(3)
+                            } else if let err = run.error, !err.isEmpty {
+                                Text(err)
+                                    .font(.footnote)
+                                    .foregroundStyle(VersyxTheme.errorRed)
+                                    .lineLimit(2)
+                            }
+                        }
+                        Spacer(minLength: 6)
+                        if hasThread {
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 4)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+
+                    if let tid = run.threadId, !tid.isEmpty {
+                        Button {
+                            selectedThreadId = tid
+                        } label: {
+                            rowContent
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        rowContent
+                    }
+                }
+            } header: {
+                sectionTitle("Recent runs")
+            }
+            .listRowBackground(VersyxTheme.groupedBackground)
+        }
     }
 
     @ViewBuilder

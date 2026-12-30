@@ -1044,19 +1044,41 @@ async fn run_playbook_handler(
             // Security invariant: secret-parameter playbooks mask `display_goal`, set
             // `skip_thread: true` (never persisting secrets to `agent-threads.json`), and
             // disable `spawn_agents` automatically inside `AGENT_RUNNER`.
+            // Non-secret Prompt playbooks omit `display_goal` (so `AGENT_RUNNER` does not treat
+            // them as secret runs) and either attach to a valid caller-supplied thread on the same
+            // host or create a dedicated thread titled after the playbook so mobile users can
+            // watch live progress and read the final report.
+            let mut created_dedicated_thread_id: Option<String> = None;
             let thread_id = if has_secret_param {
                 None
             } else {
-                body.thread_id
+                let explicit_valid = body
+                    .thread_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && is_valid_thread_id(s))
-                    .map(String::from)
+                    .and_then(|tid| {
+                        THREAD_STORE
+                            .get_thread(tid)
+                            .filter(|t| t.host_id == session.host.id && !t.archived)
+                            .map(|t| t.id)
+                    });
+                match explicit_valid {
+                    Some(tid) => Some(tid),
+                    None => {
+                        let created = THREAD_STORE
+                            .create_thread_in_memory(&session.host.id, Some(&playbook.name))
+                            .ok()
+                            .map(|t| t.id);
+                        created_dedicated_thread_id = created.clone();
+                        created
+                    }
+                }
             };
             let input = StartAgentRunInput {
                 session_id: session.id.clone(),
                 goal: prompt,
-                display_goal: Some(display_summary),
+                display_goal: has_secret_param.then_some(display_summary),
                 provider: None,
                 autonomy_mode: body.autonomy_mode.or(autonomy_mode),
                 max_steps: body.max_steps.or(max_steps),
@@ -1066,16 +1088,26 @@ async fn run_playbook_handler(
                 ..Default::default()
             };
             match AGENT_RUNNER.start_run(input) {
-                Ok(run) => (
-                    StatusCode::ACCEPTED,
-                    Json(json!({
-                        "ok": true,
-                        "kind": "prompt",
-                        "run": strip_run_screenshots(run),
-                    })),
-                )
-                    .into_response(),
-                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+                Ok(run) => {
+                    let resolved_thread_id = run.thread_id.clone();
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(json!({
+                            "ok": true,
+                            "kind": "prompt",
+                            "threadId": resolved_thread_id,
+                            "run": strip_run_screenshots(run),
+                        })),
+                    )
+                        .into_response()
+                }
+                Err(e) => {
+                    if let Some(orphan_tid) = created_dedicated_thread_id {
+                        let _ = THREAD_STORE.delete_thread_in_memory(&orphan_tid);
+                        THREAD_STORE.schedule_persist();
+                    }
+                    (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
+                }
             }
         }
         RenderedPlaybook::ActionSequence {

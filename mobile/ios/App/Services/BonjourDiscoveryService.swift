@@ -29,7 +29,7 @@ final class BonjourDiscoveryService: ObservableObject {
 
         let params = NWParameters()
         params.includePeerToPeer = false
-        let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: "_versyxdesk._tcp", domain: "local.")
+        let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: "_versyxdesk._tcp", domain: nil)
         let newBrowser = NWBrowser(for: descriptor, using: params)
 
         newBrowser.stateUpdateHandler = { [weak self, weak newBrowser] state in

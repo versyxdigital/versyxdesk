@@ -11,8 +11,7 @@ val isAppBundleBuild = providers.gradleProperty("versyxBundle")
 
 val versyxVersionName = providers.gradleProperty("versyxVersionName").getOrElse("0.3.0")
 val versyxVersionCode = providers.gradleProperty("versyxVersionCode")
-    .mapNotNull { it.toIntOrNull() }
-    .getOrElse(300)
+    .orNull?.toIntOrNull() ?: 300
 
 android {
     namespace = "digital.versyx.versyxdesk"

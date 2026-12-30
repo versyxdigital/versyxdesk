@@ -20,15 +20,11 @@ final class KeychainVaultStore: KeychainStoreProtocol, @unchecked Sendable {
         "host.\(hostId)"
     }
 
-    func saveSecrets(_ secrets: SavedHostSecrets, forHostId hostId: String) throws {
-        let data: Data
-        do {
-            data = try encoder.encode(secrets)
-        } catch {
-            throw VaultError.encodingFailed(error.localizedDescription)
-        }
+    private func accountKey(forCompanionId companionId: String) -> String {
+        "companion.\(companionId)"
+    }
 
-        let account = accountKey(forHostId: hostId)
+    private func saveItemData(_ data: Data, account: String) throws {
         let addQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -67,11 +63,11 @@ final class KeychainVaultStore: KeychainStoreProtocol, @unchecked Sendable {
         throw VaultError.keychainFailure(status: addStatus, message: Self.statusMessage(addStatus))
     }
 
-    func loadSecrets(forHostId hostId: String) throws -> SavedHostSecrets? {
+    private func loadItemData(account: String) throws -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: accountKey(forHostId: hostId),
+            kSecAttrAccount as String: account,
             kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
             kSecReturnData as String: kCFBooleanTrue as Any,
             kSecMatchLimit as String: kSecMatchLimitOne
@@ -88,6 +84,36 @@ final class KeychainVaultStore: KeychainStoreProtocol, @unchecked Sendable {
         guard let data = item as? Data else {
             throw VaultError.encodingFailed("Unexpected Keychain item payload type.")
         }
+        return data
+    }
+
+    private func deleteItem(account: String) throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw VaultError.keychainFailure(status: status, message: Self.statusMessage(status))
+        }
+    }
+
+    func saveSecrets(_ secrets: SavedHostSecrets, forHostId hostId: String) throws {
+        let data: Data
+        do {
+            data = try encoder.encode(secrets)
+        } catch {
+            throw VaultError.encodingFailed(error.localizedDescription)
+        }
+        try saveItemData(data, account: accountKey(forHostId: hostId))
+    }
+
+    func loadSecrets(forHostId hostId: String) throws -> SavedHostSecrets? {
+        guard let data = try loadItemData(account: accountKey(forHostId: hostId)) else {
+            return nil
+        }
         do {
             return try decoder.decode(SavedHostSecrets.self, from: data)
         } catch {
@@ -96,16 +122,32 @@ final class KeychainVaultStore: KeychainStoreProtocol, @unchecked Sendable {
     }
 
     func deleteSecrets(forHostId hostId: String) throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: accountKey(forHostId: hostId),
-            kSecAttrSynchronizable as String: kCFBooleanFalse as Any
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw VaultError.keychainFailure(status: status, message: Self.statusMessage(status))
+        try deleteItem(account: accountKey(forHostId: hostId))
+    }
+
+    func saveCompanionSecrets(_ secrets: SavedCompanionSecrets, forCompanionId companionId: String) throws {
+        let data: Data
+        do {
+            data = try encoder.encode(secrets)
+        } catch {
+            throw VaultError.encodingFailed(error.localizedDescription)
         }
+        try saveItemData(data, account: accountKey(forCompanionId: companionId))
+    }
+
+    func loadCompanionSecrets(forCompanionId companionId: String) throws -> SavedCompanionSecrets? {
+        guard let data = try loadItemData(account: accountKey(forCompanionId: companionId)) else {
+            return nil
+        }
+        do {
+            return try decoder.decode(SavedCompanionSecrets.self, from: data)
+        } catch {
+            throw VaultError.encodingFailed(error.localizedDescription)
+        }
+    }
+
+    func deleteCompanionSecrets(forCompanionId companionId: String) throws {
+        try deleteItem(account: accountKey(forCompanionId: companionId))
     }
 
     func deleteAllSecrets() throws {

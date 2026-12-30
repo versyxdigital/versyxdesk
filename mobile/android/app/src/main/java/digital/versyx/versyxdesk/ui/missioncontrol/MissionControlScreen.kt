@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.QrCodeScanner
@@ -83,6 +84,7 @@ fun MissionControlScreen(
     onEditTarget: (SavedTarget) -> Unit,
     onDeleteTarget: (SavedTarget) -> Unit,
     onDismissBanner: () -> Unit,
+    onOpenLanguagePicker: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var pendingDeleteTarget by remember { mutableStateOf<SavedTarget?>(null) }
@@ -144,12 +146,22 @@ fun MissionControlScreen(
                     color = VersyxColors.TextPrimary,
                 )
                 Text(
-                    text = L10n.tr("launcher.subtitle", "Mission Control"),
+                    text = L10n.string("mobile.nav.mission_control", "Mission Control"),
                     style = MaterialTheme.typography.bodySmall,
                     color = VersyxColors.TextMuted,
                 )
             }
 
+            IconButton(
+                onClick = onOpenLanguagePicker,
+                modifier = Modifier.testTag("mc_language_btn"),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Language,
+                    contentDescription = L10n.string("mobile.nav.language", "Language"),
+                    tint = VersyxColors.TextSecondary,
+                )
+            }
             IconButton(
                 onClick = onRefreshReachability,
                 modifier = Modifier.testTag("mc_refresh_btn"),
@@ -249,7 +261,7 @@ fun MissionControlScreen(
                 .testTag("mc_search_field"),
             placeholder = {
                 Text(
-                    text = L10n.tr("launcher.searchPlaceholder", "Search PCs, IPs, #tags…"),
+                    text = L10n.string("state.ph.mc_search", "Search PCs, IPs, #tags…"),
                     color = VersyxColors.TextMuted,
                     style = MaterialTheme.typography.bodyMedium,
                 )
@@ -312,7 +324,7 @@ fun MissionControlScreen(
                 }
                 if (state.distinctTags.isNotEmpty()) {
                     FilterChipPill(
-                        label = if (state.groupByTag) "Grouped" else "Group by tag",
+                        label = if (state.groupByTag) "Grouped" else L10n.string("launcher.targets.group_by_tag", "Group by tag"),
                         selected = state.groupByTag,
                         onClick = onToggleGroupByTag,
                     )
@@ -533,8 +545,13 @@ private fun TargetHostCard(
                     ),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                 ) {
+                    val connectKey = when (target.protocol.name) {
+                        "RDP" -> "launcher.card.connect_rdp"
+                        "VNC" -> "launcher.card.connect_vnc"
+                        else -> "launcher.card.connect_native"
+                    }
                     Text(
-                        text = L10n.tr("common.connect", "Connect"),
+                        text = L10n.string(connectKey, "Connect"),
                         style = MaterialTheme.typography.labelMedium,
                     )
                 }
@@ -559,7 +576,7 @@ private fun TargetHostCard(
                             modifier = Modifier.size(14.dp),
                         )
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text(text = "Wake", style = MaterialTheme.typography.labelMedium)
+                        Text(text = L10n.string("launcher.card.wake", "Wake"), style = MaterialTheme.typography.labelMedium)
                     }
                 }
 

@@ -29,8 +29,8 @@ VersyxDesk is a 4-crate Cargo workspace (Rust 2024 edition; Windows 10/11 MSVC d
 │   ├── audit-licenses.ps1             # Desktop + mobile SPDX license & THIRD_PARTY_LICENSES.txt audit
 │   └── generate-mobile-bindings.{ps1,sh} # Deterministic UniFFI Swift & Kotlin bindings generator (outputs gitignored)
 ├── mobile/
-│   ├── ios/                           # Native iOS 17+ client (SwiftPM `VersyxDeskLogic` + XcodeGen SwiftUI/Metal/VideoToolbox/AVAudioEngine)
-│   └── android/                       # Native Android client (Gradle/NDK 27/Jetpack Compose/MediaCodec SurfaceView/Oboe C++ JNI)
+│   ├── ios/                           # Native iOS 17+ client (SwiftPM `VersyxDeskLogic` + XcodeGen SwiftUI/Metal/VideoToolbox/AVAudioEngine, Keymap/Peripherals, Power-User Parity, `VersyxShareExtension`, AI Companion, 12 locales)
+│   └── android/                       # Native Android client (Gradle/NDK 27/Jetpack Compose/MediaCodec SurfaceView/Oboe C++ JNI, Keymap/Peripherals, Power-User Parity, `ACTION_SEND`, AI Companion, 12 locales)
 ├── docs/
 │   ├── ARCHITECTURE.md                # 4-crate architecture, feature split, threading, storage, testing
 │   ├── AGENT-API.md                   # MCP server (25 tools, Prompts & Resources/SSE), REST API, Companion Bridge, AI providers
@@ -53,7 +53,7 @@ VersyxDesk is a 4-crate Cargo workspace (Rust 2024 edition; Windows 10/11 MSVC d
     │   │   │  # dvr_cache (two-tier 1920px), dvr_export (WebP/GIF/MP4/MD), session_recorder (MP4/MKV muxer), keysyms, protocol, visual_diff, watchers, guardrails, session_manager
     │   │   ├── agent/                 # runner, threads (per-host threads, replies & branching), tools, providers/{anthropic,openai_sub,gemini,openai_compat,ollama,harness}
     │   │   ├── diagnostics.rs         # Zero-secret Markdown diagnostics builder, MCP setup snippets, local probe
-    │   │   ├── i18n/                  # Pure-Rust 12-locale engine (mod.rs, keys.rs [2,755 keys], names.rs, catalog.rs) + 12 embedded locales/*.json (EN + 8 European + 3 CJK)
+    │   │   ├── i18n/                  # Pure-Rust 12-locale engine (mod.rs, keys.rs [2,831 keys, incl. 76 mobile.*], names.rs, catalog.rs) + 12 embedded locales/*.json (EN + 8 European + 3 CJK)
     │   │   ├── fleet.rs               # Multi-host Fleet Playbook dispatcher (Prompt & ActionSequence fan-out, human-only)
     │   │   ├── playbooks.rs           # Reusable Prompt & ActionSequence workflows (up to 24 steps), {{param}} interpolation, built-ins
     │   │   ├── recorder.rs            # Pure-Rust Record-to-Playbook workflow recorder, UIA snap & password masking compiler
@@ -65,8 +65,8 @@ VersyxDesk is a 4-crate Cargo workspace (Rust 2024 edition; Windows 10/11 MSVC d
     │   │   └── updater.rs             # GitHub Releases updater, SHA-256 verification, scriptless swap
     │   └── tests/engine_tests.rs      # Unit & integration test suite
     ├── versyxdesk-mobile-core/        # Cross-platform UniFFI Swift & Kotlin FFI bridge (`versyxdesk-core` with `default-features = false`)
-    │   ├── src/                       # lib, error (`detail`), types, session, audio, terminal, companion, video (Annex-B→AVCC/CSD), viewport, utils, bin/uniffi-bindgen
-    │   └── tests/mobile_core_tests.rs # Mobile SDK loopback, Companion Bridge, terminal, backup, Annex-B, viewport, reachability & 12-locale tests
+    │   ├── src/                       # lib, error (`detail`), types, session, keymap, audio, terminal, companion, video (Annex-B→AVCC/CSD), viewport, utils, bin/uniffi-bindgen
+    │   └── tests/mobile_core_tests.rs # Mobile SDK loopback, Companion Bridge, keymap, chunked transfers, File Browser, terminal, backup, Annex-B, viewport, reachability & 12-locale tests
     ├── versyxdesk-host/               # Zero-config Windows streaming agent (versyxdesk-host.exe)
     │   └── src/                       # main, annotations (layered laser/draw overlay), assets, audio (WASAPI loopback), audit (session audit ring),
     │      # capture (DXGI+GDI zero-copy GPU video), curtain (WDA_EXCLUDEFROMCAPTURE + LL input filter), d3d11_video (IMFDXGIDeviceManager + BGRA→NV12),

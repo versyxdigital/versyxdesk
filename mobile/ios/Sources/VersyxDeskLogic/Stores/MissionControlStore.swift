@@ -38,8 +38,11 @@ public struct ToastMessage: Identifiable, Equatable, Sendable {
 @MainActor
 public final class MissionControlStore: ObservableObject {
     @Published public private(set) var hosts: [SavedHostMetadata] = []
+    @Published public private(set) var companions: [SavedCompanionMetadata] = []
     @Published public private(set) var customKeyDeck: [ShortcutButtonModel] = []
-    @Published public var uiLanguageBcp47: String?
+    @Published public var uiLanguageBcp47: String? {
+        didSet { persistCatalogQuietly() }
+    }
     @Published public var searchQuery: String = ""
     @Published public var selectedTag: String? = nil
     @Published public var groupByTag: Bool = false {
@@ -51,11 +54,21 @@ public final class MissionControlStore: ObservableObject {
     @Published public var naturalScrolling: Bool = true {
         didSet { persistCatalogQuietly() }
     }
+    @Published public var autoSyncClipboard: Bool = false {
+        didSet { persistCatalogQuietly() }
+    }
+    @Published public var controllerFallbackToKeymap: Bool = true {
+        didSet { persistCatalogQuietly() }
+    }
     @Published public private(set) var reachabilityByHostId: [String: HostReachabilityModel] = [:]
     @Published public private(set) var isProbingReachability: Bool = false
     @Published public var pendingHostPairing: ParsedHostPairing?
     @Published public var pendingCompanionNotice: ParsedCompanionPairing?
+    @Published public var pendingShareBatchId: String?
     @Published public var toast: ToastMessage?
+
+    public var onCompanionPairingReceived: ((ParsedCompanionPairing) -> Void)?
+    public var onLanguageChanged: ((String?) -> Void)?
 
     private let catalogStorage: CatalogStorageProtocol
     private let coreBridge: VersyxCoreBridgeProtocol
@@ -79,22 +92,27 @@ public final class MissionControlStore: ObservableObject {
 
         if let doc = try? catalogStorage.loadCatalog() {
             self.hosts = doc.hosts
+            self.companions = doc.companions
             self.customKeyDeck = doc.customKeyDeck
             self.uiLanguageBcp47 = doc.uiLanguageBcp47
             self.groupByTag = doc.groupByTag
             self.preferredTouchMode = doc.preferredTouchMode
             self.naturalScrolling = doc.naturalScrolling
+            self.autoSyncClipboard = doc.autoSyncClipboard
+            self.controllerFallbackToKeymap = doc.controllerFallbackToKeymap
             vault.applyCatalogSettings(doc)
         } else {
             self.hosts = []
+            self.companions = []
             self.customKeyDeck = []
         }
     }
 
     public func persistCatalog() throws {
         let doc = MobileCatalogDocument(
-            schemaVersion: 1,
+            schemaVersion: 2,
             hosts: hosts,
+            companions: companions,
             customKeyDeck: customKeyDeck,
             uiLanguageBcp47: uiLanguageBcp47,
             groupByTag: groupByTag,
@@ -102,9 +120,22 @@ public final class MissionControlStore: ObservableObject {
             vaultIdleTimeoutSeconds: vault.idleTimeoutSeconds,
             disconnectOnVaultLock: vault.disconnectOnLock,
             preferredTouchMode: preferredTouchMode,
-            naturalScrolling: naturalScrolling
+            naturalScrolling: naturalScrolling,
+            autoSyncClipboard: autoSyncClipboard,
+            controllerFallbackToKeymap: controllerFallbackToKeymap
         )
         try catalogStorage.saveCatalog(doc)
+    }
+
+    public func updateCompanions(_ updated: [SavedCompanionMetadata]) {
+        companions = updated
+        persistCatalogQuietly()
+    }
+
+    public func setUiLanguage(_ bcp47: String?) {
+        let normalized = bcp47?.trimmingCharacters(in: .whitespacesAndNewlines)
+        uiLanguageBcp47 = (normalized?.isEmpty == false) ? normalized : nil
+        onLanguageChanged?(uiLanguageBcp47)
     }
 
     private func persistCatalogQuietly() {
@@ -252,7 +283,7 @@ public final class MissionControlStore: ObservableObject {
             hardwareVideoHevc: true,
             autoReconnect: true,
             enableTouchInput: true,
-            enableGamepad: false
+            enableGamepad: true
         )
     }
 
@@ -302,7 +333,33 @@ public final class MissionControlStore: ObservableObject {
         }
     }
 
-    // MARK: - Pairing QR & Deep Links (`versyxdesk://pair` / `versyxdesk://companion`)
+    // MARK: - Pairing QR & Deep Links (`versyxdesk://pair`, `versyxdesk://companion`, `versyxdesk://share-upload`)
+
+    @discardableResult
+    public func handleIncomingUrl(_ url: URL) -> Bool {
+        if url.scheme?.lowercased() == "versyxdesk", url.host?.lowercased() == "share-upload" {
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            if let batch = comps?.queryItems?.first(where: { $0.name == "batch" })?.value,
+               !batch.isEmpty,
+               batch.range(of: "^[A-Za-z0-9_-]{1,64}$", options: .regularExpression) != nil {
+                pendingShareBatchId = batch
+                return true
+            }
+            return false
+        }
+        return handleIncomingPairingString(url.absoluteString)
+    }
+
+    @discardableResult
+    public func handleIncomingCompanionUri(_ raw: String) throws -> ParsedCompanionPairing? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parsed = try coreBridge.parseVersyxUri(trimmed)
+        if case .companion(let companionUri) = parsed {
+            return companionUri
+        }
+        return nil
+    }
 
     @discardableResult
     public func handleIncomingPairingString(_ raw: String) -> Bool {
@@ -319,7 +376,7 @@ public final class MissionControlStore: ObservableObject {
                 return true
             case .companion(let companionUri):
                 pendingCompanionNotice = companionUri
-                showToast("Companion Bridge link recognized (AI Co-Pilot Companion arrives in Milestone 27).", tone: .info)
+                onCompanionPairingReceived?(companionUri)
                 return true
             }
         } catch {
@@ -369,6 +426,7 @@ public final class MissionControlStore: ObservableObject {
 
         if let lang = bundle.uiLanguage, !lang.isEmpty {
             uiLanguageBcp47 = lang
+            onLanguageChanged?(lang)
             L10n.shared.setLocale(lang)
         }
 

@@ -15,11 +15,23 @@
     native <methods>;
 }
 
-# Preserve kotlinx.serialization generated serializers for vault/preferences models.
+# Preserve kotlinx.serialization generated serializers for vault, keymap, and companion DTOs.
 -keepattributes *Annotation*, InnerClasses
 -keepclassmembers class digital.versyx.versyxdesk.core.** {
     *** Companion;
 }
 -keepclasseswithmembers class digital.versyx.versyxdesk.core.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keepclassmembers class digital.versyx.versyxdesk.keymap.** {
+    *** Companion;
+}
+-keepclasseswithmembers class digital.versyx.versyxdesk.keymap.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keepclassmembers class digital.versyx.versyxdesk.companion.** {
+    *** Companion;
+}
+-keepclasseswithmembers class digital.versyx.versyxdesk.companion.** {
     kotlinx.serialization.KSerializer serializer(...);
 }

@@ -1,29 +1,59 @@
 package digital.versyx.versyxdesk.core
 
+import digital.versyx.versyxdesk.keymap.KeymapAction
+import digital.versyx.versyxdesk.keymap.KeymapButtonShape
+import digital.versyx.versyxdesk.keymap.KeymapControl
+import digital.versyx.versyxdesk.keymap.KeymapControlKind
+import digital.versyx.versyxdesk.keymap.KeymapProfile
+import digital.versyx.versyxdesk.keymap.KeymapRadialSlice
+import digital.versyx.versyxdesk.keymap.KeymapStickSide
 import uniffi.versyxdesk_mobile_core.MobileActiveTransport
 import uniffi.versyxdesk_mobile_core.MobileActiveVideoCodec
+import uniffi.versyxdesk_mobile_core.MobileAnnotationPoint
 import uniffi.versyxdesk_mobile_core.MobileAnnotationStatus
+import uniffi.versyxdesk_mobile_core.MobileApprovalKind
 import uniffi.versyxdesk_mobile_core.MobileAudioPacket
 import uniffi.versyxdesk_mobile_core.MobileAudioStatus
 import uniffi.versyxdesk_mobile_core.MobileBackupExportRequest
 import uniffi.versyxdesk_mobile_core.MobileBackupHostEntry
+import uniffi.versyxdesk_mobile_core.MobileChunkedTransferResult
+import uniffi.versyxdesk_mobile_core.MobileCompanionClient
+import uniffi.versyxdesk_mobile_core.MobileCompanionConfig
+import uniffi.versyxdesk_mobile_core.MobileCompanionObserver
 import uniffi.versyxdesk_mobile_core.MobileCursorShape
 import uniffi.versyxdesk_mobile_core.MobileDesktopSession
 import uniffi.versyxdesk_mobile_core.MobileDiscoverySource
+import uniffi.versyxdesk_mobile_core.MobileDisplayModeEntry
 import uniffi.versyxdesk_mobile_core.MobileDisplayModeResponse
 import uniffi.versyxdesk_mobile_core.MobileException
+import uniffi.versyxdesk_mobile_core.MobileFileBrowserResponse
 import uniffi.versyxdesk_mobile_core.MobileFileTransferAck
+import uniffi.versyxdesk_mobile_core.MobileFileTransferObserver
+import uniffi.versyxdesk_mobile_core.MobileGamepadDriverState
+import uniffi.versyxdesk_mobile_core.MobileGamepadReport
 import uniffi.versyxdesk_mobile_core.MobileGamepadStatus
+import uniffi.versyxdesk_mobile_core.MobileGamepadStatusKind
 import uniffi.versyxdesk_mobile_core.MobileHdrToneMap
 import uniffi.versyxdesk_mobile_core.MobileHostConfig
 import uniffi.versyxdesk_mobile_core.MobileHostReachabilityState
 import uniffi.versyxdesk_mobile_core.MobileKeyValueArg
+import uniffi.versyxdesk_mobile_core.MobileKeymapAction
+import uniffi.versyxdesk_mobile_core.MobileKeymapButtonShape
+import uniffi.versyxdesk_mobile_core.MobileKeymapControl
+import uniffi.versyxdesk_mobile_core.MobileKeymapControlKind
+import uniffi.versyxdesk_mobile_core.MobileKeymapProfile
+import uniffi.versyxdesk_mobile_core.MobileKeymapRadialSlice
+import uniffi.versyxdesk_mobile_core.MobileKeymapStickSide
 import uniffi.versyxdesk_mobile_core.MobileMonitorInfo
 import uniffi.versyxdesk_mobile_core.MobileOpusDecoder
+import uniffi.versyxdesk_mobile_core.MobilePenEvent
+import uniffi.versyxdesk_mobile_core.MobilePenPhase
+import uniffi.versyxdesk_mobile_core.MobilePowerAction
 import uniffi.versyxdesk_mobile_core.MobilePrivacyCurtainStatus
 import uniffi.versyxdesk_mobile_core.MobileProtocol
 import uniffi.versyxdesk_mobile_core.MobileRdpSecurity
 import uniffi.versyxdesk_mobile_core.MobileReachabilityTarget
+import uniffi.versyxdesk_mobile_core.MobileRemoteShellKind
 import uniffi.versyxdesk_mobile_core.MobileRgbaFrame
 import uniffi.versyxdesk_mobile_core.MobileSessionCapabilities
 import uniffi.versyxdesk_mobile_core.MobileSessionObserver
@@ -34,6 +64,8 @@ import uniffi.versyxdesk_mobile_core.MobileSshAuthMethod
 import uniffi.versyxdesk_mobile_core.MobileSshTunnelConfig
 import uniffi.versyxdesk_mobile_core.MobileSupportChatMessage
 import uniffi.versyxdesk_mobile_core.MobileTelemetry
+import uniffi.versyxdesk_mobile_core.MobileTerminalEmulator
+import uniffi.versyxdesk_mobile_core.MobileTerminalSnapshot
 import uniffi.versyxdesk_mobile_core.MobileTileOverlay
 import uniffi.versyxdesk_mobile_core.MobileTokenRole
 import uniffi.versyxdesk_mobile_core.MobileTouchContact
@@ -51,13 +83,19 @@ import uniffi.versyxdesk_mobile_core.computeKeyboardSafePan as uniffiComputeKeyb
 import uniffi.versyxdesk_mobile_core.computeViewportLayout as uniffiComputeViewportLayout
 import uniffi.versyxdesk_mobile_core.createEncryptedBackupArchive as uniffiCreateEncryptedBackupArchive
 import uniffi.versyxdesk_mobile_core.decryptBackupArchive as uniffiDecryptBackupArchive
+import uniffi.versyxdesk_mobile_core.defaultKeymapPresets as uniffiDefaultKeymapPresets
 import uniffi.versyxdesk_mobile_core.defaultMobileKeyDeck as uniffiDefaultMobileKeyDeck
 import uniffi.versyxdesk_mobile_core.discoverNearbyHosts as uniffiDiscoverNearbyHosts
+import uniffi.versyxdesk_mobile_core.encodeTerminalKeystroke as uniffiEncodeTerminalKeystroke
+import uniffi.versyxdesk_mobile_core.exportKeymapProfileJson as uniffiExportKeymapProfileJson
+import uniffi.versyxdesk_mobile_core.hashClipboardImageRgbaSha256 as uniffiHashClipboardImageRgbaSha256
 import uniffi.versyxdesk_mobile_core.i18nResolveOsLocale as uniffiI18nResolveOsLocale
 import uniffi.versyxdesk_mobile_core.i18nSupportedLocales as uniffiI18nSupportedLocales
+import uniffi.versyxdesk_mobile_core.i18nSystemDefaultLabel as uniffiI18nSystemDefaultLabel
 import uniffi.versyxdesk_mobile_core.i18nT as uniffiI18nT
 import uniffi.versyxdesk_mobile_core.i18nTFmt as uniffiI18nTFmt
 import uniffi.versyxdesk_mobile_core.i18nTPlural as uniffiI18nTPlural
+import uniffi.versyxdesk_mobile_core.importKeymapProfileJson as uniffiImportKeymapProfileJson
 import uniffi.versyxdesk_mobile_core.initMobileCore as uniffiInitMobileCore
 import uniffi.versyxdesk_mobile_core.mobileCoreVersion as uniffiMobileCoreVersion
 import uniffi.versyxdesk_mobile_core.normalizeCertFingerprint as uniffiNormalizeCertFingerprint
@@ -67,6 +105,7 @@ import uniffi.versyxdesk_mobile_core.probeHostsReachability as uniffiProbeHostsR
 import uniffi.versyxdesk_mobile_core.probeSshHostKey as uniffiProbeSshHostKey
 import uniffi.versyxdesk_mobile_core.sendWakeOnLan as uniffiSendWakeOnLan
 import uniffi.versyxdesk_mobile_core.validateKeyDeckEntry as uniffiValidateKeyDeckEntry
+import uniffi.versyxdesk_mobile_core.validateKeymapProfile as uniffiValidateKeymapProfile
 import uniffi.versyxdesk_mobile_core.viewportPointToDesktop as uniffiViewportPointToDesktop
 
 /**
@@ -212,7 +251,7 @@ class UniFfiMobileCoreBridge : MobileCoreBridge {
             }
 
             override fun onClipboardImage(pngBytes: ByteArray, width: UInt, height: UInt) {
-                // Reserved for Milestone 27 mobile clipboard image sync sheet.
+                callbacks.onClipboardImage(pngBytes, width.toInt(), height.toInt())
             }
 
             override fun onTelemetry(telemetry: MobileTelemetry) {
@@ -247,13 +286,65 @@ class UniFfiMobileCoreBridge : MobileCoreBridge {
                 )
             }
 
-            override fun onGamepadStatus(status: MobileGamepadStatus) {}
-            override fun onPrivacyCurtainStatus(status: MobilePrivacyCurtainStatus) {}
-            override fun onAnnotationStatus(status: MobileAnnotationStatus) {}
-            override fun onSupportChat(message: MobileSupportChatMessage) {}
-            override fun onShellEvent(event: MobileShellEvent) {}
-            override fun onFileTransferAck(ack: MobileFileTransferAck) {}
-            override fun onDisplayModeUpdate(response: MobileDisplayModeResponse) {}
+            override fun onGamepadStatus(status: MobileGamepadStatus) {
+                callbacks.onGamepadStatus(status.toDomain())
+            }
+
+            override fun onPrivacyCurtainStatus(status: MobilePrivacyCurtainStatus) {
+                callbacks.onPrivacyCurtainStatus(
+                    PrivacyCurtainStatusInfo(
+                        allowed = status.allowed,
+                        active = status.active,
+                        localInputLocked = status.localInputLocked,
+                        message = status.message,
+                        error = status.error,
+                    ),
+                )
+            }
+
+            override fun onAnnotationStatus(status: MobileAnnotationStatus) {
+                callbacks.onAnnotationStatus(
+                    AnnotationStatusInfo(
+                        allowed = status.allowed,
+                        active = status.active,
+                        capturedInVideo = status.capturedInVideo,
+                        message = status.message,
+                        error = status.error,
+                    ),
+                )
+            }
+
+            override fun onSupportChat(message: MobileSupportChatMessage) {
+                callbacks.onSupportChat(
+                    SupportChatMessageInfo(
+                        id = message.id.toLong(),
+                        sender = message.sender,
+                        senderName = message.senderName,
+                        text = message.text,
+                        timestampMs = message.timestampMs,
+                        clientMsgId = message.clientMsgId,
+                    ),
+                )
+            }
+
+            override fun onShellEvent(event: MobileShellEvent) {
+                callbacks.onShellEvent(event.toDomain())
+            }
+
+            override fun onFileTransferAck(ack: MobileFileTransferAck) {
+                callbacks.onFileTransferAck(
+                    FileTransferAckInfo(
+                        filename = ack.filename,
+                        ok = ack.ok,
+                        savedPath = ack.savedPath,
+                        error = ack.error,
+                    ),
+                )
+            }
+
+            override fun onDisplayModeUpdate(response: MobileDisplayModeResponse) {
+                callbacks.onDisplayModeUpdate(response.toDomain())
+            }
 
             override fun onError(message: String) {
                 callbacks.onError(message)
@@ -263,6 +354,21 @@ class UniFfiMobileCoreBridge : MobileCoreBridge {
         val session = MobileDesktopSession.connect(options.toUniFfi(), observer)
         UniFfiDesktopSessionHandle(session)
     }
+
+    override suspend fun connectCompanion(config: CompanionConnectConfig): CompanionClientHandle =
+        wrapErrorsSuspend {
+            val client = MobileCompanionClient.connect(
+                MobileCompanionConfig(
+                    host = config.host,
+                    port = config.port.coerceIn(1, 65535).toUShort(),
+                    pinnedCertSha256 = config.pinnedCertSha256,
+                    deviceToken = config.deviceToken,
+                    deviceName = config.deviceName,
+                    sshTunnel = config.sshTunnel?.takeIf { it.enabled }?.toUniFfi(),
+                ),
+            )
+            UniFfiCompanionClientHandle(client)
+        }
 
     override fun createOpusDecoder(): OpusDecoderHandle = wrapErrors {
         val decoder = MobileOpusDecoder()
@@ -284,6 +390,39 @@ class UniFfiMobileCoreBridge : MobileCoreBridge {
             }
         }
     }
+
+    override fun createTerminalEmulator(cols: Int, rows: Int): TerminalEmulatorHandle {
+        val emu = MobileTerminalEmulator(
+            cols = cols.coerceIn(20, 400).toUShort(),
+            rows = rows.coerceIn(5, 200).toUShort(),
+        )
+        return object : TerminalEmulatorHandle {
+            override fun feedBytes(bytes: ByteArray) = emu.feedBytes(bytes)
+            override fun resize(cols: Int, rows: Int) =
+                emu.resize(cols.coerceIn(20, 400).toUShort(), rows.coerceIn(5, 200).toUShort())
+            override fun clearAll() = emu.clearAll()
+            override fun snapshot(scrollOffsetFromBottom: Int): TerminalSnapshotInfo =
+                emu.snapshot(scrollOffsetFromBottom.coerceAtLeast(0).toUInt()).toDomain()
+            override fun extractPlainText(maxLines: Int): String =
+                emu.extractPlainText(maxLines.coerceAtLeast(1).toUInt())
+            override fun title(): String? = emu.title()
+            override fun cols(): Int = emu.cols().toInt()
+            override fun rows(): Int = emu.rows().toInt()
+            override fun altScreenActive(): Boolean = emu.altScreenActive()
+            override fun cursorVisible(): Boolean = emu.cursorVisible()
+            override fun scrollbackLen(): Int = emu.scrollbackLen().toInt()
+            override fun totalLines(): Int = emu.totalLines().toInt()
+            override fun close() = emu.close()
+        }
+    }
+
+    override fun encodeTerminalKeystroke(
+        key: String,
+        keyChar: String?,
+        ctrl: Boolean,
+        alt: Boolean,
+        shift: Boolean,
+    ): ByteArray? = uniffiEncodeTerminalKeystroke(key, keyChar, ctrl, alt, shift)
 
     override fun parseAnnexBAccessUnit(
         codec: ActiveVideoCodec,
@@ -335,6 +474,10 @@ class UniFfiMobileCoreBridge : MobileCoreBridge {
 
     override fun normalizeCertFingerprint(raw: String): String = wrapErrors {
         uniffiNormalizeCertFingerprint(raw)
+    }
+
+    override fun hashClipboardImageRgbaSha256(pngBytes: ByteArray): String = wrapErrors {
+        uniffiHashClipboardImageRgbaSha256(pngBytes)
     }
 
     override fun sendWakeOnLan(
@@ -492,6 +635,21 @@ class UniFfiMobileCoreBridge : MobileCoreBridge {
             )
         }
 
+    override fun defaultKeymapPresets(): List<KeymapProfile> =
+        uniffiDefaultKeymapPresets().map { it.toDomain() }
+
+    override fun validateKeymapProfile(profile: KeymapProfile): KeymapProfile = wrapErrors {
+        uniffiValidateKeymapProfile(profile.toUniFfi()).toDomain()
+    }
+
+    override fun importKeymapProfileJson(json: String): KeymapProfile = wrapErrors {
+        uniffiImportKeymapProfileJson(json).toDomain()
+    }
+
+    override fun exportKeymapProfileJson(profile: KeymapProfile): String = wrapErrors {
+        uniffiExportKeymapProfileJson(profile.toUniFfi())
+    }
+
     override fun computeViewportLayout(
         viewportW: Float,
         viewportH: Float,
@@ -608,6 +766,9 @@ class UniFfiMobileCoreBridge : MobileCoreBridge {
         }
 
     override fun i18nResolveOsLocale(osTag: String): String = uniffiI18nResolveOsLocale(osTag)
+
+    override fun i18nSystemDefaultLabel(uiLocaleBcp47: String, detectedOsBcp47: String): String =
+        uniffiI18nSystemDefaultLabel(uiLocaleBcp47, detectedOsBcp47)
 }
 
 private class UniFfiDesktopSessionHandle(
@@ -668,6 +829,47 @@ private class UniFfiDesktopSessionHandle(
         )
     }
 
+    override fun sendPenEvent(event: RemotePenEvent): Boolean = wrapErrors {
+        session.sendPenEvent(
+            MobilePenEvent(
+                monitorIndex = event.monitorIndex.coerceAtLeast(0).toUInt(),
+                x = event.x,
+                y = event.y,
+                phase = when (event.phase) {
+                    RemotePenPhase.HOVER_ENTER -> MobilePenPhase.HOVER_ENTER
+                    RemotePenPhase.HOVER_MOVE -> MobilePenPhase.HOVER_MOVE
+                    RemotePenPhase.DOWN -> MobilePenPhase.DOWN
+                    RemotePenPhase.MOVE -> MobilePenPhase.MOVE
+                    RemotePenPhase.UP -> MobilePenPhase.UP
+                    RemotePenPhase.HOVER_LEAVE -> MobilePenPhase.HOVER_LEAVE
+                    RemotePenPhase.CANCEL -> MobilePenPhase.CANCEL
+                },
+                penFlags = (event.penFlags and 0xFF).toUByte(),
+                pressure = event.pressure.coerceIn(0, 1024).toUShort(),
+                tiltX = event.tiltX.coerceIn(-90, 90).toByte(),
+                tiltY = event.tiltY.coerceIn(-90, 90).toByte(),
+                rotation = event.rotation.coerceIn(0, 359).toUShort(),
+            ),
+        )
+    }
+
+    override fun sendGamepadEvent(report: GamepadReportInfo) = wrapErrors {
+        session.sendGamepadEvent(
+            MobileGamepadReport(
+                slot = report.slot.coerceIn(0, 3).toUByte(),
+                connected = report.connected,
+                buttons = (report.buttons and RemoteGamepadBits.VALID_MASK).toUShort(),
+                leftTrigger = report.leftTrigger.coerceIn(0, 255).toUByte(),
+                rightTrigger = report.rightTrigger.coerceIn(0, 255).toUByte(),
+                thumbLx = report.thumbLx,
+                thumbLy = report.thumbLy,
+                thumbRx = report.thumbRx,
+                thumbRy = report.thumbRy,
+                seq = (report.seq and 0xFFFF).toUShort(),
+            ),
+        )
+    }
+
     override fun sendKey(keysym: Int, pressed: Boolean) = session.sendKey(keysym.toUInt(), pressed)
 
     override fun sendKeyName(keyName: String, pressed: Boolean) = wrapErrors {
@@ -681,6 +883,10 @@ private class UniFfiDesktopSessionHandle(
     }
 
     override fun sendClipboardText(text: String) = session.sendClipboardText(text)
+
+    override fun sendClipboardImage(pngBytes: ByteArray) = wrapErrors {
+        session.sendClipboardImage(pngBytes)
+    }
 
     override fun selectMonitor(monitorIndex: Int) =
         session.selectMonitor(monitorIndex.coerceAtLeast(0).toUInt())
@@ -702,11 +908,402 @@ private class UniFfiDesktopSessionHandle(
         session.reportVideoDecodeError(monitorIndex.coerceAtLeast(0).toUInt()).toDomain()
     }
 
+    override fun setPrivacyCurtain(enabled: Boolean, lockLocalInput: Boolean) = wrapErrors {
+        session.setPrivacyCurtain(enabled, lockLocalInput)
+    }
+
+    override fun sendLaserMove(monitorIndex: Int, x: Int, y: Int, colorRgb: Int): Boolean =
+        session.sendLaserMove(
+            monitorIndex = monitorIndex.coerceAtLeast(0).toUInt(),
+            x = x,
+            y = y,
+            colorRgb = (colorRgb and 0x00FFFFFF).toUInt(),
+        )
+
+    override fun sendLaserOff(): Boolean = session.sendLaserOff()
+
+    override fun sendAnnotationStroke(
+        strokeId: Long,
+        monitorIndex: Int,
+        colorRgb: Int,
+        thicknessPx: Int,
+        points: List<AnnotationPointInfo>,
+        finished: Boolean,
+    ): Boolean = session.sendAnnotationStroke(
+        strokeId = strokeId.coerceAtLeast(0L).toULong(),
+        monitorIndex = monitorIndex.coerceAtLeast(0).toUInt(),
+        colorRgb = (colorRgb and 0x00FFFFFF).toUInt(),
+        thicknessPx = thicknessPx.coerceIn(1, 32).toUByte(),
+        points = points.map { MobileAnnotationPoint(it.x, it.y) },
+        finished = finished,
+    )
+
+    override fun sendAnnotationClear(): Boolean = session.sendAnnotationClear()
+
+    override fun sendSupportChat(text: String, clientMsgId: String?) = wrapErrors {
+        session.sendSupportChat(text, clientMsgId)
+    }
+
+    override suspend fun requestPowerAction(action: RemotePowerActionKind): RemotePowerActionResult =
+        wrapErrorsSuspend {
+            val res = session.requestPowerAction(action.toUniFfi())
+            RemotePowerActionResult(
+                ok = res.ok,
+                action = res.action.toDomain(),
+                message = res.message,
+                error = res.error,
+            )
+        }
+
+    override suspend fun requestDisplayModes(monitorIndex: Int): DisplayModeResponseInfo =
+        wrapErrorsSuspend {
+            session.requestDisplayModes(monitorIndex.coerceAtLeast(0).toUInt()).toDomain()
+        }
+
+    override suspend fun applyDisplayMode(
+        monitorIndex: Int,
+        width: Int,
+        height: Int,
+        refreshHz: Int?,
+        dpiScalePct: Int?,
+        autoRestoreOnDisconnect: Boolean,
+    ): DisplayModeResponseInfo = wrapErrorsSuspend {
+        session.applyDisplayMode(
+            monitorIndex = monitorIndex.coerceAtLeast(0).toUInt(),
+            width = width.coerceIn(800, 7680).toUInt(),
+            height = height.coerceIn(600, 4320).toUInt(),
+            refreshHz = refreshHz?.coerceIn(24, 360)?.toUInt(),
+            dpiScalePct = dpiScalePct?.coerceIn(100, 300)?.toUInt(),
+            autoRestoreOnDisconnect = autoRestoreOnDisconnect,
+        ).toDomain()
+    }
+
+    override suspend fun confirmDisplayMode(monitorIndex: Int): DisplayModeResponseInfo =
+        wrapErrorsSuspend {
+            session.confirmDisplayMode(monitorIndex.coerceAtLeast(0).toUInt()).toDomain()
+        }
+
+    override suspend fun restoreDisplayMode(monitorIndex: Int): DisplayModeResponseInfo =
+        wrapErrorsSuspend {
+            session.restoreDisplayMode(monitorIndex.coerceAtLeast(0).toUInt()).toDomain()
+        }
+
+    override fun shellOpen(
+        shellId: Int,
+        kind: RemoteShellKind,
+        cols: Int,
+        rows: Int,
+        initialCwd: String?,
+    ) = wrapErrors {
+        session.shellOpen(
+            shellId = shellId.coerceAtLeast(0).toUInt(),
+            kind = kind.toUniFfi(),
+            cols = cols.coerceIn(20, 400).toUShort(),
+            rows = rows.coerceIn(5, 200).toUShort(),
+            initialCwd = initialCwd,
+        )
+    }
+
+    override fun shellSendInput(shellId: Int, data: ByteArray) = wrapErrors {
+        session.shellSendInput(shellId.coerceAtLeast(0).toUInt(), data)
+    }
+
+    override fun shellResize(shellId: Int, cols: Int, rows: Int) = wrapErrors {
+        session.shellResize(
+            shellId = shellId.coerceAtLeast(0).toUInt(),
+            cols = cols.coerceIn(20, 400).toUShort(),
+            rows = rows.coerceIn(5, 200).toUShort(),
+        )
+    }
+
+    override fun shellClose(shellId: Int) = wrapErrors {
+        session.shellClose(shellId.coerceAtLeast(0).toUInt())
+    }
+
+    override fun sendFileSmall(filename: String, data: ByteArray) = wrapErrors {
+        session.sendFileSmall(filename, data)
+    }
+
+    override suspend fun listRemoteFiles(): List<RemoteFileEntryInfo> = wrapErrorsSuspend {
+        session.listRemoteFiles().map {
+            RemoteFileEntryInfo(
+                name = it.name,
+                size = it.size.toLong(),
+                modifiedMs = it.modifiedMs,
+            )
+        }
+    }
+
+    override suspend fun browseRemoteRoots(): FileBrowserResponseInfo = wrapErrorsSuspend {
+        session.browseRemoteRoots().toDomain()
+    }
+
+    override suspend fun browseRemoteDir(path: String): FileBrowserResponseInfo = wrapErrorsSuspend {
+        session.browseRemoteDir(path).toDomain()
+    }
+
+    override suspend fun createRemoteDir(parentPath: String, name: String): FileBrowserResponseInfo =
+        wrapErrorsSuspend {
+            session.createRemoteDir(parentPath, name).toDomain()
+        }
+
+    override suspend fun renameRemoteEntry(path: String, newName: String): FileBrowserResponseInfo =
+        wrapErrorsSuspend {
+            session.renameRemoteEntry(path, newName).toDomain()
+        }
+
+    override suspend fun deleteRemoteEntry(path: String): FileBrowserResponseInfo =
+        wrapErrorsSuspend {
+            session.deleteRemoteEntry(path).toDomain()
+        }
+
+    override suspend fun walkRemoteFolder(
+        baseDir: String?,
+        folderName: String,
+        cursor: Int,
+        maxEntries: Int,
+    ): FileBrowserResponseInfo = wrapErrorsSuspend {
+        session.walkRemoteFolder(
+            baseDir = baseDir,
+            folderName = folderName,
+            cursor = cursor.coerceAtLeast(0).toUInt(),
+            maxEntries = maxEntries.coerceIn(1, 2000).toUShort(),
+        ).toDomain()
+    }
+
+    override fun allocateTransferId(): Long = session.allocateTransferId().toLong()
+
+    override suspend fun uploadFileChunked(
+        transferId: Long,
+        localPath: String,
+        filename: String,
+        remoteDir: String?,
+        relativePath: String?,
+        observer: FileTransferProgressCallbacks?,
+    ): ChunkedTransferResultInfo = wrapErrorsSuspend {
+        session.uploadFileChunked(
+            transferId = transferId.coerceAtLeast(0L).toULong(),
+            localPath = localPath,
+            filename = filename,
+            remoteDir = remoteDir,
+            relativePath = relativePath,
+            observer = observer?.toUniFfi(),
+        ).toDomain()
+    }
+
+    override suspend fun downloadFileChunked(
+        transferId: Long,
+        remoteFilename: String,
+        remoteDir: String?,
+        localDestPath: String,
+        observer: FileTransferProgressCallbacks?,
+    ): ChunkedTransferResultInfo = wrapErrorsSuspend {
+        session.downloadFileChunked(
+            transferId = transferId.coerceAtLeast(0L).toULong(),
+            remoteFilename = remoteFilename,
+            remoteDir = remoteDir,
+            localDestPath = localDestPath,
+            observer = observer?.toUniFfi(),
+        ).toDomain()
+    }
+
+    override fun cancelFileTransfer(transferId: Long) = wrapErrors {
+        session.cancelFileTransfer(transferId.coerceAtLeast(0L).toULong())
+    }
+
     override fun close() {
         session.disconnect()
         session.close()
     }
 }
+
+private class UniFfiCompanionClientHandle(
+    private val client: MobileCompanionClient,
+) : CompanionClientHandle {
+    override fun meta(): CompanionSessionMetaInfo {
+        val m = client.meta()
+        return CompanionSessionMetaInfo(
+            deviceId = m.deviceId,
+            deviceLabel = m.deviceLabel,
+            desktopVersion = m.desktopVersion,
+            desktopName = m.desktopName,
+            expiresInSecs = m.expiresInSecs.toLong(),
+            certSha256Hex = m.certSha256Hex,
+        )
+    }
+
+    override suspend fun startEventsStream(callbacks: CompanionEventCallbacks) = wrapErrorsSuspend {
+        client.startEventsStream(
+            object : MobileCompanionObserver {
+                override fun onEventJson(eventType: String, payloadJson: String) {
+                    callbacks.onEventJson(eventType, payloadJson)
+                }
+
+                override fun onVaultLocked(reason: String) {
+                    callbacks.onVaultLocked(reason)
+                }
+
+                override fun onDisconnected(closeCode: UShort?, reason: String) {
+                    callbacks.onDisconnected(closeCode?.toInt(), reason)
+                }
+            },
+        )
+    }
+
+    override fun stopEventsStream() = client.stopEventsStream()
+
+    override suspend fun summaryJson(): String = wrapErrorsSuspend { client.summaryJson() }
+
+    override suspend fun sessionDetailJson(sessionId: String): String = wrapErrorsSuspend {
+        client.sessionDetailJson(sessionId)
+    }
+
+    override suspend fun getSnapshot(
+        sessionId: String,
+        maxWidth: Int?,
+        format: String?,
+        withGrid: Boolean,
+    ): CompanionSnapshotResult = wrapErrorsSuspend {
+        val snap = client.getSnapshot(
+            sessionId = sessionId,
+            maxWidth = maxWidth?.coerceAtLeast(64)?.toUInt(),
+            format = format,
+            withGrid = withGrid,
+        )
+        CompanionSnapshotResult(
+            bytes = snap.bytes,
+            contentType = snap.contentType,
+            desktopWidth = snap.desktopWidth.toInt(),
+            desktopHeight = snap.desktopHeight.toInt(),
+            frameSeq = snap.frameSeq.toLong(),
+            inputEpoch = snap.inputEpoch.toLong(),
+        )
+    }
+
+    override suspend fun getCoopJson(sessionId: String): String = wrapErrorsSuspend {
+        client.getCoopJson(sessionId)
+    }
+
+    override suspend fun postCoopNoteJson(
+        sessionId: String,
+        text: String,
+        author: String?,
+    ): String = wrapErrorsSuspend {
+        client.postCoopNoteJson(sessionId, text, author)
+    }
+
+    override suspend fun takeOverSessionJson(sessionId: String): String = wrapErrorsSuspend {
+        client.takeOverSessionJson(sessionId)
+    }
+
+    override suspend fun listThreadsJson(hostId: String?, includeArchived: Boolean): String =
+        wrapErrorsSuspend {
+            client.listThreadsJson(hostId, includeArchived)
+        }
+
+    override suspend fun createThreadJson(hostId: String, title: String?): String =
+        wrapErrorsSuspend {
+            client.createThreadJson(hostId, title)
+        }
+
+    override suspend fun getThreadJson(threadId: String): String = wrapErrorsSuspend {
+        client.getThreadJson(threadId)
+    }
+
+    override suspend fun patchThreadJson(
+        threadId: String,
+        title: String?,
+        archived: Boolean?,
+    ): String = wrapErrorsSuspend {
+        client.patchThreadJson(threadId, title, archived)
+    }
+
+    override suspend fun deleteThread(threadId: String) = wrapErrorsSuspend {
+        client.deleteThread(threadId)
+    }
+
+    override suspend fun branchThreadJson(
+        threadId: String,
+        messageId: String,
+        title: String?,
+    ): String = wrapErrorsSuspend {
+        client.branchThreadJson(threadId, messageId, title)
+    }
+
+    override suspend fun sendThreadMessageJson(threadId: String, requestJson: String): String =
+        wrapErrorsSuspend {
+            client.sendThreadMessageJson(threadId, requestJson)
+        }
+
+    override suspend fun listPlaybooksJson(hostId: String?): String = wrapErrorsSuspend {
+        client.listPlaybooksJson(hostId)
+    }
+
+    override suspend fun runPlaybookJson(playbookId: String, requestJson: String): String =
+        wrapErrorsSuspend {
+            client.runPlaybookJson(playbookId, requestJson)
+        }
+
+    override suspend fun listRunsJson(sessionId: String?, includeHistory: Boolean): String =
+        wrapErrorsSuspend {
+            client.listRunsJson(sessionId, includeHistory)
+        }
+
+    override suspend fun getRunJson(runId: String, includeScreenshots: Boolean): String =
+        wrapErrorsSuspend {
+            client.getRunJson(runId, includeScreenshots)
+        }
+
+    override suspend fun stopRunsJson(sessionId: String?, runId: String?, all: Boolean): String =
+        wrapErrorsSuspend {
+            client.stopRunsJson(sessionId, runId, all)
+        }
+
+    override suspend fun listApprovalsJson(): String = wrapErrorsSuspend {
+        client.listApprovalsJson()
+    }
+
+    override suspend fun resolveApproval(
+        kind: CompanionApprovalKind,
+        sessionId: String?,
+        itemId: String,
+        approved: Boolean,
+    ) = wrapErrorsSuspend {
+        client.resolveApproval(
+            kind = when (kind) {
+                CompanionApprovalKind.AGENT_STEP -> MobileApprovalKind.AGENT_STEP
+                CompanionApprovalKind.MCP_CALL -> MobileApprovalKind.MCP_CALL
+            },
+            sessionId = sessionId,
+            itemId = itemId,
+            approved = approved,
+        )
+    }
+
+    override suspend fun logout() = wrapErrorsSuspend {
+        client.logout()
+    }
+
+    override fun close() {
+        runCatching { client.stopEventsStream() }
+        client.close()
+    }
+}
+
+private fun FileTransferProgressCallbacks.toUniFfi(): MobileFileTransferObserver =
+    object : MobileFileTransferObserver {
+        override fun onProgress(transferId: ULong, bytesTransferred: ULong, totalBytes: ULong) {
+            this@toUniFfi.onProgress(transferId.toLong(), bytesTransferred.toLong(), totalBytes.toLong())
+        }
+
+        override fun onCompleted(transferId: ULong, savedPath: String?, sha256Hex: String?) {
+            this@toUniFfi.onCompleted(transferId.toLong(), savedPath, sha256Hex)
+        }
+
+        override fun onFailed(transferId: ULong, cancelled: Boolean, detail: String) {
+            this@toUniFfi.onFailed(transferId.toLong(), cancelled, detail)
+        }
+    }
 
 private inline fun <T> wrapErrors(block: () -> T): T =
     try {
@@ -986,20 +1583,340 @@ private fun MobileSessionCapabilities.toDomain(): SessionCapabilitiesInfo = Sess
     filesAllowed = filesAllowed,
     audioSupported = audioSupported,
     audioAllowed = audioAllowed,
+    clipboardImageSupported = clipboardImageSupported,
     cursorShapeSupported = cursorShapeSupported,
     multiMonitorSupported = multiMonitorSupported,
+    fileTransferV2Supported = fileTransferV2Supported,
+    maxChunkedFileBytes = maxChunkedFileBytes.toLong(),
+    powerActionsSupported = powerActionsSupported,
+    powerActionsAllowed = powerActionsAllowed,
+    hostMacAddress = hostMacAddress,
+    displayResizeSupported = displayResizeSupported,
+    displayResizeAllowed = displayResizeAllowed,
     videoH264Supported = videoH264Supported,
     videoHevcSupported = videoHevcSupported,
     videoEncoderName = videoEncoderName,
     relativeMouseSupported = relativeMouseSupported,
+    penInputSupported = penInputSupported,
+    precisionGestureSupported = precisionGestureSupported,
+    annotationsSupported = annotationsSupported,
+    annotationsAllowed = annotationsAllowed,
+    supportChatSupported = supportChatSupported,
+    supportChatAllowed = supportChatAllowed,
     touchInputSupported = touchInputSupported,
     mobileAbrSupported = mobileAbrSupported,
     privacyCurtainSupported = privacyCurtainSupported,
+    privacyCurtainAllowed = privacyCurtainAllowed,
     privacyCurtainActive = privacyCurtainActive,
+    privacyCurtainLocalInputLocked = privacyCurtainLocalInputLocked,
     remoteShellSupported = remoteShellSupported,
+    remoteShellAllowed = remoteShellAllowed,
     fileBrowserSupported = fileBrowserSupported,
+    fileBrowserAllowed = fileBrowserAllowed,
     gamepadSupported = gamepadSupported,
+    gamepadAllowed = gamepadAllowed,
+    gamepadDriverAvailable = gamepadDriverAvailable,
 )
+
+private fun MobileGamepadStatus.toDomain(): GamepadStatusInfo = GamepadStatusInfo(
+    kind = when (kind) {
+        MobileGamepadStatusKind.POLICY -> GamepadStatusKind.POLICY
+        MobileGamepadStatusKind.SLOT_STATE -> GamepadStatusKind.SLOT_STATE
+        MobileGamepadStatusKind.RUMBLE -> GamepadStatusKind.RUMBLE
+        MobileGamepadStatusKind.ERROR -> GamepadStatusKind.ERROR
+    },
+    allowed = allowed,
+    driverState = when (driverState) {
+        MobileGamepadDriverState.NOT_INSTALLED -> GamepadDriverState.NOT_INSTALLED
+        MobileGamepadDriverState.READY -> GamepadDriverState.READY
+        MobileGamepadDriverState.ERROR -> GamepadDriverState.ERROR
+    },
+    slot = slot?.toInt(),
+    connected = connected,
+    activeSlotsMask = activeSlotsMask.toInt(),
+    ledNumber = ledNumber?.toInt(),
+    largeMotor = largeMotor.toInt(),
+    smallMotor = smallMotor.toInt(),
+    errorCode = errorCode,
+    message = message,
+)
+
+private fun RemotePowerActionKind.toUniFfi(): MobilePowerAction = when (this) {
+    RemotePowerActionKind.LOCK -> MobilePowerAction.LOCK
+    RemotePowerActionKind.SLEEP -> MobilePowerAction.SLEEP
+    RemotePowerActionKind.RESTART -> MobilePowerAction.RESTART
+}
+
+private fun MobilePowerAction.toDomain(): RemotePowerActionKind = when (this) {
+    MobilePowerAction.LOCK -> RemotePowerActionKind.LOCK
+    MobilePowerAction.SLEEP -> RemotePowerActionKind.SLEEP
+    MobilePowerAction.RESTART -> RemotePowerActionKind.RESTART
+}
+
+private fun MobileDisplayModeEntry.toDomain(): DisplayModeEntryInfo = DisplayModeEntryInfo(
+    width = width.toInt(),
+    height = height.toInt(),
+    refreshHz = refreshHz.toInt(),
+)
+
+private fun MobileDisplayModeResponse.toDomain(): DisplayModeResponseInfo = DisplayModeResponseInfo(
+    ok = ok,
+    monitorIndex = monitorIndex.toInt(),
+    currentMode = currentMode?.toDomain(),
+    currentDpiScalePct = currentDpiScalePct?.toInt(),
+    supportedModes = supportedModes.map { it.toDomain() },
+    modified = modified,
+    awaitingConfirm = awaitingConfirm,
+    error = error,
+)
+
+private fun RemoteShellKind.toUniFfi(): MobileRemoteShellKind = when (this) {
+    RemoteShellKind.POWER_SHELL -> MobileRemoteShellKind.POWER_SHELL
+    RemoteShellKind.WINDOWS_POWER_SHELL -> MobileRemoteShellKind.WINDOWS_POWER_SHELL
+    RemoteShellKind.CMD -> MobileRemoteShellKind.CMD
+}
+
+private fun MobileRemoteShellKind.toDomain(): RemoteShellKind = when (this) {
+    MobileRemoteShellKind.POWER_SHELL -> RemoteShellKind.POWER_SHELL
+    MobileRemoteShellKind.WINDOWS_POWER_SHELL -> RemoteShellKind.WINDOWS_POWER_SHELL
+    MobileRemoteShellKind.CMD -> RemoteShellKind.CMD
+}
+
+private fun MobileShellEvent.toDomain(): RemoteShellEvent = when (this) {
+    is MobileShellEvent.Opened -> RemoteShellEvent.Opened(
+        shellId = shellId.toInt(),
+        shellKind = shellKind.toDomain(),
+        shellLabel = shellLabel,
+        cwd = cwd,
+    )
+    is MobileShellEvent.Output -> RemoteShellEvent.Output(
+        shellId = shellId.toInt(),
+        data = data,
+    )
+    is MobileShellEvent.Exited -> RemoteShellEvent.Exited(
+        shellId = shellId.toInt(),
+        exitCode = exitCode,
+        reason = reason,
+    )
+    is MobileShellEvent.PolicyChanged -> RemoteShellEvent.PolicyChanged(
+        allowed = allowed,
+        message = message,
+    )
+    is MobileShellEvent.Error -> RemoteShellEvent.Error(
+        shellId = shellId.toInt(),
+        message = message,
+    )
+    is MobileShellEvent.SessionDisconnected -> RemoteShellEvent.SessionDisconnected(reason = reason)
+}
+
+private fun MobileTerminalSnapshot.toDomain(): TerminalSnapshotInfo = TerminalSnapshotInfo(
+    cols = cols.toInt(),
+    rows = rows.toInt(),
+    title = title,
+    cursorVisible = cursorVisible,
+    cursorRow = cursorRow?.toInt(),
+    cursorCol = cursorCol?.toInt(),
+    altScreenActive = altScreenActive,
+    scrollbackLen = scrollbackLen.toInt(),
+    totalLines = totalLines.toInt(),
+    visibleRows = visibleRows.map { row ->
+        TerminalRowInfo(
+            text = row.text,
+            runs = row.runs.map { run ->
+                TerminalStyleRunInfo(
+                    startByte = run.startByte.toInt(),
+                    endByte = run.endByte.toInt(),
+                    fgRgb = run.fgRgb.toInt(),
+                    bgRgb = run.bgRgb?.toInt(),
+                    bold = run.bold,
+                    dim = run.dim,
+                    italic = run.italic,
+                    underline = run.underline,
+                )
+            },
+        )
+    },
+)
+
+private fun MobileFileBrowserResponse.toDomain(): FileBrowserResponseInfo = FileBrowserResponseInfo(
+    ok = ok,
+    allowed = allowed,
+    roots = roots.map { FileBrowserRootInfo(label = it.label, path = it.path) },
+    currentPath = currentPath,
+    parentPath = parentPath,
+    entries = entries.map {
+        FileBrowserEntryInfo(
+            name = it.name,
+            isDir = it.isDir,
+            size = it.size.toLong(),
+            modifiedMs = it.modifiedMs,
+            readonly = it.readonly,
+        )
+    },
+    walkFiles = walkFiles.map {
+        WalkFileEntryInfo(
+            relativePath = it.relativePath,
+            size = it.size.toLong(),
+            modifiedMs = it.modifiedMs,
+        )
+    },
+    walkEmptyDirs = walkEmptyDirs,
+    nextCursor = nextCursor?.toInt(),
+    truncated = truncated,
+    message = message,
+    error = error,
+)
+
+private fun MobileChunkedTransferResult.toDomain(): ChunkedTransferResultInfo = ChunkedTransferResultInfo(
+    transferId = transferId.toLong(),
+    bytesTransferred = bytesTransferred.toLong(),
+    totalBytes = totalBytes.toLong(),
+    savedPath = savedPath,
+    sha256Hex = sha256Hex,
+    resumedFromBytes = resumedFromBytes.toLong(),
+)
+
+private fun MobileKeymapProfile.toDomain(): KeymapProfile = KeymapProfile(
+    schemaVersion = schemaVersion.toInt(),
+    id = id,
+    name = name,
+    description = description,
+    hostId = hostId,
+    controls = controls.map { it.toDomain() },
+    updatedAt = updatedAt,
+)
+
+private fun KeymapProfile.toUniFfi(): MobileKeymapProfile = MobileKeymapProfile(
+    schemaVersion = schemaVersion.coerceAtLeast(1).toUInt(),
+    id = id,
+    name = name,
+    description = description,
+    hostId = hostId,
+    controls = controls.map { it.toUniFfi() },
+    updatedAt = updatedAt,
+)
+
+private fun MobileKeymapControl.toDomain(): KeymapControl = KeymapControl(
+    id = id,
+    x = x,
+    y = y,
+    size = size,
+    opacity = opacity,
+    kind = kind.toDomain(),
+)
+
+private fun KeymapControl.toUniFfi(): MobileKeymapControl = MobileKeymapControl(
+    id = id,
+    x = x,
+    y = y,
+    size = size,
+    opacity = opacity,
+    kind = kind.toUniFfi(),
+)
+
+private fun MobileKeymapControlKind.toDomain(): KeymapControlKind = when (this) {
+    is MobileKeymapControlKind.WasdStick -> KeymapControlKind.WasdPad(
+        upKey = upKey,
+        downKey = downKey,
+        leftKey = leftKey,
+        rightKey = rightKey,
+        sprintKey = sprintKey,
+        deadzone = deadzone,
+    )
+    is MobileKeymapControlKind.AnalogStick -> KeymapControlKind.AnalogStick(
+        side = when (side) {
+            MobileKeymapStickSide.LEFT -> KeymapStickSide.LEFT
+            MobileKeymapStickSide.RIGHT -> KeymapStickSide.RIGHT
+        },
+        deadzone = deadzone,
+        clickButton = clickButton,
+    )
+    is MobileKeymapControlKind.DPad -> KeymapControlKind.DPad(
+        up = up.toDomain(),
+        down = down.toDomain(),
+        left = left.toDomain(),
+        right = right.toDomain(),
+    )
+    is MobileKeymapControlKind.KeyButton -> KeymapControlKind.KeyButton(
+        label = label,
+        shape = when (shape) {
+            MobileKeymapButtonShape.CIRCLE -> KeymapButtonShape.CIRCLE
+            MobileKeymapButtonShape.PILL -> KeymapButtonShape.PILL
+        },
+        action = action.toDomain(),
+        toggleHold = toggleHold,
+    )
+    is MobileKeymapControlKind.RadialMenu -> KeymapControlKind.RadialMenu(
+        label = label,
+        slices = slices.map { KeymapRadialSlice(it.label, it.action.toDomain()) },
+    )
+    is MobileKeymapControlKind.TouchLookPad -> KeymapControlKind.TouchLookPad(
+        width = width,
+        height = height,
+        sensitivity = sensitivity,
+        invertY = invertY,
+    )
+}
+
+private fun KeymapControlKind.toUniFfi(): MobileKeymapControlKind = when (this) {
+    is KeymapControlKind.WasdPad -> MobileKeymapControlKind.WasdStick(
+        upKey = upKey,
+        downKey = downKey,
+        leftKey = leftKey,
+        rightKey = rightKey,
+        sprintKey = sprintKey,
+        deadzone = deadzone,
+    )
+    is KeymapControlKind.AnalogStick -> MobileKeymapControlKind.AnalogStick(
+        side = when (side) {
+            KeymapStickSide.LEFT -> MobileKeymapStickSide.LEFT
+            KeymapStickSide.RIGHT -> MobileKeymapStickSide.RIGHT
+        },
+        deadzone = deadzone,
+        clickButton = clickButton,
+    )
+    is KeymapControlKind.DPad -> MobileKeymapControlKind.DPad(
+        up = up.toUniFfi(),
+        down = down.toUniFfi(),
+        left = left.toUniFfi(),
+        right = right.toUniFfi(),
+    )
+    is KeymapControlKind.KeyButton -> MobileKeymapControlKind.KeyButton(
+        label = label,
+        shape = when (shape) {
+            KeymapButtonShape.CIRCLE -> MobileKeymapButtonShape.CIRCLE
+            KeymapButtonShape.PILL -> MobileKeymapButtonShape.PILL
+        },
+        action = action.toUniFfi(),
+        toggleHold = toggleHold,
+    )
+    is KeymapControlKind.RadialMenu -> MobileKeymapControlKind.RadialMenu(
+        label = label,
+        slices = slices.map { MobileKeymapRadialSlice(it.label, it.action.toUniFfi()) },
+    )
+    is KeymapControlKind.TouchLookPad -> MobileKeymapControlKind.TouchLookPad(
+        width = width,
+        height = height,
+        sensitivity = sensitivity,
+        invertY = invertY,
+    )
+}
+
+private fun MobileKeymapAction.toDomain(): KeymapAction = when (this) {
+    is MobileKeymapAction.KeyChord -> KeymapAction.KeyChord(keys)
+    is MobileKeymapAction.MouseButton -> KeymapAction.MouseButton(buttonMask.toInt())
+    is MobileKeymapAction.MouseWheel -> KeymapAction.MouseWheel(deltaY, deltaX)
+    is MobileKeymapAction.GamepadButton -> KeymapAction.GamepadButton(buttonMask.toInt())
+    is MobileKeymapAction.GamepadTrigger -> KeymapAction.GamepadTrigger(isRight)
+}
+
+private fun KeymapAction.toUniFfi(): MobileKeymapAction = when (this) {
+    is KeymapAction.KeyChord -> MobileKeymapAction.KeyChord(keys)
+    is KeymapAction.MouseButton -> MobileKeymapAction.MouseButton((buttonMask and 0xFF).toUByte())
+    is KeymapAction.MouseWheel -> MobileKeymapAction.MouseWheel(deltaY, deltaX)
+    is KeymapAction.GamepadButton -> MobileKeymapAction.GamepadButton((buttonMask and RemoteGamepadBits.VALID_MASK).toUShort())
+    is KeymapAction.GamepadTrigger -> MobileKeymapAction.GamepadTrigger(isRight)
+}
 
 private fun ViewportScaleMode.toUniFfi(): MobileViewportScaleMode = when (this) {
     ViewportScaleMode.FIT -> MobileViewportScaleMode.FIT

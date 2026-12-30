@@ -1,9 +1,11 @@
 package digital.versyx.versyxdesk.ui.session
 
+import android.view.Gravity
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.widget.FrameLayout
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -11,10 +13,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
@@ -24,6 +28,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
@@ -35,19 +40,23 @@ import digital.versyx.versyxdesk.input.DirectTouchHandler
 import digital.versyx.versyxdesk.input.RemoteInputController
 import digital.versyx.versyxdesk.input.TouchPointerSample
 import digital.versyx.versyxdesk.input.TrackpadGestureEngine
+import digital.versyx.versyxdesk.input.peripherals.HardwarePointerCaptureHost
+import digital.versyx.versyxdesk.input.peripherals.StylusInputHandler
 import digital.versyx.versyxdesk.ui.theme.VersyxColors
 import kotlin.math.roundToInt
 
 /**
  * Layered remote desktop viewport combining:
- * 1. Zero-copy hardware `SurfaceView` receiving `MediaCodec` H.264/HEVC frames directly on GPU,
- *    with synchronous surface detachment in `surfaceDestroyed`.
+ * 1. Focusable container hosting the zero-copy hardware `SurfaceView` (`MediaCodec` H.264/HEVC)
+ *    with synchronous surface detachment in `surfaceDestroyed` and API 26+ `HardwarePointerCaptureHost`
+ *    (`View.requestPointerCapture()` works across both HW video and Tile/RDP/VNC sessions).
  * 2. Transparent hardware-accelerated Compose `Canvas` compositing RGBA Tile/RDP/VNC bitmaps,
  *    lossless LZ4 dirty-tile text-refinement overlays (`MobileTileOverlay`), and the `0x1C` remote
  *    cursor bitmap at exact pixel parity with [ViewportLayoutRect].
- * 3. Unified multi-pointer touch gesture dispatcher switching cleanly between Trackpad and Direct
- *    Touch (`0x3F` multi-touch up to 10 contacts).
+ * 3. Unified stylus (`0x37 PT_PEN` via [StylusInputHandler]) and multi-pointer touch gesture
+ *    dispatcher switching cleanly between Trackpad and Direct Touch (`0x3F` up to 10 contacts).
  */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun RemoteViewportSurface(
     state: SessionUiState,
@@ -57,6 +66,8 @@ fun RemoteViewportSurface(
     onSurfaceDestroyedSync: () -> Unit,
     onViewportSizeChanged: (Float, Float) -> Unit,
     onPinchZoomPan: (scaleFactor: Float, focusX: Float, focusY: Float, panDx: Float, panDy: Float) -> Unit,
+    pointerCaptureHost: HardwarePointerCaptureHost? = null,
+    stylusHandler: StylusInputHandler? = null,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -65,6 +76,7 @@ fun RemoteViewportSurface(
     val currentOnPinch by rememberUpdatedState(onPinchZoomPan)
     val currentOnSurfaceAvailable by rememberUpdatedState(onSurfaceAvailable)
     val currentOnSurfaceDestroyedSync by rememberUpdatedState(onSurfaceDestroyedSync)
+    val currentStylusHandler by rememberUpdatedState(stylusHandler)
 
     val trackpadEngine = remember(inputController) {
         TrackpadGestureEngine(
@@ -86,6 +98,10 @@ fun RemoteViewportSurface(
         directTouchHandler.cancelAll()
     }
 
+    DisposableEffect(pointerCaptureHost) {
+        onDispose { pointerCaptureHost?.detach() }
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -99,7 +115,7 @@ fun RemoteViewportSurface(
     ) {
         val layout = state.layout
 
-        // Layer 1: Zero-copy MediaCodec hardware SurfaceView positioned to exact ViewportLayoutRect.
+        // Layer 1: Focusable pointer-capture host wrapping the zero-copy MediaCodec hardware SurfaceView.
         val videoModifier = if (layout != null && layout.renderedW > 1f && layout.renderedH > 1f) {
             with(density) {
                 Modifier
@@ -113,7 +129,11 @@ fun RemoteViewportSurface(
         AndroidView(
             modifier = videoModifier,
             factory = { ctx ->
-                SurfaceView(ctx).apply {
+                val container = FrameLayout(ctx).apply {
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                }
+                val surfaceView = SurfaceView(ctx).apply {
                     setZOrderMediaOverlay(false)
                     holder.addCallback(
                         object : SurfaceHolder.Callback {
@@ -136,9 +156,29 @@ fun RemoteViewportSurface(
                         },
                     )
                 }
+                container.addView(
+                    surfaceView,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        Gravity.CENTER,
+                    ),
+                )
+                container.setOnHoverListener { _, motionEvent ->
+                    val lay = currentLayout ?: return@setOnHoverListener false
+                    val handler = currentStylusHandler ?: return@setOnHoverListener false
+                    if (handler.isStylusEvent(motionEvent, 0)) {
+                        handler.handleMotionEvent(motionEvent, lay)
+                    } else {
+                        false
+                    }
+                }
+                pointerCaptureHost?.attachToView(container)
+                container
             },
-            update = { view ->
-                view.visibility = if (state.isHardwareVideoActive) View.VISIBLE else View.GONE
+            update = { container ->
+                val sv = container.getChildAt(0) as? SurfaceView
+                sv?.visibility = if (state.isHardwareVideoActive) View.VISIBLE else View.GONE
             },
         )
 
@@ -153,6 +193,15 @@ fun RemoteViewportSurface(
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
+                .pointerInteropFilter { motionEvent ->
+                    val lay = currentLayout ?: return@pointerInteropFilter false
+                    val handler = currentStylusHandler ?: return@pointerInteropFilter false
+                    if (handler.isStylusEvent(motionEvent, 0)) {
+                        handler.handleMotionEvent(motionEvent, lay)
+                    } else {
+                        false
+                    }
+                }
                 .pointerInput(trackpadEngine, directTouchHandler) {
                     awaitPointerEventScope {
                         while (true) {

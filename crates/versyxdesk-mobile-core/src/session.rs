@@ -1,26 +1,32 @@
 use crate::error::MobileError;
 use crate::mobile_runtime;
 use crate::types::{
-    MobileActiveTransport, MobileActiveVideoCodec, MobileAnnotationStatus, MobileAudioPacket,
-    MobileAudioStatus, MobileCursorShape, MobileDisplayModeResponse, MobileFileBrowserResponse,
-    MobileFileTransferAck, MobileGamepadReport, MobileGamepadStatus, MobileHostConfig,
-    MobileMonitorInfo, MobileMoveRect, MobilePenEvent, MobilePinchGesture, MobilePowerAction,
-    MobilePowerActionResult, MobilePrivacyCurtainStatus, MobileProtocol, MobileRemoteFileEntry,
-    MobileRemoteShellKind, MobileRgbaFrame, MobileSessionCapabilities, MobileSessionState,
-    MobileShellEvent, MobileSupportChatMessage, MobileTelemetry, MobileTileOverlay,
-    MobileTilePatch, MobileTouchContact, MobileVideoCodecConfig, MobileVideoCodecMode,
-    MobileVideoCodecStatus, MobileVideoFrame,
+    MobileActiveTransport, MobileActiveVideoCodec, MobileAnnotationPoint, MobileAnnotationStatus,
+    MobileAudioPacket, MobileAudioStatus, MobileChunkedTransferResult, MobileCursorShape,
+    MobileDisplayModeResponse, MobileFileBrowserResponse, MobileFileTransferAck,
+    MobileGamepadReport, MobileGamepadStatus, MobileHostConfig, MobileMonitorInfo, MobileMoveRect,
+    MobilePenEvent, MobilePinchGesture, MobilePowerAction, MobilePowerActionResult,
+    MobilePrivacyCurtainStatus, MobileProtocol, MobileRemoteFileEntry, MobileRemoteShellKind,
+    MobileRgbaFrame, MobileSessionCapabilities, MobileSessionState, MobileShellEvent,
+    MobileSupportChatMessage, MobileTelemetry, MobileTileOverlay, MobileTilePatch,
+    MobileTouchContact, MobileVideoCodecConfig, MobileVideoCodecMode, MobileVideoCodecStatus,
+    MobileVideoFrame,
 };
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 use versyxdesk_core::desktop::audio::SessionAudioPacket;
 use versyxdesk_core::desktop::clipboard_image::decode_raw_png_to_clipboard_image;
 use versyxdesk_core::desktop::direct_native::{
     AudioSinkSlot, CursorSinkSlot, DirectNativeEvent, DirectNativeHandle, ExternalVideoConfig,
-    GamepadStatusSinkSlot, NativeClientOptions, RawVideoFrame, RawVideoSinkSlot,
-    RemoteShellUpdate, ShellSinkSlot, TileOverlaySinkSlot, connect_direct_native_with_options,
+    FileTransferWireMessage, GamepadStatusSinkSlot, NativeClientOptions, RawVideoFrame,
+    RawVideoSinkSlot, RemoteShellUpdate, ShellSinkSlot, TileOverlaySinkSlot,
+    connect_direct_native_with_options,
 };
 use versyxdesk_core::desktop::direct_rdp::{
     DirectRdpEvent, DirectRdpHandle, connect_direct_rdp_with_audio,
@@ -30,9 +36,11 @@ use versyxdesk_core::desktop::keysyms::{
     hotkey_to_key_events, resolve_keysym, text_to_key_events,
 };
 use versyxdesk_core::desktop::native_proto::{
-    AnnotationEventPayload, DisplayModeOp, FileBrowserOp, GamepadEventPayload, GamepadStatusKind,
-    MAX_NATIVE_FILE_BYTES, ShellControlPayload, SupportChatMessagePayload, TouchEventPayload,
-    VideoCodecConfigPayload,
+    AnnotationEventPayload, DisplayModeOp, FILE_CHUNK_SIZE, FileBrowserOp, FileChunkPayload,
+    FileTransferBeginPayload, FileTransferDirection, FileTransferPhase, GamepadEventPayload,
+    GamepadStatusKind, IncrementalSha256, MAX_CHUNKED_FILE_BYTES, MAX_NATIVE_FILE_BYTES,
+    ShellControlPayload, SupportChatMessagePayload, TouchEventPayload, VideoCodecConfigPayload,
+    align_resume_offset, compute_upload_resume_key, sanitize_native_filename,
 };
 use versyxdesk_core::desktop::reconnect::{
     AUTO_RECONNECT_MAX_ATTEMPTS, compute_reconnect_backoff_ms, is_non_recoverable_disconnect_error,
@@ -41,7 +49,19 @@ use versyxdesk_core::types::{HostConfig, NewlineMode};
 
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(12);
 const POWER_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const TRANSFER_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const VIDEO_DECODE_STEPDOWN_THRESHOLD: u32 = 5;
+
+/// Foreign callback trait implemented by iOS (`Swift`) and Android (`Kotlin`) clients to observe
+/// streaming `256 KiB` chunked file uploads and resumable downloads (`<= 2 GiB`) without loading
+/// large files into mobile RAM.
+#[uniffi::export(with_foreign)]
+pub trait MobileFileTransferObserver: Send + Sync {
+    fn on_progress(&self, transfer_id: u64, bytes_transferred: u64, total_bytes: u64);
+    fn on_completed(&self, transfer_id: u64, saved_path: Option<String>, sha256_hex: Option<String>);
+    fn on_failed(&self, transfer_id: u64, cancelled: bool, detail: String);
+}
 
 /// Foreign callback trait implemented by iOS (`Swift`) and Android (`Kotlin`) clients to receive
 /// remote desktop lifecycle updates, raw hardware-decodable H.264/HEVC frames, hybrid lossless
@@ -106,6 +126,20 @@ struct AttemptOutcome {
     last_error: Option<String>,
 }
 
+/// RAII guard removing a transfer's cancellation entry from `active_transfer_cancels` on exit.
+struct TransferCancelGuard {
+    map: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
+    transfer_id: u64,
+}
+
+impl Drop for TransferCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.transfer_id);
+        }
+    }
+}
+
 /// Cross-platform remote desktop session supporting Versyx Native v2 (TLS 1.3 + QUIC UDP w/ TCP
 /// fallback, pinned cert verification, mutual HMAC, Knock-to-Connect, auto-reconnect), Direct RDP,
 /// Direct VNC, and in-process SSH jump-host tunneling.
@@ -115,12 +149,19 @@ pub struct MobileDesktopSession {
     shutdown_tx: watch::Sender<bool>,
     network_wake: Arc<Notify>,
     video_tracker: Arc<Mutex<VideoDecodeTracker>>,
+    next_transfer_id: Arc<AtomicU64>,
+    active_transfer_cancels: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
 }
 
 impl Drop for MobileDesktopSession {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
         self.network_wake.notify_waiters();
+        if let Ok(mut cancels) = self.active_transfer_cancels.lock() {
+            for (_, tx) in cancels.drain() {
+                let _ = tx.send(true);
+            }
+        }
         if let Ok(mut guard) = self.active_handle.lock()
             && let Some(h) = guard.take()
         {
@@ -193,6 +234,8 @@ impl MobileDesktopSession {
             shutdown_tx,
             network_wake: network_wake.clone(),
             video_tracker: video_tracker.clone(),
+            next_transfer_id: Arc::new(AtomicU64::new(1)),
+            active_transfer_cancels: Arc::new(Mutex::new(HashMap::new())),
         });
 
         let sup_handle = active_handle;
@@ -220,6 +263,11 @@ impl MobileDesktopSession {
     pub fn disconnect(&self) {
         let _ = self.shutdown_tx.send(true);
         self.network_wake.notify_waiters();
+        if let Ok(mut cancels) = self.active_transfer_cancels.lock() {
+            for (_, tx) in cancels.drain() {
+                let _ = tx.send(true);
+            }
+        }
         if let Ok(mut guard) = self.active_handle.lock()
             && let Some(h) = guard.take()
         {
@@ -560,6 +608,35 @@ impl MobileDesktopSession {
         }
     }
 
+    /// Sends a freehand drawing annotation stroke segment (`0x39 StrokeSegment`) for attended
+    /// remote support sessions.
+    pub fn send_annotation_stroke(
+        &self,
+        stroke_id: u64,
+        monitor_index: u32,
+        color_rgb: u32,
+        thickness_px: u8,
+        points: Vec<MobileAnnotationPoint>,
+        finished: bool,
+    ) -> bool {
+        if points.is_empty() && !finished {
+            return false;
+        }
+        match self.current_handle() {
+            Some(ActiveSessionHandle::Native(h)) => {
+                h.send_annotation_event(AnnotationEventPayload::StrokeSegment {
+                    stroke_id,
+                    monitor_index,
+                    color_rgb,
+                    thickness_px,
+                    points: points.into_iter().map(Into::into).collect(),
+                    finished,
+                })
+            }
+            _ => false,
+        }
+    }
+
     pub fn send_annotation_clear(&self) -> bool {
         match self.current_handle() {
             Some(ActiveSessionHandle::Native(h)) => {
@@ -763,6 +840,1243 @@ impl MobileDesktopSession {
             .await
             .map_err(MobileError::from_native_err)?;
         Ok(resp.into())
+    }
+
+    pub async fn create_remote_dir(
+        &self,
+        parent_path: String,
+        name: String,
+    ) -> Result<MobileFileBrowserResponse, MobileError> {
+        let h = self.require_native_handle()?;
+        let resp = h
+            .request_file_browser(
+                FileBrowserOp::CreateDir { parent_path, name },
+                CONTROL_RPC_TIMEOUT,
+            )
+            .await
+            .map_err(MobileError::from_native_err)?;
+        Ok(resp.into())
+    }
+
+    pub async fn rename_remote_entry(
+        &self,
+        path: String,
+        new_name: String,
+    ) -> Result<MobileFileBrowserResponse, MobileError> {
+        let h = self.require_native_handle()?;
+        let resp = h
+            .request_file_browser(
+                FileBrowserOp::Rename { path, new_name },
+                CONTROL_RPC_TIMEOUT,
+            )
+            .await
+            .map_err(MobileError::from_native_err)?;
+        Ok(resp.into())
+    }
+
+    pub async fn delete_remote_entry(
+        &self,
+        path: String,
+    ) -> Result<MobileFileBrowserResponse, MobileError> {
+        let h = self.require_native_handle()?;
+        let resp = h
+            .request_file_browser(FileBrowserOp::Delete { path }, CONTROL_RPC_TIMEOUT)
+            .await
+            .map_err(MobileError::from_native_err)?;
+        Ok(resp.into())
+    }
+
+    pub async fn walk_remote_folder(
+        &self,
+        base_dir: Option<String>,
+        folder_name: String,
+        cursor: u32,
+        max_entries: u16,
+    ) -> Result<MobileFileBrowserResponse, MobileError> {
+        let h = self.require_native_handle()?;
+        let resp = h
+            .request_file_browser(
+                FileBrowserOp::WalkFolder {
+                    base_dir,
+                    folder_name,
+                    cursor,
+                    max_entries,
+                },
+                CONTROL_RPC_TIMEOUT,
+            )
+            .await
+            .map_err(MobileError::from_native_err)?;
+        Ok(resp.into())
+    }
+
+    // ------------------------------------------------------------------------
+    // Streaming 256 KiB Chunked Resumable File Transfers (<= 2 GiB, SHA-256)
+    // ------------------------------------------------------------------------
+
+    /// Allocates a unique monotonic transfer ID to pass into [`Self::upload_file_chunked`] or
+    /// [`Self::download_file_chunked`] so mobile UIs can wire a live Cancel button immediately.
+    pub fn allocate_transfer_id(&self) -> u64 {
+        self.next_transfer_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Cancels an active chunked upload or download and notifies the remote host.
+    pub fn cancel_file_transfer(&self, transfer_id: u64) -> Result<(), MobileError> {
+        if let Ok(cancels) = self.active_transfer_cancels.lock()
+            && let Some(tx) = cancels.get(&transfer_id)
+        {
+            let _ = tx.send(true);
+        }
+        if let Some(ActiveSessionHandle::Native(h)) = self.current_handle() {
+            let _ = h.send_file_transfer_cancel(transfer_id, Some("Cancelled by user.".into()));
+        }
+        Ok(())
+    }
+
+    /// Streams a local file (`<= 2 GiB`) to the remote Versyx Native v2 host in `256 KiB` chunks
+    /// with full SHA-256 verification and automatic chunk-aligned resume continuity (zero loading
+    /// the entire file into RAM). Rejects symlinks and non-regular files.
+    pub async fn upload_file_chunked(
+        &self,
+        transfer_id: u64,
+        local_path: String,
+        filename: String,
+        remote_dir: Option<String>,
+        relative_path: Option<String>,
+        observer: Option<Arc<dyn MobileFileTransferObserver>>,
+    ) -> Result<MobileChunkedTransferResult, MobileError> {
+        let h = self.require_native_handle()?;
+        let clean_name = sanitize_native_filename(&filename).map_err(MobileError::invalid)?;
+        let src_path = PathBuf::from(local_path.trim());
+        if src_path.as_os_str().is_empty() {
+            return Err(MobileError::invalid("Local upload file path cannot be empty."));
+        }
+        let tid = if transfer_id == 0 {
+            self.allocate_transfer_id()
+        } else {
+            transfer_id
+        };
+
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        {
+            let mut cancels = self
+                .active_transfer_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cancels.contains_key(&tid) {
+                return Err(MobileError::Conflict {
+                    detail: format!("Transfer ID {tid} is already active."),
+                });
+            }
+            cancels.insert(tid, cancel_tx);
+        }
+        let _cancel_guard = TransferCancelGuard {
+            map: self.active_transfer_cancels.clone(),
+            transfer_id: tid,
+        };
+
+        let hash_cancel = cancel_rx.clone();
+        let prep_res = tokio::task::spawn_blocking(move || {
+            open_and_hash_local_upload_file(&src_path, &hash_cancel)
+        })
+        .await
+        .map_err(|e| MobileError::Internal {
+            detail: format!("Upload file prepare task failed: {e}"),
+        });
+        let (file, total_bytes, file_sha256) = match prep_res {
+            Ok(Ok(vals)) => vals,
+            Ok(Err(err)) => {
+                let cancelled = *cancel_rx.borrow();
+                notify_transfer_failed(&observer, tid, cancelled, &err);
+                return Err(err);
+            }
+            Err(err) => {
+                notify_transfer_failed(&observer, tid, false, &err);
+                return Err(err);
+            }
+        };
+
+        if *cancel_rx.borrow() {
+            let err = MobileError::Disconnected {
+                detail: "Upload cancelled by user.".into(),
+            };
+            notify_transfer_failed(&observer, tid, true, &err);
+            return Err(err);
+        }
+
+        let (mut wire_rx, _sink_guard) = h
+            .register_transfer_sink(tid)
+            .map_err(MobileError::from_native_err)?;
+
+        let remote_scope = remote_dir.as_deref().unwrap_or("");
+        let rel_or_name = relative_path.as_deref().unwrap_or(&clean_name);
+        let resume_key = compute_upload_resume_key(remote_scope, rel_or_name, total_bytes, &file_sha256);
+
+        if let Err(err) = h.send_file_transfer_begin(FileTransferBeginPayload {
+            transfer_id: tid,
+            direction: FileTransferDirection::Upload,
+            filename: clean_name.clone(),
+            total_bytes,
+            sha256: Some(file_sha256.clone()),
+            relative_path,
+            remote_dir,
+            resume_key: Some(resume_key),
+            resume_offset: None,
+            resume_prefix_sha256: None,
+        }) {
+            let mapped = MobileError::from_native_err(err);
+            notify_transfer_failed(&observer, tid, false, &mapped);
+            return Err(mapped);
+        }
+
+        // 1. Wait for host FileTransferPhase::Accepted (with optional chunk-aligned resume offset).
+        let accepted = wait_for_transfer_accepted(&mut wire_rx, &mut cancel_rx, &h, tid).await;
+        let (start_offset, host_prefix_sha) = match accepted {
+            Ok((ev_offset, ev_prefix)) => (ev_offset, ev_prefix),
+            Err((cancelled, err)) => {
+                notify_transfer_failed(&observer, tid, cancelled, &err);
+                return Err(err);
+            }
+        };
+
+        let file = Arc::new(Mutex::new(file));
+        if start_offset > 0 {
+            if start_offset > total_bytes || !start_offset.is_multiple_of(FILE_CHUNK_SIZE as u64) {
+                let _ = h.send_file_transfer_cancel(tid, Some("Invalid resume offset.".into()));
+                let err = MobileError::Internal {
+                    detail: format!(
+                        "Host returned unaligned or out-of-range upload resume offset {start_offset}."
+                    ),
+                };
+                notify_transfer_failed(&observer, tid, false, &err);
+                return Err(err);
+            }
+            let Some(expected_prefix) = host_prefix_sha else {
+                let _ = h.send_file_transfer_cancel(tid, Some("Missing resume prefix digest.".into()));
+                let err = MobileError::Internal {
+                    detail: "Host requested upload resume without prefix SHA-256 verification."
+                        .into(),
+                };
+                notify_transfer_failed(&observer, tid, false, &err);
+                return Err(err);
+            };
+            let f_clone = file.clone();
+            let prefix_cancel = cancel_rx.clone();
+            let local_prefix_res = tokio::task::spawn_blocking(move || {
+                hash_file_prefix(&f_clone, start_offset, &prefix_cancel)
+            })
+            .await
+            .map_err(|e| MobileError::Internal {
+                detail: format!("Upload resume prefix check failed: {e}"),
+            });
+            let local_prefix = match local_prefix_res {
+                Ok(Ok(hex)) => hex,
+                Ok(Err(err)) => {
+                    let cancelled = *cancel_rx.borrow();
+                    if cancelled {
+                        let _ = h.send_file_transfer_cancel(tid, Some("Cancelled by user.".into()));
+                    }
+                    notify_transfer_failed(&observer, tid, cancelled, &err);
+                    return Err(err);
+                }
+                Err(err) => {
+                    notify_transfer_failed(&observer, tid, false, &err);
+                    return Err(err);
+                }
+            };
+            if !local_prefix.eq_ignore_ascii_case(&expected_prefix) {
+                let _ = h.send_file_transfer_cancel(tid, Some("Resume prefix mismatch.".into()));
+                let err = MobileError::Conflict {
+                    detail: "Upload resume prefix SHA-256 mismatch; retry fresh.".into(),
+                };
+                notify_transfer_failed(&observer, tid, false, &err);
+                return Err(err);
+            }
+        }
+
+        if let Some(ref obs) = observer {
+            obs.on_progress(tid, start_offset, total_bytes);
+        }
+
+        // 2. Stream 256 KiB chunks from `start_offset..total_bytes` without buffering whole file.
+        let mut offset = start_offset;
+        let mut seq: u32 = (start_offset / FILE_CHUNK_SIZE as u64) as u32;
+        let mut last_progress = Instant::now();
+
+        loop {
+            if *cancel_rx.borrow() {
+                let _ = h.send_file_transfer_cancel(tid, Some("Cancelled by user.".into()));
+                let err = MobileError::Disconnected {
+                    detail: "Upload cancelled by user.".into(),
+                };
+                notify_transfer_failed(&observer, tid, true, &err);
+                return Err(err);
+            }
+
+            // Drain any early terminal error/cancel event from the host before sending next chunk.
+            while let Ok(msg) = wire_rx.try_recv() {
+                if let FileTransferWireMessage::Event(ev) = msg {
+                    match ev.phase {
+                        FileTransferPhase::Failed => {
+                            let err = MobileError::Internal {
+                                detail: ev
+                                    .error
+                                    .unwrap_or_else(|| "Remote host rejected upload.".into()),
+                            };
+                            notify_transfer_failed(&observer, tid, false, &err);
+                            return Err(err);
+                        }
+                        FileTransferPhase::Cancelled => {
+                            let err = MobileError::Disconnected {
+                                detail: ev
+                                    .error
+                                    .unwrap_or_else(|| "Upload cancelled by remote host.".into()),
+                            };
+                            notify_transfer_failed(&observer, tid, true, &err);
+                            return Err(err);
+                        }
+                        FileTransferPhase::Completed => {
+                            let res = MobileChunkedTransferResult {
+                                transfer_id: tid,
+                                bytes_transferred: total_bytes,
+                                total_bytes,
+                                saved_path: ev.saved_path.clone(),
+                                sha256_hex: ev.sha256.clone().or(Some(file_sha256)),
+                                resumed_from_bytes: start_offset,
+                            };
+                            if let Some(ref obs) = observer {
+                                obs.on_progress(tid, total_bytes, total_bytes);
+                                obs.on_completed(tid, res.saved_path.clone(), res.sha256_hex.clone());
+                            }
+                            return Ok(res);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let remaining = total_bytes.saturating_sub(offset);
+            let to_read = (remaining as usize).min(FILE_CHUNK_SIZE);
+            let data = if to_read == 0 {
+                Vec::new()
+            } else {
+                let f_clone = file.clone();
+                let read_offset = offset;
+                let read_res =
+                    tokio::task::spawn_blocking(move || read_file_chunk(&f_clone, read_offset, to_read))
+                        .await
+                        .map_err(|e| MobileError::Internal {
+                            detail: format!("Upload chunk read task failed: {e}"),
+                        });
+                match read_res {
+                    Ok(Ok(bytes)) => bytes,
+                    Ok(Err(err)) | Err(err) => {
+                        let _ = h.send_file_transfer_cancel(
+                            tid,
+                            Some("Failed reading upload source file.".into()),
+                        );
+                        notify_transfer_failed(&observer, tid, false, &err);
+                        return Err(err);
+                    }
+                }
+            };
+            if to_read > 0 && data.len() < to_read {
+                let _ = h.send_file_transfer_cancel(
+                    tid,
+                    Some("Upload source file truncated.".into()),
+                );
+                let err = MobileError::Conflict {
+                    detail: "Upload source file changed size while transferring; please retry."
+                        .into(),
+                };
+                notify_transfer_failed(&observer, tid, false, &err);
+                return Err(err);
+            }
+            let next_offset = offset.saturating_add(data.len() as u64);
+            let eof = next_offset >= total_bytes;
+
+            let send_res = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    let _ = h.send_file_transfer_cancel(tid, Some("Cancelled by user.".into()));
+                    let err = MobileError::Disconnected {
+                        detail: "Upload cancelled by user.".into(),
+                    };
+                    notify_transfer_failed(&observer, tid, true, &err);
+                    return Err(err);
+                }
+                res = h.send_file_chunk_upload(FileChunkPayload {
+                    transfer_id: tid,
+                    seq,
+                    offset,
+                    eof,
+                    data,
+                }) => res,
+            };
+
+            if let Err(err) = send_res {
+                let mapped = MobileError::from_native_err(err);
+                notify_transfer_failed(&observer, tid, false, &mapped);
+                return Err(mapped);
+            }
+
+            offset = next_offset;
+            seq = seq.saturating_add(1);
+            if eof || last_progress.elapsed() >= Duration::from_millis(100) {
+                last_progress = Instant::now();
+                if let Some(ref obs) = observer {
+                    obs.on_progress(tid, offset, total_bytes);
+                }
+            }
+            if eof {
+                break;
+            }
+        }
+
+        // 3. Wait for host SHA-256 verification and FileTransferPhase::Completed.
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    let _ = h.send_file_transfer_cancel(tid, Some("Cancelled by user.".into()));
+                    let err = MobileError::Disconnected {
+                        detail: "Upload cancelled by user.".into(),
+                    };
+                    notify_transfer_failed(&observer, tid, true, &err);
+                    return Err(err);
+                }
+                res = tokio::time::timeout(TRANSFER_IDLE_TIMEOUT, wire_rx.recv()) => res,
+            };
+            match next {
+                Ok(Some(FileTransferWireMessage::Event(ev))) => match ev.phase {
+                    FileTransferPhase::Completed => {
+                        let res = MobileChunkedTransferResult {
+                            transfer_id: tid,
+                            bytes_transferred: total_bytes,
+                            total_bytes,
+                            saved_path: ev.saved_path.clone(),
+                            sha256_hex: ev.sha256.clone().or(Some(file_sha256)),
+                            resumed_from_bytes: start_offset,
+                        };
+                        if let Some(ref obs) = observer {
+                            obs.on_progress(tid, total_bytes, total_bytes);
+                            obs.on_completed(tid, res.saved_path.clone(), res.sha256_hex.clone());
+                        }
+                        return Ok(res);
+                    }
+                    FileTransferPhase::Failed => {
+                        let err = MobileError::Internal {
+                            detail: ev
+                                .error
+                                .unwrap_or_else(|| "Remote host upload verification failed.".into()),
+                        };
+                        notify_transfer_failed(&observer, tid, false, &err);
+                        return Err(err);
+                    }
+                    FileTransferPhase::Cancelled => {
+                        let err = MobileError::Disconnected {
+                            detail: ev
+                                .error
+                                .unwrap_or_else(|| "Upload cancelled by remote host.".into()),
+                        };
+                        notify_transfer_failed(&observer, tid, true, &err);
+                        return Err(err);
+                    }
+                    FileTransferPhase::Progress | FileTransferPhase::Accepted => {}
+                },
+                Ok(Some(FileTransferWireMessage::Chunk(_))) => {}
+                Ok(None) => {
+                    let err = MobileError::disconnected(
+                        "Connection closed before host confirmed upload completion.",
+                    );
+                    notify_transfer_failed(&observer, tid, false, &err);
+                    return Err(err);
+                }
+                Err(_) => {
+                    let err = MobileError::Timeout {
+                        detail: "Timed out waiting for host upload completion.".into(),
+                    };
+                    notify_transfer_failed(&observer, tid, false, &err);
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    /// Streams a remote file (`<= 2 GiB`) from the Versyx Native v2 host directly into a local
+    /// `<local_dest_path>.vxdpart` staging file with automatic chunk-aligned resume, full SHA-256
+    /// integrity verification, and atomic rename to `local_dest_path` on completion.
+    pub async fn download_file_chunked(
+        &self,
+        transfer_id: u64,
+        remote_filename: String,
+        remote_dir: Option<String>,
+        local_dest_path: String,
+        observer: Option<Arc<dyn MobileFileTransferObserver>>,
+    ) -> Result<MobileChunkedTransferResult, MobileError> {
+        let h = self.require_native_handle()?;
+        let clean_name = sanitize_native_filename(&remote_filename).map_err(MobileError::invalid)?;
+        let dest_path = PathBuf::from(local_dest_path.trim());
+        if dest_path.as_os_str().is_empty() {
+            return Err(MobileError::invalid(
+                "Local destination file path cannot be empty.",
+            ));
+        }
+        let part_path = make_vxdpart_path(&dest_path);
+        let tid = if transfer_id == 0 {
+            self.allocate_transfer_id()
+        } else {
+            transfer_id
+        };
+
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        {
+            let mut cancels = self
+                .active_transfer_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cancels.contains_key(&tid) {
+                return Err(MobileError::Conflict {
+                    detail: format!("Transfer ID {tid} is already active."),
+                });
+            }
+            cancels.insert(tid, cancel_tx);
+        }
+        let _cancel_guard = TransferCancelGuard {
+            map: self.active_transfer_cancels.clone(),
+            transfer_id: tid,
+        };
+
+        let dest_check = dest_path.clone();
+        let part_check = part_path.clone();
+        let probe_cancel = cancel_rx.clone();
+        let probe_res = tokio::task::spawn_blocking(move || {
+            probe_local_download_part(&dest_check, &part_check, &probe_cancel)
+        })
+        .await
+        .map_err(|e| MobileError::Internal {
+            detail: format!("Download staging probe failed: {e}"),
+        });
+        let (probe_offset, probe_prefix_sha) = match probe_res {
+            Ok(Ok(vals)) => vals,
+            Ok(Err(err)) => {
+                let cancelled = *cancel_rx.borrow();
+                notify_transfer_failed(&observer, tid, cancelled, &err);
+                return Err(err);
+            }
+            Err(err) => {
+                notify_transfer_failed(&observer, tid, false, &err);
+                return Err(err);
+            }
+        };
+
+        if *cancel_rx.borrow() {
+            let err = MobileError::Disconnected {
+                detail: "Download cancelled by user.".into(),
+            };
+            notify_transfer_failed(&observer, tid, true, &err);
+            return Err(err);
+        }
+
+        let (mut wire_rx, _sink_guard) = h
+            .register_transfer_sink(tid)
+            .map_err(MobileError::from_native_err)?;
+
+        let mut rk = IncrementalSha256::new();
+        rk.update(b"VXD-MOBILE-DN-V1\0");
+        rk.update(remote_dir.as_deref().unwrap_or("").as_bytes());
+        rk.update(b"\0");
+        rk.update(clean_name.as_bytes());
+        rk.update(b"\0");
+        rk.update(dest_path.to_string_lossy().as_bytes());
+        let resume_key = rk.finalize_hex();
+
+        if let Err(err) = h.send_file_transfer_begin(FileTransferBeginPayload {
+            transfer_id: tid,
+            direction: FileTransferDirection::Download,
+            filename: clean_name.clone(),
+            total_bytes: 0,
+            sha256: None,
+            relative_path: None,
+            remote_dir,
+            resume_key: Some(resume_key),
+            resume_offset: (probe_offset > 0).then_some(probe_offset),
+            resume_prefix_sha256: probe_prefix_sha,
+        }) {
+            let mapped = MobileError::from_native_err(err);
+            notify_transfer_failed(&observer, tid, false, &mapped);
+            return Err(mapped);
+        }
+
+        // 1. Wait for host FileTransferPhase::Accepted with authoritative total_bytes & resume_offset.
+        let (total_bytes, accepted_offset) = match wait_for_download_accepted(
+            &mut wire_rx,
+            &mut cancel_rx,
+            &h,
+            tid,
+        )
+        .await
+        {
+            Ok(vals) => vals,
+            Err((cancelled, err)) => {
+                notify_transfer_failed(&observer, tid, cancelled, &err);
+                return Err(err);
+            }
+        };
+
+        if total_bytes > MAX_CHUNKED_FILE_BYTES {
+            let _ = h.send_file_transfer_cancel(tid, Some("File exceeds 2 GiB cap.".into()));
+            let err = MobileError::InvalidArgument {
+                detail: format!(
+                    "Remote file size ({total_bytes} bytes) exceeds 2 GiB chunked transfer limit."
+                ),
+            };
+            notify_transfer_failed(&observer, tid, false, &err);
+            return Err(err);
+        }
+        if accepted_offset > probe_offset
+            || accepted_offset > total_bytes
+            || !accepted_offset.is_multiple_of(FILE_CHUNK_SIZE as u64)
+        {
+            let _ = h.send_file_transfer_cancel(tid, Some("Invalid resume offset.".into()));
+            let err = MobileError::Internal {
+                detail: format!(
+                    "Host accepted invalid download resume offset {accepted_offset} (local aligned {probe_offset})."
+                ),
+            };
+            notify_transfer_failed(&observer, tid, false, &err);
+            return Err(err);
+        }
+
+        let part_open = part_path.clone();
+        let seed_cancel = cancel_rx.clone();
+        let seed_res = tokio::task::spawn_blocking(move || {
+            open_and_seed_download_part(&part_open, accepted_offset, &seed_cancel)
+        })
+        .await
+        .map_err(|e| MobileError::Internal {
+            detail: format!("Failed preparing download part file: {e}"),
+        });
+        let (part_file, mut hasher) = match seed_res {
+            Ok(Ok(vals)) => vals,
+            Ok(Err(err)) => {
+                let cancelled = *cancel_rx.borrow();
+                if cancelled {
+                    let _ = h.send_file_transfer_cancel(tid, Some("Cancelled by user.".into()));
+                }
+                notify_transfer_failed(&observer, tid, cancelled, &err);
+                return Err(err);
+            }
+            Err(err) => {
+                notify_transfer_failed(&observer, tid, false, &err);
+                return Err(err);
+            }
+        };
+        let part_file = Arc::new(Mutex::new(part_file));
+        let mut written: u64 = accepted_offset;
+        let mut last_progress = Instant::now();
+
+        if let Some(ref obs) = observer {
+            obs.on_progress(tid, written, total_bytes);
+        }
+
+        // 2. Receive incoming chunks and write directly to `.vxdpart` while updating SHA-256.
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    let _ = h.send_file_transfer_cancel(tid, Some("Cancelled by user.".into()));
+                    let err = MobileError::Disconnected {
+                        detail: "Download cancelled by user.".into(),
+                    };
+                    notify_transfer_failed(&observer, tid, true, &err);
+                    return Err(err);
+                }
+                res = tokio::time::timeout(TRANSFER_IDLE_TIMEOUT, wire_rx.recv()) => res,
+            };
+
+            match next {
+                Ok(Some(FileTransferWireMessage::Chunk(chunk))) => {
+                    if chunk.offset != written {
+                        let _ = h.send_file_transfer_cancel(tid, Some("Out-of-order chunk.".into()));
+                        drop(part_file);
+                        remove_file_off_executor(part_path).await;
+                        let err = MobileError::Internal {
+                            detail: format!(
+                                "Out-of-order download chunk offset {} (expected {written}).",
+                                chunk.offset
+                            ),
+                        };
+                        notify_transfer_failed(&observer, tid, false, &err);
+                        return Err(err);
+                    }
+                    let next_written = written.saturating_add(chunk.data.len() as u64);
+                    if next_written > total_bytes || next_written > MAX_CHUNKED_FILE_BYTES {
+                        let _ = h.send_file_transfer_cancel(tid, Some("Download overflow.".into()));
+                        drop(part_file);
+                        remove_file_off_executor(part_path).await;
+                        let err = MobileError::Internal {
+                            detail: "Incoming download chunks exceeded declared file size.".into(),
+                        };
+                        notify_transfer_failed(&observer, tid, false, &err);
+                        return Err(err);
+                    }
+                    if !chunk.data.is_empty() {
+                        hasher.update(&chunk.data);
+                        let pf = part_file.clone();
+                        let bytes = chunk.data;
+                        tokio::task::spawn_blocking(move || write_file_chunk(&pf, &bytes))
+                            .await
+                            .map_err(|e| MobileError::Internal {
+                                detail: format!("Download write task failed: {e}"),
+                            })??;
+                    }
+                    written = next_written;
+                    if chunk.eof || last_progress.elapsed() >= Duration::from_millis(100) {
+                        last_progress = Instant::now();
+                        if let Some(ref obs) = observer {
+                            obs.on_progress(tid, written, total_bytes);
+                        }
+                    }
+                }
+                Ok(Some(FileTransferWireMessage::Event(ev))) => match ev.phase {
+                    FileTransferPhase::Completed => {
+                        if written != total_bytes {
+                            drop(part_file);
+                            remove_file_off_executor(part_path).await;
+                            let err = MobileError::Internal {
+                                detail: format!(
+                                    "Download incomplete: received {written} of {total_bytes} bytes."
+                                ),
+                            };
+                            notify_transfer_failed(&observer, tid, false, &err);
+                            return Err(err);
+                        }
+                        let computed_sha = hasher.finalize_hex();
+                        let Some(ref expected_sha) = ev.sha256 else {
+                            drop(part_file);
+                            remove_file_off_executor(part_path).await;
+                            let err = MobileError::Internal {
+                                detail:
+                                    "Remote host completed download without SHA-256 verification digest."
+                                        .into(),
+                            };
+                            notify_transfer_failed(&observer, tid, false, &err);
+                            return Err(err);
+                        };
+                        if !computed_sha.eq_ignore_ascii_case(expected_sha) {
+                            drop(part_file);
+                            remove_file_off_executor(part_path).await;
+                            let err = MobileError::Internal {
+                                detail: "Downloaded file SHA-256 verification mismatch.".into(),
+                            };
+                            notify_transfer_failed(&observer, tid, false, &err);
+                            return Err(err);
+                        }
+                        let pf_sync = part_file.clone();
+                        let from = part_path.clone();
+                        let to = dest_path.clone();
+                        tokio::task::spawn_blocking(move || {
+                            {
+                                let guard = pf_sync.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.sync_all().map_err(|e| MobileError::Internal {
+                                    detail: format!("Failed syncing downloaded file: {e}"),
+                                })?;
+                            }
+                            drop(pf_sync);
+                            // Ensure target handle is closed before atomic rename (required on Windows).
+                            Ok::<(), MobileError>(())
+                        })
+                        .await
+                        .map_err(|e| MobileError::Internal {
+                            detail: format!("Download sync task failed: {e}"),
+                        })??;
+                        drop(part_file);
+                        tokio::task::spawn_blocking(move || {
+                            if let Ok(meta) = std::fs::symlink_metadata(&to) {
+                                if meta.file_type().is_symlink() || meta.is_dir() {
+                                    return Err(MobileError::invalid(
+                                        "Refusing to overwrite symlink or directory destination.",
+                                    ));
+                                }
+                                let _ = std::fs::remove_file(&to);
+                            }
+                            std::fs::rename(&from, &to).map_err(|e| MobileError::Internal {
+                                detail: format!("Failed finalizing downloaded file: {e}"),
+                            })
+                        })
+                        .await
+                        .map_err(|e| MobileError::Internal {
+                            detail: format!("Download finalize task failed: {e}"),
+                        })??;
+
+                        let saved = dest_path.to_string_lossy().into_owned();
+                        let res = MobileChunkedTransferResult {
+                            transfer_id: tid,
+                            bytes_transferred: written,
+                            total_bytes,
+                            saved_path: Some(saved.clone()),
+                            sha256_hex: Some(computed_sha.clone()),
+                            resumed_from_bytes: accepted_offset,
+                        };
+                        if let Some(ref obs) = observer {
+                            obs.on_progress(tid, written, total_bytes);
+                            obs.on_completed(tid, Some(saved), Some(computed_sha));
+                        }
+                        return Ok(res);
+                    }
+                    FileTransferPhase::Failed => {
+                        if written == 0 {
+                            drop(part_file);
+                            remove_file_off_executor(part_path).await;
+                        }
+                        let err = MobileError::Internal {
+                            detail: ev
+                                .error
+                                .unwrap_or_else(|| "Remote host download failed.".into()),
+                        };
+                        notify_transfer_failed(&observer, tid, false, &err);
+                        return Err(err);
+                    }
+                    FileTransferPhase::Cancelled => {
+                        let err = MobileError::Disconnected {
+                            detail: ev
+                                .error
+                                .unwrap_or_else(|| "Download cancelled by remote host.".into()),
+                        };
+                        notify_transfer_failed(&observer, tid, true, &err);
+                        return Err(err);
+                    }
+                    FileTransferPhase::Progress | FileTransferPhase::Accepted => {}
+                },
+                Ok(None) => {
+                    let err = MobileError::disconnected(
+                        "Connection closed during download (partial file retained for resume).",
+                    );
+                    notify_transfer_failed(&observer, tid, false, &err);
+                    return Err(err);
+                }
+                Err(_) => {
+                    let err = MobileError::Timeout {
+                        detail: "Timed out waiting for download chunk (partial file retained for resume)."
+                            .into(),
+                    };
+                    notify_transfer_failed(&observer, tid, false, &err);
+                    return Err(err);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Chunked Transfer Streaming Helpers (Off-Executor Disk I/O)
+// ============================================================================
+
+fn notify_transfer_failed(
+    observer: &Option<Arc<dyn MobileFileTransferObserver>>,
+    transfer_id: u64,
+    cancelled: bool,
+    err: &MobileError,
+) {
+    if let Some(obs) = observer {
+        obs.on_failed(transfer_id, cancelled, err.to_string());
+    }
+}
+
+fn make_vxdpart_path(dest: &Path) -> PathBuf {
+    let mut os = OsString::from(dest.as_os_str());
+    os.push(".vxdpart");
+    PathBuf::from(os)
+}
+
+async fn remove_file_off_executor(path: PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&path)).await;
+}
+
+fn open_and_hash_local_upload_file(
+    path: &Path,
+    cancel_rx: &watch::Receiver<bool>,
+) -> Result<(std::fs::File, u64, String), MobileError> {
+    if *cancel_rx.borrow() {
+        return Err(MobileError::Disconnected {
+            detail: "Upload cancelled by user.".into(),
+        });
+    }
+    let sym = std::fs::symlink_metadata(path).map_err(|e| {
+        MobileError::invalid(format!("Unable to inspect local upload file: {e}"))
+    })?;
+    if sym.file_type().is_symlink() || !sym.is_file() {
+        return Err(MobileError::invalid(
+            "Refusing to upload symlink, directory, or non-regular file.",
+        ));
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| {
+        MobileError::invalid(format!("Unable to open local upload file: {e}"))
+    })?;
+    let meta = file.metadata().map_err(|e| MobileError::Internal {
+        detail: format!("Unable to read opened upload file metadata: {e}"),
+    })?;
+    if !meta.is_file() {
+        return Err(MobileError::invalid("Opened upload target is not a regular file."));
+    }
+    let total_bytes = meta.len();
+    if total_bytes > MAX_CHUNKED_FILE_BYTES {
+        return Err(MobileError::invalid(format!(
+            "Local file ({total_bytes} bytes) exceeds 2 GiB chunked transfer limit."
+        )));
+    }
+    let mut hasher = IncrementalSha256::new();
+    let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+    let mut hashed = 0u64;
+    loop {
+        if *cancel_rx.borrow() {
+            return Err(MobileError::Disconnected {
+                detail: "Upload cancelled by user.".into(),
+            });
+        }
+        let n = file.read(&mut buf).map_err(|e| MobileError::Internal {
+            detail: format!("Failed hashing upload file: {e}"),
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        hashed = hashed.saturating_add(n as u64);
+        if hashed > total_bytes {
+            return Err(MobileError::Conflict {
+                detail: "Upload source file grew while hashing; please retry.".into(),
+            });
+        }
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| MobileError::Internal {
+            detail: format!("Failed rewinding upload file: {e}"),
+        })?;
+    Ok((file, hashed, hasher.finalize_hex()))
+}
+
+fn hash_file_prefix(
+    file: &Arc<Mutex<std::fs::File>>,
+    prefix_bytes: u64,
+    cancel_rx: &watch::Receiver<bool>,
+) -> Result<String, MobileError> {
+    let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| MobileError::Internal {
+            detail: format!("Failed seeking file for resume check: {e}"),
+        })?;
+    let mut hasher = IncrementalSha256::new();
+    let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+    let mut remaining = prefix_bytes;
+    while remaining > 0 {
+        if *cancel_rx.borrow() {
+            return Err(MobileError::Disconnected {
+                detail: "Upload cancelled by user.".into(),
+            });
+        }
+        let want = (remaining as usize).min(buf.len());
+        let n = guard
+            .read(&mut buf[..want])
+            .map_err(|e| MobileError::Internal {
+                detail: format!("Failed reading file prefix for resume check: {e}"),
+            })?;
+        if n == 0 {
+            return Err(MobileError::Internal {
+                detail: "Unexpected EOF while verifying upload resume prefix.".into(),
+            });
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(hasher.finalize_hex())
+}
+
+fn read_file_chunk(
+    file: &Arc<Mutex<std::fs::File>>,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>, MobileError> {
+    let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .seek(SeekFrom::Start(offset))
+        .map_err(|e| MobileError::Internal {
+            detail: format!("Failed seeking upload file to offset {offset}: {e}"),
+        })?;
+    let mut out = vec![0u8; len];
+    let mut filled = 0usize;
+    while filled < len {
+        let n = guard
+            .read(&mut out[filled..])
+            .map_err(|e| MobileError::Internal {
+                detail: format!("Failed reading upload chunk: {e}"),
+            })?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    out.truncate(filled);
+    Ok(out)
+}
+
+fn probe_local_download_part(
+    dest_path: &Path,
+    part_path: &Path,
+    cancel_rx: &watch::Receiver<bool>,
+) -> Result<(u64, Option<String>), MobileError> {
+    if *cancel_rx.borrow() {
+        return Err(MobileError::Disconnected {
+            detail: "Download cancelled by user.".into(),
+        });
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(dest_path)
+        && (meta.file_type().is_symlink() || meta.is_dir())
+    {
+        return Err(MobileError::invalid(
+            "Destination path must not be a symlink or directory.",
+        ));
+    }
+    let Ok(part_meta) = std::fs::symlink_metadata(part_path) else {
+        return Ok((0, None));
+    };
+    if part_meta.file_type().is_symlink() || !part_meta.is_file() {
+        return Err(MobileError::invalid(
+            "Refusing to resume download into symlink or non-regular staging path.",
+        ));
+    }
+    let aligned = align_resume_offset(part_meta.len());
+    if aligned == 0 {
+        return Ok((0, None));
+    }
+    let mut f = std::fs::File::open(part_path).map_err(|e| MobileError::Internal {
+        detail: format!("Failed opening existing download staging file: {e}"),
+    })?;
+    let mut hasher = IncrementalSha256::new();
+    let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+    let mut remaining = aligned;
+    while remaining > 0 {
+        if *cancel_rx.borrow() {
+            return Err(MobileError::Disconnected {
+                detail: "Download cancelled by user.".into(),
+            });
+        }
+        let want = (remaining as usize).min(buf.len());
+        let n = f.read(&mut buf[..want]).map_err(|e| MobileError::Internal {
+            detail: format!("Failed hashing existing download staging prefix: {e}"),
+        })?;
+        if n == 0 {
+            return Ok((0, None));
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok((aligned, Some(hasher.finalize_hex())))
+}
+
+fn open_and_seed_download_part(
+    part_path: &Path,
+    accepted_offset: u64,
+    cancel_rx: &watch::Receiver<bool>,
+) -> Result<(std::fs::File, IncrementalSha256), MobileError> {
+    if *cancel_rx.borrow() {
+        return Err(MobileError::Disconnected {
+            detail: "Download cancelled by user.".into(),
+        });
+    }
+    if let Some(parent) = part_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| MobileError::Internal {
+            detail: format!("Failed creating local download directory: {e}"),
+        })?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(part_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(MobileError::invalid(
+            "Refusing to write download into symlink or non-regular staging path.",
+        ));
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(accepted_offset == 0)
+        .open(part_path)
+        .map_err(|e| MobileError::Internal {
+            detail: format!("Failed opening download staging file: {e}"),
+        })?;
+    let mut hasher = IncrementalSha256::new();
+    if accepted_offset > 0 {
+        file.set_len(accepted_offset)
+            .map_err(|e| MobileError::Internal {
+                detail: format!("Failed truncating download staging file to resume offset: {e}"),
+            })?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| MobileError::Internal {
+                detail: format!("Failed seeking download staging file: {e}"),
+            })?;
+        let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+        let mut remaining = accepted_offset;
+        while remaining > 0 {
+            if *cancel_rx.borrow() {
+                return Err(MobileError::Disconnected {
+                    detail: "Download cancelled by user.".into(),
+                });
+            }
+            let want = (remaining as usize).min(buf.len());
+            let n = file
+                .read(&mut buf[..want])
+                .map_err(|e| MobileError::Internal {
+                    detail: format!("Failed seeding download resume SHA-256: {e}"),
+                })?;
+            if n == 0 {
+                return Err(MobileError::Internal {
+                    detail: "Download staging file truncated unexpectedly.".into(),
+                });
+            }
+            hasher.update(&buf[..n]);
+            remaining -= n as u64;
+        }
+        file.seek(SeekFrom::Start(accepted_offset))
+            .map_err(|e| MobileError::Internal {
+                detail: format!("Failed seeking download staging file to resume offset: {e}"),
+            })?;
+    }
+    Ok((file, hasher))
+}
+
+fn write_file_chunk(file: &Arc<Mutex<std::fs::File>>, data: &[u8]) -> Result<(), MobileError> {
+    let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
+    guard.write_all(data).map_err(|e| MobileError::Internal {
+        detail: format!("Failed writing download chunk: {e}"),
+    })
+}
+
+async fn wait_for_transfer_accepted(
+    wire_rx: &mut mpsc::Receiver<FileTransferWireMessage>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    handle: &DirectNativeHandle,
+    tid: u64,
+) -> Result<(u64, Option<String>), (bool, MobileError)> {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                let _ = handle.send_file_transfer_cancel(tid, Some("Cancelled by user.".into()));
+                return Err((true, MobileError::Disconnected {
+                    detail: "Upload cancelled by user.".into(),
+                }));
+            }
+            res = tokio::time::timeout(TRANSFER_ACCEPT_TIMEOUT, wire_rx.recv()) => res,
+        };
+        match next {
+            Ok(Some(FileTransferWireMessage::Event(ev))) => match ev.phase {
+                FileTransferPhase::Accepted => {
+                    return Ok((ev.resume_offset.unwrap_or(0), ev.resume_prefix_sha256));
+                }
+                FileTransferPhase::Failed => {
+                    return Err((
+                        false,
+                        MobileError::PermissionDenied {
+                            detail: ev
+                                .error
+                                .unwrap_or_else(|| "Remote host refused upload.".into()),
+                        },
+                    ));
+                }
+                FileTransferPhase::Cancelled => {
+                    return Err((
+                        true,
+                        MobileError::Disconnected {
+                            detail: ev
+                                .error
+                                .unwrap_or_else(|| "Upload cancelled by remote host.".into()),
+                        },
+                    ));
+                }
+                _ => {}
+            },
+            Ok(Some(FileTransferWireMessage::Chunk(_))) => {}
+            Ok(None) => {
+                return Err((
+                    false,
+                    MobileError::disconnected("Connection closed before host accepted upload."),
+                ));
+            }
+            Err(_) => {
+                return Err((
+                    false,
+                    MobileError::Timeout {
+                        detail: "Timed out waiting for host upload acceptance.".into(),
+                    },
+                ));
+            }
+        }
+    }
+}
+
+async fn wait_for_download_accepted(
+    wire_rx: &mut mpsc::Receiver<FileTransferWireMessage>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    handle: &DirectNativeHandle,
+    tid: u64,
+) -> Result<(u64, u64), (bool, MobileError)> {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                let _ = handle.send_file_transfer_cancel(tid, Some("Cancelled by user.".into()));
+                return Err((true, MobileError::Disconnected {
+                    detail: "Download cancelled by user.".into(),
+                }));
+            }
+            res = tokio::time::timeout(TRANSFER_ACCEPT_TIMEOUT, wire_rx.recv()) => res,
+        };
+        match next {
+            Ok(Some(FileTransferWireMessage::Event(ev))) => match ev.phase {
+                FileTransferPhase::Accepted => {
+                    return Ok((ev.total_bytes, ev.resume_offset.unwrap_or(0)));
+                }
+                FileTransferPhase::Failed => {
+                    return Err((
+                        false,
+                        MobileError::PermissionDenied {
+                            detail: ev
+                                .error
+                                .unwrap_or_else(|| "Remote host refused download.".into()),
+                        },
+                    ));
+                }
+                FileTransferPhase::Cancelled => {
+                    return Err((
+                        true,
+                        MobileError::Disconnected {
+                            detail: ev
+                                .error
+                                .unwrap_or_else(|| "Download cancelled by remote host.".into()),
+                        },
+                    ));
+                }
+                _ => {}
+            },
+            Ok(Some(FileTransferWireMessage::Chunk(_))) => {}
+            Ok(None) => {
+                return Err((
+                    false,
+                    MobileError::disconnected("Connection closed before host accepted download."),
+                ));
+            }
+            Err(_) => {
+                return Err((
+                    false,
+                    MobileError::Timeout {
+                        detail: "Timed out waiting for host download acceptance.".into(),
+                    },
+                ));
+            }
+        }
     }
 }
 

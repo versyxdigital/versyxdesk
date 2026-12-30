@@ -22,11 +22,20 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.outlined.DesktopWindows
+import androidx.compose.material.icons.outlined.Draw
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.Mouse
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Security
+import androidx.compose.material.icons.outlined.SportsEsports
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.VolumeOff
 import androidx.compose.material.icons.outlined.VolumeUp
@@ -48,11 +57,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import digital.versyx.versyxdesk.core.L10n
 import digital.versyx.versyxdesk.core.MobileInputMode
 import digital.versyx.versyxdesk.core.SessionLifecycleState
 import digital.versyx.versyxdesk.core.VideoCodecPreference
@@ -63,10 +74,10 @@ import digital.versyx.versyxdesk.ui.theme.VersyxRadius
 import kotlin.math.roundToInt
 
 /**
- * Compact floating edge-docked session menu handle (draggable vertically, snaps cleanly to left or
- * right screen edge, persists position) expanding into quick controls for Scaling, Input Mode,
- * Floating Virtual Mouse, Keyboard, Audio, Codec/Cellular ABR, Keyframe refresh, and Disconnect —
- * plus clean extension hooks for Milestone 27 power-user sheets.
+ * Compact floating edge-docked session menu handle expanding into quick controls for Scaling,
+ * Input Mode, Virtual Gaming Keymap Overlay & Editor, Hardware Pointer Capture, Floating Mouse,
+ * Keyboard, Audio, Clipboard Sync + Send Photo, Display/Monitors, Files & Browser, Remote Shell,
+ * Annotations, Support Chat, Host Power & Privacy Curtain, Codec/Cellular ABR, and Disconnect.
  */
 @Composable
 fun SessionMenuHandle(
@@ -85,6 +96,19 @@ fun SessionMenuHandle(
     onRequestKeyframe: () -> Unit,
     onDisconnect: () -> Unit,
     onPositionChanged: (rightEdge: Boolean, yFraction: Float) -> Unit = { _, _ -> },
+    // Milestone 27 power-user & gaming actions (default no-ops for backwards test compatibility)
+    onToggleKeymapOverlay: () -> Unit = {},
+    onEditKeymapLayout: () -> Unit = {},
+    onTogglePointerCapture: () -> Unit = {},
+    onToggleClipboardAutoSync: (Boolean) -> Unit = {},
+    onPushClipboardNow: () -> Unit = {},
+    onSendClipboardPhoto: () -> Unit = {},
+    onOpenDisplaySheet: () -> Unit = {},
+    onOpenFileBrowserSheet: () -> Unit = {},
+    onOpenShellDrawer: () -> Unit = {},
+    onToggleAnnotations: () -> Unit = {},
+    onOpenSupportChat: () -> Unit = {},
+    onOpenPowerSheet: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var dockedRight by remember(state.menuHandleRightEdge) { mutableStateOf(state.menuHandleRightEdge) }
@@ -103,6 +127,7 @@ fun SessionMenuHandle(
     val safeH = containerHeightPx.coerceAtLeast(300f)
     val maxY = (safeH - 140f).roundToInt().coerceAtLeast(72)
     val yOffsetPx = (safeH * yFraction).roundToInt().coerceIn(72, maxY)
+    val caps = state.capabilities
 
     Box(modifier = modifier.fillMaxSize()) {
         if (!state.menuExpanded) {
@@ -163,8 +188,8 @@ fun SessionMenuHandle(
                 border = BorderStroke(1.dp, VersyxColors.HairlineStrong),
                 modifier = Modifier
                     .align(if (dockedRight) Alignment.TopEnd else Alignment.TopStart)
-                    .padding(top = 56.dp, end = 12.dp, start = 12.dp)
-                    .widthIn(min = 260.dp, max = 310.dp)
+                    .padding(top = 56.dp, end = 12.dp, start = 12.dp, bottom = 24.dp)
+                    .widthIn(min = 270.dp, max = 320.dp)
                     .testTag("session_menu_panel"),
             ) {
                 Column(
@@ -231,6 +256,146 @@ fun SessionMenuHandle(
                         )
                     }
 
+                    // Gaming Keymap & Hardware Pointer Capture (hidden in View-Only sessions)
+                    if (state.inputAllowed) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            QuickToggleTile(
+                                label = "Keymap",
+                                active = state.keymapOverlayEnabled,
+                                icon = Icons.Outlined.SportsEsports,
+                                onClick = onToggleKeymapOverlay,
+                                modifier = Modifier.weight(1f).testTag("menu_keymap_toggle"),
+                            )
+                            QuickToggleTile(
+                                label = "Edit Pad",
+                                active = state.keymapEditMode,
+                                icon = Icons.Outlined.Tune,
+                                onClick = onEditKeymapLayout,
+                                modifier = Modifier.weight(1f).testTag("menu_keymap_edit"),
+                            )
+                            QuickToggleTile(
+                                label = if (state.pointerCaptured) "Locked" else "Capture",
+                                active = state.pointerCaptured,
+                                icon = Icons.Outlined.Mouse,
+                                onClick = onTogglePointerCapture,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+
+                    // Power-User Tools grid (capability-gated)
+                    Text("POWER TOOLS", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        QuickToggleTile(
+                            label = "Display",
+                            active = state.showDisplaySheet,
+                            icon = Icons.Outlined.DesktopWindows,
+                            onClick = onOpenDisplaySheet,
+                            modifier = Modifier.weight(1f).testTag("menu_display_btn"),
+                        )
+                        if (caps == null || caps.filesAllowed || caps.fileBrowserAllowed) {
+                            QuickToggleTile(
+                                label = "Files",
+                                active = state.showFileBrowserSheet,
+                                icon = Icons.Outlined.FolderOpen,
+                                onClick = onOpenFileBrowserSheet,
+                                modifier = Modifier.weight(1f).testTag("menu_files_btn"),
+                            )
+                        }
+                        if (caps?.remoteShellAllowed == true) {
+                            QuickToggleTile(
+                                label = "Shell",
+                                active = state.shellOpen,
+                                icon = Icons.Outlined.Terminal,
+                                onClick = onOpenShellDrawer,
+                                modifier = Modifier.weight(1f).testTag("menu_shell_btn"),
+                            )
+                        }
+                    }
+
+                    val showRow2 = (caps?.annotationsAllowed == true) ||
+                        (caps?.supportChatAllowed == true) ||
+                        (caps?.powerActionsAllowed == true) ||
+                        (caps?.privacyCurtainAllowed == true)
+                    if (showRow2) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (caps?.annotationsAllowed == true) {
+                                QuickToggleTile(
+                                    label = "Annotate",
+                                    active = state.annotationsActive,
+                                    icon = Icons.Outlined.Draw,
+                                    onClick = onToggleAnnotations,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            if (caps?.supportChatAllowed == true) {
+                                QuickToggleTile(
+                                    label = if (state.unreadChatCount > 0) "Chat (${state.unreadChatCount})" else "Chat",
+                                    active = state.unreadChatCount > 0,
+                                    icon = Icons.AutoMirrored.Outlined.Chat,
+                                    onClick = onOpenSupportChat,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            if (caps?.powerActionsAllowed == true || caps?.privacyCurtainAllowed == true) {
+                                QuickToggleTile(
+                                    label = "Host",
+                                    active = state.privacyCurtainActive,
+                                    icon = Icons.Outlined.Security,
+                                    onClick = onOpenPowerSheet,
+                                    modifier = Modifier.weight(1f).testTag("menu_power_btn"),
+                                )
+                            }
+                        }
+                    }
+
+                    // Clipboard sync + photo push
+                    if (caps == null || caps.clipboardAllowed) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            QuickToggleTile(
+                                label = "Push Clip",
+                                active = false,
+                                icon = Icons.Outlined.ContentPaste,
+                                onClick = onPushClipboardNow,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (caps?.clipboardImageSupported == true) {
+                                QuickToggleTile(
+                                    label = "Send Photo",
+                                    active = false,
+                                    icon = Icons.Outlined.Image,
+                                    onClick = onSendClipboardPhoto,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = L10n.string("mobile.session.clipboard_sync", "Clipboard Sync"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VersyxColors.TextSecondary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Switch(
+                                checked = state.clipboardAutoSync,
+                                onCheckedChange = onToggleClipboardAutoSync,
+                                colors = SwitchDefaults.colors(checkedTrackColor = VersyxColors.AccentLive),
+                            )
+                        }
+                    }
+
                     Text("INPUT MODE", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         MobileInputMode.entries.forEach { mode ->
@@ -273,7 +438,12 @@ fun SessionMenuHandle(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Cellular low-bandwidth ABR", style = MaterialTheme.typography.bodySmall, color = VersyxColors.TextSecondary, modifier = Modifier.weight(1f))
+                        Text(
+                            text = L10n.string("mobile.session.low_bandwidth_abr", "Cellular low-bandwidth ABR"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VersyxColors.TextSecondary,
+                            modifier = Modifier.weight(1f),
+                        )
                         Switch(
                             checked = state.lowBandwidthProfile,
                             onCheckedChange = onToggleLowBandwidthAbr,
@@ -312,7 +482,7 @@ fun SessionMenuHandle(
                                 modifier = Modifier.size(16.dp),
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Disconnect", style = MaterialTheme.typography.labelMedium, color = VersyxColors.AccentError)
+                            Text(L10n.string("common.disconnect", "Disconnect"), style = MaterialTheme.typography.labelMedium, color = VersyxColors.AccentError)
                         }
                     }
                 }
@@ -325,7 +495,7 @@ fun SessionMenuHandle(
 private fun QuickToggleTile(
     label: String,
     active: Boolean,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {

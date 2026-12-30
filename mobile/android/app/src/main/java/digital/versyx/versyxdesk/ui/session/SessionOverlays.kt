@@ -21,6 +21,11 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
@@ -31,11 +36,13 @@ import digital.versyx.versyxdesk.core.SessionLifecycleState
 import digital.versyx.versyxdesk.ui.theme.VersyxColors
 import digital.versyx.versyxdesk.ui.theme.VersyxMonoStyles
 import digital.versyx.versyxdesk.ui.theme.VersyxRadius
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 /**
  * Full-viewport occluding status overlays for Connecting, Attended Knock-to-Connect
- * (`ApprovalPending`), Exponential-Backoff Auto-Reconnect (`Reconnecting`), and Disconnected states.
+ * (`ApprovalPending` with live ticking countdown), Exponential-Backoff Auto-Reconnect
+ * (`Reconnecting`), and Disconnected states.
  */
 @Composable
 fun SessionStateOverlay(
@@ -101,10 +108,19 @@ fun SessionStateOverlay(
                     }
 
                     is SessionLifecycleState.ApprovalPending -> {
+                        var remainingSecs by remember(lifecycleState) {
+                            mutableIntStateOf(lifecycleState.timeoutSecs.coerceAtLeast(1))
+                        }
+                        LaunchedEffect(lifecycleState) {
+                            while (remainingSecs > 0) {
+                                delay(1_000L)
+                                remainingSecs -= 1
+                            }
+                        }
                         Text("KNOCK TO CONNECT", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.AccentWarning)
                         Text("Waiting for approval on $hostName", style = MaterialTheme.typography.titleMedium, color = VersyxColors.TextPrimary, textAlign = TextAlign.Center)
                         Text(
-                            text = "Approve the incoming connection prompt on the Windows Host Card (${lifecycleState.timeoutSecs}s timeout).",
+                            text = "Approve the incoming connection prompt on the Windows Host Card (${remainingSecs}s remaining).",
                             style = MaterialTheme.typography.bodySmall,
                             color = VersyxColors.TextMuted,
                             textAlign = TextAlign.Center,

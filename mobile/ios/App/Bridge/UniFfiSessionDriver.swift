@@ -62,18 +62,39 @@ private final class UniFfiObserverAdapter: MobileSessionObserver, @unchecked Sen
             filesAllowed: caps.filesAllowed,
             audioSupported: caps.audioSupported,
             audioAllowed: caps.audioAllowed,
+            clipboardImageSupported: caps.clipboardImageSupported,
             cursorShapeSupported: caps.cursorShapeSupported,
             multiMonitorSupported: caps.multiMonitorSupported,
+            fileTransferV2Supported: caps.fileTransferV2Supported,
+            maxChunkedFileBytes: caps.maxChunkedFileBytes,
+            powerActionsSupported: caps.powerActionsSupported,
+            powerActionsAllowed: caps.powerActionsAllowed,
             videoH264Supported: caps.videoH264Supported,
             videoHevcSupported: caps.videoHevcSupported,
+            videoEncoderName: caps.videoEncoderName,
             relativeMouseSupported: caps.relativeMouseSupported,
+            penInputSupported: caps.penInputSupported,
+            precisionGestureSupported: caps.precisionGestureSupported,
+            annotationsSupported: caps.annotationsSupported,
+            annotationsAllowed: caps.annotationsAllowed,
+            supportChatSupported: caps.supportChatSupported,
+            supportChatAllowed: caps.supportChatAllowed,
             touchInputSupported: caps.touchInputSupported,
+            gamepadSupported: caps.gamepadSupported,
+            gamepadAllowed: caps.gamepadAllowed,
+            gamepadDriverAvailable: caps.gamepadDriverAvailable,
             mobileAbrSupported: caps.mobileAbrSupported,
             hostMacAddress: caps.hostMacAddress,
+            displayResizeSupported: caps.displayResizeSupported,
+            displayResizeAllowed: caps.displayResizeAllowed,
             privacyCurtainSupported: caps.privacyCurtainSupported,
+            privacyCurtainAllowed: caps.privacyCurtainAllowed,
             privacyCurtainActive: caps.privacyCurtainActive,
+            privacyCurtainLocalInputLocked: caps.privacyCurtainLocalInputLocked,
             remoteShellSupported: caps.remoteShellSupported,
-            fileBrowserSupported: caps.fileBrowserSupported
+            remoteShellAllowed: caps.remoteShellAllowed,
+            fileBrowserSupported: caps.fileBrowserSupported,
+            fileBrowserAllowed: caps.fileBrowserAllowed
         )
         target?.onReady(mapped)
     }
@@ -223,14 +244,112 @@ private final class UniFfiObserverAdapter: MobileSessionObserver, @unchecked Sen
         )
     }
 
-    // M27 power-user callbacks (wired cleanly when M27 sheets mount)
-    func onGamepadStatus(status: MobileGamepadStatus) {}
-    func onPrivacyCurtainStatus(status: MobilePrivacyCurtainStatus) {}
-    func onAnnotationStatus(status: MobileAnnotationStatus) {}
-    func onSupportChat(message: MobileSupportChatMessage) {}
-    func onShellEvent(event: MobileShellEvent) {}
-    func onFileTransferAck(ack: MobileFileTransferAck) {}
-    func onDisplayModeUpdate(response: MobileDisplayModeResponse) {}
+    func onGamepadStatus(status: MobileGamepadStatus) {
+        let kind: GamepadStatusKindModel
+        switch status.kind {
+        case .policy: kind = .policy
+        case .slotState: kind = .slotState
+        case .rumble: kind = .rumble
+        case .error: kind = .error
+        }
+        let driverState: GamepadDriverStateModel
+        switch status.driverState {
+        case .notInstalled: driverState = .notInstalled
+        case .ready: driverState = .ready
+        case .error: driverState = .error
+        }
+        target?.onGamepadStatus(
+            GamepadStatusModel(
+                kind: kind,
+                allowed: status.allowed,
+                driverState: driverState,
+                slot: status.slot,
+                connected: status.connected,
+                activeSlotsMask: status.activeSlotsMask,
+                ledNumber: status.ledNumber,
+                largeMotor: status.largeMotor,
+                smallMotor: status.smallMotor,
+                errorCode: status.errorCode,
+                message: status.message
+            )
+        )
+    }
+
+    func onPrivacyCurtainStatus(status: MobilePrivacyCurtainStatus) {
+        target?.onPrivacyCurtainStatus(
+            PrivacyCurtainStatusModel(
+                allowed: status.allowed,
+                active: status.active,
+                localInputLocked: status.localInputLocked,
+                message: status.message,
+                error: status.error
+            )
+        )
+    }
+
+    func onAnnotationStatus(status: MobileAnnotationStatus) {
+        target?.onAnnotationStatus(
+            AnnotationStatusModel(
+                allowed: status.allowed,
+                active: status.active,
+                capturedInVideo: status.capturedInVideo,
+                message: status.message,
+                error: status.error
+            )
+        )
+    }
+
+    func onSupportChat(message: MobileSupportChatMessage) {
+        target?.onSupportChat(
+            SupportChatMessageModel(
+                id: message.id,
+                sender: message.sender,
+                senderName: message.senderName,
+                text: message.text,
+                timestampMs: message.timestampMs,
+                clientMsgId: message.clientMsgId
+            )
+        )
+    }
+
+    func onShellEvent(event: MobileShellEvent) {
+        let mapped: ShellEventModel
+        switch event {
+        case .opened(let shellId, let shellKind, let shellLabel, let cwd):
+            mapped = .opened(
+                shellId: shellId,
+                shellKind: UniFfiSessionDriver.mapShellKind(shellKind),
+                shellLabel: shellLabel,
+                cwd: cwd
+            )
+        case .output(let shellId, let data):
+            mapped = .output(shellId: shellId, data: data)
+        case .exited(let shellId, let exitCode, let reason):
+            mapped = .exited(shellId: shellId, exitCode: exitCode, reason: reason)
+        case .policyChanged(let allowed, let message):
+            mapped = .policyChanged(allowed: allowed, message: message)
+        case .error(let shellId, let message):
+            mapped = .error(shellId: shellId, message: message)
+        case .sessionDisconnected(let reason):
+            mapped = .sessionDisconnected(reason: reason)
+        }
+        target?.onShellEvent(mapped)
+    }
+
+    func onFileTransferAck(ack: MobileFileTransferAck) {
+        target?.onFileTransferAck(
+            FileTransferAckModel(
+                filename: ack.filename,
+                ok: ack.ok,
+                savedPath: ack.savedPath,
+                error: ack.error
+            )
+        )
+    }
+
+    func onDisplayModeUpdate(response: MobileDisplayModeResponse) {
+        target?.onDisplayModeUpdate(UniFfiSessionDriver.mapDisplayModeResponse(response))
+    }
 
     func onError(message: String) {
         target?.onError(message)
@@ -432,5 +551,424 @@ final class UniFfiSessionDriver: DesktopSessionDriverProtocol, @unchecked Sendab
         } catch {
             throw mapMobileError(error)
         }
+    }
+
+    func sendGamepadEvent(_ report: GamepadReportModel) throws {
+        let ffi = MobileGamepadReport(
+            slot: report.slot,
+            connected: report.connected,
+            buttons: report.buttons,
+            leftTrigger: report.leftTrigger,
+            rightTrigger: report.rightTrigger,
+            thumbLx: report.thumbLx,
+            thumbLy: report.thumbLy,
+            thumbRx: report.thumbRx,
+            thumbRy: report.thumbRy,
+            seq: report.seq
+        )
+        do {
+            try session.sendGamepadEvent(report: ffi)
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    @discardableResult
+    func sendPenEvent(_ event: PenEventModel) -> Bool {
+        let phase: MobilePenPhase
+        switch event.phase {
+        case .hoverEnter: phase = .hoverEnter
+        case .hoverMove: phase = .hoverMove
+        case .down: phase = .down
+        case .move: phase = .move
+        case .up: phase = .up
+        case .hoverLeave: phase = .hoverLeave
+        case .cancel: phase = .cancel
+        }
+        let ffi = MobilePenEvent(
+            monitorIndex: event.monitorIndex,
+            x: event.x,
+            y: event.y,
+            phase: phase,
+            penFlags: event.penFlags,
+            pressure: event.pressure,
+            tiltX: event.tiltX,
+            tiltY: event.tiltY,
+            rotation: event.rotation
+        )
+        return session.sendPenEvent(event: ffi)
+    }
+
+    func sendClipboardImage(pngBytes: Data) throws {
+        do {
+            try session.sendClipboardImage(pngBytes: pngBytes)
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func setPrivacyCurtain(enabled: Bool, lockLocalInput: Bool) throws {
+        do {
+            try session.setPrivacyCurtain(enabled: enabled, lockLocalInput: lockLocalInput)
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    @discardableResult
+    func sendLaserMove(monitorIndex: UInt32, x: Int32, y: Int32, colorRgb: UInt32) -> Bool {
+        session.sendLaserMove(monitorIndex: monitorIndex, x: x, y: y, colorRgb: colorRgb)
+    }
+
+    @discardableResult
+    func sendLaserOff() -> Bool {
+        session.sendLaserOff()
+    }
+
+    @discardableResult
+    func sendAnnotationStroke(
+        strokeId: UInt64,
+        monitorIndex: UInt32,
+        colorRgb: UInt32,
+        thicknessPx: UInt8,
+        points: [AnnotationPointModel],
+        finished: Bool
+    ) -> Bool {
+        let ffiPoints = points.map { MobileAnnotationPoint(x: $0.x, y: $0.y) }
+        return session.sendAnnotationStroke(
+            strokeId: strokeId,
+            monitorIndex: monitorIndex,
+            colorRgb: colorRgb,
+            thicknessPx: thicknessPx,
+            points: ffiPoints,
+            finished: finished
+        )
+    }
+
+    @discardableResult
+    func sendAnnotationClear() -> Bool {
+        session.sendAnnotationClear()
+    }
+
+    func sendSupportChat(text: String, clientMsgId: String?) throws {
+        do {
+            try session.sendSupportChat(text: text, clientMsgId: clientMsgId)
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func shellOpen(shellId: UInt32, kind: RemoteShellKindModel, cols: UInt16, rows: UInt16, initialCwd: String?) throws {
+        do {
+            try session.shellOpen(
+                shellId: shellId,
+                kind: Self.toFfiShellKind(kind),
+                cols: cols,
+                rows: rows,
+                initialCwd: initialCwd
+            )
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func shellResize(shellId: UInt32, cols: UInt16, rows: UInt16) throws {
+        do {
+            try session.shellResize(shellId: shellId, cols: cols, rows: rows)
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func shellClose(shellId: UInt32) throws {
+        do {
+            try session.shellClose(shellId: shellId)
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func shellSendInput(shellId: UInt32, data: Data) throws {
+        do {
+            try session.shellSendInput(shellId: shellId, data: data)
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func requestPowerAction(_ action: PowerActionKindModel) async throws -> PowerActionResultModel {
+        let ffiAction: MobilePowerAction
+        switch action {
+        case .lock: ffiAction = .lock
+        case .sleep: ffiAction = .sleep
+        case .restart: ffiAction = .restart
+        }
+        do {
+            let res = try await session.requestPowerAction(action: ffiAction)
+            let mappedAction: PowerActionKindModel
+            switch res.action {
+            case .lock: mappedAction = .lock
+            case .sleep: mappedAction = .sleep
+            case .restart: mappedAction = .restart
+            }
+            return PowerActionResultModel(ok: res.ok, action: mappedAction, message: res.message, error: res.error)
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func requestDisplayModes(monitorIndex: UInt32) async throws -> DisplayModeResponseModel {
+        do {
+            let res = try await session.requestDisplayModes(monitorIndex: monitorIndex)
+            return Self.mapDisplayModeResponse(res)
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func applyDisplayMode(
+        monitorIndex: UInt32,
+        width: UInt32,
+        height: UInt32,
+        refreshHz: UInt32?,
+        dpiScalePct: UInt32?,
+        autoRestoreOnDisconnect: Bool
+    ) async throws -> DisplayModeResponseModel {
+        do {
+            let res = try await session.applyDisplayMode(
+                monitorIndex: monitorIndex,
+                width: width,
+                height: height,
+                refreshHz: refreshHz,
+                dpiScalePct: dpiScalePct,
+                autoRestoreOnDisconnect: autoRestoreOnDisconnect
+            )
+            return Self.mapDisplayModeResponse(res)
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func confirmDisplayMode(monitorIndex: UInt32) async throws -> DisplayModeResponseModel {
+        do {
+            let res = try await session.confirmDisplayMode(monitorIndex: monitorIndex)
+            return Self.mapDisplayModeResponse(res)
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func restoreDisplayMode(monitorIndex: UInt32) async throws -> DisplayModeResponseModel {
+        do {
+            let res = try await session.restoreDisplayMode(monitorIndex: monitorIndex)
+            return Self.mapDisplayModeResponse(res)
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func browseRemoteRoots() async throws -> FileBrowserResponseModel {
+        do {
+            return Self.mapFileBrowserResponse(try await session.browseRemoteRoots())
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func browseRemoteDir(path: String) async throws -> FileBrowserResponseModel {
+        do {
+            return Self.mapFileBrowserResponse(try await session.browseRemoteDir(path: path))
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func createRemoteDir(parentPath: String, name: String) async throws -> FileBrowserResponseModel {
+        do {
+            return Self.mapFileBrowserResponse(try await session.createRemoteDir(parentPath: parentPath, name: name))
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func renameRemoteEntry(path: String, newName: String) async throws -> FileBrowserResponseModel {
+        do {
+            return Self.mapFileBrowserResponse(try await session.renameRemoteEntry(path: path, newName: newName))
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func deleteRemoteEntry(path: String) async throws -> FileBrowserResponseModel {
+        do {
+            return Self.mapFileBrowserResponse(try await session.deleteRemoteEntry(path: path))
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func walkRemoteFolder(baseDir: String?, folderName: String, cursor: UInt32, maxEntries: UInt16) async throws -> FileBrowserResponseModel {
+        do {
+            return Self.mapFileBrowserResponse(
+                try await session.walkRemoteFolder(
+                    baseDir: baseDir,
+                    folderName: folderName,
+                    cursor: cursor,
+                    maxEntries: maxEntries
+                )
+            )
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func allocateTransferId() -> UInt64 {
+        session.allocateTransferId()
+    }
+
+    func uploadFileChunked(
+        transferId: UInt64,
+        localPath: String,
+        filename: String,
+        remoteDir: String?,
+        relativePath: String?,
+        observer: FileTransferObserverProtocol?
+    ) async throws -> ChunkedTransferResultModel {
+        let adapter = observer.map(UniFfiFileTransferObserverAdapter.init)
+        do {
+            let res = try await session.uploadFileChunked(
+                transferId: transferId,
+                localPath: localPath,
+                filename: filename,
+                remoteDir: remoteDir,
+                relativePath: relativePath,
+                observer: adapter
+            )
+            return ChunkedTransferResultModel(
+                transferId: res.transferId,
+                bytesTransferred: res.bytesTransferred,
+                totalBytes: res.totalBytes,
+                savedPath: res.savedPath,
+                sha256Hex: res.sha256Hex,
+                resumedFromBytes: res.resumedFromBytes
+            )
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func downloadFileChunked(
+        transferId: UInt64,
+        remoteFilename: String,
+        remoteDir: String?,
+        localDestPath: String,
+        observer: FileTransferObserverProtocol?
+    ) async throws -> ChunkedTransferResultModel {
+        let adapter = observer.map(UniFfiFileTransferObserverAdapter.init)
+        do {
+            let res = try await session.downloadFileChunked(
+                transferId: transferId,
+                remoteFilename: remoteFilename,
+                remoteDir: remoteDir,
+                localDestPath: localDestPath,
+                observer: adapter
+            )
+            return ChunkedTransferResultModel(
+                transferId: res.transferId,
+                bytesTransferred: res.bytesTransferred,
+                totalBytes: res.totalBytes,
+                savedPath: res.savedPath,
+                sha256Hex: res.sha256Hex,
+                resumedFromBytes: res.resumedFromBytes
+            )
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func cancelFileTransfer(transferId: UInt64) throws {
+        do {
+            try session.cancelFileTransfer(transferId: transferId)
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    // MARK: - M27 Type Converters
+
+    static func mapShellKind(_ kind: MobileRemoteShellKind) -> RemoteShellKindModel {
+        switch kind {
+        case .powerShell: return .powerShell
+        case .windowsPowerShell: return .windowsPowerShell
+        case .cmd: return .cmd
+        }
+    }
+
+    static func toFfiShellKind(_ kind: RemoteShellKindModel) -> MobileRemoteShellKind {
+        switch kind {
+        case .powerShell: return .powerShell
+        case .windowsPowerShell: return .windowsPowerShell
+        case .cmd: return .cmd
+        }
+    }
+
+    static func mapDisplayModeResponse(_ r: MobileDisplayModeResponse) -> DisplayModeResponseModel {
+        DisplayModeResponseModel(
+            ok: r.ok,
+            monitorIndex: r.monitorIndex,
+            currentMode: r.currentMode.map { DisplayModeEntryModel(width: $0.width, height: $0.height, refreshHz: $0.refreshHz) },
+            currentDpiScalePct: r.currentDpiScalePct,
+            supportedModes: r.supportedModes.map { DisplayModeEntryModel(width: $0.width, height: $0.height, refreshHz: $0.refreshHz) },
+            modified: r.modified,
+            awaitingConfirm: r.awaitingConfirm,
+            error: r.error
+        )
+    }
+
+    static func mapFileBrowserResponse(_ r: MobileFileBrowserResponse) -> FileBrowserResponseModel {
+        FileBrowserResponseModel(
+            ok: r.ok,
+            allowed: r.allowed,
+            roots: r.roots.map { FileBrowserRootModel(label: $0.label, path: $0.path) },
+            currentPath: r.currentPath,
+            parentPath: r.parentPath,
+            entries: r.entries.map {
+                FileBrowserEntryModel(
+                    name: $0.name,
+                    isDir: $0.isDir,
+                    size: $0.size,
+                    modifiedMs: $0.modifiedMs,
+                    readonly: $0.readonly
+                )
+            },
+            walkFiles: r.walkFiles.map {
+                WalkFileEntryModel(relativePath: $0.relativePath, size: $0.size, modifiedMs: $0.modifiedMs)
+            },
+            walkEmptyDirs: r.walkEmptyDirs,
+            nextCursor: r.nextCursor,
+            truncated: r.truncated,
+            message: r.message,
+            error: r.error
+        )
+    }
+}
+
+private final class UniFfiFileTransferObserverAdapter: MobileFileTransferObserver, @unchecked Sendable {
+    private let target: FileTransferObserverProtocol
+
+    init(target: FileTransferObserverProtocol) {
+        self.target = target
+    }
+
+    func onProgress(transferId: UInt64, bytesTransferred: UInt64, totalBytes: UInt64) {
+        target.onProgress(transferId: transferId, bytesTransferred: bytesTransferred, totalBytes: totalBytes)
+    }
+
+    func onCompleted(transferId: UInt64, savedPath: String?, sha256Hex: String?) {
+        target.onCompleted(transferId: transferId, savedPath: savedPath, sha256Hex: sha256Hex)
+    }
+
+    func onFailed(transferId: UInt64, cancelled: Bool, detail: String) {
+        target.onFailed(transferId: transferId, cancelled: cancelled, detail: detail)
     }
 }

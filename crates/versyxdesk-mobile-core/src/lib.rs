@@ -20,6 +20,7 @@ uniffi::setup_scaffolding!();
 pub mod audio;
 pub mod companion;
 pub mod error;
+pub mod keymap;
 pub mod session;
 pub mod terminal;
 pub mod types;
@@ -33,7 +34,8 @@ pub use companion::{
     MobileCompanionSessionMeta, MobileCompanionSnapshot,
 };
 pub use error::MobileError;
-pub use session::{MobileDesktopSession, MobileSessionObserver};
+pub use keymap::*;
+pub use session::{MobileDesktopSession, MobileFileTransferObserver, MobileSessionObserver};
 pub use terminal::{
     MobileTerminalEmulator, MobileTerminalRow, MobileTerminalSnapshot, MobileTerminalStyleRun,
     encode_terminal_keystroke,

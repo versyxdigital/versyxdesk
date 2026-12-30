@@ -9,6 +9,7 @@ import androidx.fragment.app.FragmentActivity
 import digital.versyx.versyxdesk.core.BackupImportData
 import digital.versyx.versyxdesk.core.BackupRestoreMode
 import digital.versyx.versyxdesk.core.CustomShortcutButton
+import digital.versyx.versyxdesk.core.SavedCompanionBridge
 import digital.versyx.versyxdesk.core.SavedTarget
 import digital.versyx.versyxdesk.core.VaultPayload
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,14 +32,17 @@ data class VaultSnapshot(
     val lockState: VaultLockState = VaultLockState.Initializing,
     val targets: List<SavedTarget> = emptyList(),
     val keyDeck: List<CustomShortcutButton> = emptyList(),
+    val companions: List<SavedCompanionBridge> = emptyList(),
     val uiLanguage: String? = null,
 )
 
 /**
  * Hardware-backed encrypted local Vault storing saved Windows targets, access tokens, RDP/VNC
- * credentials, SSH Jump Host PEM keys, and synced Custom Key Deck chords inside private app
- * storage (`vault.vxdenc`). Starts fail-closed ([VaultLockState.Initializing]) and wipes all
- * decrypted state from RAM immediately upon locking.
+ * credentials, SSH Jump Host PEM keys, paired Mobile AI Co-Pilot Companion Bridges, and synced
+ * Custom Key Deck chords inside private app storage (`vault.vxdenc`). Starts fail-closed
+ * ([VaultLockState.Initializing]) and wipes all decrypted state (including Companion tokens)
+ * from RAM immediately upon locking. Companion Bridge tokens are strictly excluded from
+ * `.vxdbackup` import/export (`AGENTS.md` §4.11).
  */
 class BiometricVaultManager(
     private val storageDir: File,
@@ -68,6 +72,7 @@ class BiometricVaultManager(
                     lockState = VaultLockState.Locked("Unlock with biometrics or device PIN"),
                     targets = emptyList(),
                     keyDeck = emptyList(),
+                    companions = emptyList(),
                 )
             } else {
                 unlockInternal()
@@ -97,6 +102,7 @@ class BiometricVaultManager(
                 lockState = VaultLockState.Locked(reason),
                 targets = emptyList(),
                 keyDeck = emptyList(),
+                companions = emptyList(),
                 uiLanguage = null,
             )
         }
@@ -115,6 +121,7 @@ class BiometricVaultManager(
             val fresh = VaultPayload(
                 targets = emptyList(),
                 keyDeck = runCatching { defaultKeyDeckProvider() }.getOrDefault(emptyList()),
+                companions = emptyList(),
             )
             persistLocked(fresh)
             lastActivityMs = clockMs()
@@ -122,6 +129,7 @@ class BiometricVaultManager(
                 lockState = VaultLockState.Unlocked,
                 targets = fresh.targets,
                 keyDeck = fresh.keyDeck,
+                companions = fresh.companions,
                 uiLanguage = fresh.uiLanguage,
             )
         }
@@ -155,11 +163,52 @@ class BiometricVaultManager(
         }
     }
 
+    fun upsertCompanion(bridge: SavedCompanionBridge): Result<SavedCompanionBridge> = synchronized(lock) {
+        requireUnlocked()?.let { return Result.failure(it) }
+        runCatching {
+            val current = currentPayloadLocked()
+            val updatedList = current.companions.toMutableList()
+            val idx = updatedList.indexOfFirst {
+                it.id == bridge.id ||
+                    (it.host.equals(bridge.host, ignoreCase = true) && it.port == bridge.port)
+            }
+            if (idx >= 0) {
+                updatedList[idx] = bridge.copy(id = updatedList[idx].id)
+            } else {
+                updatedList.add(0, bridge)
+            }
+            val next = current.copy(companions = updatedList)
+            persistLocked(next)
+            publishUnlockedLocked(next)
+            if (idx >= 0) updatedList[idx] else bridge
+        }
+    }
+
+    fun deleteCompanion(companionId: String): Result<Unit> = synchronized(lock) {
+        requireUnlocked()?.let { return Result.failure(it) }
+        runCatching {
+            val current = currentPayloadLocked()
+            val next = current.copy(companions = current.companions.filterNot { it.id == companionId })
+            persistLocked(next)
+            publishUnlockedLocked(next)
+        }
+    }
+
     fun updateKeyDeck(keyDeck: List<CustomShortcutButton>): Result<Unit> = synchronized(lock) {
         requireUnlocked()?.let { return Result.failure(it) }
         runCatching {
             val current = currentPayloadLocked()
             val next = current.copy(keyDeck = keyDeck)
+            persistLocked(next)
+            publishUnlockedLocked(next)
+        }
+    }
+
+    fun updateUiLanguage(languageTag: String?): Result<Unit> = synchronized(lock) {
+        requireUnlocked()?.let { return Result.failure(it) }
+        runCatching {
+            val current = currentPayloadLocked()
+            val next = current.copy(uiLanguage = languageTag)
             persistLocked(next)
             publishUnlockedLocked(next)
         }
@@ -191,6 +240,7 @@ class BiometricVaultManager(
                     byId.values.toList()
                 }
             }
+            // Paired Companion Bridge device tokens stay device-local and are never imported/overwritten by .vxdbackup.
             val next = current.copy(
                 targets = mergedTargets,
                 keyDeck = mergedKeyDeck,
@@ -203,6 +253,8 @@ class BiometricVaultManager(
     }
 
     fun currentTargets(): List<SavedTarget> = _snapshot.value.targets
+
+    fun currentCompanions(): List<SavedCompanionBridge> = _snapshot.value.companions
 
     fun currentKeyDeck(): List<CustomShortcutButton> =
         _snapshot.value.keyDeck.ifEmpty {
@@ -284,10 +336,11 @@ class BiometricVaultManager(
     private fun currentPayloadLocked(): VaultPayload {
         val s = _snapshot.value
         return VaultPayload(
-            version = 1,
+            version = 2,
             targets = s.targets,
             keyDeck = s.keyDeck,
             uiLanguage = s.uiLanguage,
+            companions = s.companions,
         )
     }
 
@@ -298,6 +351,7 @@ class BiometricVaultManager(
             keyDeck = payload.keyDeck.ifEmpty {
                 runCatching { defaultKeyDeckProvider() }.getOrDefault(emptyList())
             },
+            companions = payload.companions,
             uiLanguage = payload.uiLanguage,
         )
     }
@@ -305,9 +359,10 @@ class BiometricVaultManager(
     private fun loadPayloadLocked(): VaultPayload {
         if (!vaultFile.exists()) {
             return VaultPayload(
-                version = 1,
+                version = 2,
                 targets = emptyList(),
                 keyDeck = runCatching { defaultKeyDeckProvider() }.getOrDefault(emptyList()),
+                companions = emptyList(),
             )
         }
         val encrypted = vaultFile.readBytes()

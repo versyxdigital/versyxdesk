@@ -21,8 +21,8 @@ enum class MobileInputMode {
     DIRECT_TOUCH;
 
     fun displayLabel(): String = when (this) {
-        TRACKPAD -> "Trackpad"
-        DIRECT_TOUCH -> "Direct Touch"
+        TRACKPAD -> L10n.tr("mobile.input.trackpad", "Trackpad")
+        DIRECT_TOUCH -> L10n.tr("mobile.input.direct_touch", "Direct Touch")
     }
 }
 
@@ -37,16 +37,23 @@ data class AppUiPreferences(
     val lockOnBackground: Boolean = false,
     val disconnectOnLock: Boolean = true,
     val autoLockTimeoutMinutes: Int = 5,
-    val languageTag: String = "en",
+    val languageTag: String = "system",
     val floatingMouseXFraction: Float = 0.06f,
     val floatingMouseYFraction: Float = 0.68f,
     val menuHandleRightEdge: Boolean = true,
     val menuHandleYFraction: Float = 0.35f,
+    val activeKeymapProfileId: String? = null,
+    val keymapOverlayEnabled: Boolean = false,
+    val clipboardAutoSync: Boolean = true,
+    val hardwarePointerCapturePreferred: Boolean = true,
+    val controllerRumbleEnabled: Boolean = true,
+    val companionNotificationsEnabled: Boolean = true,
 )
 
 /**
  * Non-secret UI preferences persisted in Android Jetpack DataStore.
- * Strictly NEVER stores host passwords, access tokens, SSH keys, or backup passphrases.
+ * Strictly NEVER stores host passwords, access tokens, Companion device tokens, SSH keys,
+ * or backup passphrases.
  */
 class AppPreferencesStore(private val context: Context) {
 
@@ -66,6 +73,12 @@ class AppPreferencesStore(private val context: Context) {
         val FLOATING_MOUSE_Y = floatPreferencesKey("floating_mouse_y")
         val MENU_HANDLE_RIGHT = booleanPreferencesKey("menu_handle_right")
         val MENU_HANDLE_Y = floatPreferencesKey("menu_handle_y")
+        val ACTIVE_KEYMAP_PROFILE_ID = stringPreferencesKey("active_keymap_profile_id")
+        val KEYMAP_OVERLAY_ENABLED = booleanPreferencesKey("keymap_overlay_enabled")
+        val CLIPBOARD_AUTO_SYNC = booleanPreferencesKey("clipboard_auto_sync")
+        val HARDWARE_POINTER_CAPTURE = booleanPreferencesKey("hardware_pointer_capture")
+        val CONTROLLER_RUMBLE = booleanPreferencesKey("controller_rumble")
+        val COMPANION_NOTIFICATIONS = booleanPreferencesKey("companion_notifications")
     }
 
     val preferencesFlow: Flow<AppUiPreferences> = context.versyxPrefsDataStore.data.map { p ->
@@ -84,11 +97,17 @@ class AppPreferencesStore(private val context: Context) {
             lockOnBackground = p[Keys.LOCK_ON_BACKGROUND] ?: false,
             disconnectOnLock = p[Keys.DISCONNECT_ON_LOCK] ?: true,
             autoLockTimeoutMinutes = p[Keys.AUTO_LOCK_MINUTES] ?: 5,
-            languageTag = p[Keys.LANGUAGE_TAG] ?: "en",
+            languageTag = p[Keys.LANGUAGE_TAG] ?: "system",
             floatingMouseXFraction = (p[Keys.FLOATING_MOUSE_X] ?: 0.06f).coerceIn(0f, 0.9f),
             floatingMouseYFraction = (p[Keys.FLOATING_MOUSE_Y] ?: 0.68f).coerceIn(0.05f, 0.9f),
             menuHandleRightEdge = p[Keys.MENU_HANDLE_RIGHT] ?: true,
             menuHandleYFraction = (p[Keys.MENU_HANDLE_Y] ?: 0.35f).coerceIn(0.1f, 0.85f),
+            activeKeymapProfileId = p[Keys.ACTIVE_KEYMAP_PROFILE_ID]?.takeIf { it.isNotBlank() },
+            keymapOverlayEnabled = p[Keys.KEYMAP_OVERLAY_ENABLED] ?: false,
+            clipboardAutoSync = p[Keys.CLIPBOARD_AUTO_SYNC] ?: true,
+            hardwarePointerCapturePreferred = p[Keys.HARDWARE_POINTER_CAPTURE] ?: true,
+            controllerRumbleEnabled = p[Keys.CONTROLLER_RUMBLE] ?: true,
+            companionNotificationsEnabled = p[Keys.COMPANION_NOTIFICATIONS] ?: true,
         )
     }
 
@@ -146,5 +165,35 @@ class AppPreferencesStore(private val context: Context) {
             it[Keys.MENU_HANDLE_RIGHT] = rightEdge
             it[Keys.MENU_HANDLE_Y] = yFraction.coerceIn(0.1f, 0.85f)
         }
+    }
+
+    suspend fun setActiveKeymapProfileId(profileId: String?) {
+        context.versyxPrefsDataStore.edit {
+            if (profileId.isNullOrBlank()) {
+                it.remove(Keys.ACTIVE_KEYMAP_PROFILE_ID)
+            } else {
+                it[Keys.ACTIVE_KEYMAP_PROFILE_ID] = profileId
+            }
+        }
+    }
+
+    suspend fun setKeymapOverlayEnabled(enabled: Boolean) {
+        context.versyxPrefsDataStore.edit { it[Keys.KEYMAP_OVERLAY_ENABLED] = enabled }
+    }
+
+    suspend fun setClipboardAutoSync(enabled: Boolean) {
+        context.versyxPrefsDataStore.edit { it[Keys.CLIPBOARD_AUTO_SYNC] = enabled }
+    }
+
+    suspend fun setHardwarePointerCapturePreferred(enabled: Boolean) {
+        context.versyxPrefsDataStore.edit { it[Keys.HARDWARE_POINTER_CAPTURE] = enabled }
+    }
+
+    suspend fun setControllerRumbleEnabled(enabled: Boolean) {
+        context.versyxPrefsDataStore.edit { it[Keys.CONTROLLER_RUMBLE] = enabled }
+    }
+
+    suspend fun setCompanionNotificationsEnabled(enabled: Boolean) {
+        context.versyxPrefsDataStore.edit { it[Keys.COMPANION_NOTIFICATIONS] = enabled }
     }
 }

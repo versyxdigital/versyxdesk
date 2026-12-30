@@ -31,6 +31,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import digital.versyx.versyxdesk.core.L10n
 import digital.versyx.versyxdesk.ui.theme.VersyxColors
 import digital.versyx.versyxdesk.ui.theme.VersyxRadius
 import digital.versyx.versyxdesk.vault.VaultLockState
@@ -97,7 +98,11 @@ fun VaultLockScreen(
                     modifier = Modifier.size(40.dp),
                 )
                 Text(
-                    text = if (invalidated) "Hardware Key Invalidated" else "Security Vault Locked",
+                    text = if (invalidated) {
+                        L10n.string("mobile.vault.biometric_invalidated_recovery", "Hardware Key Invalidated")
+                    } else {
+                        L10n.string("mobile.vault.locked_title", "Security Vault Locked")
+                    },
                     style = MaterialTheme.typography.headlineSmall,
                     color = VersyxColors.TextPrimary,
                 )
@@ -154,7 +159,7 @@ fun VaultLockScreen(
                     ) {
                         Icon(Icons.Outlined.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Unlock with Biometrics")
+                        Text(L10n.string("mobile.vault.unlock_with_biometrics", "Unlock with Biometrics"))
                     }
                 }
             }

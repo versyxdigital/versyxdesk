@@ -6,6 +6,8 @@ import digital.versyx.versyxdesk.core.L10n
 import digital.versyx.versyxdesk.core.MobileCoreBridge
 import digital.versyx.versyxdesk.core.UniFfiMobileCoreBridge
 import digital.versyx.versyxdesk.discovery.NsdHostDiscovery
+import digital.versyx.versyxdesk.keymap.KeymapProfileStore
+import digital.versyx.versyxdesk.notifications.CompanionNotificationManager
 import digital.versyx.versyxdesk.vault.AndroidKeystoreCrypto
 import digital.versyx.versyxdesk.vault.BackupCoordinator
 import digital.versyx.versyxdesk.vault.BiometricVaultManager
@@ -20,6 +22,10 @@ class VersyxDeskApp : Application() {
     lateinit var backupCoordinator: BackupCoordinator
         private set
     lateinit var nsdHostDiscovery: NsdHostDiscovery
+        private set
+    lateinit var keymapProfileStore: KeymapProfileStore
+        private set
+    lateinit var companionNotificationManager: CompanionNotificationManager
         private set
 
     override fun onCreate() {
@@ -38,5 +44,7 @@ class VersyxDeskApp : Application() {
         )
         backupCoordinator = BackupCoordinator(coreBridge, vaultManager)
         nsdHostDiscovery = NsdHostDiscovery(this, coreBridge)
+        keymapProfileStore = KeymapProfileStore(filesDir, coreBridge)
+        companionNotificationManager = CompanionNotificationManager(this)
     }
 }

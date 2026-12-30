@@ -1,45 +1,85 @@
 import SwiftUI
 import VersyxDeskLogic
 
+private enum RootShellTab: Hashable {
+    case targets
+    case companion
+}
+
 @main
 struct VersyxDeskApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     private let coreBridge: UniFfiCoreBridge
+    private let shareInbox: ShareInboxService
+    private let notificationService: CompanionNotificationService
     @StateObject private var vault: VaultCoordinator
     @StateObject private var store: MissionControlStore
+    @StateObject private var l10n: LocalizationStore
+    @StateObject private var keymapStore: KeymapProfileStore
+    @StateObject private var companionStore: CompanionStore
+    @State private var selectedTab: RootShellTab = .targets
     @State private var activeSession: ActiveSessionLaunch?
+    @State private var showRootQRScanner: Bool = false
+    @State private var pendingScannedQrPayload: String?
 
     init() {
         let bridge = UniFfiCoreBridge()
         _ = bridge.initializeCore()
 
-        let resolvedLocale = bridge.resolveOsLocale(Locale.preferredLanguages.first ?? "en")
-        L10n.shared.configure(
-            localeBcp47: resolvedLocale,
-            lookup: { locale, key in bridge.translate(localeBcp47: locale, key: key) },
-            formatLookup: { locale, key, args in bridge.translateFormatted(localeBcp47: locale, key: key, args: args) }
-        )
-
         let keychain = KeychainVaultStore()
         let biometrics = BiometricAuthService()
-        let storage = CatalogFileStorage()
+        let catalogStorage = CatalogFileStorage()
+        let keymapStorage = KeymapFileStorage()
+        let shareSvc = ShareInboxService()
+        shareSvc.pruneStaleBatches()
+
+        let notifSvc = CompanionNotificationService()
+        notifSvc.configureCategories()
+
         let vaultCoord = VaultCoordinator(keychain: keychain, biometricAuth: biometrics, coreBridge: bridge)
-        let mcStore = MissionControlStore(catalogStorage: storage, coreBridge: bridge, vault: vaultCoord)
+        let mcStore = MissionControlStore(catalogStorage: catalogStorage, coreBridge: bridge, vault: vaultCoord)
+        let locStore = LocalizationStore(coreBridge: bridge, initialSavedLanguage: mcStore.uiLanguageBcp47)
+        let kmStore = KeymapProfileStore(storage: keymapStorage, coreBridge: bridge)
+        let compStore = CompanionStore(coreBridge: bridge, vault: vaultCoord, initialCompanions: mcStore.companions)
 
         self.coreBridge = bridge
+        self.shareInbox = shareSvc
+        self.notificationService = notifSvc
         _vault = StateObject(wrappedValue: vaultCoord)
         _store = StateObject(wrappedValue: mcStore)
+        _l10n = StateObject(wrappedValue: locStore)
+        _keymapStore = StateObject(wrappedValue: kmStore)
+        _companionStore = StateObject(wrappedValue: compStore)
     }
 
     var body: some Scene {
         WindowGroup {
             ZStack {
-                MissionControlView(
-                    store: store,
-                    coreBridge: coreBridge,
-                    activeSession: $activeSession
-                )
+                TabView(selection: $selectedTab) {
+                    MissionControlView(
+                        store: store,
+                        coreBridge: coreBridge,
+                        activeSession: $activeSession,
+                        shareInbox: shareInbox,
+                        onOpenQRScanner: { showRootQRScanner = true }
+                    )
+                    .tabItem {
+                        Label(l10n.tr(.navMissionControl, fallback: "Targets"), systemImage: "desktopcomputer")
+                    }
+                    .tag(RootShellTab.targets)
+
+                    CompanionHomeView(
+                        companionStore: companionStore,
+                        missionStore: store,
+                        onScanQR: { showRootQRScanner = true }
+                    )
+                    .tabItem {
+                        Label(l10n.tr(.navCompanion, fallback: "AI Co-Pilot"), systemImage: "sparkles")
+                    }
+                    .badge(companionStore.pendingApprovalCount)
+                    .tag(RootShellTab.companion)
+                }
                 .allowsHitTesting(activeSession == nil && !vault.isLocked && !vault.isAppPrivacyVeilActive)
 
                 // Render RemoteSessionView inside the root ZStack (NOT .fullScreenCover) so
@@ -49,9 +89,14 @@ struct VersyxDeskApp: App {
                     RemoteSessionView(
                         spec: launch.spec,
                         coreBridge: coreBridge,
+                        keymapStore: keymapStore,
+                        shareInbox: shareInbox,
                         keyDeck: store.effectiveKeyDeck,
                         initialTouchMode: store.preferredTouchMode,
                         naturalScrolling: store.naturalScrolling,
+                        autoSyncClipboard: store.autoSyncClipboard,
+                        controllerFallbackToKeymap: store.controllerFallbackToKeymap,
+                        pendingShareBatchId: $store.pendingShareBatchId,
                         onDismiss: {
                             activeSession = nil
                         }
@@ -72,23 +117,95 @@ struct VersyxDeskApp: App {
                     .zIndex(100)
                 }
             }
+            .environmentObject(l10n)
+            .environmentObject(vault)
             .preferredColorScheme(.dark)
             .tint(VersyxTheme.textPrimary)
-            .onAppear {
-                vault.onVaultLockedDisconnectRequested = {
-                    activeSession = nil
+            .sheet(isPresented: $showRootQRScanner, onDismiss: {
+                if let payload = pendingScannedQrPayload {
+                    pendingScannedQrPayload = nil
+                    _ = store.handleIncomingPairingString(payload)
                 }
+            }) {
+                QRScannerSheet { payload in
+                    pendingScannedQrPayload = payload
+                }
+                .overlay {
+                    if vault.isLocked || vault.isAppPrivacyVeilActive {
+                        VaultLockOverlayView(vault: vault, showUnlockPrompt: false)
+                    }
+                }
+            }
+            .onAppear {
+                wireCallbacks()
+                scanShareInboxIfReady()
             }
             .onOpenURL { url in
                 guard url.scheme?.lowercased() == "versyxdesk" else { return }
-                _ = store.handleIncomingPairingString(url.absoluteString)
+                _ = store.handleIncomingUrl(url)
             }
             .onChange(of: scenePhase) { _, newPhase in
                 vault.handleScenePhase(
                     active: newPhase == .active,
                     background: newPhase == .background
                 )
+                if newPhase == .active {
+                    scanShareInboxIfReady()
+                }
             }
+            .onChange(of: vault.isLocked) { _, locked in
+                if locked {
+                    showRootQRScanner = false
+                    pendingScannedQrPayload = nil
+                }
+            }
+        }
+    }
+
+    private func scanShareInboxIfReady() {
+        shareInbox.pruneStaleBatches()
+        guard store.pendingShareBatchId == nil else { return }
+        if let latest = shareInbox.listPendingBatchIds().first {
+            store.pendingShareBatchId = latest
+        }
+    }
+
+    private func wireCallbacks() {
+        vault.onVaultLockedDisconnectRequested = {
+            activeSession = nil
+        }
+        vault.onVaultLockedCompanionWipeRequested = {
+            companionStore.handleLocalVaultLocked()
+            notificationService.clearDeliveredNotifications()
+        }
+        store.onCompanionPairingReceived = { draft in
+            companionStore.receivePairingDraft(draft)
+            selectedTab = .companion
+        }
+        store.onLanguageChanged = { saved in
+            l10n.applyLanguageSelection(saved)
+        }
+        companionStore.onCompanionsChanged = { updated in
+            store.updateCompanions(updated)
+        }
+        companionStore.onNewPendingApproval = { approval in
+            let title = l10n.tr(.companionNotifApprovalTitle, fallback: "AI Approval Required")
+            Task {
+                if await notificationService.requestAuthorizationIfNeeded() {
+                    notificationService.postApprovalAlert(approval: approval, title: title)
+                }
+            }
+        }
+        companionStore.onNewWatcherAlert = { alert in
+            let title = l10n.tr(.companionNotifWatcherTitle, fallback: "Region Watcher Alert")
+            Task {
+                if await notificationService.requestAuthorizationIfNeeded() {
+                    notificationService.postWatcherAlert(alert: alert, title: title)
+                }
+            }
+        }
+        notificationService.onNotificationTapped = {
+            selectedTab = .companion
         }
     }
 }

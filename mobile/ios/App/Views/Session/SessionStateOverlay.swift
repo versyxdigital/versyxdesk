@@ -1,11 +1,13 @@
 import SwiftUI
 import VersyxDeskLogic
 
-/// Translucent monochrome lifecycle HUD for `Connecting`, Knock-to-Connect `ApprovalPending`,
-/// exponential-backoff `Reconnecting`, and `Disconnected` (with distinct TLS cert pin mismatch UX).
+/// Translucent monochrome lifecycle HUD for `Connecting`, Knock-to-Connect `ApprovalPending`
+/// (with live 1-second countdown), exponential-backoff `Reconnecting`, and `Disconnected`
+/// (with distinct TLS cert pin mismatch UX).
 struct SessionStateOverlay: View {
     let host: SavedHostMetadata
     let state: SessionStateModel
+    let knockRemainingSeconds: Int?
     let isTlsPinMismatch: Bool
     let onRetryNow: () -> Void
     let onClose: () -> Void
@@ -31,13 +33,17 @@ struct SessionStateOverlay: View {
                         .buttonStyle(VersyxChromeButtonStyle(variant: .secondary))
 
                 case .approvalPending(let timeoutSecs):
+                    let secs = knockRemainingSeconds ?? Int(timeoutSecs)
                     Image(systemName: "hand.raised.fill")
                         .font(.system(size: 26))
                         .foregroundStyle(VersyxTheme.warningAmber)
                     Text("Awaiting Host Approval")
                         .font(VersyxTheme.ui(15, weight: .semibold))
                         .foregroundStyle(VersyxTheme.textPrimary)
-                    Text("Knock to Connect is enabled on \(host.name). Approve this connection on the Windows Host Card (timeout \(timeoutSecs)s).")
+                    Text("\(secs)s")
+                        .font(VersyxTheme.mono(22, weight: .semibold))
+                        .foregroundStyle(VersyxTheme.warningAmber)
+                    Text("Knock to Connect is enabled on \(host.name). Approve this connection on the Windows Host Card.")
                         .font(VersyxTheme.ui(12, weight: .regular))
                         .foregroundStyle(VersyxTheme.textSecondary)
                         .multilineTextAlignment(.center)

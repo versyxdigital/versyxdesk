@@ -290,10 +290,83 @@ public struct HostConnectionSpec: Equatable, Sendable, CustomStringConvertible, 
     }
 }
 
+/// Non-secret metadata for a paired Mobile AI Co-Pilot Companion Bridge desktop/server.
+/// The Companion device token and optional SSH tunnel secrets live strictly in iOS Keychain
+/// under `"companion.<id>"` (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, non-sync) and are
+/// NEVER exported inside `.vxdbackup` archives.
+public struct SavedCompanionMetadata: Identifiable, Codable, Hashable, Sendable {
+    public var id: String
+    public var name: String
+    public var host: String
+    public var port: UInt16
+    public var pinnedCertSha256: String
+    public var deviceLabel: String?
+    public var sshTunnel: SshTunnelMetadata?
+    public var createdAt: String
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        name: String,
+        host: String,
+        port: UInt16 = 4686,
+        pinnedCertSha256: String,
+        deviceLabel: String? = nil,
+        sshTunnel: SshTunnelMetadata? = nil,
+        createdAt: String = ISO8601DateFormatter().string(from: Date())
+    ) {
+        self.id = id
+        self.name = name
+        self.host = host
+        self.port = port == 0 ? 4686 : port
+        self.pinnedCertSha256 = pinnedCertSha256
+        self.deviceLabel = deviceLabel
+        self.sshTunnel = sshTunnel
+        self.createdAt = createdAt
+    }
+
+    public var endpointDisplay: String {
+        "\(host):\(port)"
+    }
+}
+
+/// Strictly Keychain-resident secrets for a paired Mobile AI Co-Pilot Companion Bridge.
+/// Always redacted in `description` / `debugDescription`.
+public struct SavedCompanionSecrets: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    public var deviceToken: String
+    public var sshPassword: String?
+    public var sshPrivateKeyPem: String?
+    public var sshKeyPassphrase: String?
+
+    public init(
+        deviceToken: String,
+        sshPassword: String? = nil,
+        sshPrivateKeyPem: String? = nil,
+        sshKeyPassphrase: String? = nil
+    ) {
+        self.deviceToken = deviceToken
+        self.sshPassword = sshPassword?.isEmpty == true ? nil : sshPassword
+        self.sshPrivateKeyPem = sshPrivateKeyPem?.isEmpty == true ? nil : sshPrivateKeyPem
+        self.sshKeyPassphrase = sshKeyPassphrase?.isEmpty == true ? nil : sshKeyPassphrase
+    }
+
+    public mutating func scrub() {
+        deviceToken = ""
+        sshPassword = nil
+        sshPrivateKeyPem = nil
+        sshKeyPassphrase = nil
+    }
+
+    public var description: String { debugDescription }
+    public var debugDescription: String {
+        "SavedCompanionSecrets(deviceToken: [REDACTED], sshPassword: \(sshPassword == nil ? "nil" : "[REDACTED]"), sshPrivateKeyPem: \(sshPrivateKeyPem == nil ? "nil" : "[REDACTED]"), sshKeyPassphrase: \(sshKeyPassphrase == nil ? "nil" : "[REDACTED]"))"
+    }
+}
+
 /// Global non-secret catalog persisted on disk alongside Keychain-resident secrets.
 public struct MobileCatalogDocument: Codable, Equatable, Sendable {
     public var schemaVersion: Int
     public var hosts: [SavedHostMetadata]
+    public var companions: [SavedCompanionMetadata]
     public var customKeyDeck: [ShortcutButtonModel]
     public var uiLanguageBcp47: String?
     public var groupByTag: Bool
@@ -302,10 +375,13 @@ public struct MobileCatalogDocument: Codable, Equatable, Sendable {
     public var disconnectOnVaultLock: Bool
     public var preferredTouchMode: TouchInputMode
     public var naturalScrolling: Bool
+    public var autoSyncClipboard: Bool
+    public var controllerFallbackToKeymap: Bool
 
     public init(
-        schemaVersion: Int = 1,
+        schemaVersion: Int = 2,
         hosts: [SavedHostMetadata] = [],
+        companions: [SavedCompanionMetadata] = [],
         customKeyDeck: [ShortcutButtonModel] = [],
         uiLanguageBcp47: String? = nil,
         groupByTag: Bool = false,
@@ -313,10 +389,13 @@ public struct MobileCatalogDocument: Codable, Equatable, Sendable {
         vaultIdleTimeoutSeconds: Int = 300,
         disconnectOnVaultLock: Bool = false,
         preferredTouchMode: TouchInputMode = .trackpad,
-        naturalScrolling: Bool = true
+        naturalScrolling: Bool = true,
+        autoSyncClipboard: Bool = false,
+        controllerFallbackToKeymap: Bool = true
     ) {
         self.schemaVersion = schemaVersion
         self.hosts = hosts
+        self.companions = companions
         self.customKeyDeck = customKeyDeck
         self.uiLanguageBcp47 = uiLanguageBcp47
         self.groupByTag = groupByTag
@@ -325,6 +404,25 @@ public struct MobileCatalogDocument: Codable, Equatable, Sendable {
         self.disconnectOnVaultLock = disconnectOnVaultLock
         self.preferredTouchMode = preferredTouchMode
         self.naturalScrolling = naturalScrolling
+        self.autoSyncClipboard = autoSyncClipboard
+        self.controllerFallbackToKeymap = controllerFallbackToKeymap
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        self.hosts = try c.decodeIfPresent([SavedHostMetadata].self, forKey: .hosts) ?? []
+        self.companions = try c.decodeIfPresent([SavedCompanionMetadata].self, forKey: .companions) ?? []
+        self.customKeyDeck = try c.decodeIfPresent([ShortcutButtonModel].self, forKey: .customKeyDeck) ?? []
+        self.uiLanguageBcp47 = try c.decodeIfPresent(String.self, forKey: .uiLanguageBcp47)
+        self.groupByTag = try c.decodeIfPresent(Bool.self, forKey: .groupByTag) ?? false
+        self.vaultBiometricLockEnabled = try c.decodeIfPresent(Bool.self, forKey: .vaultBiometricLockEnabled) ?? false
+        self.vaultIdleTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .vaultIdleTimeoutSeconds) ?? 300
+        self.disconnectOnVaultLock = try c.decodeIfPresent(Bool.self, forKey: .disconnectOnVaultLock) ?? false
+        self.preferredTouchMode = try c.decodeIfPresent(TouchInputMode.self, forKey: .preferredTouchMode) ?? .trackpad
+        self.naturalScrolling = try c.decodeIfPresent(Bool.self, forKey: .naturalScrolling) ?? true
+        self.autoSyncClipboard = try c.decodeIfPresent(Bool.self, forKey: .autoSyncClipboard) ?? false
+        self.controllerFallbackToKeymap = try c.decodeIfPresent(Bool.self, forKey: .controllerFallbackToKeymap) ?? true
     }
 }
 

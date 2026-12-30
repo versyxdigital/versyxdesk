@@ -94,4 +94,10 @@ object VersyxMonoStyles {
         fontSize = 11.sp,
         lineHeight = 14.sp,
     )
+    val Terminal = TextStyle(
+        fontFamily = GeistMonoFontFamily,
+        fontWeight = FontWeight.Normal,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+    )
 }

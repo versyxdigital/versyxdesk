@@ -18,6 +18,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import digital.versyx.versyxdesk.core.ActiveTransport
+import digital.versyx.versyxdesk.core.TokenRoleKind
 import digital.versyx.versyxdesk.ui.theme.VersyxColors
 import digital.versyx.versyxdesk.ui.theme.VersyxMonoStyles
 import digital.versyx.versyxdesk.ui.theme.VersyxRadius
@@ -37,6 +38,7 @@ fun SessionTelemetryHud(
     val fpsText = "${state.telemetry.fps.toInt().coerceAtLeast(0)} fps"
     val rttText = state.telemetry.rttMs?.let { "${it}ms" } ?: "--ms"
     val codecLabel = state.videoStatus.activeCodec.badgeLabel()
+    val scopedRole = state.capabilities?.tokenRole?.takeIf { it != TokenRoleKind.OWNER }
 
     Surface(
         shape = RoundedCornerShape(VersyxRadius.Control),
@@ -69,10 +71,33 @@ fun SessionTelemetryHud(
             Text("·", style = VersyxMonoStyles.Telemetry, color = VersyxColors.TextDisabled)
             Text(text = bitrateText, style = VersyxMonoStyles.Telemetry, color = VersyxColors.TextMuted)
 
+            if (state.privacyCurtainActive) {
+                Text("·", style = VersyxMonoStyles.Telemetry, color = VersyxColors.TextDisabled)
+                Text("CURTAIN", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.AccentInfo)
+            }
+            if (state.connectedControllers.isNotEmpty()) {
+                Text("·", style = VersyxMonoStyles.Telemetry, color = VersyxColors.TextDisabled)
+                Text("PAD×${state.connectedControllers.size}", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.AccentLive)
+            }
+            if (state.stylusActive) {
+                Text("·", style = VersyxMonoStyles.Telemetry, color = VersyxColors.TextDisabled)
+                Text("PEN", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.AccentInfo)
+            }
+            if (state.pointerCaptured) {
+                Text("·", style = VersyxMonoStyles.Telemetry, color = VersyxColors.TextDisabled)
+                Text("LOCKED (Ctrl+Alt+G)", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.AccentLive)
+            }
             if (!state.inputAllowed) {
                 Text("·", style = VersyxMonoStyles.Telemetry, color = VersyxColors.TextDisabled)
                 Text(
                     text = "VIEW-ONLY",
+                    style = VersyxMonoStyles.MicroBadge,
+                    color = VersyxColors.AccentWarning,
+                )
+            } else if (scopedRole != null) {
+                Text("·", style = VersyxMonoStyles.Telemetry, color = VersyxColors.TextDisabled)
+                Text(
+                    text = scopedRole.displayLabel().uppercase(),
                     style = VersyxMonoStyles.MicroBadge,
                     color = VersyxColors.AccentWarning,
                 )

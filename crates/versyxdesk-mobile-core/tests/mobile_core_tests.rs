@@ -10,12 +10,16 @@ use versyxdesk_core::desktop::audio::{
     AUDIO_FRAME_INTERLEAVED_SAMPLES, AUDIO_SAMPLE_RATE, NativeAudioEncoder,
 };
 use versyxdesk_core::desktop::direct_vnc::vnc_auth_encrypt_challenge;
+use versyxdesk_core::desktop::clipboard_image::encode_rgba_to_clipboard_png;
 use versyxdesk_core::desktop::keysyms::{resolve_keysym, text_to_key_events};
 use versyxdesk_core::desktop::native_proto::{
-    ActiveVideoCodec, AudioCodec, AuthResultPayload, CursorBitmapEncoding, GamepadDriverState,
-    GamepadStatusKind, GamepadStatusPayload, NativeAudioFrame, NativeCursorShapeUpdate,
-    NativeFrameUpdate, NativeMessage, NativeVideoFrame, ServerHelloPayload, StandardCursorKind,
-    VideoCodecStatusPayload, build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+    ActiveVideoCodec, AnnotationEventPayload, AudioCodec, AuthResultPayload, CursorBitmapEncoding,
+    FILE_CHUNK_SIZE, FileBrowserOp, FileBrowserResponsePayload, FileChunkPayload,
+    FileTransferDirection, FileTransferEventPayload, FileTransferPhase, GamepadDriverState,
+    GamepadStatusKind, GamepadStatusPayload, IncrementalSha256, MAX_CHUNKED_FILE_BYTES,
+    NativeAudioFrame, NativeCursorShapeUpdate, NativeFrameUpdate, NativeMessage, NativeVideoFrame,
+    RemoteWalkFileEntry, ServerHelloPayload, StandardCursorKind, VideoCodecStatusPayload,
+    build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
     encode_dirty_tile_from_rgba, load_or_generate_host_cert, read_native_message,
     read_native_message_with_limit, verify_client_auth_hmac, write_native_message,
 };
@@ -30,26 +34,30 @@ use versyxdesk_core::store::backup::{
 use versyxdesk_core::store::config::{ConfigStore, UpsertHostInput};
 use versyxdesk_core::types::{HostProtocol, KeyDeckEntry, NewlineMode, SshAuthMethod, SshTunnelConfig};
 use versyxdesk_mobile_core::{
-    MobileActiveTransport, MobileActiveVideoCodec, MobileAnnotationStatus, MobileAudioPacket,
-    MobileAudioStatus, MobileBackupExportRequest, MobileBackupPreview,
-    MobileCompanionClient, MobileCompanionConfig, MobileCompanionObserver,
-    MobileCompanionPairingUri, MobileCursorShape, MobileDesktopSession, MobileDisplayModeResponse,
-    MobileError, MobileFileTransferAck, MobileGamepadReport, MobileGamepadStatus,
-    MobileGamepadStatusKind, MobileHdrToneMap, MobileHostConfig, MobileHostReachabilityState,
-    MobileKeyValueArg, MobileMonitorInfo, MobileOpusDecoder, MobilePairingUri,
-    MobilePrivacyCurtainStatus, MobileProtocol, MobileRdpSecurity, MobileReachabilityTarget,
-    MobileRgbaFrame, MobileSessionCapabilities, MobileSessionObserver, MobileSessionState,
-    MobileShellEvent, MobileShortcutButton, MobileSshAuthMethod, MobileSshTunnelConfig,
-    MobileSupportChatMessage, MobileTelemetry, MobileTerminalEmulator, MobileTileOverlay,
-    MobileTokenRole, MobileTouchContact, MobileTouchPhase, MobileTransportMode, MobileVersyxUri,
-    MobileVideoCodecConfig, MobileVideoCodecMode, MobileVideoCodecStatus, MobileVideoFrame,
-    MobileViewportScaleMode, apply_pinch_zoom, compute_keyboard_safe_pan, compute_pinch_zoom_pan,
-    compute_viewport_layout, create_encrypted_backup_archive, decrypt_backup_archive,
-    decrypt_backup_preview, default_mobile_key_deck, encode_terminal_keystroke,
-    i18n_resolve_os_locale, i18n_supported_locales, i18n_system_default_label, i18n_t, i18n_t_fmt,
-    i18n_t_plural, init_mobile_core, mobile_core_version, normalize_cert_fingerprint,
-    parse_annex_b_access_unit, parse_companion_pairing_uri, parse_host_pairing_uri,
-    parse_versyx_uri, probe_hosts_reachability, send_wake_on_lan, validate_key_deck_entry,
+    KEYMAP_SCHEMA_VERSION, MAX_KEYMAP_CONTROLS, MAX_KEYMAP_JSON_BYTES, MobileActiveTransport,
+    MobileActiveVideoCodec, MobileAnnotationPoint, MobileAnnotationStatus, MobileAudioPacket,
+    MobileAudioStatus, MobileBackupExportRequest, MobileBackupPreview, MobileCompanionClient,
+    MobileCompanionConfig, MobileCompanionObserver, MobileCompanionPairingUri, MobileCursorShape,
+    MobileDesktopSession, MobileDisplayModeResponse, MobileError, MobileFileTransferAck,
+    MobileFileTransferObserver, MobileGamepadReport, MobileGamepadStatus, MobileGamepadStatusKind,
+    MobileHdrToneMap, MobileHostConfig, MobileHostReachabilityState, MobileKeyValueArg,
+    MobileKeymapAction, MobileKeymapButtonShape, MobileKeymapControl, MobileKeymapControlKind,
+    MobileKeymapProfile, MobileKeymapRadialSlice, MobileMonitorInfo, MobileOpusDecoder,
+    MobilePairingUri, MobilePrivacyCurtainStatus, MobileProtocol, MobileRdpSecurity,
+    MobileReachabilityTarget, MobileRgbaFrame, MobileSessionCapabilities, MobileSessionObserver,
+    MobileSessionState, MobileShellEvent, MobileShortcutButton, MobileSshAuthMethod,
+    MobileSshTunnelConfig, MobileSupportChatMessage, MobileTelemetry, MobileTerminalEmulator,
+    MobileTileOverlay, MobileTokenRole, MobileTouchContact, MobileTouchPhase, MobileTransportMode,
+    MobileVersyxUri, MobileVideoCodecConfig, MobileVideoCodecMode, MobileVideoCodecStatus,
+    MobileVideoFrame, MobileViewportScaleMode, apply_pinch_zoom, compute_keyboard_safe_pan,
+    compute_pinch_zoom_pan, compute_viewport_layout, create_encrypted_backup_archive,
+    decrypt_backup_archive, decrypt_backup_preview, default_keymap_presets,
+    default_mobile_key_deck, encode_terminal_keystroke, export_keymap_profile_json,
+    hash_clipboard_image_rgba_sha256, i18n_resolve_os_locale, i18n_supported_locales,
+    i18n_system_default_label, i18n_t, i18n_t_fmt, i18n_t_plural, import_keymap_profile_json,
+    init_mobile_core, mobile_core_version, normalize_cert_fingerprint, parse_annex_b_access_unit,
+    parse_companion_pairing_uri, parse_host_pairing_uri, parse_versyx_uri,
+    probe_hosts_reachability, send_wake_on_lan, validate_key_deck_entry, validate_keymap_profile,
     viewport_point_to_desktop,
 };
 
@@ -1971,4 +1979,1053 @@ async fn mobile_probe_hosts_reachability_loopback() {
 
     let bastion = results.iter().find(|r| r.host_id == "live-bastion").unwrap();
     assert_eq!(bastion.state, MobileHostReachabilityState::Online);
+}
+
+// ============================================================================
+// Milestone 27 Phase 1 Tests (Keymap Profiles, Chunked Resumable Transfers,
+// File Browser CRUD/WalkFolder, StrokeSegment Annotations, Clipboard RGBA
+// Hash & 76 Mobile i18n Keys Across All 12 Locales)
+// ============================================================================
+
+#[test]
+fn mobile_keymap_presets_validation_and_json_roundtrip() {
+    let presets = default_keymap_presets();
+    assert_eq!(presets.len(), 3);
+    let ids: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+    assert!(ids.contains(&"preset-fps-shooter"));
+    assert!(ids.contains(&"preset-action-rpg"));
+    assert!(ids.contains(&"preset-3d-cad"));
+
+    for preset in &presets {
+        let validated = validate_keymap_profile(preset.clone()).expect("preset must validate");
+        let exported =
+            export_keymap_profile_json(validated.clone()).expect("preset export must succeed");
+        let imported =
+            import_keymap_profile_json(exported).expect("preset re-import must succeed");
+        assert_eq!(imported, validated);
+    }
+
+    // Normalization: key canonicalization, geometry clamping, and 0xF7FF gamepad mask enforcement
+    let custom = MobileKeymapProfile {
+        schema_version: KEYMAP_SCHEMA_VERSION,
+        id: "my-custom-game".into(),
+        name: "  Custom Game  ".into(),
+        description: None,
+        host_id: Some("studio-pc".into()),
+        controls: vec![
+            MobileKeymapControl {
+                id: "btn-chord".into(),
+                x: 1.8,
+                y: -0.2,
+                size: 0.99,
+                opacity: 0.01,
+                kind: MobileKeymapControlKind::KeyButton {
+                    label: "Undo".into(),
+                    shape: MobileKeymapButtonShape::Pill,
+                    action: MobileKeymapAction::KeyChord {
+                        keys: vec!["Ctrl".into(), "ctrl".into(), "Z".into()],
+                    },
+                    toggle_hold: false,
+                },
+            },
+            MobileKeymapControl {
+                id: "btn-gp".into(),
+                x: 0.5,
+                y: 0.5,
+                size: 0.1,
+                opacity: 0.8,
+                kind: MobileKeymapControlKind::KeyButton {
+                    label: "A".into(),
+                    shape: MobileKeymapButtonShape::Circle,
+                    action: MobileKeymapAction::GamepadButton {
+                        button_mask: 0x1800, // bit 0x0800 reserved must be masked out
+                    },
+                    toggle_hold: false,
+                },
+            },
+        ],
+        updated_at: "2026-12-30T00:00:00Z".into(),
+    };
+    let clean = validate_keymap_profile(custom).expect("custom profile normalizes");
+    assert_eq!(clean.name, "Custom Game");
+    assert_eq!(clean.controls[0].x, 1.0);
+    assert_eq!(clean.controls[0].y, 0.0);
+    assert_eq!(clean.controls[0].size, 0.50);
+    assert_eq!(clean.controls[0].opacity, 0.15);
+    assert_eq!(
+        clean.controls[0].kind,
+        MobileKeymapControlKind::KeyButton {
+            label: "Undo".into(),
+            shape: MobileKeymapButtonShape::Pill,
+            action: MobileKeymapAction::KeyChord {
+                keys: vec!["ctrl".into(), "z".into()],
+            },
+            toggle_hold: false,
+        }
+    );
+    assert_eq!(
+        clean.controls[1].kind,
+        MobileKeymapControlKind::KeyButton {
+            label: "A".into(),
+            shape: MobileKeymapButtonShape::Circle,
+            action: MobileKeymapAction::GamepadButton {
+                button_mask: 0x1000,
+            },
+            toggle_hold: false,
+        }
+    );
+
+    // Rejections: bad schema version, NaN, duplicate ID, unknown key, invalid radial slice count, >48 controls, >256 KiB JSON
+    let mut bad_ver = presets[0].clone();
+    bad_ver.schema_version = 99;
+    assert!(matches!(
+        validate_keymap_profile(bad_ver),
+        Err(MobileError::InvalidArgument { .. })
+    ));
+
+    let mut nan_ctrl = presets[0].clone();
+    nan_ctrl.controls[0].x = f32::NAN;
+    assert!(matches!(
+        validate_keymap_profile(nan_ctrl),
+        Err(MobileError::InvalidArgument { .. })
+    ));
+
+    let mut dup_id = presets[0].clone();
+    dup_id.controls[1].id = dup_id.controls[0].id.clone();
+    assert!(matches!(
+        validate_keymap_profile(dup_id),
+        Err(MobileError::InvalidArgument { .. })
+    ));
+
+    let bad_radial = MobileKeymapProfile {
+        schema_version: KEYMAP_SCHEMA_VERSION,
+        id: "bad-radial".into(),
+        name: "Bad Radial".into(),
+        description: None,
+        host_id: None,
+        controls: vec![MobileKeymapControl {
+            id: "r1".into(),
+            x: 0.5,
+            y: 0.5,
+            size: 0.12,
+            opacity: 0.7,
+            kind: MobileKeymapControlKind::RadialMenu {
+                label: "Wheel".into(),
+                slices: vec![MobileKeymapRadialSlice {
+                    label: "OnlyOne".into(),
+                    action: MobileKeymapAction::KeyChord {
+                        keys: vec!["1".into()],
+                    },
+                }],
+            },
+        }],
+        updated_at: "2026-12-30T00:00:00Z".into(),
+    };
+    assert!(matches!(
+        validate_keymap_profile(bad_radial),
+        Err(MobileError::InvalidArgument { .. })
+    ));
+
+    let too_many_controls = MobileKeymapProfile {
+        schema_version: KEYMAP_SCHEMA_VERSION,
+        id: "too-many".into(),
+        name: "Too Many".into(),
+        description: None,
+        host_id: None,
+        controls: (0..=MAX_KEYMAP_CONTROLS)
+            .map(|i| MobileKeymapControl {
+                id: format!("c-{i}"),
+                x: 0.5,
+                y: 0.5,
+                size: 0.08,
+                opacity: 0.7,
+                kind: MobileKeymapControlKind::KeyButton {
+                    label: "A".into(),
+                    shape: MobileKeymapButtonShape::Circle,
+                    action: MobileKeymapAction::KeyChord {
+                        keys: vec!["a".into()],
+                    },
+                    toggle_hold: false,
+                },
+            })
+            .collect(),
+        updated_at: "2026-12-30T00:00:00Z".into(),
+    };
+    assert!(matches!(
+        validate_keymap_profile(too_many_controls),
+        Err(MobileError::InvalidArgument { .. })
+    ));
+
+    let huge_json = " ".repeat(MAX_KEYMAP_JSON_BYTES + 1);
+    assert!(matches!(
+        import_keymap_profile_json(huge_json),
+        Err(MobileError::InvalidArgument { .. })
+    ));
+}
+
+#[test]
+fn mobile_clipboard_image_rgba_sha256_echo_suppression() {
+    let mut rgba = vec![0u8; 4 * 4 * 4];
+    for (i, b) in rgba.iter_mut().enumerate() {
+        *b = ((i * 37) % 251) as u8;
+    }
+    let img = encode_rgba_to_clipboard_png(4, 4, &rgba).expect("encode test PNG");
+    let hash1 =
+        hash_clipboard_image_rgba_sha256(img.png_bytes.clone()).expect("hash valid PNG");
+    assert_eq!(hash1.len(), 64);
+    assert!(hash1.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    // Same RGBA pixels re-encoded with identical helper produce exact deterministic digest
+    let img2 = encode_rgba_to_clipboard_png(4, 4, &rgba).expect("re-encode test PNG");
+    let hash2 = hash_clipboard_image_rgba_sha256(img2.png_bytes).expect("hash second PNG");
+    assert_eq!(hash1, hash2);
+
+    // Invalid / truncated PNG fails cleanly with InvalidArgument
+    assert!(matches!(
+        hash_clipboard_image_rgba_sha256(vec![1, 2, 3, 4]),
+        Err(MobileError::InvalidArgument { .. })
+    ));
+}
+
+#[test]
+fn mobile_i18n_76_mobile_keys_across_all_12_locales() {
+    const PLAIN_KEYS: &[&str] = &[
+        "mobile.nav.mission_control",
+        "mobile.nav.companion",
+        "mobile.nav.settings",
+        "mobile.nav.language",
+        "mobile.nav.language_picker_title",
+        "mobile.input.trackpad",
+        "mobile.input.direct_touch",
+        "mobile.input.virtual_mouse",
+        "mobile.input.keyboard",
+        "mobile.input.mode_input",
+        "mobile.input.mode_shortcuts",
+        "mobile.input.mode_pc_keys",
+        "mobile.input.mouse_lmb",
+        "mobile.input.mouse_mmb",
+        "mobile.input.mouse_rmb",
+        "mobile.input.drag_lock",
+        "mobile.input.drag_lock_active",
+        "mobile.input.scroll_strip",
+        "mobile.input.view_only_banner",
+        "mobile.input.pointer_captured",
+        "mobile.input.pointer_release_hint",
+        "mobile.keymap.title",
+        "mobile.keymap.edit_layout",
+        "mobile.keymap.done_editing",
+        "mobile.keymap.profiles",
+        "mobile.keymap.new_profile",
+        "mobile.keymap.import_profile",
+        "mobile.keymap.export_profile",
+        "mobile.keymap.add_control",
+        "mobile.keymap.delete_control",
+        "mobile.keymap.control_wasd",
+        "mobile.keymap.control_analog_stick",
+        "mobile.keymap.control_dpad",
+        "mobile.keymap.control_key_button",
+        "mobile.keymap.control_radial_menu",
+        "mobile.keymap.control_touch_look",
+        "mobile.keymap.prop_opacity",
+        "mobile.keymap.prop_size",
+        "mobile.keymap.prop_sensitivity",
+        "mobile.keymap.prop_invert_y",
+        "mobile.keymap.prop_label",
+        "mobile.peripherals.stylus_connected",
+        "mobile.session.scale_fit",
+        "mobile.session.scale_fill",
+        "mobile.session.monitors",
+        "mobile.session.match_mobile_display",
+        "mobile.session.clipboard_sync",
+        "mobile.session.clipboard_send_photo",
+        "mobile.session.files_and_browser",
+        "mobile.session.upload_from_device",
+        "mobile.session.remote_shell",
+        "mobile.session.annotations_and_chat",
+        "mobile.session.low_bandwidth_abr",
+        "mobile.qr.scan_qr",
+        "mobile.qr.camera_permission_denied",
+        "mobile.qr.open_settings",
+        "mobile.qr.expired_link_warning",
+        "mobile.vault.unlock_with_biometrics",
+        "mobile.vault.locked_title",
+        "mobile.vault.biometric_invalidated_recovery",
+        "mobile.companion.empty_title",
+        "mobile.companion.empty_subtitle",
+        "mobile.companion.pair_desktop",
+        "mobile.companion.paired_desktops",
+        "mobile.companion.desktop_vault_locked",
+        "mobile.companion.ghost_preview_badge",
+        "mobile.companion.approve",
+        "mobile.companion.deny",
+        "mobile.companion.stop_all_runs",
+        "mobile.companion.notif_approval_title",
+        "mobile.companion.notif_watcher_title",
+    ];
+    // 71 plain + 3 formatted + 2 plural = 76 total mobile.* keys
+    assert_eq!(PLAIN_KEYS.len() + 3 + 2, 76);
+
+    let locales = i18n_supported_locales("en".into());
+    assert_eq!(locales.len(), 12);
+
+    for loc in &locales {
+        for &key in PLAIN_KEYS {
+            let val = i18n_t(loc.bcp47.clone(), key.into())
+                .unwrap_or_else(|e| panic!("Missing key {key} in {}: {e}", loc.bcp47));
+            assert!(!val.trim().is_empty(), "Empty value for {key} in {}", loc.bcp47);
+        }
+
+        let ctrl = i18n_t_fmt(
+            loc.bcp47.clone(),
+            "mobile.peripherals.controller_connected".into(),
+            vec![MobileKeyValueArg {
+                key: "name".into(),
+                value: "Xbox Wireless".into(),
+            }],
+        )
+        .unwrap();
+        assert!(ctrl.contains("Xbox Wireless") && !ctrl.contains("{name}"));
+
+        let keep = i18n_t_fmt(
+            loc.bcp47.clone(),
+            "mobile.session.display_keep_countdown".into(),
+            vec![MobileKeyValueArg {
+                key: "seconds".into(),
+                value: "12".into(),
+            }],
+        )
+        .unwrap();
+        assert!(keep.contains("12") && !keep.contains("{seconds}"));
+
+        let role = i18n_t_fmt(
+            loc.bcp47.clone(),
+            "mobile.qr.role_advisory_badge".into(),
+            vec![MobileKeyValueArg {
+                key: "role".into(),
+                value: "View-Only".into(),
+            }],
+        )
+        .unwrap();
+        assert!(role.contains("View-Only") && !role.contains("{role}"));
+
+        for count in [1u64, 2, 5] {
+            let q = i18n_t_plural(
+                loc.bcp47.clone(),
+                "mobile.session.share_queue_ready".into(),
+                count,
+                vec![],
+            )
+            .unwrap();
+            assert!(q.contains(&count.to_string()) && !q.contains("{count}"));
+
+            let p = i18n_t_plural(
+                loc.bcp47.clone(),
+                "mobile.companion.pending_approvals".into(),
+                count,
+                vec![],
+            )
+            .unwrap();
+            assert!(p.contains(&count.to_string()) && !p.contains("{count}"));
+        }
+    }
+
+    // Verify genuine Slavic 3-way differentiation on Polish plurals
+    let pl1 = i18n_t_plural("pl".into(), "mobile.companion.pending_approvals".into(), 1, vec![]).unwrap();
+    let pl2 = i18n_t_plural("pl".into(), "mobile.companion.pending_approvals".into(), 2, vec![]).unwrap();
+    let pl5 = i18n_t_plural("pl".into(), "mobile.companion.pending_approvals".into(), 5, vec![]).unwrap();
+    assert_ne!(pl1, pl2);
+    assert_ne!(pl2, pl5);
+}
+
+#[derive(Default)]
+struct RecordingTransferState {
+    progress: Vec<(u64, u64, u64)>,
+    completed: Vec<(u64, Option<String>, Option<String>)>,
+    failed: Vec<(u64, bool, String)>,
+}
+
+struct RecordingTransferObserver {
+    state: Mutex<RecordingTransferState>,
+}
+
+impl RecordingTransferObserver {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(RecordingTransferState::default()),
+        })
+    }
+}
+
+impl MobileFileTransferObserver for RecordingTransferObserver {
+    fn on_progress(&self, transfer_id: u64, bytes_transferred: u64, total_bytes: u64) {
+        self.state
+            .lock()
+            .unwrap()
+            .progress
+            .push((transfer_id, bytes_transferred, total_bytes));
+    }
+
+    fn on_completed(
+        &self,
+        transfer_id: u64,
+        saved_path: Option<String>,
+        sha256_hex: Option<String>,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .completed
+            .push((transfer_id, saved_path, sha256_hex));
+    }
+
+    fn on_failed(&self, transfer_id: u64, cancelled: bool, detail: String) {
+        self.state
+            .lock()
+            .unwrap()
+            .failed
+            .push((transfer_id, cancelled, detail));
+    }
+}
+
+#[tokio::test]
+async fn mobile_native_v2_loopback_chunked_transfers_resume_file_browser_and_annotations() {
+    init_mobile_core();
+    let dir = unique_temp_dir("m27-native-v2-power-user");
+    let (cert_der, key_der, cert_fp_hex) = load_or_generate_host_cert(&dir.0).expect("gen cert");
+    let cert_fp = cert_sha256_bytes(&cert_der);
+    let tls_cfg = build_server_tls_config(cert_der, key_der).expect("tls server cfg");
+    let acceptor = TlsAcceptor::from(tls_cfg);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let token = "VXD-DEMO-M27-7777".to_string();
+
+    // Prepare 320 KiB deterministic payload spanning 2 x 256 KiB chunks (256 KiB + 64 KiB)
+    let total_size = FILE_CHUNK_SIZE + 65_536;
+    let payload_bytes: Vec<u8> = (0..total_size).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    let prefix_sha = {
+        let mut h = IncrementalSha256::new();
+        h.update(&payload_bytes[..FILE_CHUNK_SIZE]);
+        h.finalize_hex()
+    };
+    let full_sha = {
+        let mut h = IncrementalSha256::new();
+        h.update(&payload_bytes);
+        h.finalize_hex()
+    };
+
+    let saw_stroke = Arc::new(Mutex::new(false));
+    let saw_upload_resume_offset = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let saw_download_resume_req = Arc::new(Mutex::new(None::<u64>));
+    let saw_cancel = Arc::new(Mutex::new(false));
+
+    let srv_token = token.clone();
+    let srv_payload = payload_bytes.clone();
+    let srv_prefix_sha = prefix_sha.clone();
+    let srv_full_sha = full_sha.clone();
+    let srv_stroke = saw_stroke.clone();
+    let srv_up_offsets = saw_upload_resume_offset.clone();
+    let srv_dn_resume = saw_download_resume_req.clone();
+    let srv_cancel = saw_cancel.clone();
+
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let server_nonce = [0x5Au8; 32];
+        write_native_message(
+            &mut tls,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: 2,
+                host_name: String::new(),
+                nonce: server_nonce,
+                monitors: vec![],
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let client_auth = match read_native_message_with_limit(&mut tls, 8192).await.unwrap() {
+            NativeMessage::ClientAuth(a) => a,
+            other => panic!("expected ClientAuth, got {other:?}"),
+        };
+        assert!(verify_client_auth_hmac(
+            &srv_token,
+            &cert_fp,
+            &server_nonce,
+            &client_auth.client_nonce,
+            &client_auth.hmac_sha256,
+        ));
+        let server_hmac =
+            compute_server_auth_hmac(&srv_token, &cert_fp, &server_nonce, &client_auth.client_nonce);
+        write_native_message(
+            &mut tls,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "ok".into(),
+                server_hmac,
+                host_name: "M27-HOST".into(),
+                host_version: "0.2.2".into(),
+                width: 1280,
+                height: 720,
+                clipboard_image_supported: true,
+                multi_monitor_supported: true,
+                file_transfer_v2_supported: true,
+                max_chunked_file_bytes: MAX_CHUNKED_FILE_BYTES,
+                power_actions_supported: true,
+                power_actions_allowed: true,
+                display_resize_supported: true,
+                display_resize_allowed: true,
+                privacy_curtain_supported: true,
+                privacy_curtain_allowed: true,
+                token_label: Some("Owner".into()),
+                token_role: Some(versyxdesk_core::desktop::native_proto::TokenRole::Owner),
+                input_allowed: Some(true),
+                clipboard_allowed: Some(true),
+                files_allowed: Some(true),
+                relative_mouse_supported: true,
+                pen_input_supported: true,
+                precision_gesture_supported: true,
+                annotations_supported: true,
+                annotations_allowed: true,
+                support_chat_supported: true,
+                support_chat_allowed: true,
+                remote_shell_supported: true,
+                remote_shell_allowed: true,
+                file_browser_supported: true,
+                file_browser_allowed: true,
+                touch_input_supported: true,
+                gamepad_supported: true,
+                gamepad_allowed: true,
+                gamepad_driver_available: true,
+                mobile_abr_supported: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut active_upload_id: Option<u64> = None;
+        while let Ok(msg) = read_native_message(&mut tls).await {
+            match msg {
+                NativeMessage::AnnotationEvent(AnnotationEventPayload::StrokeSegment {
+                    stroke_id,
+                    points,
+                    finished,
+                    ..
+                }) => {
+                    if stroke_id == 77 && points.len() == 2 && finished {
+                        *srv_stroke.lock().unwrap() = true;
+                    }
+                }
+                NativeMessage::FileBrowserRequest(req) => {
+                    let resp = match req.op {
+                        FileBrowserOp::CreateDir { parent_path, name } => {
+                            FileBrowserResponsePayload {
+                                request_id: req.request_id,
+                                ok: true,
+                                allowed: true,
+                                roots: vec![],
+                                current_path: Some(format!("{parent_path}\\{name}")),
+                                parent_path: Some(parent_path),
+                                entries: vec![],
+                                walk_files: vec![],
+                                walk_empty_dirs: vec![],
+                                walk_cursor: None,
+                                next_cursor: None,
+                                total_walk_bytes: 0,
+                                truncated: false,
+                                message: Some("Directory created".into()),
+                                error: None,
+                            }
+                        }
+                        FileBrowserOp::Rename { path, new_name } => FileBrowserResponsePayload {
+                            request_id: req.request_id,
+                            ok: true,
+                            allowed: true,
+                            roots: vec![],
+                            current_path: Some(format!("{path}->{new_name}")),
+                            parent_path: None,
+                            entries: vec![],
+                            walk_files: vec![],
+                            walk_empty_dirs: vec![],
+                            walk_cursor: None,
+                            next_cursor: None,
+                            total_walk_bytes: 0,
+                            truncated: false,
+                            message: Some("Renamed".into()),
+                            error: None,
+                        },
+                        FileBrowserOp::Delete { .. } => FileBrowserResponsePayload {
+                            request_id: req.request_id,
+                            ok: true,
+                            allowed: true,
+                            roots: vec![],
+                            current_path: None,
+                            parent_path: None,
+                            entries: vec![],
+                            walk_files: vec![],
+                            walk_empty_dirs: vec![],
+                            walk_cursor: None,
+                            next_cursor: None,
+                            total_walk_bytes: 0,
+                            truncated: false,
+                            message: Some("Deleted".into()),
+                            error: None,
+                        },
+                        FileBrowserOp::WalkFolder {
+                            folder_name,
+                            cursor,
+                            ..
+                        } => FileBrowserResponsePayload {
+                            request_id: req.request_id,
+                            ok: true,
+                            allowed: true,
+                            roots: vec![],
+                            current_path: Some(folder_name),
+                            parent_path: None,
+                            entries: vec![],
+                            walk_files: vec![RemoteWalkFileEntry {
+                                relative_path: "sub/doc.bin".into(),
+                                size: 1024,
+                                modified_ms: 1_700_000_000_000,
+                            }],
+                            walk_empty_dirs: vec!["sub/empty".into()],
+                            walk_cursor: Some(cursor),
+                            next_cursor: Some(cursor + 1),
+                            total_walk_bytes: 1024,
+                            truncated: true,
+                            message: None,
+                            error: None,
+                        },
+                        _ => continue,
+                    };
+                    write_native_message(&mut tls, &NativeMessage::FileBrowserResponse(resp))
+                        .await
+                        .unwrap();
+                }
+                NativeMessage::FileTransferBegin(req) => match req.direction {
+                    FileTransferDirection::Upload => {
+                        active_upload_id = Some(req.transfer_id);
+                        if req.filename == "upload-shrink.bin" {
+                            // Delay slightly so client test can truncate local file before chunk 0 read
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            write_native_message(
+                                &mut tls,
+                                &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                    transfer_id: req.transfer_id,
+                                    direction: FileTransferDirection::Upload,
+                                    phase: FileTransferPhase::Accepted,
+                                    filename: req.filename,
+                                    bytes_transferred: 0,
+                                    total_bytes: req.total_bytes,
+                                    sha256: None,
+                                    saved_path: None,
+                                    error: None,
+                                    resume_offset: Some(0),
+                                    resume_prefix_sha256: None,
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                        } else {
+                            // Request chunk-aligned resume from 256 KiB with matching prefix SHA-256!
+                            write_native_message(
+                                &mut tls,
+                                &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                    transfer_id: req.transfer_id,
+                                    direction: FileTransferDirection::Upload,
+                                    phase: FileTransferPhase::Accepted,
+                                    filename: req.filename,
+                                    bytes_transferred: FILE_CHUNK_SIZE as u64,
+                                    total_bytes: req.total_bytes,
+                                    sha256: None,
+                                    saved_path: None,
+                                    error: None,
+                                    resume_offset: Some(FILE_CHUNK_SIZE as u64),
+                                    resume_prefix_sha256: Some(srv_prefix_sha.clone()),
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }
+                    FileTransferDirection::Download => {
+                        if req.filename == "stall-cancel.bin" {
+                            // Accept and intentionally stall so client cancel_file_transfer fires
+                            write_native_message(
+                                &mut tls,
+                                &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                    transfer_id: req.transfer_id,
+                                    direction: FileTransferDirection::Download,
+                                    phase: FileTransferPhase::Accepted,
+                                    filename: req.filename,
+                                    bytes_transferred: 0,
+                                    total_bytes: 1_048_576,
+                                    sha256: None,
+                                    saved_path: None,
+                                    error: None,
+                                    resume_offset: Some(0),
+                                    resume_prefix_sha256: None,
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                        } else if req.filename == "missing-sha.bin" {
+                            // Fail-closed test: emit Completed without sha256 digest
+                            let small = b"hello world".to_vec();
+                            write_native_message(
+                                &mut tls,
+                                &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                    transfer_id: req.transfer_id,
+                                    direction: FileTransferDirection::Download,
+                                    phase: FileTransferPhase::Accepted,
+                                    filename: req.filename.clone(),
+                                    bytes_transferred: 0,
+                                    total_bytes: small.len() as u64,
+                                    sha256: None,
+                                    saved_path: None,
+                                    error: None,
+                                    resume_offset: Some(0),
+                                    resume_prefix_sha256: None,
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                            write_native_message(
+                                &mut tls,
+                                &NativeMessage::FileChunkData(FileChunkPayload {
+                                    transfer_id: req.transfer_id,
+                                    seq: 0,
+                                    offset: 0,
+                                    eof: true,
+                                    data: small.clone(),
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                            write_native_message(
+                                &mut tls,
+                                &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                    transfer_id: req.transfer_id,
+                                    direction: FileTransferDirection::Download,
+                                    phase: FileTransferPhase::Completed,
+                                    filename: req.filename,
+                                    bytes_transferred: small.len() as u64,
+                                    total_bytes: small.len() as u64,
+                                    sha256: None,
+                                    saved_path: None,
+                                    error: None,
+                                    resume_offset: None,
+                                    resume_prefix_sha256: None,
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                        } else {
+                            *srv_dn_resume.lock().unwrap() = req.resume_offset;
+                            let resume_off = req.resume_offset.unwrap_or(0);
+                            assert_eq!(resume_off, FILE_CHUNK_SIZE as u64);
+                            assert_eq!(
+                                req.resume_prefix_sha256.as_deref(),
+                                Some(srv_prefix_sha.as_str())
+                            );
+                            write_native_message(
+                                &mut tls,
+                                &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                    transfer_id: req.transfer_id,
+                                    direction: FileTransferDirection::Download,
+                                    phase: FileTransferPhase::Accepted,
+                                    filename: req.filename.clone(),
+                                    bytes_transferred: resume_off,
+                                    total_bytes: srv_payload.len() as u64,
+                                    sha256: None,
+                                    saved_path: None,
+                                    error: None,
+                                    resume_offset: Some(resume_off),
+                                    resume_prefix_sha256: None,
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                            // Send only remaining 64 KiB chunk after 256 KiB resume offset
+                            write_native_message(
+                                &mut tls,
+                                &NativeMessage::FileChunkData(FileChunkPayload {
+                                    transfer_id: req.transfer_id,
+                                    seq: 1,
+                                    offset: resume_off,
+                                    eof: true,
+                                    data: srv_payload[resume_off as usize..].to_vec(),
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                            write_native_message(
+                                &mut tls,
+                                &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                    transfer_id: req.transfer_id,
+                                    direction: FileTransferDirection::Download,
+                                    phase: FileTransferPhase::Completed,
+                                    filename: req.filename,
+                                    bytes_transferred: srv_payload.len() as u64,
+                                    total_bytes: srv_payload.len() as u64,
+                                    sha256: Some(srv_full_sha.clone()),
+                                    saved_path: None,
+                                    error: None,
+                                    resume_offset: None,
+                                    resume_prefix_sha256: None,
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }
+                },
+                NativeMessage::FileChunkUpload(chunk) => {
+                    srv_up_offsets.lock().unwrap().push(chunk.offset);
+                    if chunk.eof && Some(chunk.transfer_id) == active_upload_id {
+                        assert_eq!(chunk.offset, FILE_CHUNK_SIZE as u64);
+                        assert_eq!(chunk.data, srv_payload[FILE_CHUNK_SIZE..]);
+                        write_native_message(
+                            &mut tls,
+                            &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                transfer_id: chunk.transfer_id,
+                                direction: FileTransferDirection::Upload,
+                                phase: FileTransferPhase::Completed,
+                                filename: "upload.bin".into(),
+                                bytes_transferred: srv_payload.len() as u64,
+                                total_bytes: srv_payload.len() as u64,
+                                sha256: Some(srv_full_sha.clone()),
+                                saved_path: Some(r"C:\Transfers\upload.bin".into()),
+                                error: None,
+                                resume_offset: None,
+                                resume_prefix_sha256: None,
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+                NativeMessage::FileTransferCancel(_) => {
+                    *srv_cancel.lock().unwrap() = true;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let observer = RecordingSessionObserver::new();
+    let session = MobileDesktopSession::connect(
+        MobileHostConfig {
+            protocol: MobileProtocol::Native,
+            hostname: "127.0.0.1".into(),
+            port: addr.port(),
+            name: Some("M27 Loopback".into()),
+            username: None,
+            password: Some(token),
+            domain: None,
+            rdp_security: MobileRdpSecurity::Any,
+            ignore_cert: false,
+            pinned_cert_sha256: Some(cert_fp_hex),
+            transport_mode: MobileTransportMode::Tcp,
+            width: 1280,
+            height: 720,
+            dpi: 96,
+            enable_audio: false,
+            ssh_tunnel: None,
+            client_name: Some("M27 Test Client".into()),
+            hardware_video_h264: false,
+            hardware_video_hevc: false,
+            multi_monitor_video: false,
+            initial_video_config: None,
+            auto_reconnect: false,
+            enable_touch_input: true,
+            enable_gamepad: true,
+            enable_mobile_abr: true,
+        },
+        observer.clone(),
+    )
+    .expect("connect mobile session");
+
+    observer
+        .wait_for(Duration::from_secs(5), |s| s.ready.is_some())
+        .await;
+
+    // 1. Freehand drawing annotation stroke (0x39 StrokeSegment; empty non-final ignored)
+    assert!(!session.send_annotation_stroke(76, 0, 0x22C55E, 4, vec![], false));
+    assert!(session.send_annotation_stroke(
+        77,
+        0,
+        0x22C55E,
+        4,
+        vec![
+            MobileAnnotationPoint { x: 100, y: 120 },
+            MobileAnnotationPoint { x: 240, y: 260 },
+        ],
+        true,
+    ));
+
+    // 2. Remote File Browser mutations + WalkFolder (0x3D/0x4B)
+    let created = session
+        .create_remote_dir(r"C:\Work".into(), "Logs".into())
+        .await
+        .expect("create_remote_dir");
+    assert!(created.ok && created.current_path.as_deref() == Some(r"C:\Work\Logs"));
+
+    let renamed = session
+        .rename_remote_entry(r"C:\Work\Logs".into(), "Archive".into())
+        .await
+        .expect("rename_remote_entry");
+    assert!(renamed.ok && renamed.message.as_deref() == Some("Renamed"));
+
+    let deleted = session
+        .delete_remote_entry(r"C:\Work\Archive".into())
+        .await
+        .expect("delete_remote_entry");
+    assert!(deleted.ok && deleted.message.as_deref() == Some("Deleted"));
+
+    let walked = session
+        .walk_remote_folder(Some(r"C:\Work".into()), "Bundle".into(), 0, 100)
+        .await
+        .expect("walk_remote_folder");
+    assert!(walked.ok && walked.truncated);
+    assert_eq!(walked.next_cursor, Some(1));
+    assert_eq!(walked.walk_files.len(), 1);
+    assert_eq!(walked.walk_files[0].relative_path, "sub/doc.bin");
+    assert_eq!(walked.walk_empty_dirs, vec!["sub/empty"]);
+
+    // 3. Resumable chunked upload (320 KiB file, host accepts resume at 256 KiB!)
+    let upload_src = dir.0.join("upload.bin");
+    std::fs::write(&upload_src, &payload_bytes).unwrap();
+    let up_obs = RecordingTransferObserver::new();
+    let up_tid = session.allocate_transfer_id();
+    let up_res = session
+        .upload_file_chunked(
+            up_tid,
+            upload_src.to_string_lossy().into_owned(),
+            "upload.bin".into(),
+            None,
+            None,
+            Some(up_obs.clone()),
+        )
+        .await
+        .expect("resumed chunked upload");
+    assert_eq!(up_res.transfer_id, up_tid);
+    assert_eq!(up_res.total_bytes, payload_bytes.len() as u64);
+    assert_eq!(up_res.resumed_from_bytes, FILE_CHUNK_SIZE as u64);
+    assert_eq!(up_res.sha256_hex.as_deref(), Some(full_sha.as_str()));
+    assert_eq!(*saw_upload_resume_offset.lock().unwrap(), vec![FILE_CHUNK_SIZE as u64]);
+    assert_eq!(up_obs.state.lock().unwrap().completed.len(), 1);
+
+    // 4. Resumable chunked download (pre-seed 256 KiB `.vxdpart` staging file -> resumes cleanly)
+    let dl_dest = dir.0.join("downloaded.bin");
+    let dl_part = dir.0.join("downloaded.bin.vxdpart");
+    std::fs::write(&dl_part, &payload_bytes[..FILE_CHUNK_SIZE]).unwrap();
+    let dl_obs = RecordingTransferObserver::new();
+    let dl_tid = session.allocate_transfer_id();
+    let dl_res = session
+        .download_file_chunked(
+            dl_tid,
+            "remote.bin".into(),
+            None,
+            dl_dest.to_string_lossy().into_owned(),
+            Some(dl_obs.clone()),
+        )
+        .await
+        .expect("resumed chunked download");
+    assert_eq!(dl_res.resumed_from_bytes, FILE_CHUNK_SIZE as u64);
+    assert_eq!(dl_res.sha256_hex.as_deref(), Some(full_sha.as_str()));
+    assert_eq!(*saw_download_resume_req.lock().unwrap(), Some(FILE_CHUNK_SIZE as u64));
+    assert!(!dl_part.exists(), ".vxdpart must be atomically renamed on completion");
+    assert_eq!(std::fs::read(&dl_dest).unwrap(), payload_bytes);
+    assert_eq!(dl_obs.state.lock().unwrap().completed.len(), 1);
+
+    // 5. Cancel active chunked download cleanly
+    let cancel_dest = dir.0.join("cancelled.bin");
+    let cancel_obs = RecordingTransferObserver::new();
+    let cancel_tid = session.allocate_transfer_id();
+    let sess_cancel = session.clone();
+    let cancel_trigger = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        sess_cancel.cancel_file_transfer(cancel_tid).unwrap();
+    });
+    let cancel_err = session
+        .download_file_chunked(
+            cancel_tid,
+            "stall-cancel.bin".into(),
+            None,
+            cancel_dest.to_string_lossy().into_owned(),
+            Some(cancel_obs.clone()),
+        )
+        .await
+        .unwrap_err();
+    cancel_trigger.await.unwrap();
+    assert!(matches!(cancel_err, MobileError::Disconnected { .. }));
+    {
+        let st = cancel_obs.state.lock().unwrap();
+        assert_eq!(st.failed.len(), 1);
+        assert!(st.failed[0].1, "expected cancelled == true");
+    }
+
+    // 6. Regression (Blocker): mid-transfer upload truncation aborts cleanly with Conflict (never spins)
+    let shrink_src = dir.0.join("upload-shrink.bin");
+    std::fs::write(&shrink_src, vec![0xABu8; 4096]).unwrap();
+    let shrink_obs = RecordingTransferObserver::new();
+    let shrink_tid = session.allocate_transfer_id();
+    let shrink_path_bg = shrink_src.clone();
+    let shrinker = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        std::fs::write(&shrink_path_bg, b"tiny").unwrap();
+    });
+    let shrink_err = session
+        .upload_file_chunked(
+            shrink_tid,
+            shrink_src.to_string_lossy().into_owned(),
+            "upload-shrink.bin".into(),
+            None,
+            None,
+            Some(shrink_obs.clone()),
+        )
+        .await
+        .unwrap_err();
+    shrinker.await.unwrap();
+    assert!(matches!(shrink_err, MobileError::Conflict { .. }));
+    {
+        let st = shrink_obs.state.lock().unwrap();
+        assert_eq!(st.failed.len(), 1);
+        assert!(!st.failed[0].1);
+    }
+
+    // 7. Regression (Warning 2): download Completed with sha256: None fails closed & deletes `.vxdpart`
+    let missing_sha_dest = dir.0.join("missing-sha.bin");
+    let missing_sha_part = dir.0.join("missing-sha.bin.vxdpart");
+    let missing_obs = RecordingTransferObserver::new();
+    let missing_tid = session.allocate_transfer_id();
+    let missing_err = session
+        .download_file_chunked(
+            missing_tid,
+            "missing-sha.bin".into(),
+            None,
+            missing_sha_dest.to_string_lossy().into_owned(),
+            Some(missing_obs.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(missing_err, MobileError::Internal { .. }));
+    assert!(!missing_sha_dest.exists());
+    assert!(
+        !missing_sha_part.exists(),
+        ".vxdpart must be cleaned up when Completed lacks sha256"
+    );
+
+    // Verify stroke & cancel arrived on wire
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(*saw_stroke.lock().unwrap());
+    assert!(*saw_cancel.lock().unwrap());
+
+    session.disconnect();
+    server_task.abort();
 }

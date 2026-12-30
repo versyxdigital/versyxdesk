@@ -6,6 +6,9 @@ use crate::types::{
     MobileSshHostKeyProbe, MobileVersyxUri, MobileWolResult,
 };
 use std::time::Duration;
+use versyxdesk_core::desktop::clipboard_image::{
+    clipboard_image_sha256, decode_clipboard_png_to_rgba, decode_raw_png_to_clipboard_image,
+};
 use versyxdesk_core::desktop::discovery::{
     discover_nearby_hosts as core_discover_nearby_hosts, normalize_cert_fingerprint_hex,
     parse_any_pairing_uri as core_parse_versyx_uri,
@@ -83,6 +86,22 @@ pub fn parse_companion_pairing_uri(
 pub fn normalize_cert_fingerprint(raw: String) -> Result<String, MobileError> {
     normalize_cert_fingerprint_hex(&raw)
         .ok_or_else(|| MobileError::invalid("Invalid SHA-256 fingerprint (expected 64 hex chars)."))
+}
+
+/// Decodes raw PNG clipboard image bytes (enforcing the 16 MiB compressed / 64 MiB RGBA cap) and
+/// returns VersyxDesk's canonical 64-character lowercase hex RGBA SHA-256 echo-suppression digest
+/// (`VDXP-CLIP-IMG-V1`), preventing infinite clipboard sync loops across iOS/Android PNG re-encodes.
+#[uniffi::export]
+pub fn hash_clipboard_image_rgba_sha256(png_bytes: Vec<u8>) -> Result<String, MobileError> {
+    let img = decode_raw_png_to_clipboard_image(&png_bytes).map_err(MobileError::invalid)?;
+    let (w, h, rgba) = decode_clipboard_png_to_rgba(&img).map_err(MobileError::invalid)?;
+    let digest = clipboard_image_sha256(w, h, &rgba);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
 }
 
 // ============================================================================

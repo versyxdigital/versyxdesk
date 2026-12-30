@@ -19,8 +19,10 @@ public final class VaultCoordinator: ObservableObject {
     private let biometricAuth: BiometricAuthProtocol
     private let coreBridge: VersyxCoreBridgeProtocol
     private var secretCache: [String: SavedHostSecrets] = [:]
+    private var companionSecretCache: [String: SavedCompanionSecrets] = [:]
     private var backgroundedAt: Date?
     public var onVaultLockedDisconnectRequested: (() -> Void)?
+    public var onVaultLockedCompanionWipeRequested: (() -> Void)?
 
     public init(
         keychain: KeychainStoreProtocol,
@@ -74,6 +76,7 @@ public final class VaultCoordinator: ObservableObject {
         purgeInMemorySecrets()
         if biometricLockEnabled {
             isLocked = true
+            onVaultLockedCompanionWipeRequested?()
             if disconnectOnLock {
                 onVaultLockedDisconnectRequested?()
             }
@@ -85,6 +88,10 @@ public final class VaultCoordinator: ObservableObject {
             secretCache[key]?.scrub()
         }
         secretCache.removeAll(keepingCapacity: false)
+        for key in Array(companionSecretCache.keys) {
+            companionSecretCache[key]?.scrub()
+        }
+        companionSecretCache.removeAll(keepingCapacity: false)
     }
 
     public func unlock() async {
@@ -175,6 +182,35 @@ public final class VaultCoordinator: ObservableObject {
         guard !isLocked else { return false }
         if let cached = secretCache[hostId], !cached.isEmpty { return true }
         return (try? keychain.loadSecrets(forHostId: hostId))?.isEmpty == false
+    }
+
+    // MARK: - Keychain Companion Bridge Secret Access (NEVER exported in .vxdbackup)
+
+    public func saveCompanionSecrets(_ secrets: SavedCompanionSecrets, forCompanionId companionId: String) throws {
+        guard !isLocked else { throw VaultError.vaultLocked }
+        if let pem = secrets.sshPrivateKeyPem, pem.utf8.count > SavedHostSecrets.maxSshPrivateKeyBytes {
+            throw CoreBridgeError.invalidArgument("SSH private key exceeds 1 MiB limit.")
+        }
+        try keychain.saveCompanionSecrets(secrets, forCompanionId: companionId)
+        companionSecretCache[companionId] = secrets
+    }
+
+    public func loadCompanionSecrets(forCompanionId companionId: String) throws -> SavedCompanionSecrets? {
+        guard !isLocked else { throw VaultError.vaultLocked }
+        if let cached = companionSecretCache[companionId] {
+            return cached
+        }
+        let loaded = try keychain.loadCompanionSecrets(forCompanionId: companionId)
+        if let loaded {
+            companionSecretCache[companionId] = loaded
+        }
+        return loaded
+    }
+
+    public func deleteCompanionSecrets(forCompanionId companionId: String) throws {
+        companionSecretCache[companionId]?.scrub()
+        companionSecretCache.removeValue(forKey: companionId)
+        try keychain.deleteCompanionSecrets(forCompanionId: companionId)
     }
 
     // MARK: - Encrypted .vxdbackup Import & Export Parity

@@ -12,16 +12,22 @@ struct EditorSheetContext: Identifiable {
     let pairingDraft: ParsedHostPairing?
 }
 
-/// VersyxDesk iOS Mission Control home screen: search, tag filter chips, tag grouping,
-/// bounded reachability dots, 1-click Wake-on-LAN, QR scanner, Vault/Backup sheet, and target cards.
+/// VersyxDesk iOS Mission Control screen: search, tag filter chips, tag grouping,
+/// bounded reachability dots, 1-click Wake-on-LAN, Share Extension upload queue banner,
+/// Language Picker, QR scanner, Vault/Backup sheet, and target cards.
 struct MissionControlView: View {
     @ObservedObject var store: MissionControlStore
     let coreBridge: VersyxCoreBridgeProtocol
     @Binding var activeSession: ActiveSessionLaunch?
+    let shareInbox: ShareInboxService
+    let onOpenQRScanner: () -> Void
+
+    @EnvironmentObject private var l10n: LocalizationStore
+    @EnvironmentObject private var vault: VaultCoordinator
 
     @State private var editorContext: EditorSheetContext?
-    @State private var showQRScanner: Bool = false
     @State private var showVaultSheet: Bool = false
+    @State private var showLanguagePicker: Bool = false
     @State private var pendingDeleteHost: SavedHostMetadata?
 
     var body: some View {
@@ -31,6 +37,10 @@ struct MissionControlView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
+                        if let batchId = store.pendingShareBatchId {
+                            shareQueueBanner(batchId: batchId)
+                        }
+
                         searchAndFilterHeader
                         if !store.allTagsWithCounts.isEmpty {
                             tagFilterChips
@@ -81,7 +91,7 @@ struct MissionControlView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     HStack(spacing: 8) {
-                        Text("VersyxDesk")
+                        Text(l10n.tr(.navMissionControl, fallback: "VersyxDesk"))
                             .font(VersyxTheme.ui(17, weight: .semibold))
                             .foregroundStyle(VersyxTheme.textPrimary)
                         VersyxBadge(text: "iOS", tint: VersyxTheme.textMuted)
@@ -101,13 +111,19 @@ struct MissionControlView: View {
                         }
                         .accessibilityLabel("Refresh host reachability")
 
-                        Button {
-                            showQRScanner = true
-                        } label: {
+                        Button(action: onOpenQRScanner) {
                             Image(systemName: "qrcode.viewfinder")
                                 .foregroundStyle(VersyxTheme.textPrimary)
                         }
-                        .accessibilityLabel("Scan pairing QR code")
+                        .accessibilityLabel(l10n.tr(.qrScanQr, fallback: "Scan pairing QR code"))
+
+                        Button {
+                            showLanguagePicker = true
+                        } label: {
+                            Image(systemName: "globe")
+                                .foregroundStyle(VersyxTheme.textSecondary)
+                        }
+                        .accessibilityLabel(l10n.tr(.navLanguage, fallback: "Language"))
 
                         Button {
                             showVaultSheet = true
@@ -137,20 +153,13 @@ struct MissionControlView: View {
                 pairingDraft: ctx.pairingDraft
             )
         }
-        .sheet(isPresented: $showQRScanner, onDismiss: {
-            consumePendingPairingIfReady()
-        }) {
-            QRScannerSheet { payload in
-                _ = store.handleIncomingPairingString(payload)
-            }
-            .overlay {
-                if store.vault.isLocked || store.vault.isAppPrivacyVeilActive {
-                    VaultLockOverlayView(vault: store.vault, showUnlockPrompt: false)
-                }
-            }
-        }
         .sheet(isPresented: $showVaultSheet) {
             VaultAndBackupSheet(store: store, vault: store.vault)
+        }
+        .sheet(isPresented: $showLanguagePicker) {
+            LanguagePickerSheet(store: store)
+                .environmentObject(l10n)
+                .environmentObject(vault)
         }
         .alert(
             "Delete Target?",
@@ -175,22 +184,58 @@ struct MissionControlView: View {
             Text("Removes \(target.name) and deletes its Keychain credentials from this device.")
         }
         .onChange(of: store.pendingHostPairing) { _, _ in
-            guard !showQRScanner else { return }
             consumePendingPairingIfReady()
         }
         .onChange(of: store.vault.isLocked) { _, locked in
             if locked {
                 editorContext = nil
                 showVaultSheet = false
-                showQRScanner = false
+                showLanguagePicker = false
                 pendingDeleteHost = nil
             }
         }
         .task {
+            consumePendingPairingIfReady()
             if !store.hosts.isEmpty {
                 await store.refreshReachability()
             }
         }
+    }
+
+    private func shareQueueBanner(batchId: String) -> some View {
+        let files = shareInbox.loadBatch(batchId: batchId)
+        return HStack(spacing: 10) {
+            Image(systemName: "arrow.up.doc.fill")
+                .foregroundStyle(VersyxTheme.liveGreen)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(
+                    l10n.trPlural(
+                        .sessionShareQueueReady,
+                        count: UInt64(max(1, files.count)),
+                        fallbackSingular: "{count} shared file ready to upload",
+                        fallbackPlural: "{count} shared files ready to upload"
+                    )
+                )
+                .font(VersyxTheme.ui(13, weight: .semibold))
+                .foregroundStyle(VersyxTheme.textPrimary)
+                Text("Connect to any Windows target below to send automatically.")
+                    .font(VersyxTheme.ui(11))
+                    .foregroundStyle(VersyxTheme.textSecondary)
+            }
+            Spacer()
+            Button {
+                shareInbox.cleanupBatch(batchId: batchId)
+                store.pendingShareBatchId = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(VersyxTheme.textMuted)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.card))
+        .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(VersyxTheme.liveGreen.opacity(0.55), lineWidth: 1))
     }
 
     private var searchAndFilterHeader: some View {
@@ -297,10 +342,8 @@ struct MissionControlView: View {
 
             if store.hosts.isEmpty {
                 HStack(spacing: 10) {
-                    Button {
-                        showQRScanner = true
-                    } label: {
-                        Label("Scan QR", systemImage: "qrcode.viewfinder")
+                    Button(action: onOpenQRScanner) {
+                        Label(l10n.tr(.qrScanQr, fallback: "Scan QR"), systemImage: "qrcode.viewfinder")
                     }
                     .buttonStyle(VersyxChromeButtonStyle(variant: .primary))
 
@@ -328,7 +371,7 @@ struct MissionControlView: View {
     }
 
     private func consumePendingPairingIfReady() {
-        guard !showQRScanner, let draft = store.pendingHostPairing else { return }
+        guard let draft = store.pendingHostPairing else { return }
         store.pendingHostPairing = nil
         editorContext = EditorSheetContext(editingHost: nil, pairingDraft: draft)
     }

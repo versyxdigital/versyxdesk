@@ -105,10 +105,35 @@ private func ffiDefaultMobileKeyDeck() -> [MobileShortcutButton] { defaultMobile
 private func ffiValidateKeyDeckEntry(_ entry: MobileShortcutButton) throws -> MobileShortcutButton {
     try validateKeyDeckEntry(entry: entry)
 }
+private func ffiDefaultKeymapPresets() -> [MobileKeymapProfile] { defaultKeymapPresets() }
+private func ffiValidateKeymapProfile(_ profile: MobileKeymapProfile) throws -> MobileKeymapProfile {
+    try validateKeymapProfile(profile: profile)
+}
+private func ffiImportKeymapProfileJson(_ json: String) throws -> MobileKeymapProfile {
+    try importKeymapProfileJson(json: json)
+}
+private func ffiExportKeymapProfileJson(_ profile: MobileKeymapProfile) throws -> String {
+    try exportKeymapProfileJson(profile: profile)
+}
+private func ffiHashClipboardImageRgbaSha256(_ pngBytes: Data) throws -> String {
+    try hashClipboardImageRgbaSha256(pngBytes: pngBytes)
+}
+private func ffiEncodeTerminalKeystroke(_ key: String, _ keyChar: String?, _ ctrl: Bool, _ alt: Bool, _ shift: Bool) -> Data? {
+    encodeTerminalKeystroke(key: key, keyChar: keyChar, ctrl: ctrl, alt: alt, shift: shift)
+}
+private func ffiI18nSupportedLocales(_ uiLocaleBcp47: String) -> [MobileLocaleInfo] {
+    i18nSupportedLocales(uiLocaleBcp47: uiLocaleBcp47)
+}
+private func ffiI18nSystemDefaultLabel(_ uiLocaleBcp47: String, _ detectedOsBcp47: String) -> String {
+    i18nSystemDefaultLabel(uiLocaleBcp47: uiLocaleBcp47, detectedOsBcp47: detectedOsBcp47)
+}
 private func ffiResolveOsLocale(_ osTag: String) -> String { i18nResolveOsLocale(osTag: osTag) }
 private func ffiI18nT(_ localeBcp47: String, _ key: String) throws -> String { try i18nT(localeBcp47: localeBcp47, key: key) }
 private func ffiI18nTFmt(_ localeBcp47: String, _ key: String, _ args: [MobileKeyValueArg]) throws -> String {
     try i18nTFmt(localeBcp47: localeBcp47, key: key, args: args)
+}
+private func ffiI18nTPlural(_ localeBcp47: String, _ key: String, _ count: UInt64, _ args: [MobileKeyValueArg]) throws -> String {
+    try i18nTPlural(localeBcp47: localeBcp47, key: key, count: count, args: args)
 }
 
 /// Maps UniFFI `MobileError` (PascalCase variants with `detail:` payload verified against
@@ -521,6 +546,64 @@ final class UniFfiCoreBridge: VersyxCoreBridgeProtocol, @unchecked Sendable {
         }
     }
 
+    func defaultKeymapPresets() -> [KeymapProfileModel] {
+        ffiDefaultKeymapPresets().map(Self.mapKeymapProfile)
+    }
+
+    func validateKeymapProfile(_ profile: KeymapProfileModel) throws -> KeymapProfileModel {
+        do {
+            let validated = try ffiValidateKeymapProfile(Self.toFfiKeymapProfile(profile))
+            return Self.mapKeymapProfile(validated)
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func importKeymapProfileJson(_ json: String) throws -> KeymapProfileModel {
+        do {
+            let imported = try ffiImportKeymapProfileJson(json)
+            return Self.mapKeymapProfile(imported)
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func exportKeymapProfileJson(_ profile: KeymapProfileModel) throws -> String {
+        do {
+            return try ffiExportKeymapProfileJson(Self.toFfiKeymapProfile(profile))
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func hashClipboardImageRgbaSha256(pngBytes: Data) throws -> String {
+        do {
+            return try ffiHashClipboardImageRgbaSha256(pngBytes)
+        } catch {
+            throw mapMobileError(error)
+        }
+    }
+
+    func encodeTerminalKeystroke(key: String, keyChar: String?, ctrl: Bool, alt: Bool, shift: Bool) -> Data? {
+        ffiEncodeTerminalKeystroke(key, keyChar, ctrl, alt, shift)
+    }
+
+    func supportedLocales(uiLocaleBcp47: String) -> [LocaleInfoModel] {
+        ffiI18nSupportedLocales(uiLocaleBcp47).map {
+            LocaleInfoModel(
+                bcp47: $0.bcp47,
+                nativeName: $0.nativeName,
+                englishName: $0.englishName,
+                localizedName: $0.localizedName,
+                pickerLabel: $0.pickerLabel
+            )
+        }
+    }
+
+    func systemDefaultLabel(uiLocaleBcp47: String, detectedOsBcp47: String) -> String {
+        ffiI18nSystemDefaultLabel(uiLocaleBcp47, detectedOsBcp47)
+    }
+
     func resolveOsLocale(_ osTag: String) -> String {
         ffiResolveOsLocale(osTag)
     }
@@ -534,8 +617,17 @@ final class UniFfiCoreBridge: VersyxCoreBridgeProtocol, @unchecked Sendable {
         return try? ffiI18nTFmt(localeBcp47, key, ffiArgs)
     }
 
+    func translatePlural(localeBcp47: String, key: String, count: UInt64, args: [(String, String)]) -> String? {
+        let ffiArgs = args.map { MobileKeyValueArg(key: $0.0, value: $0.1) }
+        return try? ffiI18nTPlural(localeBcp47, key, count, ffiArgs)
+    }
+
     func connectSession(spec: HostConnectionSpec, observer: DesktopSessionObserverProtocol) throws -> DesktopSessionDriverProtocol {
         try UniFfiSessionDriver.connect(spec: spec, observer: observer)
+    }
+
+    func connectCompanion(spec: CompanionConnectionSpec) async throws -> CompanionClientDriverProtocol {
+        try await UniFfiCompanionDriver.connect(spec: spec)
     }
 
     func makeOpusDecoder() throws -> OpusDecoderDriverProtocol {
@@ -544,6 +636,10 @@ final class UniFfiCoreBridge: VersyxCoreBridgeProtocol, @unchecked Sendable {
         } catch {
             throw mapMobileError(error)
         }
+    }
+
+    func makeTerminalEmulator(cols: UInt16, rows: UInt16) -> TerminalEmulatorDriverProtocol {
+        UniFfiTerminalDriver(cols: cols, rows: rows)
     }
 
     // MARK: - Type Converters
@@ -695,6 +791,112 @@ final class UniFfiCoreBridge: VersyxCoreBridgeProtocol, @unchecked Sendable {
             panX: l.panX,
             panY: l.panY,
             bottomInsetH: l.bottomInsetH
+        )
+    }
+
+    static func mapKeymapAction(_ a: MobileKeymapAction) -> KeymapActionModel {
+        switch a {
+        case .keyChord(let keys):
+            return .keyChord(keys: keys)
+        case .mouseButton(let buttonMask):
+            return .mouseButton(buttonMask: buttonMask)
+        case .mouseWheel(let deltaY, let deltaX):
+            return .mouseWheel(deltaY: deltaY, deltaX: deltaX)
+        case .gamepadButton(let buttonMask):
+            return .gamepadButton(buttonMask: buttonMask)
+        case .gamepadTrigger(let isRight):
+            return .gamepadTrigger(isRight: isRight)
+        }
+    }
+
+    static func toFfiKeymapAction(_ a: KeymapActionModel) -> MobileKeymapAction {
+        switch a {
+        case .keyChord(let keys):
+            return .keyChord(keys: keys)
+        case .mouseButton(let buttonMask):
+            return .mouseButton(buttonMask: buttonMask)
+        case .mouseWheel(let deltaY, let deltaX):
+            return .mouseWheel(deltaY: deltaY, deltaX: deltaX)
+        case .gamepadButton(let buttonMask):
+            return .gamepadButton(buttonMask: buttonMask)
+        case .gamepadTrigger(let isRight):
+            return .gamepadTrigger(isRight: isRight)
+        }
+    }
+
+    static func mapKeymapControlKind(_ k: MobileKeymapControlKind) -> KeymapControlKindModel {
+        switch k {
+        case .wasdStick(let upKey, let downKey, let leftKey, let rightKey, let sprintKey, let deadzone):
+            return .wasdStick(upKey: upKey, downKey: downKey, leftKey: leftKey, rightKey: rightKey, sprintKey: sprintKey, deadzone: deadzone)
+        case .analogStick(let side, let deadzone, let clickButton):
+            return .analogStick(side: side == .right ? .right : .left, deadzone: deadzone, clickButton: clickButton)
+        case .dPad(let up, let down, let left, let right):
+            return .dPad(up: mapKeymapAction(up), down: mapKeymapAction(down), left: mapKeymapAction(left), right: mapKeymapAction(right))
+        case .keyButton(let label, let shape, let action, let toggleHold):
+            return .keyButton(label: label, shape: shape == .pill ? .pill : .circle, action: mapKeymapAction(action), toggleHold: toggleHold)
+        case .radialMenu(let label, let slices):
+            return .radialMenu(label: label, slices: slices.map { KeymapRadialSliceModel(label: $0.label, action: mapKeymapAction($0.action)) })
+        case .touchLookPad(let width, let height, let sensitivity, let invertY):
+            return .touchLookPad(width: width, height: height, sensitivity: sensitivity, invertY: invertY)
+        }
+    }
+
+    static func toFfiKeymapControlKind(_ k: KeymapControlKindModel) -> MobileKeymapControlKind {
+        switch k {
+        case .wasdStick(let upKey, let downKey, let leftKey, let rightKey, let sprintKey, let deadzone):
+            return .wasdStick(upKey: upKey, downKey: downKey, leftKey: leftKey, rightKey: rightKey, sprintKey: sprintKey, deadzone: deadzone)
+        case .analogStick(let side, let deadzone, let clickButton):
+            return .analogStick(side: side == .right ? .right : .left, deadzone: deadzone, clickButton: clickButton)
+        case .dPad(let up, let down, let left, let right):
+            return .dPad(up: toFfiKeymapAction(up), down: toFfiKeymapAction(down), left: toFfiKeymapAction(left), right: toFfiKeymapAction(right))
+        case .keyButton(let label, let shape, let action, let toggleHold):
+            return .keyButton(label: label, shape: shape == .pill ? .pill : .circle, action: toFfiKeymapAction(action), toggleHold: toggleHold)
+        case .radialMenu(let label, let slices):
+            return .radialMenu(label: label, slices: slices.map { MobileKeymapRadialSlice(label: $0.label, action: toFfiKeymapAction($0.action)) })
+        case .touchLookPad(let width, let height, let sensitivity, let invertY):
+            return .touchLookPad(width: width, height: height, sensitivity: sensitivity, invertY: invertY)
+        }
+    }
+
+    static func mapKeymapProfile(_ p: MobileKeymapProfile) -> KeymapProfileModel {
+        KeymapProfileModel(
+            schemaVersion: p.schemaVersion,
+            id: p.id,
+            name: p.name,
+            description: p.description,
+            hostId: p.hostId,
+            controls: p.controls.map {
+                KeymapControlModel(
+                    id: $0.id,
+                    x: $0.x,
+                    y: $0.y,
+                    size: $0.size,
+                    opacity: $0.opacity,
+                    kind: mapKeymapControlKind($0.kind)
+                )
+            },
+            updatedAt: p.updatedAt
+        )
+    }
+
+    static func toFfiKeymapProfile(_ p: KeymapProfileModel) -> MobileKeymapProfile {
+        MobileKeymapProfile(
+            schemaVersion: p.schemaVersion,
+            id: p.id,
+            name: p.name,
+            description: p.description,
+            hostId: p.hostId,
+            controls: p.controls.map {
+                MobileKeymapControl(
+                    id: $0.id,
+                    x: $0.x,
+                    y: $0.y,
+                    size: $0.size,
+                    opacity: $0.opacity,
+                    kind: toFfiKeymapControlKind($0.kind)
+                )
+            },
+            updatedAt: p.updatedAt
         )
     }
 }

@@ -162,6 +162,30 @@ data class SavedTarget(
             "macAddress=$macAddress, sshTunnel=$sshTunnel, tags=$tags)"
 }
 
+/**
+ * Paired desktop VersyxDesk AI Co-Pilot Companion Bridge stored inside the hardware-backed
+ * Android Keystore `vault.vxdenc`. Strictly NEVER exported into portable `.vxdbackup` archives
+ * (`AGENTS.md` §4.11).
+ */
+@Serializable
+data class SavedCompanionBridge(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val host: String,
+    val port: Int = 4686,
+    val pinnedCertSha256: String,
+    val deviceToken: String,
+    val deviceName: String? = null,
+    val tunnelSshRecommended: Boolean = false,
+    val sshTunnel: SavedSshTunnel? = null,
+    val pairedAtIso: String? = null,
+) {
+    override fun toString(): String =
+        "SavedCompanionBridge(id=$id, name=$name, host=$host, port=$port, " +
+            "pinnedCertSha256=${pinnedCertSha256.take(12)}…, deviceToken=[REDACTED], " +
+            "deviceName=$deviceName, tunnelSshRecommended=$tunnelSshRecommended, sshTunnel=$sshTunnel)"
+}
+
 @Serializable
 data class CustomShortcutButton(
     val id: String,
@@ -172,13 +196,15 @@ data class CustomShortcutButton(
 
 @Serializable
 data class VaultPayload(
-    val version: Int = 1,
+    val version: Int = 2,
     val targets: List<SavedTarget> = emptyList(),
     val keyDeck: List<CustomShortcutButton> = emptyList(),
     val uiLanguage: String? = null,
+    val companions: List<SavedCompanionBridge> = emptyList(),
 ) {
     override fun toString(): String =
-        "VaultPayload(version=$version, targets=${targets.size}, keyDeck=${keyDeck.size}, uiLanguage=$uiLanguage)"
+        "VaultPayload(version=$version, targets=${targets.size}, keyDeck=${keyDeck.size}, " +
+            "companions=${companions.size}, uiLanguage=$uiLanguage)"
 }
 
 enum class HostReachabilityState {

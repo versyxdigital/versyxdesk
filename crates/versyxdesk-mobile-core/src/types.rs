@@ -4,13 +4,14 @@ use versyxdesk_core::desktop::discovery::{
 };
 use versyxdesk_core::desktop::hdr::HdrToneMapOperator;
 use versyxdesk_core::desktop::native_proto::{
-    ActiveVideoCodec, AnnotationStatusPayload, DisplayModeEntry, DisplayModeResponsePayload,
-    FileBrowserResponsePayload, GamepadDriverState, GamepadErrorCode, GamepadEventPayload,
-    GamepadStatusKind, GamepadStatusPayload, NativePenEvent, NativePinchGestureEvent, PenPhase,
-    PinchPhase, PowerActionKind, PowerActionResultPayload, PrivacyCurtainStatusPayload,
-    RemoteBrowseEntry, RemoteCursorShape, RemoteFileEntry, RemoteShellKind, StandardCursorKind,
-    SupportChatEventPayload, SupportChatSender, TokenRole, TouchContact, TouchPhase,
-    VideoCodecConfigPayload, VideoCodecMode, VideoCodecStatusPayload,
+    ActiveVideoCodec, AnnotationPoint, AnnotationStatusPayload, DisplayModeEntry,
+    DisplayModeResponsePayload, FileBrowserResponsePayload, GamepadDriverState, GamepadErrorCode,
+    GamepadEventPayload, GamepadStatusKind, GamepadStatusPayload, NativePenEvent,
+    NativePinchGestureEvent, PenPhase, PinchPhase, PowerActionKind, PowerActionResultPayload,
+    PrivacyCurtainStatusPayload, RemoteBrowseEntry, RemoteCursorShape, RemoteFileEntry,
+    RemoteShellKind, RemoteWalkFileEntry, StandardCursorKind, SupportChatEventPayload,
+    SupportChatSender, TokenRole, TouchContact, TouchPhase, VideoCodecConfigPayload,
+    VideoCodecMode, VideoCodecStatusPayload,
 };
 use versyxdesk_core::desktop::ssh_tunnel::{MAX_SSH_PRIVATE_KEY_BYTES, SshHostKeyProbe};
 use versyxdesk_core::store::config::{SANDBOX_HOST_ID, is_valid_host_id};
@@ -1251,6 +1252,45 @@ impl From<RemoteBrowseEntry> for MobileFileBrowserEntry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct MobileAnnotationPoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+impl From<MobileAnnotationPoint> for AnnotationPoint {
+    fn from(p: MobileAnnotationPoint) -> Self {
+        Self { x: p.x, y: p.y }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileWalkFileEntry {
+    pub relative_path: String,
+    pub size: u64,
+    pub modified_ms: i64,
+}
+
+impl From<RemoteWalkFileEntry> for MobileWalkFileEntry {
+    fn from(e: RemoteWalkFileEntry) -> Self {
+        Self {
+            relative_path: e.relative_path,
+            size: e.size,
+            modified_ms: e.modified_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileChunkedTransferResult {
+    pub transfer_id: u64,
+    pub bytes_transferred: u64,
+    pub total_bytes: u64,
+    pub saved_path: Option<String>,
+    pub sha256_hex: Option<String>,
+    pub resumed_from_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MobileFileBrowserResponse {
     pub ok: bool,
@@ -1259,6 +1299,11 @@ pub struct MobileFileBrowserResponse {
     pub current_path: Option<String>,
     pub parent_path: Option<String>,
     pub entries: Vec<MobileFileBrowserEntry>,
+    pub walk_files: Vec<MobileWalkFileEntry>,
+    pub walk_empty_dirs: Vec<String>,
+    pub next_cursor: Option<u32>,
+    pub truncated: bool,
+    pub message: Option<String>,
     pub error: Option<String>,
 }
 
@@ -1278,6 +1323,11 @@ impl From<FileBrowserResponsePayload> for MobileFileBrowserResponse {
             current_path: r.current_path,
             parent_path: r.parent_path,
             entries: r.entries.into_iter().map(Into::into).collect(),
+            walk_files: r.walk_files.into_iter().map(Into::into).collect(),
+            walk_empty_dirs: r.walk_empty_dirs,
+            next_cursor: r.next_cursor,
+            truncated: r.truncated,
+            message: r.message,
             error: r.error,
         }
     }

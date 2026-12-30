@@ -52,6 +52,9 @@ public protocol KeychainStoreProtocol: Sendable {
     func saveSecrets(_ secrets: SavedHostSecrets, forHostId hostId: String) throws
     func loadSecrets(forHostId hostId: String) throws -> SavedHostSecrets?
     func deleteSecrets(forHostId hostId: String) throws
+    func saveCompanionSecrets(_ secrets: SavedCompanionSecrets, forCompanionId companionId: String) throws
+    func loadCompanionSecrets(forCompanionId companionId: String) throws -> SavedCompanionSecrets?
+    func deleteCompanionSecrets(forCompanionId companionId: String) throws
     func deleteAllSecrets() throws
 }
 
@@ -65,4 +68,10 @@ public protocol BiometricAuthProtocol: Sendable {
 public protocol CatalogStorageProtocol: Sendable {
     func loadCatalog() throws -> MobileCatalogDocument?
     func saveCatalog(_ catalog: MobileCatalogDocument) throws
+}
+
+/// Non-secret virtual gaming keymap profile storage abstraction.
+public protocol KeymapStorageProtocol: Sendable {
+    func loadProfiles() throws -> [KeymapProfileModel]?
+    func saveProfiles(_ profiles: [KeymapProfileModel]) throws
 }

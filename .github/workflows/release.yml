@@ -185,9 +185,17 @@ jobs:
         with:
           key: release-android-apks
 
+      - name: Install cargo-binstall
+        if: steps.signing_gate.outputs.has_signing == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
       - name: Install cargo-ndk
         if: steps.signing_gate.outputs.has_signing == 'true'
-        uses: taiki-e/install-action@cargo-ndk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo binstall -y --locked cargo-ndk
 
       - name: Set up Gradle 8.11.1
         if: steps.signing_gate.outputs.has_signing == 'true'

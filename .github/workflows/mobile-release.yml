@@ -450,8 +450,15 @@ jobs:
         with:
           key: mobile-release-android
 
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo binstall -y --locked cargo-ndk
 
       - name: Set up Gradle 8.11.1
         uses: gradle/actions/setup-gradle@v4

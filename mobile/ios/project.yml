@@ -49,6 +49,7 @@ targets:
       base:
         PRODUCT_MODULE_NAME: VersyxDeskLogic
         DEFINES_MODULE: "YES"
+        SWIFT_INSTALL_OBJC_HEADER: "NO"
         SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/Sources/VersyxAtomics/include"
         SKIP_INSTALL: "YES"
 

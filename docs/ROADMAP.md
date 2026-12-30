@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.2.2**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.2.3**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -356,21 +356,21 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 27. Gaming Keymap Editor, Physical Peripherals, Power-User Parity & Mobile AI Co-Pilot *(In Progress)*
+## 27. Gaming Keymap Editor, Physical Peripherals, Power-User Parity & Mobile AI Co-Pilot *(Shipped in v0.2.3)*
 
-- `[~]` **Customizable Virtual Gaming Keymap Overlay & Physical Peripherals (Controllers, KBM & Stylus)**
+- `[x]` **Customizable Virtual Gaming Keymap Overlay & Physical Peripherals (Controllers, KBM & Stylus)** *(v0.2.3)*
   - **Target layers:** `mobile/ios`, `mobile/android`, `versyxdesk-core`, `versyxdesk-host`
   - **Scope:** Build an interactive **Virtual Keymap Editor & Overlay** for PC gaming and 3D/creative workflows: place, drag, resize, set opacity, and bind translucent virtual controls — WASD / analog thumbstick, D-pads, circular/pill PC key buttons (`Tab`, `Ctrl`, `Alt`, `Shift`, `Space`, `F1–F12`, custom labels + chords), radial menus, and touch-look camera regions (`0x36 RelativeMouseEvent`) — persisted as switchable, importable/exportable per-game and per-host profiles. Add native peripheral support: Bluetooth/USB keyboard & mouse with pointer capture / relative mouse lock (`UIKit` pointer lock / Android `PointerCapture`), MFi/Xbox/DualSense controllers (`GCController` / Android `InputDevice` routed to `0x3E GamepadEvent` or keymap bindings), and Apple Pencil / S-Pen pressure & tilt (`0x37 PenEvent`).
-- `[~]` **Full Versyx Native v2 Power-User Parity on Mobile**
+- `[x]` **Full Versyx Native v2 Power-User Parity on Mobile** *(v0.2.3)*
   - **Target layers:** `mobile/ios`, `mobile/android`, `versyxdesk-mobile-core`
   - **Scope:** Bring VersyxDesk's full remote-administration toolset to mobile in touch-friendly sheets and drawers: fast **Multi-Monitor Switcher** and dynamic **Match Mobile Resolution/DPI** (with 15s Keep/Revert banner), bidirectional text and photo/screenshot clipboard sync, chunked **File Transfers** (iOS Files / Android SAF picker + OS Share Sheet upload and resumable pulls up to `2 GiB`) plus opt-in **Remote File Browser**, opt-in **Integrated Remote Shell** (ConPTY `0x3B`–`0x4A` mobile terminal drawer with `Esc`/`Tab`/`Ctrl` accessory bar), Attended **Knock-to-Connect** countdown HUD, **Privacy Curtain** toggle, **Laser Pointer / Screen Annotations** and **Host ↔ Client Support Chat**, two-step confirmed **Remote Power** (`Lock`/`Sleep`/`Restart`), and scoped-token badge / Watch-mode enforcement.
-- `[~]` **Mobile AI Co-Pilot Companion & Full 12-Language Localization**
+- `[x]` **Mobile AI Co-Pilot Companion & Full 12-Language Localization** *(v0.2.3)*
   - **Target layers:** `mobile/ios`, `mobile/android`, `versyxdesk-core`, `versyxdesk-mobile-core`
   - **Scope:** Add a dedicated **AI Co-Pilot Companion** view for paired desktop or headless `versyxdesk-server` instances: browse per-host conversation threads, send prompts or launch saved Playbooks, monitor concurrent multi-agent runs and viewport snapshots with **Ghost Action Previews**, and trigger **Approve / Deny / Take Over / Stop All** from mobile (with local notifications for pending approvals and Region Watcher alerts). Wire the shared `versyxdesk-core::i18n` catalog (all **12 locales** — `en`, `fr`, `it`, `de`, `pl`, `es`, `pt-BR`, `ru`, `uk`, `ja`, `zh-CN`, `ko` — plus mobile-specific keys with 100% parity tests and `<Native Name> (<Localized Name>)` picker) across SwiftUI and Jetpack Compose.
 
 ---
 
-## 28. Mobile Store Packaging, Signing, CI Pipelines & Distribution
+## 28. Mobile Store Packaging, Signing, CI Pipelines & Distribution *(Next Up)*
 
 - `[ ]` **Automated Mobile CI, Cross-Compilation & Hardware-Accelerated QA Suite**
   - **Target layers:** `.github/workflows/`, `mobile/ios`, `mobile/android`, `versyxdesk-mobile-core`

@@ -457,7 +457,7 @@ class UniFfiMobileCoreBridge : MobileCoreBridge {
                     expiresAtUnix = parsed.uri.expiresAtUnix,
                 ),
             )
-            is MobileVersyxUri.Companion -> ParsedVersyxUri.Companion(
+            is MobileVersyxUri.CompanionBridge -> ParsedVersyxUri.Companion(
                 ParsedCompanionPairing(
                     host = parsed.uri.host,
                     port = parsed.uri.port.toInt(),

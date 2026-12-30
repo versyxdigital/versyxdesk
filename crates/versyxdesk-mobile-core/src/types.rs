@@ -1505,14 +1505,14 @@ impl From<CompanionPairingUri> for MobileCompanionPairingUri {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileVersyxUri {
     Host { uri: MobilePairingUri },
-    Companion { uri: MobileCompanionPairingUri },
+    CompanionBridge { uri: MobileCompanionPairingUri },
 }
 
 impl From<VersyxPairingUri> for MobileVersyxUri {
     fn from(v: VersyxPairingUri) -> Self {
         match v {
             VersyxPairingUri::Host(u) => Self::Host { uri: u.into() },
-            VersyxPairingUri::Companion(u) => Self::Companion { uri: u.into() },
+            VersyxPairingUri::Companion(u) => Self::CompanionBridge { uri: u.into() },
         }
     }
 }

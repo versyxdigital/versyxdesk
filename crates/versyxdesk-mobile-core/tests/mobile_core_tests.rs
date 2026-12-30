@@ -376,7 +376,7 @@ fn mobile_uri_parsers_fingerprint_and_wol_validation() {
         "versyxdesk://companion?host=198.51.100.7&port=4686&fp={fp}&token=VXDC-DEMO-ABCD&name=Desktop&device=iPhone&v=1&tunnel=ssh"
     );
     match parse_versyx_uri(comp_uri.clone()).unwrap() {
-        MobileVersyxUri::Companion { uri } => {
+        MobileVersyxUri::CompanionBridge { uri } => {
             assert_eq!(uri.host, "198.51.100.7");
             assert_eq!(uri.port, 4686);
             assert_eq!(uri.fingerprint, fp);

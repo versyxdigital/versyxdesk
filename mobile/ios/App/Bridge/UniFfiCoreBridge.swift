@@ -188,7 +188,7 @@ final class UniFfiCoreBridge: VersyxCoreBridgeProtocol, @unchecked Sendable {
                         expiresAtUnix: u.expiresAtUnix
                     )
                 )
-            case .companion(let u):
+            case .companionBridge(let u):
                 return .companion(
                     ParsedCompanionPairing(
                         host: u.host,

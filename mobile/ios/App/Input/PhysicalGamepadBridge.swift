@@ -210,7 +210,7 @@ final class PhysicalGamepadBridge {
         onControllersChanged?(names)
     }
 
-    private static func snapshot(from pad: GCExtendedGamepad) -> PhysicalGamepadSnapshot {
+    private nonisolated static func snapshot(from pad: GCExtendedGamepad) -> PhysicalGamepadSnapshot {
         PhysicalGamepadSnapshot(
             dpadUp: pad.dpad.up.isPressed,
             dpadDown: pad.dpad.down.isPressed,

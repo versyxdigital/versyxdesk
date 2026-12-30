@@ -177,7 +177,7 @@ final class BonjourDiscoveryService: ObservableObject {
         connection.start(queue: queue)
     }
 
-    private static func extractHostString(_ host: NWEndpoint.Host) -> String {
+    private nonisolated static func extractHostString(_ host: NWEndpoint.Host) -> String {
         switch host {
         case .ipv4(let addr):
             return stripInterfaceScope("\(addr)")
@@ -190,7 +190,7 @@ final class BonjourDiscoveryService: ObservableObject {
         }
     }
 
-    private static func stripInterfaceScope(_ raw: String) -> String {
+    private nonisolated static func stripInterfaceScope(_ raw: String) -> String {
         if let pct = raw.firstIndex(of: "%") {
             return String(raw[..<pct])
         }

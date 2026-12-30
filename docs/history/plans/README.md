@@ -46,7 +46,7 @@ Whenever an implementation plan is finalized and accepted by the user:
 | **25** | `v0.2.1` | [milestone-25-mobile-core-uniffi-qr-companion.md](milestone-25-mobile-core-uniffi-qr-companion.md) — Mobile Core Engine, Cross-Platform Rust FFI, Host QR Pairing & Companion Bridge |
 | **26** | `v0.2.2` | [milestone-26-native-ios-android-foundation.md](milestone-26-native-ios-android-foundation.md) — Native iOS & Android Client Foundation, Hardware Media & Ergonomic Input |
 | **27** | `v0.2.3` | [milestone-27-mobile-gaming-peripherals-parity-copilot.md](milestone-27-mobile-gaming-peripherals-parity-copilot.md) — Gaming Keymap Editor, Physical Peripherals, Power-User Parity & Mobile AI Co-Pilot |
-| **28** | `In Progress` | [milestone-28-mobile-ci-signing-distribution.md](milestone-28-mobile-ci-signing-distribution.md) — Mobile Store Packaging, Signing, CI Pipelines & Distribution |
+| **28** | `v0.3.0` | [milestone-28-mobile-ci-signing-distribution.md](milestone-28-mobile-ci-signing-distribution.md) — Mobile Store Packaging, Signing, CI Pipelines & Distribution |
 
 ---
 

@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.2.3**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.3.0**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -370,18 +370,18 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 28. Mobile Store Packaging, Signing, CI Pipelines & Distribution *(In Progress)*
+## 28. Mobile Store Packaging, Signing, CI Pipelines & Distribution *(Shipped in v0.3.0)*
 
-- `[~]` **Automated Mobile CI, Cross-Compilation & Hardware-Accelerated QA Suite**
+- `[x]` **Automated Mobile CI, Cross-Compilation & Hardware-Accelerated QA Suite** *(v0.3.0)*
   - **Target layers:** `.github/workflows/`, `mobile/ios`, `mobile/android`, `versyxdesk-mobile-core`
   - **Scope:** Add GitHub Actions CI workflows covering `versyxdesk-mobile-core` (`cargo clippy`/`cargo test`, iOS `XCFramework` builds on `macos-latest`, and Android `jniLibs` via `cargo-ndk` on `ubuntu-latest`), SwiftUI unit/UI tests on iOS Simulator, Jetpack Compose/Gradle unit and instrumented tests on Android Emulator, extended Apache-2.0 dependency license auditing (`scripts/audit-licenses.ps1`) across Rust/Swift/Gradle graphs, and an automated mobile-core-to-`versyxdesk-host` loopback soak suite verifying TLS 1.3 + QUIC failover, hardware decode recovery, and zero texture/memory leaks.
-- `[~]` **App Store / TestFlight, Google Play & Signed GitHub APK Distribution**
+- `[x]` **App Store / TestFlight, Google Play & Signed GitHub APK Distribution** *(v0.3.0)*
   - **Target layers:** `mobile/ios`, `mobile/android`, `.github/workflows/`
   - **Scope:** Configure deterministic signing and release packaging across all three distribution channels: Apple App Store & TestFlight (signed `XCArchive`, `PrivacyInfo.xcprivacy`, camera/local-network/Bluetooth usage strings, automated TestFlight upload), Google Play Store (signed `.aab` App Bundle with Play App Signing and Data Safety metadata), and direct-install **signed universal/ABI-split GitHub Releases APKs** published with `SHA256SUMS.txt` alongside desktop releases — paired with synchronized documentation across `README.md`, `AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/NATIVE-PROTOCOL.md`, and `.agents/project-skills/plan.md`.
 
 ---
 
-## 29. Windows Installer, Code Signing & Distribution *(Backlog)*
+## 29. Windows Installer, Code Signing & Distribution *(Next Up)*
 
 - `[ ]` **Unified Windows Installer (`VersyxDesk-Setup.exe`) & OS Integration**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`, `.github/workflows/`

@@ -148,7 +148,7 @@ fun RemoteShellDrawer(
                     }
                     Text(
                         text = if (annotated.isEmpty()) {
-                            AnnotatedString(statusMessage ?: "Select PowerShell or CMD above to open ConPTY.")
+                            AnnotatedString(statusMessage ?: "Select PowerShell or Command Prompt above to start a remote shell.")
                         } else {
                             annotated
                         },

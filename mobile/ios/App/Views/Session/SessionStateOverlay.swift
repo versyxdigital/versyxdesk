@@ -43,7 +43,7 @@ struct SessionStateOverlay: View {
                     Text("\(secs)s")
                         .font(VersyxTheme.mono(22, weight: .semibold))
                         .foregroundStyle(VersyxTheme.warningAmber)
-                    Text("Knock to Connect is enabled on \(host.name). Approve this connection on the Windows Host Card.")
+                    Text("Approval is required on \(host.name). Approve this connection on the PC to continue.")
                         .font(VersyxTheme.ui(12, weight: .regular))
                         .foregroundStyle(VersyxTheme.textSecondary)
                         .multilineTextAlignment(.center)
@@ -72,7 +72,7 @@ struct SessionStateOverlay: View {
                     Image(systemName: isTlsPinMismatch ? "shield.slash.fill" : "bolt.slash")
                         .font(.system(size: 26))
                         .foregroundStyle(isTlsPinMismatch ? VersyxTheme.errorRed : VersyxTheme.textSecondary)
-                    Text(isTlsPinMismatch ? "TLS Certificate Pin Mismatch" : "Session Disconnected")
+                    Text(isTlsPinMismatch ? "Security Certificate Changed" : "Session Disconnected")
                         .font(VersyxTheme.ui(15, weight: .semibold))
                         .foregroundStyle(isTlsPinMismatch ? VersyxTheme.errorRed : VersyxTheme.textPrimary)
                     if let reason, !reason.isEmpty {

@@ -379,15 +379,18 @@ final class UniFfiSessionDriver: DesktopSessionDriverProtocol, @unchecked Sendab
                 useKnownHosts: ssh.useKnownHosts
             )
         }
+        // Start sessions at full desktop quality (60 FPS, full ABR ceiling) so Wi-Fi & Tailscale
+        // LAN links stay crisp and low-latency; NetworkPathWatcher dynamically engages cellular
+        // `lowBandwidthProfile` (300 kbps floor) only when actually on Cellular (4G/5G).
         let initialVideo = MobileVideoCodecConfig(
             mode: (spec.hardwareVideoH264 || spec.hardwareVideoHevc) ? .auto : .tiles,
             maxBitrateKbps: 0,
             losslessTextRefinement: true,
             hdrToneMap: .aces,
-            minBitrateKbps: h.enableMobileAbr ? 300 : 0,
+            minBitrateKbps: 0,
             maxFps: 0,
             keyframeIntervalSecs: 0,
-            lowBandwidthProfile: h.enableMobileAbr
+            lowBandwidthProfile: false
         )
         let config = MobileHostConfig(
             protocol: UniFfiCoreBridge.toFfiProtocol(h.`protocol`),

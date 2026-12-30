@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket as TokioUdpSocket;
 use tokio::sync::watch;
 use versyxdesk_core::desktop::discovery::{
-    MAX_MDNS_PACKET_BYTES, MDNS_MULTICAST_V4, MDNS_PORT, MdnsServiceRecord,
+    MAX_MDNS_PACKET_BYTES, MDNS_MULTICAST_V4, MDNS_PORT, MDNS_SERVICE_TYPE, MdnsServiceRecord,
     bind_mdns_multicast_socket, build_mdns_local_hostname, build_mdns_service_announcement,
     cert_fingerprint_prefix16, detect_primary_lan_ipv4, is_discoverable_lan_ipv4,
-    parse_mdns_query_wants_versyxdesk, sanitize_mdns_instance_label,
+    parse_mdns_query_for_host, sanitize_mdns_instance_label,
 };
 
 const MDNS_RECORD_TTL_SECS: u32 = 120;
@@ -198,6 +198,7 @@ async fn run_host_mdns_loop(
             &shared.cert_fp,
             last_quic_advertised,
         );
+        let instance_fqdn = format!("{}.{MDNS_SERVICE_TYPE}", record.instance_name);
         let Ok(mut announce_pkt) = build_mdns_service_announcement(&record, MDNS_RECORD_TTL_SECS) else {
             break;
         };
@@ -261,11 +262,14 @@ async fn run_host_mdns_loop(
                 recv = sock.recv_from(&mut buf) => {
                     match recv {
                         Ok((n, src)) if n > 0 && n <= MAX_MDNS_PACKET_BYTES => {
-                            // Intentionally answer only explicit `_versyxdesk._tcp.local.` service
-                            // queries (`wants_service_record`); ignore generic DNS-SD meta-browsing
-                            // (`wants_service_enum`) to minimize unsolicited LAN chatter.
-                            if let Some(qm) = parse_mdns_query_wants_versyxdesk(&buf[..n])
-                                && qm.wants_service_record
+                            // Answer `_versyxdesk._tcp.local.` PTR browse queries as well as Apple
+                            // Bonjour / RFC 6762 follow-up SRV/TXT/A resolution queries for this
+                            // host instance, while ignoring generic DNS-SD meta-browsing.
+                            if let Some(qm) = parse_mdns_query_for_host(
+                                &buf[..n],
+                                Some(&instance_fqdn),
+                                Some(&record.hostname_local),
+                            ) && qm.wants_service_record
                             {
                                 // RFC 6762 §5.5: check reply eligibility & rate-limits FIRST so a
                                 // LAN query flood cannot trigger repeated IP-probe syscalls.

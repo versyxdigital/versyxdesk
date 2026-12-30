@@ -84,7 +84,7 @@ struct FileTransferSheet: View {
 
                 Section("Transfers") {
                     if viewModel.activeTransfers.isEmpty {
-                        Text("No transfers in this session. Supports streaming chunked transfers up to 2 GiB with SHA-256 verification.")
+                        Text("No transfers yet. You can send or download files up to 2 GB, verified automatically.")
                             .font(VersyxTheme.ui(12))
                             .foregroundStyle(VersyxTheme.textMuted)
                             .listRowBackground(VersyxTheme.surface)
@@ -117,8 +117,8 @@ struct FileTransferSheet: View {
                                         Text("Completed · \(Self.formatBytes(item.bytesTransferred))")
                                             .font(VersyxTheme.mono(10))
                                             .foregroundStyle(VersyxTheme.liveGreen)
-                                        if let sha = item.sha256Hex {
-                                            Text("SHA256 \(sha.prefix(10))…")
+                                        if item.sha256Hex != nil {
+                                            Text("· Verified")
                                                 .font(VersyxTheme.mono(10))
                                                 .foregroundStyle(VersyxTheme.textDim)
                                         }

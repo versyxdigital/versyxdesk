@@ -4,6 +4,8 @@ using namespace metal;
 struct QuadUniforms {
     // (originX, originY, sizeW, sizeH) in normalized [0, 1] viewport coordinates (top-left origin)
     float4 rect;
+    // (u0, v0, uScale, vScale) clean-aperture UV crop (e.g. crops 1088 macroblock height to 1080)
+    float4 uvRect;
 };
 
 struct YCbCrUniforms {
@@ -35,7 +37,7 @@ vertex VertexOut versyx_quad_vertex(
 
     VertexOut out;
     out.position = float4(ndc, 0.0, 1.0);
-    out.texCoord = uv;
+    out.texCoord = quad.uvRect.xy + uv * quad.uvRect.zw;
     return out;
 }
 

@@ -635,9 +635,9 @@ private fun EmptyMissionControlCard(
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = if (hasAnyTargets) {
-                    "Clear your search query or tag filter to view saved hosts."
+                    "Clear your search or tag filter to view saved PCs."
                 } else {
-                    "Scan a VersyxDesk Host QR code for zero-typing TLS-pinned setup, or add a Native v2, RDP, VNC, or SSH Jump Host target."
+                    "Scan the QR code in VersyxDesk Host for quick setup, or add a Windows PC manually."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = VersyxColors.TextMuted,

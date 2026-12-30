@@ -5,36 +5,46 @@ import VersyxDeskLogic
 
 /// Native iOS Bonjour (`NWBrowser`) discovery service for `_versyxdesk._tcp` LAN hosts.
 /// Triggers Apple's `NSLocalNetworkUsageDescription` consent cleanly and resolves advertised TXT
-/// metadata (`v`, `fp`, `quic`, `name`) plus concrete LAN IP/port endpoints.
+/// metadata (`ver`, `fp`, `quic`, `name`) plus concrete LAN IP/port endpoints.
 @MainActor
 final class BonjourDiscoveryService: ObservableObject {
     @Published private(set) var discoveredHosts: [DiscoveredHostModel] = []
     @Published private(set) var isScanning: Bool = false
+    @Published private(set) var hasCompletedInitialSweep: Bool = false
     @Published private(set) var errorMessage: String?
 
     private var browser: NWBrowser?
     private let queue = DispatchQueue(label: "digital.versyx.bonjour", qos: .userInitiated)
     private var resolvedByName: [String: DiscoveredHostModel] = [:]
     private var activeResolutions: [String: NWConnection] = [:]
+    private var initialSweepTask: Task<Void, Never>?
 
     func startScanning() {
         stopScanning()
         isScanning = true
+        hasCompletedInitialSweep = false
         errorMessage = nil
         resolvedByName.removeAll()
         discoveredHosts = []
 
         let params = NWParameters()
         params.includePeerToPeer = false
-        let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: "_versyxdesk._tcp", domain: nil)
+        let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: "_versyxdesk._tcp", domain: "local.")
         let newBrowser = NWBrowser(for: descriptor, using: params)
 
-        newBrowser.stateUpdateHandler = { [weak self] state in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
+        newBrowser.stateUpdateHandler = { [weak self, weak newBrowser] state in
+            Task { @MainActor [weak self, weak newBrowser] in
+                guard let self, let active = newBrowser, self.browser === active else { return }
                 switch state {
-                case .failed(let error):
-                    self.errorMessage = "Local network discovery failed: \(error.localizedDescription)"
+                case .ready:
+                    self.errorMessage = nil
+                case .waiting:
+                    self.errorMessage = "Local network access is turned off. Enable Local Network in iOS Settings → VersyxDesk to discover nearby PCs."
+                    self.hasCompletedInitialSweep = true
+                    self.isScanning = false
+                case .failed:
+                    self.errorMessage = "Couldn't scan your local network right now. Try again or enter your PC's address manually."
+                    self.hasCompletedInitialSweep = true
                     self.isScanning = false
                 case .cancelled:
                     self.isScanning = false
@@ -44,17 +54,29 @@ final class BonjourDiscoveryService: ObservableObject {
             }
         }
 
-        newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
-            Task { @MainActor [weak self] in
-                self?.handleBrowseResults(results)
+        newBrowser.browseResultsChangedHandler = { [weak self, weak newBrowser] results, _ in
+            Task { @MainActor [weak self, weak newBrowser] in
+                guard let self, let active = newBrowser, self.browser === active else { return }
+                self.handleBrowseResults(results)
             }
         }
 
         browser = newBrowser
         newBrowser.start(queue: queue)
+
+        // Stop the initial spinner after 5 seconds so users see a clear empty state + Rescan button
+        // when on a separate subnet / Tailscale-only route, while continuing passive listening.
+        initialSweepTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.hasCompletedInitialSweep = true
+            self.isScanning = false
+        }
     }
 
     func stopScanning() {
+        initialSweepTask?.cancel()
+        initialSweepTask = nil
         browser?.cancel()
         browser = nil
         for (_, conn) in activeResolutions {
@@ -80,7 +102,7 @@ final class BonjourDiscoveryService: ObservableObject {
 
             let displayName = txtDict["name"]?.trimmingCharacters(in: .whitespacesAndNewlines)
             let finalName = (displayName?.isEmpty == false) ? displayName! : name
-            let hostVersion = txtDict["v"]
+            let hostVersion = txtDict["ver"] ?? txtDict["v"]
             let certFpPrefix = txtDict["fp"]
             let quicEnabled = txtDict["quic"] != "0"
 
@@ -116,6 +138,9 @@ final class BonjourDiscoveryService: ObservableObject {
             activeResolutions.removeValue(forKey: existing)?.cancel()
         }
 
+        if !results.isEmpty {
+            errorMessage = nil
+        }
         discoveredHosts = resolvedByName.values.sorted {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }

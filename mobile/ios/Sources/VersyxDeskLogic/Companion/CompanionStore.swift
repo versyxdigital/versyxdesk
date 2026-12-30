@@ -186,7 +186,7 @@ public final class CompanionStore: ObservableObject {
 
         do {
             guard let secrets = try vault.loadCompanionSecrets(forCompanionId: meta.id), !secrets.deviceToken.isEmpty else {
-                connectionState = .failed(message: "Missing Companion token in Keychain. Please re-pair.")
+                connectionState = .failed(message: "Missing saved credentials for this desktop. Please pair it again.")
                 return
             }
             let spec = CompanionConnectionSpec(

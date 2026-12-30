@@ -1385,7 +1385,7 @@ mod tests {
         let en = ResolvedLanguage::ENGLISH;
         let pseudo = ResolvedLanguage::pseudo();
 
-        assert_eq!(ShellTabStatus::Opening.localized_summary(en), "Starting ConPTY shell…");
+        assert_eq!(ShellTabStatus::Opening.localized_summary(en), "Starting remote shell…");
         assert!(ShellTabStatus::Opening.localized_summary(pseudo).starts_with('['));
         assert_eq!(ShellTabStatus::Running.localized_summary(en), "Live");
         assert_eq!(

@@ -56,23 +56,9 @@ struct CompanionHomeView: View {
                     }
                 }
             }
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(l10n.tr(.navCompanion, fallback: "AI Co-Pilot"))
+            .navigationBarTitleDisplayMode(.large)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    HStack(spacing: 8) {
-                        Text(l10n.tr(.navCompanion, fallback: "AI Co-Pilot"))
-                            .font(VersyxTheme.ui(17, weight: .semibold))
-                            .foregroundStyle(VersyxTheme.textPrimary)
-                        if companionStore.pendingApprovalCount > 0 {
-                            VersyxBadge(
-                                text: "\(companionStore.pendingApprovalCount)",
-                                tint: VersyxTheme.liveGreen,
-                                fill: VersyxTheme.liveGreen.opacity(0.16),
-                                border: VersyxTheme.liveGreen.opacity(0.5)
-                            )
-                        }
-                    }
-                }
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 12) {
                         Button(action: onScanQR) {
@@ -142,7 +128,7 @@ struct CompanionHomeView: View {
     }
 
     private var emptyCompanionCard: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 16) {
             Image(systemName: "sparkles.rectangle.stack")
                 .font(.system(size: 34, weight: .light))
                 .foregroundStyle(VersyxTheme.textMuted)
@@ -154,33 +140,63 @@ struct CompanionHomeView: View {
             Text(
                 l10n.tr(
                     .companionEmptySubtitle,
-                    fallback: "Enable Mobile AI Co-Pilot Companion Bridge on your VersyxDesk Desktop to review Ghost Action Previews, approve AI steps, steer concurrent agents, and run Playbooks over pinned TLS 1.3."
+                    fallback: "Pair with the VersyxDesk desktop app on your PC to chat with AI agents, run Playbooks, and approve actions from your phone."
                 )
             )
             .font(VersyxTheme.ui(13))
             .foregroundStyle(VersyxTheme.textSecondary)
             .multilineTextAlignment(.center)
 
+            VStack(alignment: .leading, spacing: 8) {
+                companionSetupStep(number: "1", text: "Open the VersyxDesk app on your Windows PC (not VersyxDesk Host)")
+                companionSetupStep(number: "2", text: "Go to Security Vault → Mobile Companion")
+                companionSetupStep(number: "3", text: "Turn it on and scan the QR code below")
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.surface))
+            .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(VersyxTheme.hairlineSubtle, lineWidth: 1))
+
+            HStack(spacing: 6) {
+                VersyxBadge(text: "AGENT CHAT")
+                VersyxBadge(text: "PLAYBOOKS")
+                VersyxBadge(text: "APPROVALS")
+            }
+
             HStack(spacing: 10) {
                 Button(action: onScanQR) {
-                    Label(l10n.tr(.qrScanQr, fallback: "Scan QR"), systemImage: "qrcode.viewfinder")
+                    Label(l10n.tr(.qrScanQr, fallback: "Scan QR Code"), systemImage: "qrcode.viewfinder")
                 }
                 .buttonStyle(VersyxChromeButtonStyle(variant: .primary))
 
                 Button {
                     showPairManualSheet = true
                 } label: {
-                    Label(l10n.tr(.companionPairDesktop, fallback: "Paste URI"), systemImage: "link")
+                    Label(l10n.tr(.companionPairDesktop, fallback: "Pair Desktop"), systemImage: "link")
                 }
                 .buttonStyle(VersyxChromeButtonStyle(variant: .secondary))
             }
-            .padding(.top, 4)
+            .padding(.top, 2)
         }
-        .padding(26)
+        .padding(22)
         .frame(maxWidth: .infinity)
         .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).fill(VersyxTheme.card))
         .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
-        .padding(.top, 14)
+        .padding(.top, 10)
+    }
+
+    private func companionSetupStep(number: String, text: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(number)
+                .font(VersyxTheme.mono(10, weight: .semibold))
+                .foregroundStyle(VersyxTheme.textPrimary)
+                .frame(width: 18, height: 18)
+                .background(Circle().fill(VersyxTheme.active))
+            Text(text)
+                .font(VersyxTheme.ui(12))
+                .foregroundStyle(VersyxTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private var pairedDesktopHeader: some View {
@@ -253,8 +269,8 @@ struct CompanionHomeView: View {
         case .connecting:
             HStack(spacing: 8) {
                 ProgressView().tint(VersyxTheme.textPrimary)
-                Text("Establishing pinned TLS 1.3 + mutual HMAC session…")
-                    .font(VersyxTheme.mono(11))
+                Text("Connecting securely to your desktop…")
+                    .font(VersyxTheme.ui(12))
                     .foregroundStyle(VersyxTheme.textSecondary)
             }
         case .failed(let msg):
@@ -278,7 +294,7 @@ struct CompanionHomeView: View {
                     .font(VersyxTheme.ui(14, weight: .semibold))
                     .foregroundStyle(VersyxTheme.warningAmber)
             }
-            Text("All cached sessions, threads, and previews were wiped from memory. Unlock VersyxDesk on your desktop PC, then tap Reconnect.")
+            Text("VersyxDesk is locked on your PC. Unlock it there, then tap Reconnect.")
                 .font(VersyxTheme.ui(12))
                 .foregroundStyle(VersyxTheme.textSecondary)
             Button("Reconnect") {
@@ -383,7 +399,7 @@ struct CompanionHomeView: View {
             }
 
             if sessions.isEmpty {
-                Text("No active remote desktop sessions open on desktop.")
+                Text("No remote desktop sessions are open on your PC right now.")
                     .font(VersyxTheme.ui(12))
                     .foregroundStyle(VersyxTheme.textMuted)
             } else {
@@ -575,15 +591,15 @@ struct CompanionHomeView: View {
         NavigationStack {
             Form {
                 if let draft = companionStore.pendingPairingDraft {
-                    Section("Scanned Companion Bridge") {
+                    Section("Paired Desktop") {
                         TextField("Desktop Name", text: $pairingNameDraft)
-                        LabeledContent("Endpoint", value: "\(draft.host):\(draft.port)")
-                        LabeledContent("Pinned TLS SHA-256", value: String(draft.fingerprintSha256.prefix(20)) + "…")
+                        LabeledContent("Address", value: "\(draft.host):\(draft.port)")
+                        LabeledContent("Certificate Fingerprint", value: String(draft.fingerprintSha256.prefix(20)) + "…")
                             .font(VersyxTheme.mono(11))
                     }
                     .listRowBackground(VersyxTheme.surface)
                 } else {
-                    Section("Paste versyxdesk://companion URI") {
+                    Section("Paste Pairing Link") {
                         TextField("versyxdesk://companion?...", text: $manualPairUri, axis: .vertical)
                             .font(VersyxTheme.mono(12))
                             .textInputAutocapitalization(.never)
@@ -640,7 +656,7 @@ struct CompanionHomeView: View {
             } else {
                 let parsed = try missionStore.handleIncomingCompanionUri(manualPairUri)
                 guard let parsed else {
-                    pairError = "Expected a valid versyxdesk://companion?... URI."
+                    pairError = "Please paste a valid pairing link from VersyxDesk Desktop."
                     return
                 }
                 draft = parsed

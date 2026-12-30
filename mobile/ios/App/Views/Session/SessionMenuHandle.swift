@@ -212,7 +212,7 @@ struct SessionMenuHandle: View {
                         if viewModel.hardwareMouseConnected || viewModel.capabilities.relativeMouseSupported {
                             dockToggleTile(
                                 icon: viewModel.isPointerLocked ? "lock.fill" : "cursorarrow.click.2",
-                                title: viewModel.isPointerLocked ? "Unlock Ptr" : "Lock Ptr",
+                                title: viewModel.isPointerLocked ? "Unlock Mouse" : "Lock Mouse",
                                 active: viewModel.isPointerLocked
                             ) {
                                 viewModel.togglePointerLock()
@@ -355,7 +355,7 @@ struct SessionMenuHandle: View {
                         viewModel.requestKeyframe()
                         viewModel.isMenuDockExpanded = false
                     } label: {
-                        Label("Keyframe", systemImage: "arrow.clockwise")
+                        Label("Refresh Screen", systemImage: "arrow.clockwise")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(VersyxChromeButtonStyle(variant: .secondary, compact: true))

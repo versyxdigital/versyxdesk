@@ -130,4 +130,45 @@ final class MissionControlStoreTests: XCTestCase {
         XCTAssertTrue(store.hosts.isEmpty)
         XCTAssertFalse(keychain.storedHostIds.contains("temp-host"))
     }
+
+    func testMatchingExistingHostDeduplicatesByFingerprintOrEndpoint() throws {
+        let (store, _, _, _) = makeStore()
+        let fp = String(repeating: "a", count: 64)
+        let existing = SavedHostMetadata(
+            id: "homeserver-1",
+            name: "HOMESERVER",
+            protocol: .native,
+            hostname: "192.0.2.50",
+            port: 4685,
+            pinnedCertSha256: fp
+        )
+        try store.upsertHost(existing, secrets: nil)
+
+        // Same fingerprint on a different IP (e.g. Tailscale vs LAN) matches the existing target.
+        let sameFpDraft = ParsedHostPairing(
+            host: "198.51.100.80",
+            port: 4685,
+            name: "HOMESERVER",
+            token: "VXD-DEMO-UPDATED",
+            fingerprintSha256: fp
+        )
+        XCTAssertEqual(store.matchingExistingHost(for: sameFpDraft)?.id, "homeserver-1")
+
+        // Same endpoint without fingerprint also matches.
+        let sameEndpointDraft = ParsedHostPairing(
+            host: "192.0.2.50",
+            port: 4685,
+            name: "HOMESERVER"
+        )
+        XCTAssertEqual(store.matchingExistingHost(for: sameEndpointDraft)?.id, "homeserver-1")
+
+        // Unrelated host returns nil.
+        let otherDraft = ParsedHostPairing(
+            host: "203.0.113.10",
+            port: 4685,
+            name: "OTHER",
+            fingerprintSha256: String(repeating: "b", count: 64)
+        )
+        XCTAssertNil(store.matchingExistingHost(for: otherDraft))
+    }
 }

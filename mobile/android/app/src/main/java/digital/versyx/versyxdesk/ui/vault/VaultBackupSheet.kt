@@ -110,7 +110,7 @@ fun VaultBackupSheet(
 
             // Tab switcher
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("Vault Lock", ".vxdbackup").forEachIndexed { idx, title ->
+                listOf("Vault Lock", "Backup & Restore").forEachIndexed { idx, title ->
                     val sel = activeTab == idx
                     Surface(
                         shape = RoundedCornerShape(VersyxRadius.Control),
@@ -132,7 +132,7 @@ fun VaultBackupSheet(
 
             if (activeTab == 0) {
                 Text(
-                    text = "Saved host tokens, passwords, and SSH PEM keys are encrypted at rest with a hardware-backed Android Keystore AES-256-GCM key.",
+                    text = "Your saved access tokens, passwords, and SSH keys are stored securely on this device.",
                     style = MaterialTheme.typography.bodySmall,
                     color = VersyxColors.TextMuted,
                 )
@@ -209,10 +209,15 @@ fun VaultBackupSheet(
                     Text("Save Vault Policy")
                 }
             } else {
-                // Export encrypted .vxdbackup
-                Text("EXPORT ENCRYPTED ARCHIVE", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
+                // Export backup
+                Text("EXPORT BACKUP", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
+                Text(
+                    text = "Create a secure, password-protected backup that you can restore on another device.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VersyxColors.TextMuted,
+                )
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Include saved tokens, passwords & SSH keys", style = MaterialTheme.typography.bodySmall, color = VersyxColors.TextPrimary, modifier = Modifier.weight(1f))
+                    Text("Include saved passwords and access keys", style = MaterialTheme.typography.bodySmall, color = VersyxColors.TextPrimary, modifier = Modifier.weight(1f))
                     Switch(
                         checked = exportIncludeSecrets,
                         onCheckedChange = { exportIncludeSecrets = it },
@@ -224,7 +229,7 @@ fun VaultBackupSheet(
                     onValueChange = { exportPassphrase = it },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
-                    placeholder = { Text("Backup passphrase (min 12 chars)", color = VersyxColors.TextDisabled) },
+                    placeholder = { Text("Backup password (min 12 characters)", color = VersyxColors.TextDisabled) },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(VersyxRadius.Control),
                     colors = OutlinedTextFieldDefaults.colors(
@@ -249,19 +254,24 @@ fun VaultBackupSheet(
                 ) {
                     Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Export .vxdbackup (Argon2id + XChaCha20)")
+                    Text("Create Backup")
                 }
 
                 HorizontalDivider(color = VersyxColors.Hairline, thickness = 1.dp)
 
-                // Import encrypted .vxdbackup with mandatory dry-run preview
-                Text("IMPORT FROM DESKTOP OR MOBILE", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
+                // Import backup with preview
+                Text("IMPORT BACKUP", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
+                Text(
+                    text = "Restore your connections and settings from a VersyxDesk backup. You’ll be able to review everything before importing.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VersyxColors.TextMuted,
+                )
                 OutlinedTextField(
                     value = importPassphrase,
                     onValueChange = { importPassphrase = it },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
-                    placeholder = { Text("Archive passphrase", color = VersyxColors.TextDisabled) },
+                    placeholder = { Text("Backup password", color = VersyxColors.TextDisabled) },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(VersyxRadius.Control),
                     colors = OutlinedTextFieldDefaults.colors(
@@ -286,7 +296,7 @@ fun VaultBackupSheet(
                 ) {
                     Icon(Icons.Outlined.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Select & Preview .vxdbackup")
+                    Text("Choose Backup File")
                 }
 
                 if (backupPreview != null) {
@@ -297,20 +307,21 @@ fun VaultBackupSheet(
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text("Archive Preview", style = MaterialTheme.typography.titleSmall, color = VersyxColors.AccentLive)
+                        Text("Backup Preview", style = MaterialTheme.typography.titleSmall, color = VersyxColors.AccentLive)
                         Text(
-                            text = "Created ${backupPreview.createdAt} · v${backupPreview.appVersion}",
+                            text = "Created ${backupPreview.createdAt}",
                             style = VersyxMonoStyles.MicroBadge,
                             color = VersyxColors.TextMuted,
                         )
                         Text(
-                            text = "${backupPreview.hostsCount} PCs (${backupPreview.hostsWithSecrets} with secrets) · ${backupPreview.keyDeck.size} Key Deck chords",
+                            text = "${backupPreview.hostsCount} PCs · ${backupPreview.hostsWithSecrets} with saved credentials · ${backupPreview.keyDeck.size} shortcuts",
                             style = MaterialTheme.typography.bodySmall,
                             color = VersyxColors.TextPrimary,
                         )
                         if (backupPreview.skippedSandboxHosts > 0) {
+                            val entryWord = if (backupPreview.skippedSandboxHosts == 1) "entry" else "entries"
                             Text(
-                                text = "Skipped ${backupPreview.skippedSandboxHosts} desktop-only Windows Sandbox target(s).",
+                                text = "Skipped ${backupPreview.skippedSandboxHosts} Windows-only sandbox $entryWord.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = VersyxColors.TextMuted,
                             )

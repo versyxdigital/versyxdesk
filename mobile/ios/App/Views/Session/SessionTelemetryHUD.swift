@@ -129,7 +129,7 @@ struct SessionTelemetryHUD: View {
                         get: { viewModel.lowBandwidthAbr },
                         set: { viewModel.setLowBandwidthAbr($0) }
                     )) {
-                        Text("Cellular Low-Bandwidth ABR (300 kbps floor)")
+                        Text("Save data on cellular")
                             .font(VersyxTheme.ui(11, weight: .regular))
                             .foregroundStyle(VersyxTheme.textSecondary)
                     }

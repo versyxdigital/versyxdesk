@@ -53,11 +53,11 @@
 		<string>_versyxdesk._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>VersyxDesk uses the camera to scan pairing QR codes displayed on VersyxDesk Host and Desktop Companion Bridge.</string>
+	<string>VersyxDesk uses the camera to scan pairing QR codes from your Windows PC.</string>
 	<key>NSFaceIDUsageDescription</key>
-	<string>VersyxDesk uses Face ID to unlock your saved Windows PC credentials, SSH keys, and Security Vault.</string>
+	<string>VersyxDesk uses Face ID to unlock your saved connections and credentials.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>VersyxDesk accesses your local network to discover nearby VersyxDesk Hosts via Bonjour, broadcast Wake-on-LAN packets, and connect to Windows PCs on your LAN or Tailscale network.</string>
+	<string>VersyxDesk uses your local network to find nearby Windows PCs, wake sleeping PCs, and connect over Wi-Fi or Tailscale.</string>
 	<key>UIAppFonts</key>
 	<array>
 		<string>Geist-Regular.ttf</string>

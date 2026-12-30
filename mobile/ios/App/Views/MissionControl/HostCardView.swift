@@ -121,15 +121,15 @@ struct HostCardView: View {
             }
             if host.hasValidWolMac {
                 Button(action: onWake) {
-                    Label("Wake PC (WoL)", systemImage: "power")
+                    Label("Wake PC", systemImage: "power")
                 }
             }
             Button(action: onEdit) {
-                Label("Edit Target", systemImage: "pencil")
+                Label("Edit", systemImage: "pencil")
             }
             Divider()
             Button(role: .destructive, action: onDelete) {
-                Label("Delete Target", systemImage: "trash")
+                Label("Remove", systemImage: "trash")
             }
         }
     }

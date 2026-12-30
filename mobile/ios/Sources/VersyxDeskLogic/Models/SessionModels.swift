@@ -81,9 +81,9 @@ public enum ActiveTransportModel: String, Equatable, Sendable {
 
     public var detailLabel: String {
         switch self {
-        case .tcp: return "TLS 1.3 · TCP"
-        case .quic: return "TLS 1.3 · QUIC (UDP)"
-        case .sshTcp: return "SSH Tunnel · TCP"
+        case .tcp: return "Encrypted · TCP"
+        case .quic: return "Encrypted · QUIC"
+        case .sshTcp: return "SSH Tunnel"
         }
     }
 }
@@ -97,7 +97,7 @@ public enum VideoCodecModeModel: String, CaseIterable, Equatable, Sendable {
     public var label: String {
         switch self {
         case .auto: return "Auto"
-        case .tiles: return "Tiles (LZ4)"
+        case .tiles: return "Lossless Tiles"
         case .h264: return "H.264"
         case .hevc: return "HEVC"
         }

@@ -96,10 +96,10 @@ struct VaultAndBackupSheet: View {
             scrubPassphrases()
             switch result {
             case .success:
-                statusBanner = "Encrypted .vxdbackup archive saved."
+                statusBanner = "Backup saved."
                 errorBanner = nil
             case .failure(let err):
-                errorBanner = "Export failed: \(err.localizedDescription)"
+                errorBanner = "Couldn't save backup: \(err.localizedDescription)"
             }
         }
         .overlay {
@@ -167,11 +167,11 @@ struct VaultAndBackupSheet: View {
                 HStack(spacing: 8) {
                     Image(systemName: "key.fill")
                         .foregroundStyle(VersyxTheme.liveGreen)
-                    Text("Hardware Keychain Active")
+                    Text("Protected on This Device")
                         .font(VersyxTheme.ui(14, weight: .semibold))
                         .foregroundStyle(VersyxTheme.textPrimary)
                 }
-                Text("All Versyx Native tokens, RDP/VNC passwords, and SSH private keys are stored exclusively in the iOS Keychain (`WhenUnlockedThisDeviceOnly`, iCloud Keychain sync disabled).")
+                Text("Your saved access tokens, passwords, and SSH keys are stored securely on this device and aren't synced to iCloud.")
                     .font(VersyxTheme.ui(12, weight: .regular))
                     .foregroundStyle(VersyxTheme.textSecondary)
             }
@@ -205,7 +205,7 @@ struct VaultAndBackupSheet: View {
                         Text("Require \(vault.availableBiometry.displayName) to Unlock")
                             .font(VersyxTheme.ui(13, weight: .medium))
                             .foregroundStyle(VersyxTheme.textPrimary)
-                        Text("Covers app switcher snapshots and wipes decrypted in-memory caches on lock.")
+                        Text("Hides your screen in the app switcher and locks your saved credentials when you leave the app.")
                             .font(VersyxTheme.ui(11, weight: .regular))
                             .foregroundStyle(VersyxTheme.textMuted)
                     }
@@ -216,7 +216,7 @@ struct VaultAndBackupSheet: View {
                     HairlineDivider()
 
                     HStack {
-                        Text("Auto-lock after background")
+                        Text("Auto-lock after leaving")
                             .font(VersyxTheme.ui(13, weight: .regular))
                             .foregroundStyle(VersyxTheme.textSecondary)
                         Spacer()
@@ -251,7 +251,7 @@ struct VaultAndBackupSheet: View {
                             }
                         }
                     )) {
-                        Text("Disconnect active remote session on lock")
+                        Text("Disconnect active session when locked")
                             .font(VersyxTheme.ui(13, weight: .regular))
                             .foregroundStyle(VersyxTheme.textSecondary)
                     }
@@ -287,21 +287,21 @@ struct VaultAndBackupSheet: View {
         VStack(alignment: .leading, spacing: 16) {
             // Import card
             VStack(alignment: .leading, spacing: 10) {
-                VersyxSectionHeader(title: "Import .vxdbackup Archive")
-                Text("Decrypts VersyxDesk Desktop or Mobile `.vxdbackup` archives (Argon2id + XChaCha20-Poly1305) in memory with dry-run preview before importing into Keychain.")
+                VersyxSectionHeader(title: "Import backup")
+                Text("Restore your connections and settings from a VersyxDesk backup. You’ll be able to review everything before importing.")
                     .font(VersyxTheme.ui(12, weight: .regular))
                     .foregroundStyle(VersyxTheme.textSecondary)
 
                 Button {
                     showFileImporter = true
                 } label: {
-                    Label(pendingFileName ?? "Choose .vxdbackup File…", systemImage: "doc.badge.plus")
+                    Label(pendingFileName ?? "Choose Backup File…", systemImage: "doc.badge.plus")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(VersyxChromeButtonStyle(variant: .secondary))
 
                 if pendingRawBackupData != nil {
-                    SecureField("Backup passphrase", text: $importPassphrase)
+                    SecureField("Backup password", text: $importPassphrase)
                         .textFieldStyle(.plain)
                         .font(VersyxTheme.ui(13))
                         .foregroundStyle(VersyxTheme.textPrimary)
@@ -314,7 +314,7 @@ struct VaultAndBackupSheet: View {
                     } label: {
                         HStack {
                             if isBusy { ProgressView().tint(VersyxTheme.textPrimary) }
-                            Text("Decrypt & Preview")
+                            Text("Review Backup")
                         }
                         .frame(maxWidth: .infinity)
                     }
@@ -325,11 +325,11 @@ struct VaultAndBackupSheet: View {
                 if let preview = importPreview {
                     VStack(alignment: .leading, spacing: 8) {
                         HairlineDivider()
-                        Text("Archive v\(preview.appVersion) · \(preview.hostsCount) target(s) · \(preview.hostsWithSecrets) with secrets · \(preview.keyDeck.count) shortcuts")
+                        Text("\(preview.hostsCount) \(preview.hostsCount == 1 ? "PC" : "PCs") · \(preview.hostsWithSecrets) with saved credentials · \(preview.keyDeck.count) shortcuts")
                             .font(VersyxTheme.mono(11, weight: .medium))
                             .foregroundStyle(VersyxTheme.textPrimary)
                         if preview.skippedSandboxHosts > 0 {
-                            Text("Skipped \(preview.skippedSandboxHosts) desktop-only Windows Sandbox entry.")
+                            Text("Skipped \(preview.skippedSandboxHosts) Windows-only sandbox \(preview.skippedSandboxHosts == 1 ? "entry" : "entries").")
                                 .font(VersyxTheme.ui(11))
                                 .foregroundStyle(VersyxTheme.textMuted)
                         }
@@ -344,7 +344,7 @@ struct VaultAndBackupSheet: View {
                         Button {
                             applyImportedBackup(preview)
                         } label: {
-                            Text(importMode == .replace ? "Replace Targets & Import" : "Merge Into Vault")
+                            Text(importMode == .replace ? "Replace & Import" : "Merge Backup")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(VersyxChromeButtonStyle(variant: importMode == .replace ? .amber : .primary))
@@ -357,19 +357,19 @@ struct VaultAndBackupSheet: View {
 
             // Export card
             VStack(alignment: .leading, spacing: 10) {
-                VersyxSectionHeader(title: "Export Encrypted .vxdbackup")
-                Text("Creates a portable Argon2id + XChaCha20-Poly1305 backup compatible with VersyxDesk Desktop and Android.")
+                VersyxSectionHeader(title: "Export backup")
+                Text("Create a secure, password-protected backup that you can restore on another device.")
                     .font(VersyxTheme.ui(12, weight: .regular))
                     .foregroundStyle(VersyxTheme.textSecondary)
 
                 Toggle(isOn: $exportIncludeSecrets) {
-                    Text("Include saved tokens, passwords & SSH keys")
+                    Text("Include saved passwords and access keys")
                         .font(VersyxTheme.ui(12, weight: .medium))
                         .foregroundStyle(VersyxTheme.textPrimary)
                 }
                 .tint(VersyxTheme.liveGreen)
 
-                SecureField("Backup passphrase (min 10 chars)", text: $exportPassphrase)
+                SecureField("Backup password (min 10 characters)", text: $exportPassphrase)
                     .textFieldStyle(.plain)
                     .font(VersyxTheme.ui(13))
                     .foregroundStyle(VersyxTheme.textPrimary)
@@ -377,7 +377,7 @@ struct VaultAndBackupSheet: View {
                     .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.input))
                     .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
 
-                SecureField("Confirm passphrase", text: $exportPassphraseConfirm)
+                SecureField("Confirm password", text: $exportPassphraseConfirm)
                     .textFieldStyle(.plain)
                     .font(VersyxTheme.ui(13))
                     .foregroundStyle(VersyxTheme.textPrimary)
@@ -390,7 +390,7 @@ struct VaultAndBackupSheet: View {
                 } label: {
                     HStack {
                         if isBusy { ProgressView().tint(VersyxTheme.textPrimary) }
-                        Text("Create & Export .vxdbackup")
+                        Text("Create Backup")
                     }
                     .frame(maxWidth: .infinity)
                 }
@@ -448,7 +448,7 @@ struct VaultAndBackupSheet: View {
     private func applyImportedBackup(_ bundle: BackupImportBundle) {
         do {
             let count = try store.applyBackupImport(bundle, mode: importMode)
-            statusBanner = "Restored \(count) target(s) safely."
+            statusBanner = "Restored \(count) \(count == 1 ? "PC" : "PCs") from backup."
             errorBanner = nil
             importPreview = nil
             pendingRawBackupData = nil
@@ -461,7 +461,7 @@ struct VaultAndBackupSheet: View {
 
     private func runEncryptedExport() async {
         guard exportPassphrase == exportPassphraseConfirm else {
-            errorBanner = "Passphrases do not match."
+            errorBanner = "Passwords do not match."
             return
         }
         isBusy = true

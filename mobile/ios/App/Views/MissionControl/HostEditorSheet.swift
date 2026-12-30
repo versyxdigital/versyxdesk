@@ -87,7 +87,7 @@ struct HostEditorSheet: View {
                     .padding(16)
                 }
             }
-            .navigationTitle(editingHost == nil ? "Add Windows Target" : "Edit Target")
+            .navigationTitle(editingHost == nil ? "Add Windows PC" : "Edit PC")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -146,7 +146,11 @@ struct HostEditorSheet: View {
             HStack(spacing: 8) {
                 Image(systemName: expired ? "exclamationmark.octagon.fill" : "qrcode")
                     .foregroundStyle(expired ? VersyxTheme.errorRed : VersyxTheme.liveGreen)
-                Text(expired ? "Pairing Link Expired" : "Pre-Filled from Pairing Link")
+                Text(
+                    expired
+                        ? "Pairing Link Expired"
+                        : (editingHost != nil ? "Updating Existing PC from QR" : "Ready from Pairing Link")
+                )
                     .font(VersyxTheme.ui(13, weight: .semibold))
                     .foregroundStyle(expired ? VersyxTheme.errorRed : VersyxTheme.textPrimary)
                 Spacer()
@@ -161,12 +165,12 @@ struct HostEditorSheet: View {
             }
 
             if let badge = draft.expiryBadgeText() {
-                Text(expired ? "This guest pairing link has expired. Ask the Windows host owner to generate a fresh QR code." : "Advisory token lifetime: \(badge) (enforced server-side by VersyxDesk Host).")
+                Text(expired ? "This guest link has expired. Ask the PC owner for a new QR code." : "Guest access: \(badge).")
                     .font(VersyxTheme.ui(11, weight: .regular))
                     .foregroundStyle(expired ? VersyxTheme.errorRed : VersyxTheme.textSecondary)
             }
             if draft.fingerprintSha256 != nil {
-                Text("Pinned TLS SHA-256 certificate fingerprint verified and pre-populated.")
+                Text("Verified connection fingerprint included.")
                     .font(VersyxTheme.mono(10))
                     .foregroundStyle(VersyxTheme.liveGreen)
             }
@@ -193,9 +197,21 @@ struct HostEditorSheet: View {
     private var nearbyDiscoverySection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                VersyxSectionHeader(title: "Nearby LAN & Tailscale")
+                VersyxSectionHeader(title: "Nearby on Wi-Fi & Tailscale")
                 if bonjour.isScanning {
                     ProgressView().scaleEffect(0.7).tint(VersyxTheme.textMuted)
+                } else {
+                    Button {
+                        bonjour.startScanning()
+                        Task {
+                            rustDiscoveredHosts = await coreBridge.discoverNearbyHosts(timeoutMs: 1400)
+                        }
+                    } label: {
+                        Label("Rescan", systemImage: "arrow.clockwise")
+                            .font(VersyxTheme.mono(10, weight: .medium))
+                            .foregroundStyle(VersyxTheme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
 
@@ -226,8 +242,16 @@ struct HostEditorSheet: View {
                         }
                     }
                 }
+            } else if let bonjourErr = bonjour.errorMessage {
+                Text(bonjourErr)
+                    .font(VersyxTheme.ui(11))
+                    .foregroundStyle(VersyxTheme.warningAmber)
+            } else if bonjour.hasCompletedInitialSweep {
+                Text("No nearby PCs found. Make sure your device and PC are on the same Wi-Fi, Local Network access is enabled in Settings, and LAN Discovery is on in VersyxDesk Host — or enter a Tailscale address below.")
+                    .font(VersyxTheme.ui(11))
+                    .foregroundStyle(VersyxTheme.textDim)
             } else {
-                Text("Scanning local network (_versyxdesk._tcp) via Bonjour…")
+                Text("Looking for nearby PCs on your Wi-Fi network…")
                     .font(VersyxTheme.mono(11))
                     .foregroundStyle(VersyxTheme.textDim)
             }
@@ -265,11 +289,11 @@ struct HostEditorSheet: View {
 
     private var protocolAndEndpointSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            VersyxSectionHeader(title: "Target & Protocol")
+            VersyxSectionHeader(title: "PC & Connection")
 
             Picker("Protocol", selection: $selectedProtocol) {
                 ForEach(RemoteProtocol.allCases, id: \.self) { proto in
-                    Text(proto.displayName).tag(proto)
+                    Text(proto.shortSegmentLabel).tag(proto)
                 }
             }
             .pickerStyle(.segmented)
@@ -290,7 +314,7 @@ struct HostEditorSheet: View {
 
             if selectedProtocol == .native {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("TRANSPORT")
+                    Text("CONNECTION MODE")
                         .font(VersyxTheme.mono(10, weight: .semibold))
                         .foregroundStyle(VersyxTheme.textMuted)
                     Picker("Transport", selection: $transportMode) {
@@ -312,7 +336,7 @@ struct HostEditorSheet: View {
     private var credentialsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                VersyxSectionHeader(title: selectedProtocol == .native ? "Access Token & TLS Pin" : "Credentials")
+                VersyxSectionHeader(title: selectedProtocol == .native ? "Access Token & Verification" : "Credentials")
                 Button(showSecretFields ? "Hide" : "Show") {
                     showSecretFields.toggle()
                 }
@@ -326,17 +350,17 @@ struct HostEditorSheet: View {
             }
 
             styledSecretField(
-                selectedProtocol == .native ? "Access Token (VXD-...)" : "Password",
+                selectedProtocol == .native ? "Access Token" : "Password",
                 text: $passwordOrToken,
-                placeholder: selectedProtocol == .native ? "VXD-DEMO-TOKEN" : "Password",
+                placeholder: selectedProtocol == .native ? "VXD-..." : "Password",
                 revealed: showSecretFields
             )
 
             if selectedProtocol == .native {
                 styledField(
-                    "Pinned TLS SHA-256 Fingerprint (optional)",
+                    "Certificate Fingerprint (optional)",
                     text: $pinnedCertSha256,
-                    placeholder: "64-hex SHA-256 (auto-filled from QR)",
+                    placeholder: "Filled automatically from QR code",
                     mono: true
                 )
             } else if selectedProtocol == .rdp {
@@ -347,7 +371,7 @@ struct HostEditorSheet: View {
                 }
                 .tint(VersyxTheme.textPrimary)
 
-                Toggle("Ignore self-signed RDP certificate", isOn: $ignoreCert)
+                Toggle("Allow untrusted RDP certificate", isOn: $ignoreCert)
                     .font(VersyxTheme.ui(12))
                     .foregroundStyle(VersyxTheme.textSecondary)
                     .tint(VersyxTheme.liveGreen)
@@ -383,7 +407,7 @@ struct HostEditorSheet: View {
                 }
             } label: {
                 HStack {
-                    VersyxSectionHeader(title: "SSH Jump Host / Bastion")
+                    VersyxSectionHeader(title: "SSH Jump Host (Optional)")
                     if sshEnabled {
                         VersyxBadge(text: "ENABLED", tint: VersyxTheme.accentSky)
                     }
@@ -395,7 +419,7 @@ struct HostEditorSheet: View {
             .buttonStyle(.plain)
 
             if sshExpanded {
-                Toggle("Tunnel connection via SSH bastion", isOn: $sshEnabled)
+                Toggle("Connect through an SSH jump host", isOn: $sshEnabled)
                     .font(VersyxTheme.ui(12, weight: .medium))
                     .foregroundStyle(VersyxTheme.textPrimary)
                     .tint(VersyxTheme.liveGreen)
@@ -418,11 +442,11 @@ struct HostEditorSheet: View {
 
                     if sshAuthMethod == .privateKey {
                         HStack {
-                            Text("Private Key (PEM, stored in Keychain)")
+                            Text("Private Key (stored securely on this device)")
                                 .font(VersyxTheme.ui(11))
                                 .foregroundStyle(VersyxTheme.textMuted)
                             Spacer()
-                            Button("Import PEM…") {
+                            Button("Import Key…") {
                                 showPemImporter = true
                             }
                             .buttonStyle(VersyxChromeButtonStyle(variant: .secondary, compact: true))
@@ -445,21 +469,21 @@ struct HostEditorSheet: View {
                     }
 
                     HStack(alignment: .bottom, spacing: 8) {
-                        styledField("Pinned Host Key SHA-256", text: $sshPinnedHostKey, placeholder: "SHA256:...", mono: true)
+                        styledField("Server Fingerprint (optional)", text: $sshPinnedHostKey, placeholder: "SHA256:...", mono: true)
                         Button {
                             Task { await probeSshHostKeyNow() }
                         } label: {
                             if isProbingSshKey {
                                 ProgressView().scaleEffect(0.75).tint(VersyxTheme.textPrimary)
                             } else {
-                                Text("Probe & Pin")
+                                Text("Verify Key")
                             }
                         }
                         .buttonStyle(VersyxChromeButtonStyle(variant: .secondary, compact: true))
                         .disabled(sshJumpHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isProbingSshKey)
                     }
 
-                    Toggle("Also trust ~/.ssh/known_hosts", isOn: $sshUseKnownHosts)
+                    Toggle("Trust saved SSH hosts", isOn: $sshUseKnownHosts)
                         .font(VersyxTheme.ui(12))
                         .foregroundStyle(VersyxTheme.textSecondary)
                         .tint(VersyxTheme.liveGreen)
@@ -478,16 +502,23 @@ struct HostEditorSheet: View {
             VersyxSectionHeader(title: "Options & Tags")
             styledField("Tags (comma-separated)", text: $tagsText, placeholder: "work, studio, gpu")
 
-            Toggle("Stream remote audio (48 kHz Opus / PCM)", isOn: $enableAudio)
+            Toggle("Stream remote audio", isOn: $enableAudio)
                 .font(VersyxTheme.ui(12))
                 .foregroundStyle(VersyxTheme.textSecondary)
                 .tint(VersyxTheme.liveGreen)
 
             if selectedProtocol == .native {
-                Toggle("Cellular adaptive bitrate bounds (300 kbps floor)", isOn: $enableMobileAbr)
-                    .font(VersyxTheme.ui(12))
-                    .foregroundStyle(VersyxTheme.textSecondary)
-                    .tint(VersyxTheme.liveGreen)
+                Toggle(isOn: $enableMobileAbr) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Save mobile data on cellular")
+                            .font(VersyxTheme.ui(12, weight: .medium))
+                            .foregroundStyle(VersyxTheme.textPrimary)
+                        Text("Lowers video bandwidth on 4G/5G to keep connections responsive. Uses full quality on Wi-Fi.")
+                            .font(VersyxTheme.ui(11))
+                            .foregroundStyle(VersyxTheme.textMuted)
+                    }
+                }
+                .tint(VersyxTheme.liveGreen)
             }
         }
         .padding(14)
@@ -539,7 +570,24 @@ struct HostEditorSheet: View {
                 secretsLoadFailed = false
             } catch {
                 secretsLoadFailed = true
-                errorMessage = "Could not load stored Keychain credentials (\(error.localizedDescription)). Saving is disabled to protect existing secrets."
+                errorMessage = "Could not load saved credentials for this PC. Saving is disabled so your existing login details aren't overwritten."
+            }
+
+            // When re-scanning a QR code for an already saved host, overlay the fresh endpoint,
+            // token, and pinned fingerprint while preserving existing tags, WOL MAC, and SSH config.
+            if let draft = pairingDraft {
+                selectedProtocol = .native
+                hostname = draft.host
+                portText = String(draft.port)
+                if let draftName = draft.name?.trimmingCharacters(in: .whitespacesAndNewlines), !draftName.isEmpty {
+                    name = draftName
+                }
+                if let draftToken = draft.token, !draftToken.isEmpty {
+                    passwordOrToken = draftToken
+                }
+                if let draftFp = draft.fingerprintSha256, !draftFp.isEmpty {
+                    pinnedCertSha256 = draftFp
+                }
             }
         } else if let draft = pairingDraft {
             selectedProtocol = .native
@@ -574,9 +622,9 @@ struct HostEditorSheet: View {
         do {
             let probe = try await coreBridge.probeSshHostKey(jumpHost: host, jumpPort: port, timeoutMs: 5000)
             sshPinnedHostKey = probe.fingerprintSha256
-            infoMessage = "Pinned \(probe.algorithm) host key from \(probe.jumpHost):\(probe.jumpPort)."
+            infoMessage = "Verified server fingerprint for \(probe.jumpHost)."
         } catch {
-            errorMessage = "SSH probe failed: \(error.localizedDescription)"
+            errorMessage = "Couldn't verify SSH server: \(error.localizedDescription)"
         }
     }
 
@@ -591,15 +639,15 @@ struct HostEditorSheet: View {
             do {
                 let data = try Data(contentsOf: url)
                 guard data.count <= SavedHostSecrets.maxSshPrivateKeyBytes else {
-                    errorMessage = "SSH private key exceeds 1 MiB limit."
+                    errorMessage = "Private key file is too large (maximum 1 MB)."
                     return
                 }
                 guard let pem = String(data: data, encoding: .utf8), !pem.isEmpty else {
-                    errorMessage = "Selected file is not valid UTF-8 PEM key text."
+                    errorMessage = "Selected file isn't a valid private key."
                     return
                 }
                 sshPrivateKeyPem = pem
-                infoMessage = "Loaded PEM key (\(url.lastPathComponent)) for Keychain storage."
+                infoMessage = "Loaded private key (\(url.lastPathComponent))."
             } catch {
                 errorMessage = "Failed reading PEM file: \(error.localizedDescription)"
             }

@@ -130,8 +130,8 @@ public enum BackupImportModeChoice: String, CaseIterable, Hashable, Sendable {
 
     public var label: String {
         switch self {
-        case .merge: return "Merge with existing"
-        case .replace: return "Replace saved targets"
+        case .merge: return "Merge"
+        case .replace: return "Replace"
         }
     }
 }

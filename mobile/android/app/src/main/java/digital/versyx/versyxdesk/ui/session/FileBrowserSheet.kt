@@ -247,9 +247,9 @@ fun FileBrowserSheet(
                 }
             }
 
-            // Active & recent chunked transfers
+            // Active & recent transfers
             if (transfers.isNotEmpty()) {
-                Text("TRANSFERS (<= 2 GiB · SHA-256)", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
+                Text("TRANSFERS", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
                 transfers.take(6).forEach { job ->
                     Surface(
                         shape = RoundedCornerShape(VersyxRadius.Control),
@@ -290,7 +290,7 @@ fun FileBrowserSheet(
                             val statusText = when (job.state) {
                                 TransferJobState.STAGING -> "Staging…"
                                 TransferJobState.RUNNING -> "${formatByteSize(job.bytesTransferred)} / ${formatByteSize(job.totalBytes)}"
-                                TransferJobState.COMPLETED -> "Verified ${job.sha256Hex?.take(10) ?: ""}"
+                                TransferJobState.COMPLETED -> "Verified"
                                 TransferJobState.CANCELLED -> "Cancelled"
                                 TransferJobState.FAILED -> job.errorDetail ?: "Failed"
                             }
@@ -311,7 +311,7 @@ fun FileBrowserSheet(
 
             if (!fileBrowserAllowed) {
                 Text(
-                    text = "Remote File Browser is opt-in on the Windows Host Card (Owner tokens only).",
+                    text = "Remote file browsing isn't available for this connection. Enable it in VersyxDesk Host settings using an Owner access token.",
                     style = MaterialTheme.typography.bodySmall,
                     color = VersyxColors.TextMuted,
                 )

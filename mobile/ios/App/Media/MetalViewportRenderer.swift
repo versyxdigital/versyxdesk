@@ -8,6 +8,7 @@ import VersyxDeskLogic
 
 private struct QuadUniforms {
     var rect: SIMD4<Float>
+    var uvRect: SIMD4<Float> = SIMD4<Float>(0, 0, 1, 1)
 }
 
 private struct YCbCrUniforms {
@@ -220,17 +221,31 @@ final class MetalViewportRenderer: NSObject, MTKViewDelegate, @unchecked Sendabl
         stateLock.unlock()
     }
 
+    func resetFrameOrdering() {
+        stateLock.lock()
+        latestVideoSeq = 0
+        overlaySeq = 0
+        overlayActive = false
+        isDirty = true
+        stateLock.unlock()
+    }
+
     // MARK: - Producer Feeds (Safe Off Main Thread)
 
     func submitVideoPixelBuffer(_ pixelBuffer: CVPixelBuffer, seq: UInt64, width: UInt32, height: UInt32) {
         stateLock.lock()
+        if latestPixelBuffer != nil && seq > 0 && seq < latestVideoSeq {
+            stateLock.unlock()
+            return
+        }
         latestPixelBuffer = pixelBuffer
         latestVideoSeq = seq
         latestVideoWidth = width
         latestVideoHeight = height
         hasFullRgbaFrame = false
-        // Invalidate stale lossless text-polish overlay patches once a newer video frame arrives.
-        if overlaySeq < seq {
+        // Invalidate stale lossless text-refinement overlays once a newer video frame arrives
+        // (preserving an overlay with `overlaySeq > seq` that already landed for idle text polish).
+        if overlaySeq < seq || seq == 0 {
             overlayActive = false
         }
         isDirty = true
@@ -448,6 +463,8 @@ final class MetalViewportRenderer: NSObject, MTKViewDelegate, @unchecked Sendabl
 
         stateLock.lock()
         let pixelBuffer = latestPixelBuffer
+        let activeVideoW = Int(latestVideoWidth)
+        let activeVideoH = Int(latestVideoHeight)
         let fullRgba = hasFullRgbaFrame ? fullRgbaTexture : nil
         let overlay = overlayActive ? overlayTexture : nil
         let cursorTex = (showCursorOverlay && cursorVisible) ? cursorTexture : nil
@@ -463,14 +480,13 @@ final class MetalViewportRenderer: NSObject, MTKViewDelegate, @unchecked Sendabl
 
         let vw = max(1.0, layout.viewportW)
         let vh = max(1.0, layout.viewportH)
-        var desktopQuad = QuadUniforms(
-            rect: SIMD4<Float>(
-                layout.offsetX / vw,
-                layout.offsetY / vh,
-                layout.renderedW / vw,
-                layout.renderedH / vh
-            )
+        let desktopRect = SIMD4<Float>(
+            layout.offsetX / vw,
+            layout.offsetY / vh,
+            layout.renderedW / vw,
+            layout.renderedH / vh
         )
+        var desktopQuad = QuadUniforms(rect: desktopRect)
 
         var yMetalTexRef: CVMetalTexture?
         var uvMetalTexRef: CVMetalTexture?
@@ -510,9 +526,21 @@ final class MetalViewportRenderer: NSObject, MTKViewDelegate, @unchecked Sendabl
                let uvRef = uvMetalTexRef,
                let yTex = CVMetalTextureGetTexture(yRef),
                let uvTex = CVMetalTextureGetTexture(uvRef) {
+                // Crop UV strictly to active desktop dimensions so VideoToolbox macroblock padding
+                // (e.g. 1088 vs 1080 height) is never sampled or stretched onto screen. When cropped
+                // inside a padded plane, pull the max edge in by 1 luma pixel (0.5 chroma texel) so
+                // linear 4:2:0 filtering never bleeds into the first zero-padded chroma row/col.
+                let cleanW = (activeVideoW > 0 && activeVideoW <= yW) ? activeVideoW : yW
+                let cleanH = (activeVideoH > 0 && activeVideoH <= yH) ? activeVideoH : yH
+                let uvMaxX: Float = (yW > 0 && cleanW < yW) ? Float(max(1, cleanW - 1)) / Float(yW) : 1.0
+                let uvMaxY: Float = (yH > 0 && cleanH < yH) ? Float(max(1, cleanH - 1)) / Float(yH) : 1.0
+                var videoQuad = QuadUniforms(
+                    rect: desktopRect,
+                    uvRect: SIMD4<Float>(0, 0, uvMaxX, uvMaxY)
+                )
                 var colorUniforms = Self.yCbCrUniforms(for: pixelBuffer)
                 encoder.setRenderPipelineState(nv12Pipeline)
-                encoder.setVertexBytes(&desktopQuad, length: MemoryLayout<QuadUniforms>.stride, index: 0)
+                encoder.setVertexBytes(&videoQuad, length: MemoryLayout<QuadUniforms>.stride, index: 0)
                 encoder.setFragmentTexture(yTex, index: 0)
                 encoder.setFragmentTexture(uvTex, index: 1)
                 encoder.setFragmentSamplerState(sampler, index: 0)

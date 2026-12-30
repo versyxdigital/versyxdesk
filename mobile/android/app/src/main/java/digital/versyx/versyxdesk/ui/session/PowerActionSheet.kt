@@ -151,7 +151,7 @@ fun PowerActionSheet(
             Text("REMOTE POWER (OWNER ONLY)", style = VersyxMonoStyles.MicroBadge, color = VersyxColors.TextMuted)
             if (!powerActionsAllowed) {
                 Text(
-                    text = "Remote power actions are opt-in on the Windows Host Card (Owner tokens only).",
+                    text = "Remote power actions aren't available for this connection. Enable them in VersyxDesk Host settings using an Owner access token.",
                     style = MaterialTheme.typography.bodySmall,
                     color = VersyxColors.TextMuted,
                 )

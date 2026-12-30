@@ -109,7 +109,7 @@ fun VaultLockScreen(
                 val subtitle = when (lockState) {
                     is VaultLockState.KeyInvalidated -> lockState.message
                     is VaultLockState.Locked -> lockState.reason
-                        ?: "Authenticate with biometrics or your device PIN to decrypt saved PCs."
+                        ?: "Use biometrics or your device PIN to unlock your saved connections."
                     VaultLockState.Initializing,
                     VaultLockState.Unlocked -> ""
                 }
@@ -142,7 +142,7 @@ fun VaultLockScreen(
                             contentColor = VersyxColors.AccentError,
                         ),
                     ) {
-                        Text("Reset Vault & Re-Import .vxdbackup")
+                        Text("Reset Vault & Restore Backup")
                     }
                 } else {
                     OutlinedButton(

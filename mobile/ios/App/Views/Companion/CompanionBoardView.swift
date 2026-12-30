@@ -22,7 +22,7 @@ struct CompanionBoardView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 List {
-                    Section("Input Lease") {
+                    Section("Active Control") {
                         if let active = snapshot?.lease?.active {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
@@ -39,7 +39,7 @@ struct CompanionBoardView: View {
                             }
                             .listRowBackground(VersyxTheme.surface)
                         } else {
-                            Text("No agent currently holds the desktop input lease.")
+                            Text("No agent is currently controlling your PC.")
                                 .font(VersyxTheme.ui(12))
                                 .foregroundStyle(VersyxTheme.textMuted)
                                 .listRowBackground(VersyxTheme.surface)
@@ -80,7 +80,7 @@ struct CompanionBoardView: View {
                     Section("Shared Board Notes") {
                         let notes = snapshot?.board?.notes ?? []
                         if notes.isEmpty {
-                            Text("No Shared Board notes yet. Post a Steer instruction below to guide concurrent agents.")
+                            Text("No notes yet. Send a message below to guide running agents.")
                                 .font(VersyxTheme.ui(12))
                                 .foregroundStyle(VersyxTheme.textMuted)
                                 .listRowBackground(VersyxTheme.surface)
@@ -112,7 +112,7 @@ struct CompanionBoardView: View {
                 HairlineDivider()
 
                 HStack(spacing: 8) {
-                    TextField("Post Steer note to Shared Board…", text: $steerNote)
+                    TextField("Send a note to guide agents…", text: $steerNote)
                         .font(VersyxTheme.ui(13))
                         .foregroundStyle(VersyxTheme.textPrimary)
                         .padding(.horizontal, 10)

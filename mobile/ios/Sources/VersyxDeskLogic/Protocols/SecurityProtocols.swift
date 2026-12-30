@@ -11,10 +11,10 @@ public enum VaultError: Error, Equatable, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .keychainFailure(let status, let message):
-            return "Keychain error (\(status)): \(message)"
+        case .keychainFailure:
+            return "Could not access secure storage on this device."
         case .encodingFailed(let msg):
-            return "Vault serialization failed: \(msg)"
+            return "Couldn't save vault data: \(msg)"
         case .biometricUnavailable(let msg):
             return msg
         case .biometricCancelled:
@@ -22,7 +22,7 @@ public enum VaultError: Error, Equatable, LocalizedError, Sendable {
         case .biometricFailed(let msg):
             return msg
         case .backupTooLarge(let maxBytes):
-            return "Backup file exceeds maximum supported size (\(maxBytes / (1024 * 1024)) MiB)."
+            return "This backup file is too large (maximum \(maxBytes / (1024 * 1024)) MB)."
         case .vaultLocked:
             return "Security Vault is locked."
         }

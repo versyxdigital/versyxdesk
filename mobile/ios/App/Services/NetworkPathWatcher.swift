@@ -18,9 +18,9 @@ final class NetworkPathWatcher: @unchecked Sendable {
     private let lock = NSLock()
     private var monitor: NWPathMonitor?
     private var lastSnapshot: PathSnapshot?
-    private let onTransition: @Sendable (PathSnapshot) -> Void
+    private let onTransition: @Sendable (_ snapshot: PathSnapshot, _ isInitial: Bool) -> Void
 
-    init(onTransition: @escaping @Sendable (PathSnapshot) -> Void) {
+    init(onTransition: @escaping @Sendable (_ snapshot: PathSnapshot, _ isInitial: Bool) -> Void) {
         self.onTransition = onTransition
     }
 
@@ -53,9 +53,12 @@ final class NetworkPathWatcher: @unchecked Sendable {
             self.lastSnapshot = next
             self.lock.unlock()
 
-            // Fire on any meaningful transition after initial baseline snapshot.
-            if let previous, previous != next {
-                self.onTransition(next)
+            if let previous {
+                if previous != next {
+                    self.onTransition(next, false)
+                }
+            } else {
+                self.onTransition(next, true)
             }
         }
         freshMonitor.start(queue: queue)

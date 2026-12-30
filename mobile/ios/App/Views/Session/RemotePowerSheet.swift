@@ -17,17 +17,17 @@ struct RemotePowerSheet: View {
                     powerRow(
                         action: .lock,
                         icon: "lock.fill",
-                        subtitle: "Immediately locks the Windows desktop session."
+                        subtitle: "Locks the Windows sign-in screen right away."
                     )
                     powerRow(
                         action: .sleep,
                         icon: "moon.zzz.fill",
-                        subtitle: "Suspends the host to low-power sleep (wake via WoL)."
+                        subtitle: "Puts your PC to sleep. You can wake it later with Wake-on-LAN."
                     )
                     powerRow(
                         action: .restart,
                         icon: "arrow.triangle.2.circlepath",
-                        subtitle: "Reboots Windows cleanly; active session will disconnect."
+                        subtitle: "Restarts your PC. Your connection will end while it restarts."
                     )
                 }
                 .listRowBackground(VersyxTheme.surface)
@@ -62,7 +62,11 @@ struct RemotePowerSheet: View {
             Button("Cancel", role: .cancel) { pendingAction = nil }
         } message: {
             if let action = pendingAction {
-                Text("This will execute \(action.label) on \(viewModel.host.name).")
+                Text(
+                    action == .sleep
+                        ? "This will put \(viewModel.host.name) to sleep."
+                        : "This will \(action.label.lowercased()) \(viewModel.host.name)."
+                )
             }
         }
         .onChange(of: vault.isLocked) { _, locked in

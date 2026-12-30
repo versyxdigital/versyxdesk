@@ -161,6 +161,10 @@ final class SessionViewModel: ObservableObject {
     private var currentToolbarH: Float = 0
     private var lastViewportPointsSize: CGSize = CGSize(width: 390, height: 844)
     private var lastDisplayScale: CGFloat = 2.0
+    private var cachedViewportLayout: ViewportLayoutModel
+    private var userManuallyToggledAbr: Bool = false
+    private var appliedLowBandwidthAbr: Bool? = false
+    private var latestNetworkPath: NetworkPathWatcher.PathSnapshot?
 
     init(
         spec: HostConnectionSpec,
@@ -181,21 +185,28 @@ final class SessionViewModel: ObservableObject {
         self.keyDeck = keyDeck
         self.touchMode = initialTouchMode
         self.audioMuted = !spec.host.enableAudio
-        self.lowBandwidthAbr = spec.host.enableMobileAbr
+        // Start at full desktop quality; NetworkPathWatcher enables low-bandwidth cellular ABR
+        // automatically when on Cellular (if `host.enableMobileAbr` is enabled).
+        self.lowBandwidthAbr = false
         self.autoSyncClipboard = autoSyncClipboard
         self.renderer = MetalViewportRenderer()
         self.clipboardService = ClipboardSyncService(coreBridge: coreBridge)
-        self.viewportReducer = ViewportStateReducer(
+        let initialReducer = ViewportStateReducer(
             viewportW: 390,
             viewportH: 844,
             desktopW: spec.host.width ?? 1920,
             desktopH: spec.host.height ?? 1080,
             scaleMode: .fit
         )
+        self.viewportReducer = initialReducer
+        self.cachedViewportLayout = initialReducer.layout(using: nil)
+        // Use exact absolute desktop coordinates (`0x04 MonitorMouse`) in Trackpad mode so the
+        // remote Windows cursor tracks the Metal cursor overlay 1:1 without Windows pointer
+        // acceleration drift (`0x36 RelativeMouse` remains dedicated to pointer-locked gaming).
         self.trackpadEngine = TrackpadGestureEngine(
             desktopWidth: Int32(spec.host.width ?? 1920),
             desktopHeight: Int32(spec.host.height ?? 1080),
-            relativeMouseSupported: spec.host.`protocol` == .native,
+            relativeMouseSupported: false,
             inputAllowed: true,
             naturalScrolling: naturalScrolling
         )
@@ -298,6 +309,7 @@ final class SessionViewModel: ObservableObject {
         videoDecoder = nil
         audioPlayer?.stop()
         audioPlayer = nil
+        renderer?.resetFrameOrdering()
         renderer?.flushTextureCache()
     }
 
@@ -316,6 +328,7 @@ final class SessionViewModel: ObservableObject {
             setPointerLocked(false)
             renderer?.flushTextureCache()
         } else {
+            renderer?.resetFrameOrdering()
             videoDecoder?.resetForForegroundOrReconnect()
             sessionDriver?.requestKeyframe()
             if autoSyncClipboard && !vaultLocked && capabilities.clipboardAllowed && state.isConnected {
@@ -383,11 +396,17 @@ final class SessionViewModel: ObservableObject {
     }
 
     func setLowBandwidthAbr(_ enabled: Bool) {
+        userManuallyToggledAbr = true
         lowBandwidthAbr = enabled
-        applyVideoCodecConfig()
+        if applyVideoCodecConfig() {
+            appliedLowBandwidthAbr = enabled
+        } else {
+            appliedLowBandwidthAbr = nil
+        }
     }
 
-    private func applyVideoCodecConfig() {
+    @discardableResult
+    private func applyVideoCodecConfig() -> Bool {
         let cfg = VideoCodecConfigModel(
             mode: selectedCodecMode,
             maxBitrateKbps: lowBandwidthAbr ? 2500 : 0,
@@ -398,15 +417,27 @@ final class SessionViewModel: ObservableObject {
             keyframeIntervalSecs: 0,
             lowBandwidthProfile: lowBandwidthAbr
         )
-        try? sessionDriver?.setVideoCodecConfig(cfg)
+        guard let driver = sessionDriver else { return false }
+        do {
+            try driver.setVideoCodecConfig(cfg)
+            return true
+        } catch {
+            return false
+        }
     }
 
     func currentViewportLayout() -> ViewportLayoutModel {
-        viewportReducer.layout(using: coreBridge)
+        cachedViewportLayout
     }
 
+    /// Pure-Swift zero-FFI coordinate mapping using the cached viewport layout (avoids synchronous
+    /// UniFFI round-trips on the main thread during 120 Hz touch & stylus input).
     func mapViewPointToDesktop(_ point: CGPoint) -> DesktopPointModel {
-        viewportReducer.desktopPoint(viewX: Float(point.x), viewY: Float(point.y), using: coreBridge)
+        ViewportStateReducer.fallbackViewportPointToDesktop(
+            viewX: Float(point.x),
+            viewY: Float(point.y),
+            layout: cachedViewportLayout
+        )
     }
 
     // MARK: - Pinch, Pan & Keyboard-Safe Panning
@@ -1151,7 +1182,9 @@ final class SessionViewModel: ObservableObject {
 
         viewportReducer.updateDesktopSize(width: desktopWidth, height: desktopHeight, using: coreBridge)
         trackpadEngine.updateDesktopSize(width: Int32(desktopWidth), height: Int32(desktopHeight))
-        trackpadEngine.relativeMouseSupported = caps.relativeMouseSupported
+        // Keep Trackpad in exact 1:1 absolute coordinate mode (zero Windows acceleration drift);
+        // pointer-locked hardware mice and gaming touch-look use `0x36 RelativeMouse` directly.
+        trackpadEngine.relativeMouseSupported = false
         trackpadEngine.inputAllowed = !caps.isViewOnly
         directTouchEngine.touchInputSupported = caps.touchInputSupported
         directTouchEngine.inputAllowed = !caps.isViewOnly
@@ -1160,6 +1193,7 @@ final class SessionViewModel: ObservableObject {
 
         syncRendererViewport()
         syncRendererCursor()
+        reconcileCellularAbrIfNeeded()
     }
 
     fileprivate func applyMonitorsChanged(monitors: [MonitorInfoModel], activeMonitor: UInt32, width: UInt32, height: UInt32) {
@@ -1173,6 +1207,7 @@ final class SessionViewModel: ObservableObject {
         trackpadEngine.updateDesktopSize(width: Int32(desktopWidth), height: Int32(desktopHeight))
         syncRendererViewport()
         syncRendererCursor()
+        reconcileCellularAbrIfNeeded()
     }
 
     fileprivate func applyTelemetry(_ next: SessionTelemetryModel) {
@@ -1366,17 +1401,40 @@ final class SessionViewModel: ObservableObject {
     }
 
     private func startNetworkPathWatcher(driver: DesktopSessionDriverProtocol) {
-        let watcher = NetworkPathWatcher { [weak self] snapshot in
-            driver.setNetworkChanged()
+        let watcher = NetworkPathWatcher { [weak self] snapshot, isInitial in
+            if !isInitial {
+                driver.setNetworkChanged()
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if snapshot.isCellular && snapshot.isConstrained && self.capabilities.mobileAbrSupported && !self.lowBandwidthAbr {
-                    self.setLowBandwidthAbr(true)
-                }
+                self.latestNetworkPath = snapshot
+                self.reconcileCellularAbrIfNeeded()
             }
         }
         watcher.start()
         self.pathWatcher = watcher
+    }
+
+    private func reconcileCellularAbrIfNeeded() {
+        guard state.isConnected,
+              !userManuallyToggledAbr,
+              host.enableMobileAbr,
+              capabilities.mobileAbrSupported,
+              let snapshot = latestNetworkPath else {
+            return
+        }
+        let wantsCellularAbr = snapshot.isCellular && !snapshot.isWiFi
+        guard appliedLowBandwidthAbr != wantsCellularAbr || lowBandwidthAbr != wantsCellularAbr else {
+            return
+        }
+        let previous = lowBandwidthAbr
+        lowBandwidthAbr = wantsCellularAbr
+        if applyVideoCodecConfig() {
+            appliedLowBandwidthAbr = wantsCellularAbr
+        } else {
+            lowBandwidthAbr = previous
+            appliedLowBandwidthAbr = nil
+        }
     }
 
     private func startKnockCountdown(seconds: Int) {
@@ -1471,6 +1529,7 @@ final class SessionViewModel: ObservableObject {
 
     private func syncRendererViewport() {
         let layout = viewportReducer.layout(using: coreBridge)
+        cachedViewportLayout = layout
         let nearest = viewportReducer.prefersNearestFiltering(using: coreBridge)
         renderer?.updateViewport(layout: layout, preferNearest: nearest)
     }
@@ -1531,10 +1590,21 @@ private final class SessionObserverProxy: DesktopSessionObserverProtocol, @unche
     }
 
     func onStateChanged(_ state: SessionStateModel) {
+        // Reset monotonic frame ordering synchronously off MainActor whenever a connection starts
+        // or reconnects, so a fresh host `frame_seq` starting at 1 is never dropped behind an old
+        // session's higher counter.
+        switch state {
+        case .connecting, .reconnecting, .disconnected:
+            renderer?.resetFrameOrdering()
+            decoder.resetForForegroundOrReconnect()
+        case .approvalPending, .connected:
+            break
+        }
         Task { @MainActor [weak self] in self?.viewModel?.applyStateChanged(state) }
     }
 
     func onReady(_ caps: SessionCapabilitiesModel) {
+        renderer?.resetFrameOrdering()
         Task { @MainActor [weak self] in self?.viewModel?.applyReady(caps) }
     }
 

@@ -28,6 +28,14 @@ public enum RemoteProtocol: String, Codable, CaseIterable, Hashable, Sendable {
         case .vnc: return "Direct VNC"
         }
     }
+
+    public var shortSegmentLabel: String {
+        switch self {
+        case .native: return "Native v2"
+        case .rdp: return "Direct RDP"
+        case .vnc: return "Direct VNC"
+        }
+    }
 }
 
 public enum NativeTransportPreference: String, Codable, CaseIterable, Hashable, Sendable {

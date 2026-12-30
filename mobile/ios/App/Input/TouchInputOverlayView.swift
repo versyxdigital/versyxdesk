@@ -155,7 +155,6 @@ final class TouchInputOverlayView: UIView, UIGestureRecognizerDelegate, UIPencil
     private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
     private let mediumHaptic = UIImpactFeedbackGenerator(style: .medium)
 
-    private var singleTapGR: UITapGestureRecognizer!
     private var twoFingerTapGR: UITapGestureRecognizer!
     private var oneFingerPanGR: UIPanGestureRecognizer!
     private var twoFingerPanGR: UIPanGestureRecognizer!
@@ -165,12 +164,26 @@ final class TouchInputOverlayView: UIView, UIGestureRecognizerDelegate, UIPencil
     private var pointerHoverGR: UIHoverGestureRecognizer!
 
     private var lastPanPoint: CGPoint = .zero
-    private var lastPanTimestamp: TimeInterval = 0
     private var lastTapTimestamp: TimeInterval = 0
     private var lastTapLocation: CGPoint = .zero
     private var doubleTapDragging: Bool = false
     private var lastTwoFingerPoint: CGPoint = .zero
     private var pencilEraserToggled: Bool = false
+
+    // Low-latency direct 1-finger Trackpad tracking (bypasses UIPanGestureRecognizer's ~10 pt
+    // drag deadzone and UITapGestureRecognizer's tap recognition delay while keeping 2-finger
+    // tap, 2-finger scroll, and pinch gestures intact). Tracks ONLY `.direct` touches owned by
+    // this overlay view so concurrent sibling SwiftUI overlays (e.g. Floating Virtual Mouse LMB
+    // hold) never interfere with or wedge Trackpad movement.
+    private var ownedDirectTouchIds: Set<ObjectIdentifier> = []
+    private weak var activeTrackpadTouch: UITouch?
+    private var trackpadStartLocation: CGPoint = .zero
+    private var trackpadLastLocation: CGPoint = .zero
+    private var trackpadStartTimestamp: TimeInterval = 0
+    private var trackpadLastTimestamp: TimeInterval = 0
+    private var trackpadMoved: Bool = false
+    private var trackpadPendingDoubleTapDrag: Bool = false
+    private var trackpadSuppressedByMultiTouch: Bool = false
 
     init(viewModel: SessionViewModel) {
         self.viewModel = viewModel
@@ -192,13 +205,6 @@ final class TouchInputOverlayView: UIView, UIGestureRecognizerDelegate, UIPencil
     }
 
     private func installRecognizers() {
-        singleTapGR = UITapGestureRecognizer(target: self, action: #selector(onSingleTap(_:)))
-        singleTapGR.numberOfTapsRequired = 1
-        singleTapGR.numberOfTouchesRequired = 1
-        singleTapGR.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        singleTapGR.cancelsTouchesInView = false
-        singleTapGR.delegate = self
-
         twoFingerTapGR = UITapGestureRecognizer(target: self, action: #selector(onTwoFingerTap(_:)))
         twoFingerTapGR.numberOfTapsRequired = 1
         twoFingerTapGR.numberOfTouchesRequired = 2
@@ -239,7 +245,6 @@ final class TouchInputOverlayView: UIView, UIGestureRecognizerDelegate, UIPencil
         pointerHoverGR.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
         pointerHoverGR.cancelsTouchesInView = false
 
-        addGestureRecognizer(singleTapGR)
         addGestureRecognizer(twoFingerTapGR)
         addGestureRecognizer(oneFingerPanGR)
         addGestureRecognizer(twoFingerPanGR)
@@ -262,12 +267,19 @@ final class TouchInputOverlayView: UIView, UIGestureRecognizerDelegate, UIPencil
         let isTrackpad = (touchMode == .trackpad)
         let panZoomOnly = (!isTrackpad && viewportPanZoomMode)
 
-        singleTapGR.isEnabled = isTrackpad
-        twoFingerTapGR.isEnabled = isTrackpad
-        oneFingerPanGR.isEnabled = isTrackpad || panZoomOnly
+        // 1-finger Trackpad move/tap/drag-lock is handled directly in `touchesBegan/Moved/Ended`
+        // for zero drag-threshold hysteresis; `oneFingerPanGR` remains active when Pan/Zoom mode
+        // is enabled.
+        twoFingerTapGR.isEnabled = isTrackpad && !viewportPanZoomMode
+        oneFingerPanGR.isEnabled = viewportPanZoomMode
         twoFingerPanGR.isEnabled = isTrackpad || panZoomOnly
         pinchGR.isEnabled = isTrackpad || panZoomOnly
         longPressGR.isEnabled = (!isTrackpad && !panZoomOnly)
+        if !isTrackpad || viewportPanZoomMode {
+            ownedDirectTouchIds.removeAll()
+            resetTrackpadTouchState(releaseDrag: true)
+            trackpadSuppressedByMultiTouch = false
+        }
     }
 
     func gestureRecognizer(
@@ -394,14 +406,6 @@ final class TouchInputOverlayView: UIView, UIGestureRecognizerDelegate, UIPencil
 
     // MARK: - Trackpad & Viewport Zoom/Pan Handlers
 
-    @objc private func onSingleTap(_ gr: UITapGestureRecognizer) {
-        guard gr.state == .ended else { return }
-        lastTapTimestamp = ProcessInfo.processInfo.systemUptime
-        lastTapLocation = gr.location(in: self)
-        lightHaptic.impactOccurred()
-        viewModel?.handleTrackpadSingleTap()
-    }
-
     @objc private func onTwoFingerTap(_ gr: UITapGestureRecognizer) {
         guard gr.state == .ended else { return }
         mediumHaptic.impactOccurred()
@@ -409,48 +413,15 @@ final class TouchInputOverlayView: UIView, UIGestureRecognizerDelegate, UIPencil
     }
 
     @objc private func onOneFingerPan(_ gr: UIPanGestureRecognizer) {
-        guard let vm = viewModel else { return }
+        guard let vm = viewModel, viewportPanZoomMode else { return }
         let location = gr.location(in: self)
-        let now = ProcessInfo.processInfo.systemUptime
-
-        if touchMode == .directTouch && viewportPanZoomMode {
-            switch gr.state {
-            case .began:
-                lastPanPoint = location
-            case .changed:
-                let delta = CGPoint(x: location.x - lastPanPoint.x, y: location.y - lastPanPoint.y)
-                lastPanPoint = location
-                vm.handleViewportPan(delta: delta)
-            default:
-                break
-            }
-            return
-        }
-
         switch gr.state {
         case .began:
             lastPanPoint = location
-            lastPanTimestamp = now
-            let sinceTap = now - lastTapTimestamp
-            let distFromTap = hypot(location.x - lastTapLocation.x, location.y - lastTapLocation.y)
-            if sinceTap < 0.32 && distFromTap < 36 {
-                doubleTapDragging = true
-                mediumHaptic.impactOccurred()
-                vm.setVirtualMouseButton(.left, pressed: true)
-            } else {
-                doubleTapDragging = false
-            }
         case .changed:
             let delta = CGPoint(x: location.x - lastPanPoint.x, y: location.y - lastPanPoint.y)
-            let dt = max(0.004, now - lastPanTimestamp)
             lastPanPoint = location
-            lastPanTimestamp = now
-            vm.handleTrackpadPan(deltaPoints: delta, dt: dt)
-        case .ended, .cancelled, .failed:
-            if doubleTapDragging {
-                doubleTapDragging = false
-                vm.setVirtualMouseButton(.left, pressed: false)
-            }
+            vm.handleViewportPan(delta: delta)
         default:
             break
         }
@@ -490,26 +461,151 @@ final class TouchInputOverlayView: UIView, UIGestureRecognizerDelegate, UIPencil
         viewModel?.handleDirectTouchLongPress(at: gr.location(in: self))
     }
 
-    // MARK: - Raw Multi-Touch Routing (Apple Pencil `0x37` + Direct Touch `0x3F`)
+    // MARK: - Raw Multi-Touch Routing (Low-Latency Trackpad, Apple Pencil `0x37` & Direct Touch `0x3F`)
+
+    private func resetTrackpadTouchState(releaseDrag: Bool) {
+        activeTrackpadTouch = nil
+        trackpadMoved = false
+        trackpadPendingDoubleTapDrag = false
+        if releaseDrag && doubleTapDragging {
+            doubleTapDragging = false
+            viewModel?.setVirtualMouseButton(.left, pressed: false)
+        }
+    }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
+        if touchMode == .trackpad && !viewportPanZoomMode {
+            handleTrackpadTouchesBegan(touches, event: event)
+        }
         routeTouches(touches, touchPhase: .down, penPhase: .down)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesMoved(touches, with: event)
+        if touchMode == .trackpad && !viewportPanZoomMode {
+            handleTrackpadTouchesMoved(touches, event: event)
+        }
         routeTouches(touches, touchPhase: .move, penPhase: .move)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)
+        if touchMode == .trackpad && !viewportPanZoomMode {
+            handleTrackpadTouchesEndedOrCancelled(touches, event: event, cancelled: false)
+        }
         routeTouches(touches, touchPhase: .up, penPhase: .up)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesCancelled(touches, with: event)
+        if touchMode == .trackpad && !viewportPanZoomMode {
+            handleTrackpadTouchesEndedOrCancelled(touches, event: event, cancelled: true)
+        }
         routeTouches(touches, touchPhase: .cancel, penPhase: .cancel)
+    }
+
+    private func handleTrackpadTouchesBegan(_ touches: Set<UITouch>, event: UIEvent?) {
+        let directTouches = touches.filter { $0.type == .direct }
+        guard !directTouches.isEmpty else { return }
+        for t in directTouches {
+            ownedDirectTouchIds.insert(ObjectIdentifier(t))
+        }
+
+        if ownedDirectTouchIds.count >= 2 {
+            trackpadSuppressedByMultiTouch = true
+            resetTrackpadTouchState(releaseDrag: true)
+            return
+        }
+        guard !trackpadSuppressedByMultiTouch, activeTrackpadTouch == nil, let first = directTouches.first else {
+            return
+        }
+        let loc = first.location(in: self)
+        let now = first.timestamp > 0 ? first.timestamp : ProcessInfo.processInfo.systemUptime
+        activeTrackpadTouch = first
+        trackpadStartLocation = loc
+        trackpadLastLocation = loc
+        trackpadStartTimestamp = now
+        trackpadLastTimestamp = now
+        trackpadMoved = false
+        let sinceTap = now - lastTapTimestamp
+        let distFromTap = hypot(loc.x - lastTapLocation.x, loc.y - lastTapLocation.y)
+        trackpadPendingDoubleTapDrag = (sinceTap < 0.30 && distFromTap < 36)
+    }
+
+    private func handleTrackpadTouchesMoved(_ touches: Set<UITouch>, event: UIEvent?) {
+        guard let vm = viewModel else { return }
+        if ownedDirectTouchIds.count >= 2 {
+            trackpadSuppressedByMultiTouch = true
+            resetTrackpadTouchState(releaseDrag: true)
+            return
+        }
+        guard !trackpadSuppressedByMultiTouch,
+              let tracked = activeTrackpadTouch,
+              touches.contains(tracked) else {
+            return
+        }
+        let loc = tracked.location(in: self)
+        let now = tracked.timestamp > 0 ? tracked.timestamp : ProcessInfo.processInfo.systemUptime
+
+        if !trackpadMoved {
+            let moveThreshold: CGFloat = trackpadPendingDoubleTapDrag ? 3.0 : 5.5
+            let totalDist = hypot(loc.x - trackpadStartLocation.x, loc.y - trackpadStartLocation.y)
+            guard totalDist >= moveThreshold else {
+                // Suppress sub-threshold thumb-pad jitter so taps stay pinned on small UI buttons.
+                return
+            }
+            trackpadMoved = true
+            if trackpadPendingDoubleTapDrag && !doubleTapDragging {
+                doubleTapDragging = true
+                mediumHaptic.impactOccurred()
+                vm.setVirtualMouseButton(.left, pressed: true)
+            }
+            let delta = CGPoint(x: loc.x - trackpadStartLocation.x, y: loc.y - trackpadStartLocation.y)
+            let dt = max(0.004, now - trackpadStartTimestamp)
+            trackpadLastLocation = loc
+            trackpadLastTimestamp = now
+            vm.handleTrackpadPan(deltaPoints: delta, dt: dt)
+            return
+        }
+
+        let delta = CGPoint(x: loc.x - trackpadLastLocation.x, y: loc.y - trackpadLastLocation.y)
+        let dt = max(0.004, now - trackpadLastTimestamp)
+        trackpadLastLocation = loc
+        trackpadLastTimestamp = now
+        vm.handleTrackpadPan(deltaPoints: delta, dt: dt)
+    }
+
+    private func handleTrackpadTouchesEndedOrCancelled(_ touches: Set<UITouch>, event: UIEvent?, cancelled: Bool) {
+        let directTouches = touches.filter { $0.type == .direct }
+        guard !directTouches.isEmpty else { return }
+        for t in directTouches {
+            ownedDirectTouchIds.remove(ObjectIdentifier(t))
+        }
+
+        if let tracked = activeTrackpadTouch, directTouches.contains(tracked) {
+            let now = tracked.timestamp > 0 ? tracked.timestamp : ProcessInfo.processInfo.systemUptime
+            let loc = tracked.location(in: self)
+            let duration = now - trackpadStartTimestamp
+            let shouldTap = !cancelled
+                && !trackpadSuppressedByMultiTouch
+                && !doubleTapDragging
+                && !trackpadMoved
+                && duration < 0.28
+
+            resetTrackpadTouchState(releaseDrag: true)
+
+            if shouldTap {
+                lastTapTimestamp = now
+                lastTapLocation = loc
+                lightHaptic.impactOccurred()
+                viewModel?.handleTrackpadSingleTap()
+            }
+        }
+
+        if ownedDirectTouchIds.isEmpty {
+            trackpadSuppressedByMultiTouch = false
+        }
     }
 
     private func routeTouches(_ touches: Set<UITouch>, touchPhase: TouchContactPhase, penPhase: PenPhaseModel) {

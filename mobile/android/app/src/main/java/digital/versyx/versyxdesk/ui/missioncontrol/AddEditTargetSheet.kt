@@ -190,9 +190,9 @@ fun AddEditTargetSheet(
                         val roleLabel = pairingPrefill.role?.displayLabel() ?: "Scoped"
                         Text(
                             text = if (isExpired) {
-                                "Expired pairing token ($roleLabel). Request a fresh QR code on the Windows Host Card."
+                                "This guest link has expired ($roleLabel). Ask the PC owner for a new QR code."
                             } else {
-                                "Pairing link loaded ($roleLabel access; TLS SHA-256 pinned). Scope & expiry are enforced by the host."
+                                "Pairing link loaded ($roleLabel access) with a verified fingerprint."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = if (isExpired) VersyxColors.AccentError else VersyxColors.TextPrimary,
@@ -352,10 +352,10 @@ fun AddEditTargetSheet(
 
             if (protocol == TargetProtocol.NATIVE) {
                 VersyxInputField(
-                    label = "Pinned TLS SHA-256 Fingerprint (recommended)",
+                    label = "Certificate Fingerprint (optional)",
                     value = pinnedCertSha256,
                     onValueChange = { pinnedCertSha256 = it },
-                    placeholder = "64-hex SHA-256 from Host Card",
+                    placeholder = "Filled automatically from QR code",
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TransportMode.entries.forEach { tm ->
@@ -408,7 +408,7 @@ fun AddEditTargetSheet(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Ignore untrusted RDP TLS cert", style = MaterialTheme.typography.bodySmall, color = VersyxColors.TextSecondary, modifier = Modifier.weight(1f))
+                    Text("Allow untrusted RDP certificate", style = MaterialTheme.typography.bodySmall, color = VersyxColors.TextSecondary, modifier = Modifier.weight(1f))
                     Switch(
                         checked = ignoreCert,
                         onCheckedChange = { ignoreCert = it },
@@ -544,7 +544,7 @@ fun AddEditTargetSheet(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = if (sshPrivateKeyPem.isBlank()) "No PEM key loaded" else "PEM loaded (${sshPrivateKeyPem.length} bytes, hardware-sealed)",
+                                text = if (sshPrivateKeyPem.isBlank()) "No private key loaded" else "Private key loaded and stored securely",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (sshPrivateKeyPem.isBlank()) VersyxColors.TextMuted else VersyxColors.AccentLive,
                                 modifier = Modifier.weight(1f),

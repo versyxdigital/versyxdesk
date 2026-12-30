@@ -55,7 +55,7 @@ struct QRScannerSheet: View {
                         Text("Camera Access Required")
                             .font(VersyxTheme.ui(16, weight: .semibold))
                             .foregroundStyle(VersyxTheme.textPrimary)
-                        Text("Allow camera access in Settings to scan pairing QR codes from VersyxDesk Host, or paste a `versyxdesk://pair` link manually.")
+                        Text("Allow camera access in Settings to scan a QR code from VersyxDesk, or paste a pairing link manually.")
                             .font(VersyxTheme.ui(13))
                             .foregroundStyle(VersyxTheme.textSecondary)
                             .multilineTextAlignment(.center)
@@ -119,7 +119,7 @@ struct QRScannerSheet: View {
                     manualLinkInput = ""
                 }
             } message: {
-                Text("Paste a versyxdesk://pair?... URI copied from VersyxDesk Host.")
+                Text("Paste a pairing link copied from VersyxDesk Host or VersyxDesk Desktop.")
             }
         }
         .preferredColorScheme(.dark)
@@ -134,7 +134,7 @@ struct QRScannerSheet: View {
                 .background(Color.clear)
                 .shadow(color: Color.black.opacity(0.5), radius: 12)
 
-            Text("Align the VersyxDesk Host QR code inside the frame")
+            Text("Point at the QR code in VersyxDesk Host or VersyxDesk Desktop")
                 .font(VersyxTheme.ui(13, weight: .medium))
                 .foregroundStyle(VersyxTheme.textPrimary)
                 .padding(.horizontal, 14)

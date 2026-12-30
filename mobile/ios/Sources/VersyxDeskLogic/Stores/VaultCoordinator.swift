@@ -51,7 +51,7 @@ public final class VaultCoordinator: ObservableObject {
     public func setBiometricLockEnabled(_ enabled: Bool) async throws {
         if enabled {
             try await biometricAuth.authenticate(
-                reason: "Verify your identity to enable VersyxDesk Security Vault lock.",
+                reason: "Confirm your identity to turn on Vault Lock.",
                 allowPasscodeFallback: true
             )
         }
@@ -99,7 +99,7 @@ public final class VaultCoordinator: ObservableObject {
         lastAuthError = nil
         do {
             try await biometricAuth.authenticate(
-                reason: "Unlock VersyxDesk Security Vault to access saved PC credentials and SSH keys.",
+                reason: "Unlock VersyxDesk to access your saved connections and credentials.",
                 allowPasscodeFallback: true
             )
             isLocked = false
@@ -240,7 +240,7 @@ public final class VaultCoordinator: ObservableObject {
         guard !isLocked else { throw VaultError.vaultLocked }
         if includeHostSecrets {
             try await biometricAuth.authenticate(
-                reason: "Confirm your identity to export encrypted host tokens and SSH keys.",
+                reason: "Confirm your identity to include saved passwords and access keys in your backup.",
                 allowPasscodeFallback: true
             )
         }

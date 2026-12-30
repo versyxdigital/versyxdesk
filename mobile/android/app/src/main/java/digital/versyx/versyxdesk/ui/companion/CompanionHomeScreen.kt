@@ -103,11 +103,11 @@ fun CompanionHomeScreen(
                 val sub = when (state.connectionState) {
                     CompanionConnectionState.CONNECTED ->
                         state.sessionMeta?.desktopName ?: state.activeBridge?.name ?: "Connected"
-                    CompanionConnectionState.CONNECTING -> "Connecting TLS 1.3…"
+                    CompanionConnectionState.CONNECTING -> "Connecting securely…"
                     CompanionConnectionState.DESKTOP_VAULT_LOCKED ->
                         L10n.string("mobile.companion.desktop_vault_locked", "Desktop Vault Locked")
                     CompanionConnectionState.ERROR -> "Connection error"
-                    CompanionConnectionState.IDLE -> "TLS 1.3 · Mutual HMAC"
+                    CompanionConnectionState.IDLE -> "Not connected"
                 }
                 Text(sub, style = MaterialTheme.typography.bodySmall, color = VersyxColors.TextMuted)
             }
@@ -173,7 +173,7 @@ fun CompanionHomeScreen(
                     Text(
                         text = L10n.string(
                             "mobile.companion.empty_subtitle",
-                            "Scan a Companion Bridge QR code from VersyxDesk on Windows to review Ghost Action Previews, run Playbooks, and steer AI threads.",
+                            "Pair with the VersyxDesk desktop app on your PC to chat with AI agents, run Playbooks, and approve actions from your phone.",
                         ),
                         style = MaterialTheme.typography.bodySmall,
                         color = VersyxColors.TextMuted,

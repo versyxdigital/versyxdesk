@@ -21,6 +21,7 @@ struct VersyxDeskApp: App {
     @State private var selectedTab: RootShellTab = .targets
     @State private var activeSession: ActiveSessionLaunch?
     @State private var showRootQRScanner: Bool = false
+    @State private var qrScanOriginTab: RootShellTab = .targets
     @State private var pendingScannedQrPayload: String?
 
     init() {
@@ -62,7 +63,10 @@ struct VersyxDeskApp: App {
                         coreBridge: coreBridge,
                         activeSession: $activeSession,
                         shareInbox: shareInbox,
-                        onOpenQRScanner: { showRootQRScanner = true }
+                        onOpenQRScanner: {
+                            qrScanOriginTab = .targets
+                            showRootQRScanner = true
+                        }
                     )
                     .tabItem {
                         Label(l10n.tr(.navMissionControl, fallback: "Targets"), systemImage: "desktopcomputer")
@@ -72,7 +76,10 @@ struct VersyxDeskApp: App {
                     CompanionHomeView(
                         companionStore: companionStore,
                         missionStore: store,
-                        onScanQR: { showRootQRScanner = true }
+                        onScanQR: {
+                            qrScanOriginTab = .companion
+                            showRootQRScanner = true
+                        }
                     )
                     .tabItem {
                         Label(l10n.tr(.navCompanion, fallback: "AI Co-Pilot"), systemImage: "sparkles")
@@ -122,9 +129,18 @@ struct VersyxDeskApp: App {
             .preferredColorScheme(.dark)
             .tint(VersyxTheme.textPrimary)
             .sheet(isPresented: $showRootQRScanner, onDismiss: {
+                let originTab = qrScanOriginTab
                 if let payload = pendingScannedQrPayload {
                     pendingScannedQrPayload = nil
-                    _ = store.handleIncomingPairingString(payload)
+                    if store.handleIncomingPairingString(payload), store.pendingHostPairing != nil {
+                        selectedTab = .targets
+                        if originTab == .companion && store.toast?.tone != .warning {
+                            store.showToast(
+                                "That's a Windows Host QR code, so it opened in Mission Control. To set up AI Co-Pilot, scan the Mobile Companion QR code in the VersyxDesk desktop app (Security Vault → Mobile Companion).",
+                                tone: .info
+                            )
+                        }
+                    }
                 }
             }) {
                 QRScannerSheet { payload in
@@ -142,7 +158,9 @@ struct VersyxDeskApp: App {
             }
             .onOpenURL { url in
                 guard url.scheme?.lowercased() == "versyxdesk" else { return }
-                _ = store.handleIncomingUrl(url)
+                if store.handleIncomingUrl(url), store.pendingHostPairing != nil {
+                    selectedTab = .targets
+                }
             }
             .onChange(of: scenePhase) { _, newPhase in
                 vault.handleScenePhase(

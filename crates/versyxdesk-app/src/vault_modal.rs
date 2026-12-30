@@ -368,9 +368,9 @@ pub fn render_vault_lock_screen(
                                 .text_color(theme::text_dim())
                                 .child(t(lang, MsgKey::ModalVaultLocalApiLocked).into_owned())
                                 .child(if status.mode == VaultLockMode::Passphrase {
-                                    "ARGON2ID · XCHACHA20"
+                                    "MASTER PASSWORD"
                                 } else {
-                                    "WINDOWS DPAPI"
+                                    "WINDOWS ACCOUNT"
                                 }),
                         ),
                 ),

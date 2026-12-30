@@ -11,8 +11,8 @@ For day-to-day local mobile builds and simulator setup, see [mobile/ios/README.m
 | Platform & Channel | Workflow | Trigger | Output |
 | :--- | :--- | :--- | :--- |
 | **Android Direct APKs** (GitHub Releases) | `.github/workflows/release.yml` | Push / merge to `main`, `workflow_dispatch` | `VersyxDesk-Android-{universal,arm64-v8a,x86_64}.apk`, `THIRD_PARTY_LICENSES_MOBILE.txt`, unified `SHA256SUMS.txt` |
-| **iOS TestFlight / App Store** | `.github/workflows/mobile-release.yml` (`ios-testflight`) | `workflow_dispatch` (from any branch) or `mobile-v*` tag | Signed `VersyxDesk.ipa` artifact + optional TestFlight upload |
-| **Android Google Play** | `.github/workflows/mobile-release.yml` (`android-play-store`) | `workflow_dispatch` or `mobile-v*` tag | Signed `.aab` + R8 `mapping.txt` + optional Play Console draft upload |
+| **iOS TestFlight / App Store** | `.github/workflows/mobile-release.yml` (`ios-testflight`) | `workflow_dispatch` (from any branch), `mobile-v*`, or `mobile-ios-v*` tag | Signed `VersyxDesk.ipa` artifact + optional TestFlight upload |
+| **Android Google Play** | `.github/workflows/mobile-release.yml` (`android-play-store`) | `workflow_dispatch`, `mobile-v*`, or `mobile-android-v*` tag | Signed `.aab` + R8 `mapping.txt` + optional Play Console draft upload |
 
 All signing jobs fail safe when repository secrets are absent. Forks and unconfigured repositories still run unsigned release verification and never break Windows desktop releases.
 
@@ -59,7 +59,7 @@ At release time, `ios-testflight`:
 
 - **Unsigned PR CI vs. Manual Release:** Pull requests and `develop` pushes run `mobile-ci.yml` (`ios-ci`) with zero Apple signing secrets. Simulator tests use ad-hoc signing (`CODE_SIGN_IDENTITY="-"`) so Keychain XCTests pass without `-34018`, while arm64 device builds run with `CODE_SIGNING_ALLOWED=NO`.
 - **Monotonic Build Numbers:** `mobile-release.yml` sets `CURRENT_PROJECT_VERSION` on both `VersyxDesk` and `VersyxShareExtension` to `base_version_code * 1000 + github.run_number` (where `base_version_code = MAJOR * 10000 + MINOR * 100 + PATCH`, for example `203001`), or uses the optional `build_number_override` input. This prevents TestFlight from rejecting repeat uploads from `develop` or `main`.
-- **Triggering Releases:** Run **Mobile Store Release** manually via `workflow_dispatch` on any branch (select `platform: ios`, `upload_testflight: true`), or push a `mobile-vX.Y.Z` tag matching `Cargo.toml`'s `[workspace.package].version`.
+- **Triggering Releases:** Run **Mobile Store Release** manually via `workflow_dispatch` on any branch (select `platform: ios`, `upload_testflight: true`), or push a tag matching `Cargo.toml`'s `[workspace.package].version`: `mobile-ios-vX.Y.Z` (iOS only), `mobile-android-vX.Y.Z` (Android only), or `mobile-vX.Y.Z` (both platforms; optional `-dev.N` / `-rc.N` suffixes supported).
 - **App Store Metadata Included in Repo:**
   - `ITSAppUsesNonExemptEncryption: false` and Bluetooth/Camera/Face ID/Local Network usage strings in [mobile/ios/App/Info.plist](../mobile/ios/App/Info.plist).
   - Privacy manifests in both [mobile/ios/App/PrivacyInfo.xcprivacy](../mobile/ios/App/PrivacyInfo.xcprivacy) and [mobile/ios/ShareExtension/PrivacyInfo.xcprivacy](../mobile/ios/ShareExtension/PrivacyInfo.xcprivacy) (`NSPrivacyTracking: false`, zero collected data types).

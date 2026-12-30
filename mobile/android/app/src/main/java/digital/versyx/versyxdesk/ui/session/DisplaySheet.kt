@@ -275,7 +275,7 @@ fun DisplaySheet(
                 }
             } else {
                 Text(
-                    text = "Dynamic display resize is disabled on the host or requires an Owner token.",
+                    text = "Display resizing isn't available for this connection. Enable it in VersyxDesk Host settings using an Owner access token.",
                     style = MaterialTheme.typography.bodySmall,
                     color = VersyxColors.TextMuted,
                 )

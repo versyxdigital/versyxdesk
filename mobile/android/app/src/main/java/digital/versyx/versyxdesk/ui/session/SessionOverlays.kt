@@ -96,7 +96,7 @@ fun SessionStateOverlay(
                             color = VersyxColors.TextPrimary,
                         )
                         Text("Connecting to $hostName", style = MaterialTheme.typography.titleMedium, color = VersyxColors.TextPrimary)
-                        Text("Negotiating TLS 1.3 & QUIC transport…", style = MaterialTheme.typography.bodySmall, color = VersyxColors.TextMuted)
+                        Text("Establishing a secure connection…", style = MaterialTheme.typography.bodySmall, color = VersyxColors.TextMuted)
                         Spacer(modifier = Modifier.height(4.dp))
                         OutlinedButton(
                             onClick = onDisconnect,

@@ -25,6 +25,7 @@ final class VideoToolboxDecoder: @unchecked Sendable {
     private var cachedSps: [Data] = []
     private var cachedPps: [Data] = []
     private var waitingForIdr: Bool = true
+    private var hadRecentDecodeError: Bool = false
     private var isInvalidated: Bool = false
 
     init(
@@ -76,6 +77,7 @@ final class VideoToolboxDecoder: @unchecked Sendable {
             parsed = try coreBridge.parseAnnexBAccessUnit(codec: frame.codec, annexB: frame.annexB)
         } catch {
             waitingForIdr = true
+            hadRecentDecodeError = true
             onDecodeStatus(frame.monitorIndex, false, false)
             return
         }
@@ -96,6 +98,7 @@ final class VideoToolboxDecoder: @unchecked Sendable {
             if paramsChanged {
                 guard rebuildFormatAndSession(parsed: parsed) else {
                     waitingForIdr = true
+                    hadRecentDecodeError = true
                     onDecodeStatus(frame.monitorIndex, false, false)
                     return
                 }
@@ -107,6 +110,7 @@ final class VideoToolboxDecoder: @unchecked Sendable {
                 return
             }
             guard formatDescription != nil, session != nil else {
+                hadRecentDecodeError = true
                 onDecodeStatus(frame.monitorIndex, false, false)
                 return
             }
@@ -126,6 +130,7 @@ final class VideoToolboxDecoder: @unchecked Sendable {
             ptsSeq: frame.seq
         ) else {
             waitingForIdr = true
+            hadRecentDecodeError = true
             onDecodeStatus(frame.monitorIndex, false, false)
             return
         }
@@ -134,43 +139,60 @@ final class VideoToolboxDecoder: @unchecked Sendable {
         let seq = frame.seq
         let width = frame.width
         let height = frame.height
-        let flags: VTDecodeFrameFlags = [._EnableAsynchronousDecompression]
 
+        // Capture synchronous VideoToolbox callback outcome locally so we NEVER call
+        // `VTDecompressionSessionInvalidate` / `WaitForAsynchronousFrames` re-entrantly from
+        // inside VideoToolbox's own output handler.
+        final class SyncDecodeOutcome: @unchecked Sendable {
+            var callbackInvoked: Bool = false
+            var status: OSStatus = noErr
+            var dropped: Bool = false
+            var pixelBuffer: CVPixelBuffer?
+        }
+        let outcome = SyncDecodeOutcome()
+
+        // Synchronous hardware decode on our dedicated `.userInteractive` serial queue takes ~1–2 ms
+        // on Apple Silicon (kVTDecompressionPropertyKey_RealTime = true is already set on the
+        // session), guarantees strict FIFO frame ordering, and avoids async callback races.
+        let flags: VTDecodeFrameFlags = []
         let submitStatus = VTDecompressionSessionDecodeFrame(
             activeSession,
             sampleBuffer: sampleBuffer,
             flags: flags,
             infoFlagsOut: nil
-        ) { [weak self] status, infoFlags, imageBuffer, _, _ in
-            guard let self else { return }
-            if status != noErr {
-                let isInvalidSession = (status == kVTInvalidSessionErr)
-                self.decodeQueue.async {
-                    if isInvalidSession {
-                        self.tearDownSessionLocked()
-                    }
-                    self.waitingForIdr = true
-                }
-                self.onDecodeStatus(monitorIndex, false, isInvalidSession)
-                return
-            }
-            if infoFlags.contains(.frameDropped) {
-                return
-            }
-            guard let pixelBuffer = imageBuffer else { return }
-            let actualW = UInt32(CVPixelBufferGetWidth(pixelBuffer))
-            let actualH = UInt32(CVPixelBufferGetHeight(pixelBuffer))
-            self.onFrameDecoded(pixelBuffer, monitorIndex, seq, actualW > 0 ? actualW : width, actualH > 0 ? actualH : height)
-            self.onDecodeStatus(monitorIndex, true, false)
+        ) { status, infoFlags, imageBuffer, _, _ in
+            outcome.callbackInvoked = true
+            outcome.status = status
+            outcome.dropped = infoFlags.contains(.frameDropped)
+            outcome.pixelBuffer = imageBuffer
         }
 
-        if submitStatus != noErr {
-            let isInvalidSession = (submitStatus == kVTInvalidSessionErr)
+        let effectiveStatus = (outcome.callbackInvoked && outcome.status != noErr) ? outcome.status : submitStatus
+        if effectiveStatus != noErr {
+            let isInvalidSession = (effectiveStatus == kVTInvalidSessionErr)
             if isInvalidSession {
                 tearDownSessionLocked()
+            } else {
+                hadRecentDecodeError = true
             }
             waitingForIdr = true
             onDecodeStatus(monitorIndex, false, isInvalidSession)
+            return
+        }
+
+        if outcome.dropped {
+            waitingForIdr = true
+            onDecodeStatus(monitorIndex, false, true)
+            return
+        }
+
+        guard let pixelBuffer = outcome.pixelBuffer else { return }
+        let cleanW = width > 0 ? width : UInt32(CVPixelBufferGetWidth(pixelBuffer))
+        let cleanH = height > 0 ? height : UInt32(CVPixelBufferGetHeight(pixelBuffer))
+        onFrameDecoded(pixelBuffer, monitorIndex, seq, cleanW, cleanH)
+        if hadRecentDecodeError {
+            hadRecentDecodeError = false
+            onDecodeStatus(monitorIndex, true, false)
         }
     }
 

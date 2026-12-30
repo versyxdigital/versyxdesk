@@ -48,7 +48,7 @@ struct RemoteFileBrowserSheet: View {
                 List {
                     if let resp = viewModel.fileBrowserState {
                         if !resp.allowed {
-                            Text(resp.error ?? "Remote File Browser is disabled on the host or requires an Owner token.")
+                            Text(resp.error ?? "Remote file browsing isn't available for this connection. Enable it in VersyxDesk Host settings using an Owner access token.")
                                 .font(VersyxTheme.ui(12))
                                 .foregroundStyle(VersyxTheme.warningAmber)
                                 .listRowBackground(VersyxTheme.surface)

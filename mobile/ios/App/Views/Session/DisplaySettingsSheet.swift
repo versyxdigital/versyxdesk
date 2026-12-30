@@ -125,7 +125,7 @@ struct DisplaySettingsSheet: View {
                     }
                 } else {
                     Section {
-                        Text("Dynamic display resize is disabled on the host or requires an Owner token.")
+                        Text("Display resizing isn't available for this connection. Enable it in VersyxDesk Host settings using an Owner access token.")
                             .font(VersyxTheme.ui(12))
                             .foregroundStyle(VersyxTheme.textSecondary)
                     }

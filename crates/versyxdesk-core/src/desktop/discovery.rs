@@ -1345,6 +1345,19 @@ pub fn build_mdns_ptr_query(request_unicast: bool) -> Vec<u8> {
 /// Inspects an inbound UDP packet on `224.0.0.251:5353` and reports whether it is a valid mDNS query
 /// asking for `_versyxdesk._tcp.local.` (or DNS-SD service enumeration).
 pub fn parse_mdns_query_wants_versyxdesk(packet: &[u8]) -> Option<MdnsQueryMatch> {
+    parse_mdns_query_for_host(packet, None, None)
+}
+
+/// Inspects an inbound mDNS query on `224.0.0.251:5353`, matching:
+/// - `PTR`/`ANY` queries for `_versyxdesk._tcp.local.` (or `_services._dns-sd._udp.local.`),
+/// - `SRV`/`TXT`/`ANY` resolve queries for `<instance>._versyxdesk._tcp.local.` (Apple Bonjour /
+///   `mDNSResponder` two-stage service resolution), and
+/// - `A`/`ANY` address queries for `<hostname>.local.` when resolving the service target host.
+pub fn parse_mdns_query_for_host(
+    packet: &[u8],
+    instance_fqdn: Option<&str>,
+    hostname_local: Option<&str>,
+) -> Option<MdnsQueryMatch> {
     if packet.len() < 12 || packet.len() > MAX_MDNS_PACKET_BYTES {
         return None;
     }
@@ -1365,6 +1378,12 @@ pub fn parse_mdns_query_wants_versyxdesk(packet: &[u8]) -> Option<MdnsQueryMatch
     };
     let svc_norm = MDNS_SERVICE_TYPE.trim_end_matches('.');
     let enum_norm = MDNS_DNS_SD_ENUM_TYPE.trim_end_matches('.');
+    let inst_norm = instance_fqdn
+        .map(|s| s.trim_end_matches('.'))
+        .filter(|s| !s.is_empty());
+    let host_norm = hostname_local
+        .map(|s| s.trim_end_matches('.'))
+        .filter(|s| !s.is_empty());
 
     for _ in 0..raw_qdcount {
         let (qname, next_off) = decode_dns_name(packet, off)?;
@@ -1380,15 +1399,21 @@ pub fn parse_mdns_query_wants_versyxdesk(packet: &[u8]) -> Option<MdnsQueryMatch
         if qclass != DNS_CLASS_IN && qclass != DNS_TYPE_ANY {
             continue;
         }
-        if qtype != DNS_TYPE_PTR && qtype != DNS_TYPE_ANY {
-            continue;
-        }
         let norm = qname.trim_end_matches('.');
-        if norm.eq_ignore_ascii_case(svc_norm) {
+        if (qtype == DNS_TYPE_PTR || qtype == DNS_TYPE_ANY) && norm.eq_ignore_ascii_case(svc_norm) {
             matched.wants_service_record = true;
             matched.unicast_requested |= qu;
-        } else if norm.eq_ignore_ascii_case(enum_norm) {
+        } else if (qtype == DNS_TYPE_PTR || qtype == DNS_TYPE_ANY)
+            && norm.eq_ignore_ascii_case(enum_norm)
+        {
             matched.wants_service_enum = true;
+            matched.unicast_requested |= qu;
+        } else if (matches!(qtype, DNS_TYPE_SRV | DNS_TYPE_TXT | DNS_TYPE_ANY)
+            && inst_norm.is_some_and(|i| norm.eq_ignore_ascii_case(i)))
+            || (matches!(qtype, DNS_TYPE_A | DNS_TYPE_ANY)
+                && host_norm.is_some_and(|h| norm.eq_ignore_ascii_case(h)))
+        {
+            matched.wants_service_record = true;
             matched.unicast_requested |= qu;
         }
     }
@@ -2431,6 +2456,59 @@ mod tests {
         let qm = parse_mdns_query_wants_versyxdesk(&query).expect("query should match");
         assert!(qm.wants_service_record);
         assert!(qm.unicast_requested);
+
+        // Apple Bonjour two-stage resolution sends SRV/TXT for the service instance and A for
+        // `<hostname>.local.` — verify `parse_mdns_query_for_host` matches all three while
+        // ignoring unrelated `.local.` queries.
+        let mut srv_query = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        encode_dns_name(&mut srv_query, "STUDIO-PC._versyxdesk._tcp.local.").unwrap();
+        srv_query.extend_from_slice(&DNS_TYPE_SRV.to_be_bytes());
+        srv_query.extend_from_slice(&(DNS_CLASS_IN | DNS_QCLASS_UNICAST_RESPONSE).to_be_bytes());
+        let srv_match = parse_mdns_query_for_host(
+            &srv_query,
+            Some("STUDIO-PC._versyxdesk._tcp.local."),
+            Some("studio-pc.local."),
+        )
+        .expect("SRV resolve query should match");
+        assert!(srv_match.wants_service_record);
+        assert!(srv_match.unicast_requested);
+
+        let mut txt_query = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        encode_dns_name(&mut txt_query, "STUDIO-PC._versyxdesk._tcp.local.").unwrap();
+        txt_query.extend_from_slice(&DNS_TYPE_TXT.to_be_bytes());
+        txt_query.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        let txt_match = parse_mdns_query_for_host(
+            &txt_query,
+            Some("STUDIO-PC._versyxdesk._tcp.local."),
+            Some("studio-pc.local."),
+        )
+        .expect("TXT resolve query should match");
+        assert!(txt_match.wants_service_record);
+        assert!(!txt_match.unicast_requested);
+
+        let mut a_query = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        encode_dns_name(&mut a_query, "studio-pc.local.").unwrap();
+        a_query.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        a_query.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        let a_match = parse_mdns_query_for_host(
+            &a_query,
+            Some("STUDIO-PC._versyxdesk._tcp.local."),
+            Some("studio-pc.local."),
+        )
+        .expect("A resolve query should match");
+        assert!(a_match.wants_service_record);
+        assert!(!a_match.unicast_requested);
+
+        let mut other_a = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        encode_dns_name(&mut other_a, "printer.local.").unwrap();
+        other_a.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        other_a.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        assert!(parse_mdns_query_for_host(
+            &other_a,
+            Some("STUDIO-PC._versyxdesk._tcp.local."),
+            Some("studio-pc.local."),
+        )
+        .is_none());
 
         let record = MdnsServiceRecord {
             instance_name: "STUDIO-PC".into(),

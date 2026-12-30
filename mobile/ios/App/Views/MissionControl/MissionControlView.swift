@@ -35,45 +35,81 @@ struct MissionControlView: View {
             ZStack(alignment: .bottom) {
                 VersyxTheme.stage.ignoresSafeArea()
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        if let batchId = store.pendingShareBatchId {
-                            shareQueueBanner(batchId: batchId)
-                        }
+                List {
+                    if let batchId = store.pendingShareBatchId {
+                        shareQueueBanner(batchId: batchId)
+                            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                    }
 
-                        searchAndFilterHeader
-                        if !store.allTagsWithCounts.isEmpty {
-                            tagFilterChips
-                        }
+                    searchAndFilterHeader
+                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
 
-                        if store.groupedHosts.isEmpty {
-                            emptyStateCard
-                        } else {
-                            ForEach(store.groupedHosts) { group in
-                                VStack(alignment: .leading, spacing: 8) {
-                                    if store.groupByTag {
-                                        VersyxSectionHeader(title: group.title, count: group.hosts.count)
+                    if !store.allTagsWithCounts.isEmpty {
+                        tagFilterChips
+                            .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 8, trailing: 16))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                    }
+
+                    if store.groupedHosts.isEmpty {
+                        emptyStateCard
+                            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 16, trailing: 16))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                    } else {
+                        ForEach(store.groupedHosts) { group in
+                            Section {
+                                ForEach(group.hosts) { host in
+                                    HostCardView(
+                                        host: host,
+                                        reachability: store.reachability(for: host.id),
+                                        onConnect: { launchSession(for: host) },
+                                        onWake: { store.wakeHost(host) },
+                                        onEdit: {
+                                            editorContext = EditorSheetContext(editingHost: host, pairingDraft: nil)
+                                        },
+                                        onDelete: { pendingDeleteHost = host }
+                                    )
+                                    .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                                    .listRowSeparator(.hidden)
+                                    .listRowBackground(Color.clear)
+                                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                        Button {
+                                            pendingDeleteHost = host
+                                        } label: {
+                                            Label("Remove", systemImage: "trash")
+                                        }
+                                        .tint(VersyxTheme.errorRed)
+
+                                        Button {
+                                            editorContext = EditorSheetContext(editingHost: host, pairingDraft: nil)
+                                        } label: {
+                                            Label("Edit", systemImage: "gearshape")
+                                        }
+                                        .tint(Color(white: 0.28))
                                     }
-                                    ForEach(group.hosts) { host in
-                                        HostCardView(
-                                            host: host,
-                                            reachability: store.reachability(for: host.id),
-                                            onConnect: { launchSession(for: host) },
-                                            onWake: { store.wakeHost(host) },
-                                            onEdit: {
-                                                editorContext = EditorSheetContext(editingHost: host, pairingDraft: nil)
-                                            },
-                                            onDelete: { pendingDeleteHost = host }
-                                        )
-                                    }
+                                }
+                            } header: {
+                                if store.groupByTag {
+                                    VersyxSectionHeader(title: group.title, count: group.hosts.count)
+                                        .padding(.top, 4)
                                 }
                             }
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 10)
-                    .padding(.bottom, 84)
+
+                    Color.clear
+                        .frame(height: 64)
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
                 }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .background(VersyxTheme.stage)
                 .refreshable {
                     await store.refreshReachability()
                 }
@@ -87,16 +123,9 @@ struct MissionControlView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("VersyxDesk")
+            .navigationBarTitleDisplayMode(.large)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    HStack(spacing: 8) {
-                        Text(l10n.tr(.navMissionControl, fallback: "VersyxDesk"))
-                            .font(VersyxTheme.ui(17, weight: .semibold))
-                            .foregroundStyle(VersyxTheme.textPrimary)
-                        VersyxBadge(text: "iOS", tint: VersyxTheme.textMuted)
-                    }
-                }
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 12) {
                         Button {
@@ -162,18 +191,18 @@ struct MissionControlView: View {
                 .environmentObject(vault)
         }
         .alert(
-            "Delete Target?",
+            "Remove PC?",
             isPresented: Binding(
                 get: { pendingDeleteHost != nil },
                 set: { if !$0 { pendingDeleteHost = nil } }
             ),
             presenting: pendingDeleteHost
         ) { target in
-            Button("Delete", role: .destructive) {
+            Button("Remove", role: .destructive) {
                 do {
                     try store.deleteHost(id: target.id)
                 } catch {
-                    store.showToast("Failed to delete target: \(error.localizedDescription)", tone: .error)
+                    store.showToast("Couldn't remove \(target.name): \(error.localizedDescription)", tone: .error)
                 }
                 pendingDeleteHost = nil
             }
@@ -181,7 +210,7 @@ struct MissionControlView: View {
                 pendingDeleteHost = nil
             }
         } message: { target in
-            Text("Removes \(target.name) and deletes its Keychain credentials from this device.")
+            Text("This removes \(target.name) and its saved credentials from this device.")
         }
         .onChange(of: store.pendingHostPairing) { _, _ in
             consumePendingPairingIfReady()
@@ -218,7 +247,7 @@ struct MissionControlView: View {
                 )
                 .font(VersyxTheme.ui(13, weight: .semibold))
                 .foregroundStyle(VersyxTheme.textPrimary)
-                Text("Connect to any Windows target below to send automatically.")
+                Text("Connect to any Windows PC below to send automatically.")
                     .font(VersyxTheme.ui(11))
                     .foregroundStyle(VersyxTheme.textSecondary)
             }
@@ -244,7 +273,7 @@ struct MissionControlView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 13))
                     .foregroundStyle(VersyxTheme.textMuted)
-                TextField("Search targets, IPs, #tags…", text: $store.searchQuery)
+                TextField("Search PCs, addresses, #tags…", text: $store.searchQuery)
                     .textFieldStyle(.plain)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
@@ -327,14 +356,14 @@ struct MissionControlView: View {
                 .font(.system(size: 34, weight: .light))
                 .foregroundStyle(VersyxTheme.textMuted)
 
-            Text(store.hosts.isEmpty ? "No Windows Targets Yet" : "No Matching Targets")
+            Text(store.hosts.isEmpty ? "No Windows PCs Yet" : "No Matching PCs")
                 .font(VersyxTheme.ui(16, weight: .semibold))
                 .foregroundStyle(VersyxTheme.textPrimary)
 
             Text(
                 store.hosts.isEmpty
-                    ? "Scan the pairing QR code on VersyxDesk Host for zero-typing setup with pinned TLS 1.3 security, or add a Native v2, RDP, VNC, or SSH-tunneled target."
-                    : "Try clearing your search query or selected tag filter."
+                    ? "Scan the QR code in VersyxDesk Host for quick setup, or add a Windows PC manually."
+                    : "Try clearing your search or tag filter."
             )
             .font(VersyxTheme.ui(13))
             .foregroundStyle(VersyxTheme.textSecondary)
@@ -350,7 +379,7 @@ struct MissionControlView: View {
                     Button {
                         editorContext = EditorSheetContext(editingHost: nil, pairingDraft: nil)
                     } label: {
-                        Label("Add Target", systemImage: "plus")
+                        Label("Add PC", systemImage: "plus")
                     }
                     .buttonStyle(VersyxChromeButtonStyle(variant: .secondary))
                 }
@@ -373,7 +402,8 @@ struct MissionControlView: View {
     private func consumePendingPairingIfReady() {
         guard let draft = store.pendingHostPairing else { return }
         store.pendingHostPairing = nil
-        editorContext = EditorSheetContext(editingHost: nil, pairingDraft: draft)
+        let existingMatch = store.matchingExistingHost(for: draft)
+        editorContext = EditorSheetContext(editingHost: existingMatch, pairingDraft: draft)
     }
 
     private func launchSession(for host: SavedHostMetadata) {

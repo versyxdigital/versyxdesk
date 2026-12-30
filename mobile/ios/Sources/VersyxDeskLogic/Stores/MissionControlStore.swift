@@ -266,6 +266,27 @@ public final class MissionControlStore: ObservableObject {
         try persistCatalog()
     }
 
+    /// Finds an existing saved target matching an incoming `versyxdesk://pair` draft (first by
+    /// normalized pinned TLS SHA-256 fingerprint, then by protocol + case-insensitive host + port)
+    /// so repeat QR scans update the existing target instead of creating duplicate cards.
+    public func matchingExistingHost(for draft: ParsedHostPairing) -> SavedHostMetadata? {
+        if let rawFp = draft.fingerprintSha256?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawFp.isEmpty,
+           let normalizedFp = try? coreBridge.normalizeCertFingerprint(rawFp) {
+            if let byFp = hosts.first(where: {
+                $0.`protocol` == .native && $0.pinnedCertSha256?.caseInsensitiveCompare(normalizedFp) == .orderedSame
+            }) {
+                return byFp
+            }
+        }
+        let cleanHost = draft.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        return hosts.first(where: {
+            $0.`protocol` == .native
+                && $0.port == draft.port
+                && $0.hostname.caseInsensitiveCompare(cleanHost) == .orderedSame
+        })
+    }
+
     public func deleteHost(id: String) throws {
         hosts.removeAll { $0.id == id }
         reachabilityByHostId.removeValue(forKey: id)
@@ -322,14 +343,14 @@ public final class MissionControlStore: ObservableObject {
 
     public func wakeHost(_ host: SavedHostMetadata) {
         guard let mac = host.macAddress, !mac.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            showToast("No Wake-on-LAN MAC address configured for \(host.name).", tone: .warning)
+            showToast("Add a MAC address in this PC's settings to use Wake-on-LAN.", tone: .warning)
             return
         }
         do {
-            let result = try coreBridge.sendWakeOnLan(macAddress: mac, broadcastOverride: host.wolBroadcast)
-            showToast("Sent Wake-on-LAN packet to \(host.name) (\(result.macAddress)).", tone: .success)
+            _ = try coreBridge.sendWakeOnLan(macAddress: mac, broadcastOverride: host.wolBroadcast)
+            showToast("Sent wake signal to \(host.name).", tone: .success)
         } catch {
-            showToast("Wake-on-LAN failed: \(error.localizedDescription)", tone: .error)
+            showToast("Couldn't wake \(host.name): \(error.localizedDescription)", tone: .error)
         }
     }
 
@@ -431,7 +452,7 @@ public final class MissionControlStore: ObservableObject {
         }
 
         try persistCatalog()
-        showToast("Imported \(importedCount) target(s) from encrypted backup.", tone: .success)
+        showToast("Imported \(importedCount) \(importedCount == 1 ? "PC" : "PCs") from backup.", tone: .success)
         return importedCount
     }
 

@@ -115,7 +115,7 @@ jobs:
 
   ios-testflight:
     name: iOS Archive, Sign & TestFlight Upload
-    runs-on: macos-latest
+    runs-on: xcode-27
     needs: [meta]
     if: (github.event_name == 'push' && !startsWith(github.ref_name, 'mobile-android-v')) || inputs.platform == 'all' || inputs.platform == 'ios'
     timeout-minutes: 45
@@ -161,6 +161,7 @@ jobs:
 
       - name: Install XcodeGen
         run: |
+          xcodebuild -version
           if ! command -v xcodegen >/dev/null 2>&1; then
             brew install xcodegen
           fi

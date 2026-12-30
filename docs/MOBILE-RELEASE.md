@@ -107,7 +107,7 @@ Every pull request and push to `develop` runs `.github/workflows/mobile-ci.yml`:
 | Job | Runner | What It Verifies |
 | :--- | :--- | :--- |
 | `mobile-rust-soak` | `windows-latest` | Cross-platform `versyxdesk-core --no-default-features`, `versyxdesk-mobile-core` (default + `--features cli`), unit/integration tests, loopback soak suite (`crates/versyxdesk-mobile-core/tests/soak_tests.rs`), and license audit |
-| `ios-ci` | `macos-latest` | Pure-Swift `swift test`, single-language Swift UniFFI bindings (`--swift-only`), static `XCFramework` build (`scripts/build-ios-xcframework.sh`), `xcodegen`, ad-hoc signed Simulator XCTests, unsigned arm64 `iphoneos` build (including Share Extension), and macOS license audit |
+| `ios-ci` | `xcode-27` | Pure-Swift `swift test`, single-language Swift UniFFI bindings (`--swift-only`), static `XCFramework` build (`scripts/build-ios-xcframework.sh`), `xcodegen`, ad-hoc signed Simulator XCTests, unsigned arm64 `iphoneos` build (including Share Extension), and macOS license audit |
 | `android-ci` | `ubuntu-latest` | Linux license audit, Kotlin UniFFI bindings (`--kotlin-only`), 16 KB `cargo-ndk` build, Gradle `8.11.1` JVM/Robolectric unit tests, debug APK splits + `androidTest` APK, R8 release `.aab`, and 16 KB ELF alignment verification |
 | `android-instrumented` | `ubuntu-latest` | KVM-accelerated Android API 34 (`x86_64`) emulator running `scripts/run-android-instrumented.sh` against the prebuilt APKs to verify native Rust/Oboe JNI loading, Keystore encryption, and Compose UI launch |
 

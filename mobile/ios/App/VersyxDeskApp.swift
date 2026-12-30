@@ -76,6 +76,7 @@ struct VersyxDeskApp: App {
                     CompanionHomeView(
                         companionStore: companionStore,
                         missionStore: store,
+                        coreBridge: coreBridge,
                         onScanQR: {
                             qrScanOriginTab = .companion
                             showRootQRScanner = true
@@ -127,7 +128,6 @@ struct VersyxDeskApp: App {
             .environmentObject(l10n)
             .environmentObject(vault)
             .preferredColorScheme(.dark)
-            .tint(VersyxTheme.textPrimary)
             .sheet(isPresented: $showRootQRScanner, onDismiss: {
                 let originTab = qrScanOriginTab
                 if let payload = pendingScannedQrPayload {

@@ -1,14 +1,13 @@
 import SwiftUI
 import VersyxDeskLogic
 
-/// Compact floating monochrome telemetry pill (`QUIC`/`TCP`/`SSH`, RTT, FPS, bitrate, active codec)
-/// expanding on tap to expose codec selection (`Auto`/`H.264`/`HEVC`/`Tiles`), Low-Bandwidth Cellular
-/// ABR, host CPU/RAM, and QUIC loss/CWND metrics.
+/// Compact translucent telemetry pill (`QUIC`/`TCP`/`SSH`, RTT, FPS, bitrate, codec)
+/// expanding on tap to expose native codec picker, cellular data saving toggle, and host metrics.
 struct SessionTelemetryHUD: View {
     @ObservedObject var viewModel: SessionViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             Button {
                 withAnimation(.easeOut(duration: 0.16)) {
                     viewModel.isTelemetryExpanded.toggle()
@@ -20,42 +19,33 @@ struct SessionTelemetryHUD: View {
                         .frame(width: 6, height: 6)
 
                     Text(viewModel.capabilities.activeTransport.badge)
-                        .font(VersyxTheme.mono(10, weight: .semibold))
-                        .foregroundStyle(VersyxTheme.textPrimary)
+                        .font(VersyxTheme.mono(11, weight: .semibold))
+                        .foregroundStyle(.primary)
 
                     if let rtt = viewModel.telemetry.rttMs {
                         Text("\(rtt)ms")
-                            .font(VersyxTheme.mono(10, weight: .regular))
-                            .foregroundStyle(rtt > 120 ? VersyxTheme.warningAmber : VersyxTheme.textSecondary)
+                            .font(VersyxTheme.mono(11, weight: .regular))
+                            .foregroundStyle(rtt > 120 ? VersyxTheme.warningAmber : .secondary)
                     }
 
                     Text(String(format: "%.0f fps", viewModel.telemetry.fps))
-                        .font(VersyxTheme.mono(10, weight: .regular))
-                        .foregroundStyle(VersyxTheme.textSecondary)
+                        .font(VersyxTheme.mono(11, weight: .regular))
+                        .foregroundStyle(.secondary)
 
                     Text(viewModel.telemetry.formattedBitrate)
-                        .font(VersyxTheme.mono(10, weight: .regular))
-                        .foregroundStyle(VersyxTheme.textMuted)
+                        .font(VersyxTheme.mono(11, weight: .regular))
+                        .foregroundStyle(.secondary)
 
                     Text(viewModel.codecStatus.compactBadge)
-                        .font(VersyxTheme.mono(9, weight: .semibold))
-                        .foregroundStyle(VersyxTheme.textSecondary)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(
-                            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                .fill(VersyxTheme.hover)
-                        )
+                        .font(VersyxTheme.mono(10, weight: .medium))
+                        .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(
-                    RoundedRectangle(cornerRadius: VersyxTheme.radiusSM, style: .continuous)
-                        .fill(VersyxTheme.surface.opacity(0.86))
-                )
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
                 .overlay(
-                    RoundedRectangle(cornerRadius: VersyxTheme.radiusSM, style: .continuous)
-                        .strokeBorder(VersyxTheme.hairline, lineWidth: 1)
+                    Capsule()
+                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
                 )
             }
             .buttonStyle(.plain)
@@ -68,96 +58,80 @@ struct SessionTelemetryHUD: View {
     }
 
     private var expandedTelemetryCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(viewModel.host.name)
-                    .font(VersyxTheme.ui(12, weight: .semibold))
-                    .foregroundStyle(VersyxTheme.textPrimary)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
                 Spacer()
                 Text(viewModel.capabilities.activeTransport.detailLabel)
-                    .font(VersyxTheme.mono(10, weight: .regular))
-                    .foregroundStyle(VersyxTheme.textMuted)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
 
-            HStack(spacing: 12) {
-                metricCell("RESOLUTION", "\(viewModel.desktopWidth)×\(viewModel.desktopHeight)")
+            HStack(spacing: 14) {
+                metricCell("Resolution", "\(viewModel.desktopWidth)×\(viewModel.desktopHeight)")
                 if let cpu = viewModel.telemetry.hostCpuPercent {
-                    metricCell("HOST CPU", String(format: "%.0f%%", cpu))
+                    metricCell("CPU", String(format: "%.0f%%", cpu))
                 }
                 if let ramPct = viewModel.telemetry.hostRamPercent {
-                    metricCell("HOST RAM", String(format: "%.0f%%", ramPct))
+                    metricCell("Memory", String(format: "%.0f%%", ramPct))
                 }
                 if let lost = viewModel.telemetry.quicLostPackets {
-                    metricCell("QUIC LOSS", "\(lost)")
+                    metricCell("Loss", "\(lost)")
                 }
             }
 
             if viewModel.host.`protocol` == .native {
-                HairlineDivider()
+                Divider()
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("VIDEO CODEC")
-                        .font(VersyxTheme.mono(9, weight: .semibold))
-                        .foregroundStyle(VersyxTheme.textMuted)
-
-                    HStack(spacing: 4) {
+                HStack {
+                    Text("Video codec")
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Picker("Video codec", selection: Binding(
+                        get: { viewModel.selectedCodecMode },
+                        set: { viewModel.setVideoCodecMode($0) }
+                    )) {
                         ForEach(VideoCodecModeModel.allCases, id: \.self) { mode in
-                            let selected = (viewModel.selectedCodecMode == mode)
-                            Button {
-                                viewModel.setVideoCodecMode(mode)
-                            } label: {
-                                Text(mode.label)
-                                    .font(VersyxTheme.mono(10, weight: selected ? .semibold : .regular))
-                                    .foregroundStyle(selected ? VersyxTheme.textPrimary : VersyxTheme.textMuted)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: VersyxTheme.radiusXS, style: .continuous)
-                                            .fill(selected ? VersyxTheme.active : VersyxTheme.input)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: VersyxTheme.radiusXS, style: .continuous)
-                                            .strokeBorder(selected ? VersyxTheme.hairlineStrong : VersyxTheme.hairline, lineWidth: 1)
-                                    )
-                            }
-                            .buttonStyle(.plain)
+                            Text(mode.label).tag(mode)
                         }
                     }
+                    .pickerStyle(.menu)
+                    .tint(.secondary)
+                    .labelsHidden()
+                }
 
-                    Toggle(isOn: Binding(
-                        get: { viewModel.lowBandwidthAbr },
-                        set: { viewModel.setLowBandwidthAbr($0) }
-                    )) {
-                        Text("Save data on cellular")
-                            .font(VersyxTheme.ui(11, weight: .regular))
-                            .foregroundStyle(VersyxTheme.textSecondary)
-                    }
-                    .tint(VersyxTheme.liveGreen)
+                Toggle(isOn: Binding(
+                    get: { viewModel.lowBandwidthAbr },
+                    set: { viewModel.setLowBandwidthAbr($0) }
+                )) {
+                    Text("Save data on cellular")
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
                 }
             }
         }
-        .padding(10)
-        .frame(maxWidth: 310, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: VersyxTheme.radiusMD, style: .continuous)
-                .fill(VersyxTheme.elevated.opacity(0.95))
-        )
+        .padding(14)
+        .frame(maxWidth: 300, alignment: .leading)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: VersyxTheme.radiusMD, style: .continuous)
-                .strokeBorder(VersyxTheme.hairlineStrong, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
         )
-        .shadow(color: Color.black.opacity(0.55), radius: 14, x: 0, y: 6)
+        .shadow(color: Color.black.opacity(0.45), radius: 14, x: 0, y: 6)
     }
 
     private func metricCell(_ title: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
-                .font(VersyxTheme.mono(8, weight: .semibold))
-                .foregroundStyle(VersyxTheme.textDim)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
             Text(value)
-                .font(VersyxTheme.mono(11, weight: .medium))
-                .foregroundStyle(VersyxTheme.textPrimary)
+                .font(VersyxTheme.mono(12, weight: .medium))
+                .foregroundStyle(.primary)
         }
     }
 }

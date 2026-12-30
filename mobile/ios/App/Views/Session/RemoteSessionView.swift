@@ -134,17 +134,16 @@ struct RemoteSessionView: View {
                     )
                 }
 
-                // Draggable edge-docked session menu handle & floating action dock
+                // Orientation-aware floating session controls pill (hidden while any modal sheet is open,
+                // kept mounted so custom dragged positions survive sheet presentation)
                 if !viewModel.isKeymapEditMode {
                     SessionMenuHandle(
                         viewModel: viewModel,
                         containerSize: geo.size,
-                        safeAreaInsets: geo.safeAreaInsets,
-                        onDisconnect: {
-                            viewModel.disconnect()
-                            onDismiss()
-                        }
+                        safeAreaInsets: geo.safeAreaInsets
                     )
+                    .opacity(viewModel.activeSheet == nil ? 1 : 0)
+                    .allowsHitTesting(viewModel.activeSheet == nil)
                 }
 
                 // Connecting / Knock-to-Connect / Reconnecting / Disconnected overlays
@@ -198,6 +197,16 @@ struct RemoteSessionView: View {
             viewModel.consumePendingNextSheet()
         }) { sheet in
             switch sheet {
+            case .controls:
+                SessionControlsSheet(
+                    viewModel: viewModel,
+                    onDisconnect: {
+                        viewModel.disconnect()
+                        onDismiss()
+                    }
+                )
+                .environmentObject(l10n)
+                .environmentObject(vault)
             case .displaySettings:
                 DisplaySettingsSheet(viewModel: viewModel)
                     .environmentObject(l10n)

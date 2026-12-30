@@ -40,7 +40,8 @@ struct VaultLockOverlayView: View {
                         Label("Unlock with \(vault.availableBiometry.displayName)", systemImage: iconName)
                             .frame(minWidth: 220)
                     }
-                    .buttonStyle(VersyxChromeButtonStyle(variant: .primary))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
                     .padding(.top, 6)
                 }
             }

@@ -2,15 +2,12 @@ import SwiftUI
 import UniformTypeIdentifiers
 import VersyxDeskLogic
 
-/// Security Vault & Encrypted `.vxdbackup` Import/Export Sheet.
-/// Provides Face ID / Touch ID lock settings, idle timeout, manual lock, and full wire-compatible
-/// Argon2id + XChaCha20-Poly1305 `.vxdbackup` export & 2-step dry-run restore via iOS Files.
+/// Native iOS Settings-style Security Vault & Backup form (`Form` with inset-grouped rows).
 struct VaultAndBackupSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var store: MissionControlStore
     @ObservedObject var vault: VaultCoordinator
 
-    @State private var selectedTab: Int = 0
     @State private var statusBanner: String?
     @State private var errorBanner: String?
 
@@ -46,35 +43,46 @@ struct VaultAndBackupSheet: View {
 
     var body: some View {
         NavigationStack {
-            ZStack {
-                VersyxTheme.stage.ignoresSafeArea()
-
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        segmentedTabs
-
-                        if let err = errorBanner {
-                            bannerCard(text: err, tint: VersyxTheme.errorRed, icon: "exclamationmark.triangle")
-                        }
-                        if let ok = statusBanner {
-                            bannerCard(text: ok, tint: VersyxTheme.liveGreen, icon: "checkmark.circle")
-                        }
-
-                        if selectedTab == 0 {
-                            vaultLockSection
-                        } else {
-                            backupSection
+            Form {
+                if let err = errorBanner {
+                    Section {
+                        Label {
+                            Text(err)
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(VersyxTheme.errorRed)
                         }
                     }
-                    .padding(16)
+                    .listRowBackground(VersyxTheme.groupedBackground)
                 }
+
+                if let ok = statusBanner {
+                    Section {
+                        Label {
+                            Text(ok)
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                        } icon: {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(VersyxTheme.liveGreen)
+                        }
+                    }
+                    .listRowBackground(VersyxTheme.groupedBackground)
+                }
+
+                vaultLockSection
+                importBackupSection
+                exportBackupSection
             }
+            .scrollContentBackground(.hidden)
+            .background(VersyxTheme.stage)
             .navigationTitle("Security Vault")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
-                        .foregroundStyle(VersyxTheme.textPrimary)
                 }
             }
         }
@@ -124,283 +132,209 @@ struct VaultAndBackupSheet: View {
         }
     }
 
-    private var segmentedTabs: some View {
-        HStack(spacing: 4) {
-            tabButton(title: "Vault Lock", index: 0)
-            tabButton(title: "Backup & Restore", index: 1)
-        }
-        .padding(3)
-        .background(
-            RoundedRectangle(cornerRadius: VersyxTheme.radiusSM, style: .continuous)
-                .fill(VersyxTheme.input)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: VersyxTheme.radiusSM, style: .continuous)
-                .strokeBorder(VersyxTheme.hairline, lineWidth: 1)
-        )
-    }
-
-    private func tabButton(title: String, index: Int) -> some View {
-        Button {
-            selectedTab = index
-            errorBanner = nil
-            statusBanner = nil
-        } label: {
-            Text(title)
-                .font(VersyxTheme.ui(13, weight: selectedTab == index ? .semibold : .medium))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-                .foregroundStyle(selectedTab == index ? VersyxTheme.textPrimary : VersyxTheme.textMuted)
-                .background(
-                    RoundedRectangle(cornerRadius: VersyxTheme.radiusXS, style: .continuous)
-                        .fill(selectedTab == index ? VersyxTheme.active : Color.clear)
-                )
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - Tab 1: Hardware Keychain & Face ID / Touch ID Lock
+    // MARK: - Protection & Vault Lock
 
     private var vaultLockSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Image(systemName: "key.fill")
-                        .foregroundStyle(VersyxTheme.liveGreen)
-                    Text("Protected on This Device")
-                        .font(VersyxTheme.ui(14, weight: .semibold))
-                        .foregroundStyle(VersyxTheme.textPrimary)
+        Section {
+            Toggle(isOn: Binding(
+                get: { vault.biometricLockEnabled },
+                set: { next in
+                    Task {
+                        do {
+                            try await vault.setBiometricLockEnabled(next)
+                            try store.persistCatalog()
+                            errorBanner = nil
+                        } catch {
+                            errorBanner = error.localizedDescription
+                        }
+                    }
                 }
-                Text("Your saved access tokens, passwords, and SSH keys are stored securely on this device and aren't synced to iCloud.")
-                    .font(VersyxTheme.ui(12, weight: .regular))
-                    .foregroundStyle(VersyxTheme.textSecondary)
+            )) {
+                Text("Require \(vault.availableBiometry.displayName)")
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: VersyxTheme.radiusMD, style: .continuous)
-                    .fill(VersyxTheme.card)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: VersyxTheme.radiusMD, style: .continuous)
-                    .strokeBorder(VersyxTheme.hairline, lineWidth: 1)
-            )
+            .frame(minHeight: 34)
 
-            VStack(alignment: .leading, spacing: 12) {
-                Toggle(isOn: Binding(
-                    get: { vault.biometricLockEnabled },
-                    set: { next in
-                        Task {
-                            do {
-                                try await vault.setBiometricLockEnabled(next)
-                                try store.persistCatalog()
-                                errorBanner = nil
-                            } catch {
-                                errorBanner = error.localizedDescription
-                            }
+            if vault.biometricLockEnabled {
+                Picker("Auto-lock", selection: Binding(
+                    get: { vault.idleTimeoutSeconds },
+                    set: { secs in
+                        vault.setIdleTimeoutSeconds(secs)
+                        do {
+                            try store.persistCatalog()
+                            errorBanner = nil
+                        } catch {
+                            errorBanner = "Couldn't save auto-lock setting: \(error.localizedDescription)"
                         }
                     }
                 )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Require \(vault.availableBiometry.displayName) to Unlock")
-                            .font(VersyxTheme.ui(13, weight: .medium))
-                            .foregroundStyle(VersyxTheme.textPrimary)
-                        Text("Hides your screen in the app switcher and locks your saved credentials when you leave the app.")
-                            .font(VersyxTheme.ui(11, weight: .regular))
-                            .foregroundStyle(VersyxTheme.textMuted)
+                    ForEach(timeoutOptions, id: \.seconds) { opt in
+                        Text(opt.label).tag(opt.seconds)
                     }
                 }
-                .tint(VersyxTheme.liveGreen)
+                .pickerStyle(.menu)
+                .tint(.secondary)
+                .frame(minHeight: 34)
 
-                if vault.biometricLockEnabled {
-                    HairlineDivider()
-
-                    HStack {
-                        Text("Auto-lock after leaving")
-                            .font(VersyxTheme.ui(13, weight: .regular))
-                            .foregroundStyle(VersyxTheme.textSecondary)
-                        Spacer()
-                        Picker("Idle Timeout", selection: Binding(
-                            get: { vault.idleTimeoutSeconds },
-                            set: { secs in
-                                vault.setIdleTimeoutSeconds(secs)
-                                do {
-                                    try store.persistCatalog()
-                                    errorBanner = nil
-                                } catch {
-                                    errorBanner = "Failed saving vault timeout: \(error.localizedDescription)"
-                                }
-                            }
-                        )) {
-                            ForEach(timeoutOptions, id: \.seconds) { opt in
-                                Text(opt.label).tag(opt.seconds)
-                            }
+                Toggle("Disconnect active session", isOn: Binding(
+                    get: { vault.disconnectOnLock },
+                    set: { val in
+                        vault.setDisconnectOnLock(val)
+                        do {
+                            try store.persistCatalog()
+                            errorBanner = nil
+                        } catch {
+                            errorBanner = "Couldn't save vault preference: \(error.localizedDescription)"
                         }
-                        .tint(VersyxTheme.textPrimary)
                     }
+                ))
+                .frame(minHeight: 34)
 
-                    Toggle(isOn: Binding(
-                        get: { vault.disconnectOnLock },
-                        set: { val in
-                            vault.setDisconnectOnLock(val)
-                            do {
-                                try store.persistCatalog()
-                                errorBanner = nil
-                            } catch {
-                                errorBanner = "Failed saving vault preference: \(error.localizedDescription)"
-                            }
-                        }
-                    )) {
-                        Text("Disconnect active session when locked")
-                            .font(VersyxTheme.ui(13, weight: .regular))
-                            .foregroundStyle(VersyxTheme.textSecondary)
-                    }
-                    .tint(VersyxTheme.liveGreen)
-
-                    HairlineDivider()
-
-                    Button {
-                        vault.lockNow()
-                        dismiss()
-                    } label: {
-                        Label("Lock Vault Now", systemImage: "lock.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(VersyxChromeButtonStyle(variant: .amber))
+                Button {
+                    vault.lockNow()
+                    dismiss()
+                } label: {
+                    Label("Lock Vault Now", systemImage: "lock.fill")
+                        .foregroundStyle(VersyxTheme.warningAmber)
                 }
+                .frame(minHeight: 34)
             }
-            .padding(14)
-            .background(
-                RoundedRectangle(cornerRadius: VersyxTheme.radiusMD, style: .continuous)
-                    .fill(VersyxTheme.card)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: VersyxTheme.radiusMD, style: .continuous)
-                    .strokeBorder(VersyxTheme.hairline, lineWidth: 1)
-            )
+        } header: {
+            sectionTitle("Vault lock")
+        } footer: {
+            Text("Your saved access tokens, passwords, and SSH keys are stored securely on this device and aren't synced to iCloud. Enabling lock also hides your screen in the app switcher.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
+        .listRowBackground(VersyxTheme.groupedBackground)
     }
 
-    // MARK: - Tab 2: .vxdbackup Import & Export Parity
+    // MARK: - Import Backup
 
-    private var backupSection: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            // Import card
-            VStack(alignment: .leading, spacing: 10) {
-                VersyxSectionHeader(title: "Import backup")
-                Text("Restore your connections and settings from a VersyxDesk backup. You’ll be able to review everything before importing.")
-                    .font(VersyxTheme.ui(12, weight: .regular))
-                    .foregroundStyle(VersyxTheme.textSecondary)
-
-                Button {
-                    showFileImporter = true
-                } label: {
-                    Label(pendingFileName ?? "Choose Backup File…", systemImage: "doc.badge.plus")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(VersyxChromeButtonStyle(variant: .secondary))
-
-                if pendingRawBackupData != nil {
-                    SecureField("Backup password", text: $importPassphrase)
-                        .textFieldStyle(.plain)
-                        .font(VersyxTheme.ui(13))
-                        .foregroundStyle(VersyxTheme.textPrimary)
-                        .padding(10)
-                        .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.input))
-                        .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
-
-                    Button {
-                        Task { await runDecryptPreview() }
-                    } label: {
-                        HStack {
-                            if isBusy { ProgressView().tint(VersyxTheme.textPrimary) }
-                            Text("Review Backup")
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(VersyxChromeButtonStyle(variant: .primary))
-                    .disabled(importPassphrase.isEmpty || isBusy)
-                }
-
-                if let preview = importPreview {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HairlineDivider()
-                        Text("\(preview.hostsCount) \(preview.hostsCount == 1 ? "PC" : "PCs") · \(preview.hostsWithSecrets) with saved credentials · \(preview.keyDeck.count) shortcuts")
-                            .font(VersyxTheme.mono(11, weight: .medium))
-                            .foregroundStyle(VersyxTheme.textPrimary)
-                        if preview.skippedSandboxHosts > 0 {
-                            Text("Skipped \(preview.skippedSandboxHosts) Windows-only sandbox \(preview.skippedSandboxHosts == 1 ? "entry" : "entries").")
-                                .font(VersyxTheme.ui(11))
-                                .foregroundStyle(VersyxTheme.textMuted)
-                        }
-
-                        Picker("Import Mode", selection: $importMode) {
-                            ForEach(BackupImportModeChoice.allCases, id: \.self) { m in
-                                Text(m.label).tag(m)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-
-                        Button {
-                            applyImportedBackup(preview)
-                        } label: {
-                            Text(importMode == .replace ? "Replace & Import" : "Merge Backup")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(VersyxChromeButtonStyle(variant: importMode == .replace ? .amber : .primary))
-                    }
+    private var importBackupSection: some View {
+        Section {
+            Button {
+                showFileImporter = true
+            } label: {
+                LabeledContent("Backup file") {
+                    Text(pendingFileName ?? "Choose File…")
+                        .foregroundStyle(pendingFileName == nil ? Color.accentColor : .secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
-            .padding(14)
-            .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).fill(VersyxTheme.card))
-            .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
+            .frame(minHeight: 34)
 
-            // Export card
-            VStack(alignment: .leading, spacing: 10) {
-                VersyxSectionHeader(title: "Export backup")
-                Text("Create a secure, password-protected backup that you can restore on another device.")
-                    .font(VersyxTheme.ui(12, weight: .regular))
-                    .foregroundStyle(VersyxTheme.textSecondary)
-
-                Toggle(isOn: $exportIncludeSecrets) {
-                    Text("Include saved passwords and access keys")
-                        .font(VersyxTheme.ui(12, weight: .medium))
-                        .foregroundStyle(VersyxTheme.textPrimary)
+            if pendingRawBackupData != nil {
+                LabeledContent("Password") {
+                    SecureField("Required", text: $importPassphrase)
+                        .multilineTextAlignment(.trailing)
+                        .foregroundStyle(.secondary)
                 }
-                .tint(VersyxTheme.liveGreen)
-
-                SecureField("Backup password (min 10 characters)", text: $exportPassphrase)
-                    .textFieldStyle(.plain)
-                    .font(VersyxTheme.ui(13))
-                    .foregroundStyle(VersyxTheme.textPrimary)
-                    .padding(10)
-                    .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.input))
-                    .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
-
-                SecureField("Confirm password", text: $exportPassphraseConfirm)
-                    .textFieldStyle(.plain)
-                    .font(VersyxTheme.ui(13))
-                    .foregroundStyle(VersyxTheme.textPrimary)
-                    .padding(10)
-                    .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.input))
-                    .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
+                .frame(minHeight: 34)
 
                 Button {
-                    Task { await runEncryptedExport() }
+                    Task { await runDecryptPreview() }
                 } label: {
                     HStack {
-                        if isBusy { ProgressView().tint(VersyxTheme.textPrimary) }
-                        Text("Create Backup")
+                        Text("Review Backup")
+                        Spacer()
+                        if isBusy { ProgressView() }
                     }
-                    .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(VersyxChromeButtonStyle(variant: .primary))
-                .disabled(exportPassphrase.isEmpty || exportPassphrase != exportPassphraseConfirm || isBusy)
+                .disabled(importPassphrase.isEmpty || isBusy)
+                .frame(minHeight: 34)
             }
-            .padding(14)
-            .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).fill(VersyxTheme.card))
-            .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
+
+            if let preview = importPreview {
+                LabeledContent("Computers", value: "\(preview.hostsCount)")
+                    .frame(minHeight: 34)
+                LabeledContent("Saved credentials", value: "\(preview.hostsWithSecrets)")
+                    .frame(minHeight: 34)
+                if !preview.keyDeck.isEmpty {
+                    LabeledContent("Shortcuts", value: "\(preview.keyDeck.count)")
+                        .frame(minHeight: 34)
+                }
+                if preview.skippedSandboxHosts > 0 {
+                    Text("Skipped \(preview.skippedSandboxHosts) Windows-only sandbox \(preview.skippedSandboxHosts == 1 ? "entry" : "entries").")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                Picker("Import mode", selection: $importMode) {
+                    ForEach(BackupImportModeChoice.allCases, id: \.self) { m in
+                        Text(m.label).tag(m)
+                    }
+                }
+                .pickerStyle(.menu)
+                .tint(.secondary)
+                .frame(minHeight: 34)
+
+                Button(role: importMode == .replace ? .destructive : nil) {
+                    applyImportedBackup(preview)
+                } label: {
+                    Text(importMode == .replace ? "Replace & Import" : "Merge Backup")
+                        .fontWeight(.semibold)
+                }
+                .frame(minHeight: 34)
+            }
+        } header: {
+            sectionTitle("Import backup")
+        } footer: {
+            Text("Restore your connections and settings from a VersyxDesk backup. You’ll be able to review everything before importing.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
+        .listRowBackground(VersyxTheme.groupedBackground)
+    }
+
+    // MARK: - Export Backup
+
+    private var exportBackupSection: some View {
+        Section {
+            Toggle("Include saved passwords and keys", isOn: $exportIncludeSecrets)
+                .frame(minHeight: 34)
+
+            LabeledContent("Password") {
+                SecureField("Min 10 characters", text: $exportPassphrase)
+                    .multilineTextAlignment(.trailing)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 34)
+
+            LabeledContent("Confirm") {
+                SecureField("Re-enter password", text: $exportPassphraseConfirm)
+                    .multilineTextAlignment(.trailing)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 34)
+
+            Button {
+                Task { await runEncryptedExport() }
+            } label: {
+                HStack {
+                    Text("Create Backup")
+                        .fontWeight(.semibold)
+                    Spacer()
+                    if isBusy { ProgressView() }
+                }
+            }
+            .disabled(exportPassphrase.isEmpty || exportPassphrase != exportPassphraseConfirm || isBusy)
+            .frame(minHeight: 34)
+        } header: {
+            sectionTitle("Export backup")
+        } footer: {
+            Text("Create a secure, password-protected backup that you can restore on another device.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .listRowBackground(VersyxTheme.groupedBackground)
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(VersyxTheme.sectionHeaderFont)
+            .foregroundStyle(.secondary)
+            .textCase(nil)
     }
 
     private var defaultBackupFilename: String {
@@ -486,19 +420,5 @@ struct VaultAndBackupSheet: View {
         importPassphrase = ""
         exportPassphrase = ""
         exportPassphraseConfirm = ""
-    }
-
-    private func bannerCard(text: String, tint: Color, icon: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .foregroundStyle(tint)
-            Text(text)
-                .font(VersyxTheme.ui(12, weight: .medium))
-                .foregroundStyle(VersyxTheme.textPrimary)
-            Spacer()
-        }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(tint.opacity(0.12)))
-        .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(tint.opacity(0.4), lineWidth: 1))
     }
 }

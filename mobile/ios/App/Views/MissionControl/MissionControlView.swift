@@ -12,9 +12,8 @@ struct EditorSheetContext: Identifiable {
     let pairingDraft: ParsedHostPairing?
 }
 
-/// VersyxDesk iOS Mission Control screen: search, tag filter chips, tag grouping,
-/// bounded reachability dots, 1-click Wake-on-LAN, Share Extension upload queue banner,
-/// Language Picker, QR scanner, Vault/Backup sheet, and target cards.
+/// Native iOS Settings-style Mission Control screen using `.listStyle(.insetGrouped)`,
+/// native `.searchable(...)`, swipe-left Edit/Remove actions, QR pairing, Vault, and Language Picker.
 struct MissionControlView: View {
     @ObservedObject var store: MissionControlStore
     let coreBridge: VersyxCoreBridgeProtocol
@@ -35,83 +34,10 @@ struct MissionControlView: View {
             ZStack(alignment: .bottom) {
                 VersyxTheme.stage.ignoresSafeArea()
 
-                List {
-                    if let batchId = store.pendingShareBatchId {
-                        shareQueueBanner(batchId: batchId)
-                            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                            .listRowSeparator(.hidden)
-                            .listRowBackground(Color.clear)
-                    }
-
-                    searchAndFilterHeader
-                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-
-                    if !store.allTagsWithCounts.isEmpty {
-                        tagFilterChips
-                            .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 8, trailing: 16))
-                            .listRowSeparator(.hidden)
-                            .listRowBackground(Color.clear)
-                    }
-
-                    if store.groupedHosts.isEmpty {
-                        emptyStateCard
-                            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 16, trailing: 16))
-                            .listRowSeparator(.hidden)
-                            .listRowBackground(Color.clear)
-                    } else {
-                        ForEach(store.groupedHosts) { group in
-                            Section {
-                                ForEach(group.hosts) { host in
-                                    HostCardView(
-                                        host: host,
-                                        reachability: store.reachability(for: host.id),
-                                        onConnect: { launchSession(for: host) },
-                                        onWake: { store.wakeHost(host) },
-                                        onEdit: {
-                                            editorContext = EditorSheetContext(editingHost: host, pairingDraft: nil)
-                                        },
-                                        onDelete: { pendingDeleteHost = host }
-                                    )
-                                    .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-                                    .listRowSeparator(.hidden)
-                                    .listRowBackground(Color.clear)
-                                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                        Button {
-                                            pendingDeleteHost = host
-                                        } label: {
-                                            Label("Remove", systemImage: "trash")
-                                        }
-                                        .tint(VersyxTheme.errorRed)
-
-                                        Button {
-                                            editorContext = EditorSheetContext(editingHost: host, pairingDraft: nil)
-                                        } label: {
-                                            Label("Edit", systemImage: "gearshape")
-                                        }
-                                        .tint(Color(white: 0.28))
-                                    }
-                                }
-                            } header: {
-                                if store.groupByTag {
-                                    VersyxSectionHeader(title: group.title, count: group.hosts.count)
-                                        .padding(.top, 4)
-                                }
-                            }
-                        }
-                    }
-
-                    Color.clear
-                        .frame(height: 64)
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
-                .background(VersyxTheme.stage)
-                .refreshable {
-                    await store.refreshReachability()
+                if store.hosts.isEmpty && store.pendingShareBatchId == nil {
+                    emptyStateView
+                } else {
+                    hostsList
                 }
 
                 if let toast = store.toast {
@@ -125,51 +51,85 @@ struct MissionControlView: View {
             }
             .navigationTitle("VersyxDesk")
             .navigationBarTitleDisplayMode(.large)
+            .searchable(text: $store.searchQuery, prompt: "Search computers")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 12) {
-                        Button {
-                            Task { await store.refreshReachability() }
-                        } label: {
-                            if store.isProbingReachability {
-                                ProgressView().scaleEffect(0.75).tint(VersyxTheme.textSecondary)
-                            } else {
-                                Image(systemName: "arrow.clockwise")
-                                    .foregroundStyle(VersyxTheme.textSecondary)
-                            }
-                        }
-                        .accessibilityLabel("Refresh host reachability")
-
+                    HStack(spacing: 14) {
                         Button(action: onOpenQRScanner) {
                             Image(systemName: "qrcode.viewfinder")
-                                .foregroundStyle(VersyxTheme.textPrimary)
                         }
-                        .accessibilityLabel(l10n.tr(.qrScanQr, fallback: "Scan pairing QR code"))
+                        .accessibilityLabel(l10n.tr(.qrScanQr, fallback: "Scan QR code"))
 
-                        Button {
-                            showLanguagePicker = true
-                        } label: {
-                            Image(systemName: "globe")
-                                .foregroundStyle(VersyxTheme.textSecondary)
-                        }
-                        .accessibilityLabel(l10n.tr(.navLanguage, fallback: "Language"))
+                        Menu {
+                            Button {
+                                Task { await store.refreshReachability() }
+                            } label: {
+                                Label("Refresh Status", systemImage: "arrow.clockwise")
+                            }
 
-                        Button {
-                            showVaultSheet = true
+                            if !store.allTagsWithCounts.isEmpty {
+                                Toggle(isOn: $store.groupByTag) {
+                                    Label("Group by Tag", systemImage: "rectangle.3.group")
+                                }
+
+                                Menu {
+                                    Button {
+                                        store.selectedTag = nil
+                                    } label: {
+                                        if store.selectedTag == nil {
+                                            Label("All Computers", systemImage: "checkmark")
+                                        } else {
+                                            Text("All Computers")
+                                        }
+                                    }
+                                    ForEach(store.allTagsWithCounts, id: \.tag) { item in
+                                        let active = store.selectedTag?.caseInsensitiveCompare(item.tag) == .orderedSame
+                                        Button {
+                                            store.selectedTag = active ? nil : item.tag
+                                        } label: {
+                                            if active {
+                                                Label("#\(item.tag) (\(item.count))", systemImage: "checkmark")
+                                            } else {
+                                                Text("#\(item.tag) (\(item.count))")
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    Label(
+                                        store.selectedTag.map { "Tag: #\($0)" } ?? "Filter by Tag",
+                                        systemImage: "tag"
+                                    )
+                                }
+                            }
+
+                            Divider()
+
+                            Button {
+                                showVaultSheet = true
+                            } label: {
+                                Label(
+                                    "Security Vault",
+                                    systemImage: store.vault.biometricLockEnabled ? "lock.shield.fill" : "lock.shield"
+                                )
+                            }
+
+                            Button {
+                                showLanguagePicker = true
+                            } label: {
+                                Label(l10n.tr(.navLanguage, fallback: "Language"), systemImage: "globe")
+                            }
                         } label: {
-                            Image(systemName: store.vault.biometricLockEnabled ? "lock.shield.fill" : "lock.shield")
-                                .foregroundStyle(store.vault.biometricLockEnabled ? VersyxTheme.liveGreen : VersyxTheme.textSecondary)
+                            Image(systemName: "ellipsis.circle")
                         }
-                        .accessibilityLabel("Security Vault and Backup")
+                        .accessibilityLabel("More options")
 
                         Button {
                             editorContext = EditorSheetContext(editingHost: nil, pairingDraft: nil)
                         } label: {
                             Image(systemName: "plus")
                                 .fontWeight(.semibold)
-                                .foregroundStyle(VersyxTheme.textPrimary)
                         }
-                        .accessibilityLabel("Add Windows target")
+                        .accessibilityLabel("Add Windows PC")
                     }
                 }
             }
@@ -231,172 +191,180 @@ struct MissionControlView: View {
         }
     }
 
-    private func shareQueueBanner(batchId: String) -> some View {
-        let files = shareInbox.loadBatch(batchId: batchId)
-        return HStack(spacing: 10) {
-            Image(systemName: "arrow.up.doc.fill")
-                .foregroundStyle(VersyxTheme.liveGreen)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(
-                    l10n.trPlural(
-                        .sessionShareQueueReady,
-                        count: UInt64(max(1, files.count)),
-                        fallbackSingular: "{count} shared file ready to upload",
-                        fallbackPlural: "{count} shared files ready to upload"
-                    )
-                )
-                .font(VersyxTheme.ui(13, weight: .semibold))
-                .foregroundStyle(VersyxTheme.textPrimary)
-                Text("Connect to any Windows PC below to send automatically.")
-                    .font(VersyxTheme.ui(11))
-                    .foregroundStyle(VersyxTheme.textSecondary)
+    private var hostsList: some View {
+        List {
+            if let batchId = store.pendingShareBatchId {
+                shareQueueSection(batchId: batchId)
             }
-            Spacer()
-            Button {
-                shareInbox.cleanupBatch(batchId: batchId)
-                store.pendingShareBatchId = nil
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(VersyxTheme.textMuted)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.card))
-        .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(VersyxTheme.liveGreen.opacity(0.55), lineWidth: 1))
-    }
 
-    private var searchAndFilterHeader: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 13))
-                    .foregroundStyle(VersyxTheme.textMuted)
-                TextField("Search PCs, addresses, #tags…", text: $store.searchQuery)
-                    .textFieldStyle(.plain)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .font(VersyxTheme.ui(13))
-                    .foregroundStyle(VersyxTheme.textPrimary)
-                if !store.searchQuery.isEmpty {
-                    Button {
-                        store.searchQuery = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 13))
-                            .foregroundStyle(VersyxTheme.textMuted)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
-            .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.input))
-            .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
-
-            Button {
-                store.groupByTag.toggle()
-            } label: {
-                Image(systemName: store.groupByTag ? "rectangle.3.group.fill" : "rectangle.3.group")
-                    .font(.system(size: 14))
-                    .foregroundStyle(store.groupByTag ? VersyxTheme.textPrimary : VersyxTheme.textMuted)
-                    .frame(width: 36, height: 36)
-                    .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(store.groupByTag ? VersyxTheme.active : VersyxTheme.surface))
-                    .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(store.groupByTag ? VersyxTheme.hairlineStrong : VersyxTheme.hairline, lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Group targets by tag")
-        }
-    }
-
-    private var tagFilterChips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                chipButton(title: "All", count: store.hosts.count, active: store.selectedTag == nil) {
-                    store.selectedTag = nil
-                }
-                ForEach(store.allTagsWithCounts, id: \.tag) { item in
-                    let active = store.selectedTag?.caseInsensitiveCompare(item.tag) == .orderedSame
-                    chipButton(title: "#\(item.tag)", count: item.count, active: active) {
-                        store.selectedTag = active ? nil : item.tag
+            if let activeTag = store.selectedTag {
+                Section {
+                    HStack {
+                        Label("Filtered by #\(activeTag)", systemImage: "tag")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Clear") {
+                            store.selectedTag = nil
+                        }
+                        .font(.subheadline)
                     }
                 }
+                .listRowBackground(VersyxTheme.groupedBackground)
             }
-        }
-    }
 
-    private func chipButton(title: String, count: Int, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Text(title)
-                    .font(VersyxTheme.mono(11, weight: active ? .semibold : .regular))
-                Text("\(count)")
-                    .font(VersyxTheme.mono(10))
-                    .foregroundStyle(VersyxTheme.textDim)
-            }
-            .foregroundStyle(active ? VersyxTheme.textPrimary : VersyxTheme.textSecondary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: VersyxTheme.radiusXS, style: .continuous)
-                    .fill(active ? VersyxTheme.active : VersyxTheme.surface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: VersyxTheme.radiusXS, style: .continuous)
-                    .strokeBorder(active ? VersyxTheme.hairlineStrong : VersyxTheme.hairline, lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var emptyStateCard: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "desktopcomputer")
-                .font(.system(size: 34, weight: .light))
-                .foregroundStyle(VersyxTheme.textMuted)
-
-            Text(store.hosts.isEmpty ? "No Windows PCs Yet" : "No Matching PCs")
-                .font(VersyxTheme.ui(16, weight: .semibold))
-                .foregroundStyle(VersyxTheme.textPrimary)
-
-            Text(
-                store.hosts.isEmpty
-                    ? "Scan the QR code in VersyxDesk Host for quick setup, or add a Windows PC manually."
-                    : "Try clearing your search or tag filter."
-            )
-            .font(VersyxTheme.ui(13))
-            .foregroundStyle(VersyxTheme.textSecondary)
-            .multilineTextAlignment(.center)
-
-            if store.hosts.isEmpty {
-                HStack(spacing: 10) {
-                    Button(action: onOpenQRScanner) {
-                        Label(l10n.tr(.qrScanQr, fallback: "Scan QR"), systemImage: "qrcode.viewfinder")
+            if store.groupedHosts.isEmpty {
+                Section {
+                    VStack(spacing: 10) {
+                        Text("No matching computers")
+                            .font(.headline)
+                            .foregroundStyle(.primary)
+                        Text("Try clearing your search or tag filter.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Button("Reset Filters") {
+                            store.searchQuery = ""
+                            store.selectedTag = nil
+                        }
+                        .buttonStyle(.bordered)
+                        .padding(.top, 4)
                     }
-                    .buttonStyle(VersyxChromeButtonStyle(variant: .primary))
-
-                    Button {
-                        editorContext = EditorSheetContext(editingHost: nil, pairingDraft: nil)
-                    } label: {
-                        Label("Add PC", systemImage: "plus")
-                    }
-                    .buttonStyle(VersyxChromeButtonStyle(variant: .secondary))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 20)
                 }
-                .padding(.top, 4)
+                .listRowBackground(Color.clear)
             } else {
-                Button("Reset Filters") {
-                    store.searchQuery = ""
-                    store.selectedTag = nil
+                ForEach(store.groupedHosts) { group in
+                    Section {
+                        ForEach(group.hosts) { host in
+                            HostCardView(
+                                host: host,
+                                reachability: store.reachability(for: host.id),
+                                onConnect: { launchSession(for: host) },
+                                onWake: { store.wakeHost(host) },
+                                onEdit: {
+                                    editorContext = EditorSheetContext(editingHost: host, pairingDraft: nil)
+                                },
+                                onDelete: { pendingDeleteHost = host }
+                            )
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button {
+                                    pendingDeleteHost = host
+                                } label: {
+                                    Label("Remove", systemImage: "trash")
+                                }
+                                .tint(VersyxTheme.errorRed)
+
+                                Button {
+                                    editorContext = EditorSheetContext(editingHost: host, pairingDraft: nil)
+                                } label: {
+                                    Label("Edit", systemImage: "gearshape")
+                                }
+                                .tint(Color(uiColor: .systemGray2))
+                            }
+                        }
+                    } header: {
+                        if store.groupByTag {
+                            Text(group.title)
+                                .font(VersyxTheme.sectionHeaderFont)
+                                .foregroundStyle(.secondary)
+                                .textCase(nil)
+                        } else {
+                            Text("Computers")
+                                .font(VersyxTheme.sectionHeaderFont)
+                                .foregroundStyle(.secondary)
+                                .textCase(nil)
+                        }
+                    }
+                    .listRowBackground(VersyxTheme.groupedBackground)
                 }
-                .buttonStyle(VersyxChromeButtonStyle(variant: .secondary))
             }
         }
-        .padding(28)
-        .frame(maxWidth: .infinity)
-        .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).fill(VersyxTheme.card))
-        .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
-        .padding(.top, 16)
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(VersyxTheme.stage)
+        .refreshable {
+            await store.refreshReachability()
+        }
+    }
+
+    private func shareQueueSection(batchId: String) -> some View {
+        let files = shareInbox.loadBatch(batchId: batchId)
+        return Section {
+            HStack(spacing: 12) {
+                Image(systemName: "arrow.up.doc.fill")
+                    .font(.title3)
+                    .foregroundStyle(VersyxTheme.liveGreen)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(
+                        l10n.trPlural(
+                            .sessionShareQueueReady,
+                            count: UInt64(max(1, files.count)),
+                            fallbackSingular: "{count} shared file ready to upload",
+                            fallbackPlural: "{count} shared files ready to upload"
+                        )
+                    )
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    Text("Connect to any Windows PC below to send automatically.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    shareInbox.cleanupBatch(batchId: batchId)
+                    store.pendingShareBatchId = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.vertical, 4)
+        }
+        .listRowBackground(VersyxTheme.groupedBackground)
+    }
+
+    private var emptyStateView: some View {
+        VStack(spacing: 18) {
+            Spacer()
+
+            Image(systemName: "desktopcomputer")
+                .font(.system(size: 48, weight: .light))
+                .foregroundStyle(.secondary)
+
+            VStack(spacing: 6) {
+                Text("No Windows PCs Yet")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.primary)
+
+                Text("Scan the QR code in VersyxDesk Host for quick setup, or add a Windows PC manually.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+            }
+
+            HStack(spacing: 12) {
+                Button(action: onOpenQRScanner) {
+                    Label(l10n.tr(.qrScanQr, fallback: "Scan QR Code"), systemImage: "qrcode.viewfinder")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+
+                Button {
+                    editorContext = EditorSheetContext(editingHost: nil, pairingDraft: nil)
+                } label: {
+                    Label("Add PC", systemImage: "plus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+            }
+            .padding(.top, 4)
+
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func consumePendingPairingIfReady() {

@@ -2,9 +2,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 import VersyxDeskLogic
 
-/// Add / Edit Windows Target sheet supporting Versyx Native v2, Direct RDP, Direct VNC,
-/// SSH Jump Host (in-memory Keychain PEM or password + async Probe & Pin), native Bonjour
-/// `_versyxdesk._tcp` discovery, Tailscale `100.x.y.z` presets, Wake-on-LAN, and `versyxdesk://pair` prefill.
+/// Native iOS Settings-style Add / Edit Windows PC form using SwiftUI's inset-grouped `Form`,
+/// `Section`, `LabeledContent`, `Picker`, and `DisclosureGroup` components.
 struct HostEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var store: MissionControlStore
@@ -32,12 +31,16 @@ struct HostEditorSheet: View {
     @State private var enableMobileAbr: Bool = true
     @State private var tagsText: String = ""
 
+    // Progressive disclosure states
+    @State private var showAdvancedConnection: Bool = false
+    @State private var showWolSection: Bool = false
+    @State private var showSshSection: Bool = false
+
     // Secret fields (scrubbed on dismiss; persisted strictly to Keychain)
     @State private var passwordOrToken: String = ""
     @State private var showSecretFields: Bool = false
 
-    // SSH Jump Host / Bastion
-    @State private var sshExpanded: Bool = false
+    // SSH Jump Host
     @State private var sshEnabled: Bool = false
     @State private var sshJumpHost: String = ""
     @State private var sshJumpPortText: String = "22"
@@ -57,47 +60,73 @@ struct HostEditorSheet: View {
     @State private var didSeedInitialState: Bool = false
     @State private var secretsLoadFailed: Bool = false
 
+    private var isManualNewHost: Bool {
+        editingHost == nil && pairingDraft == nil
+    }
+
     var body: some View {
         NavigationStack {
-            ZStack {
-                VersyxTheme.stage.ignoresSafeArea()
-
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        if let draft = pairingDraft {
-                            pairingMetadataBanner(draft)
-                        }
-                        if let err = errorMessage {
-                            statusBanner(err, tint: VersyxTheme.errorRed, icon: "exclamationmark.triangle")
-                        }
-                        if let info = infoMessage {
-                            statusBanner(info, tint: VersyxTheme.liveGreen, icon: "checkmark.circle")
-                        }
-
-                        if editingHost == nil {
-                            nearbyDiscoverySection
-                        }
-
-                        protocolAndEndpointSection
-                        credentialsSection
-                        wakeOnLanSection
-                        sshBastionSection
-                        optionsAndTagsSection
+            Form {
+                // Centered device identity header when pre-filled from a valid pairing link
+                if let draft = pairingDraft {
+                    if draft.isExpired() {
+                        expiredPairingSection(draft)
+                    } else {
+                        pairingIdentityHeader(draft)
                     }
-                    .padding(16)
                 }
+
+                // Inline error or informational status (reserved for issues requiring attention)
+                if let err = errorMessage {
+                    Section {
+                        Label {
+                            Text(err)
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(VersyxTheme.errorRed)
+                        }
+                    }
+                    .listRowBackground(VersyxTheme.groupedBackground)
+                }
+
+                if let info = infoMessage {
+                    Section {
+                        Label {
+                            Text(info)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        } icon: {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(VersyxTheme.liveGreen)
+                        }
+                    }
+                    .listRowBackground(VersyxTheme.groupedBackground)
+                }
+
+                // Contextual Nearby computers list — shown only when adding a computer manually
+                if isManualNewHost {
+                    nearbyComputersSection
+                }
+
+                computerSection
+                connectionSection
+                credentialsSection
+                optionsSection
+                moreOptionsSection
             }
+            .scrollContentBackground(.hidden)
+            .background(VersyxTheme.stage)
             .navigationTitle(editingHost == nil ? "Add Windows PC" : "Edit PC")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
-                        .foregroundStyle(VersyxTheme.textSecondary)
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Save") { saveTarget() }
                         .fontWeight(.semibold)
-                        .foregroundStyle(VersyxTheme.textPrimary)
                         .disabled(hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || secretsLoadFailed)
                 }
             }
@@ -112,7 +141,7 @@ struct HostEditorSheet: View {
         }
         .onAppear {
             seedInitialStateIfNeeded()
-            if editingHost == nil {
+            if isManualNewHost {
                 bonjour.startScanning()
                 Task {
                     rustDiscoveredHosts = await coreBridge.discoverNearbyHosts(timeoutMs: 1400)
@@ -136,51 +165,82 @@ struct HostEditorSheet: View {
         }
     }
 
-    // MARK: - Pairing Draft Banner (Advisory Role & Expiry Warning)
+    // MARK: - Device Identity Header (No box, no border, no warning tint)
 
-    private func pairingMetadataBanner(_ draft: ParsedHostPairing) -> some View {
-        let expired = draft.isExpired()
-        let tint: Color = expired ? VersyxTheme.errorRed : VersyxTheme.warningAmber
+    private func pairingIdentityHeader(_ draft: ParsedHostPairing) -> some View {
+        let displayTitle = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (draft.name ?? draft.host)
+            : name.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: expired ? "exclamationmark.octagon.fill" : "qrcode")
-                    .foregroundStyle(expired ? VersyxTheme.errorRed : VersyxTheme.liveGreen)
-                Text(
-                    expired
-                        ? "Pairing Link Expired"
-                        : (editingHost != nil ? "Updating Existing PC from QR" : "Ready from Pairing Link")
-                )
-                    .font(VersyxTheme.ui(13, weight: .semibold))
-                    .foregroundStyle(expired ? VersyxTheme.errorRed : VersyxTheme.textPrimary)
-                Spacer()
-                if let role = draft.role {
-                    VersyxBadge(
-                        text: role.displayBadge.uppercased(),
-                        tint: role.isRestricted ? VersyxTheme.warningAmber : VersyxTheme.liveGreen,
-                        fill: VersyxTheme.surface,
-                        border: VersyxTheme.hairlineStrong
-                    )
+        return Section {
+            VStack(spacing: 10) {
+                ZStack(alignment: .bottomTrailing) {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 46, weight: .light))
+                        .foregroundStyle(.primary)
+                        .padding(.trailing, 6)
+                        .padding(.bottom, 4)
+
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(VersyxTheme.liveGreen)
+                        .background(
+                            Circle()
+                                .fill(VersyxTheme.stage)
+                                .padding(1)
+                        )
+                }
+
+                VStack(spacing: 4) {
+                    Text(displayTitle)
+                        .font(.title2.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.center)
+
+                    Text(editingHost != nil ? "Updating details from pairing link" : "Details added from pairing link")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+
+                    if let role = draft.role, role.isRestricted {
+                        let expirySuffix = draft.expiryBadgeText().map { " · \($0)" } ?? ""
+                        Text("\(role.displayBadge)\(expirySuffix)")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else if let expiry = draft.expiryBadgeText() {
+                        Text(expiry)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
-
-            if let badge = draft.expiryBadgeText() {
-                Text(expired ? "This guest link has expired. Ask the PC owner for a new QR code." : "Guest access: \(badge).")
-                    .font(VersyxTheme.ui(11, weight: .regular))
-                    .foregroundStyle(expired ? VersyxTheme.errorRed : VersyxTheme.textSecondary)
-            }
-            if draft.fingerprintSha256 != nil {
-                Text("Verified connection fingerprint included.")
-                    .font(VersyxTheme.mono(10))
-                    .foregroundStyle(VersyxTheme.liveGreen)
-            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
         }
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).fill(tint.opacity(expired ? 0.14 : 0.08)))
-        .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).strokeBorder(tint.opacity(0.45), lineWidth: 1))
     }
 
-    // MARK: - Nearby Bonjour LAN & Tailscale Presets
+    private func expiredPairingSection(_ draft: ParsedHostPairing) -> some View {
+        Section {
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Pairing link expired")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(VersyxTheme.errorRed)
+                    Text("Ask the PC owner for a new QR code before connecting.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            } icon: {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .foregroundStyle(VersyxTheme.errorRed)
+            }
+        }
+        .listRowBackground(VersyxTheme.groupedBackground)
+    }
+
+    // MARK: - Contextual Nearby Computers (Manual Add Only)
 
     private var mergedNearbyHosts: [DiscoveredHostModel] {
         var seen = Set<String>()
@@ -194,336 +254,362 @@ struct HostEditorSheet: View {
         return out
     }
 
-    private var nearbyDiscoverySection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                VersyxSectionHeader(title: "Nearby on Wi-Fi & Tailscale")
-                if bonjour.isScanning {
-                    ProgressView().scaleEffect(0.7).tint(VersyxTheme.textMuted)
-                } else {
+    private var nearbyComputersSection: some View {
+        Section {
+            if !mergedNearbyHosts.isEmpty {
+                ForEach(mergedNearbyHosts) { item in
                     Button {
+                        applyDiscoveredHost(item)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "desktopcomputer")
+                                .font(.system(size: 18, weight: .regular))
+                                .foregroundStyle(.primary)
+                                .frame(width: 26)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.name)
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
+                                Text(item.ip)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if hostname == item.ip && portText == String(item.port) {
+                                Image(systemName: "checkmark")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(VersyxTheme.liveGreen)
+                            }
+                        }
+                        .frame(minHeight: 36)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            } else if let bonjourErr = bonjour.errorMessage {
+                Label {
+                    Text(bonjourErr)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } icon: {
+                    Image(systemName: "wifi.exclamationmark")
+                        .foregroundStyle(VersyxTheme.warningAmber)
+                }
+            } else if bonjour.hasCompletedInitialSweep {
+                HStack {
+                    Text("No nearby computers found")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Scan Again") {
                         bonjour.startScanning()
                         Task {
                             rustDiscoveredHosts = await coreBridge.discoverNearbyHosts(timeoutMs: 1400)
                         }
-                    } label: {
-                        Label("Rescan", systemImage: "arrow.clockwise")
-                            .font(VersyxTheme.mono(10, weight: .medium))
-                            .foregroundStyle(VersyxTheme.textSecondary)
                     }
-                    .buttonStyle(.plain)
+                    .font(.subheadline)
                 }
-            }
-
-            if !mergedNearbyHosts.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(mergedNearbyHosts) { item in
-                            Button {
-                                applyDiscoveredHost(item)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 5) {
-                                        Circle().fill(VersyxTheme.liveGreen).frame(width: 6, height: 6)
-                                        Text(item.name)
-                                            .font(VersyxTheme.ui(12, weight: .semibold))
-                                            .foregroundStyle(VersyxTheme.textPrimary)
-                                    }
-                                    Text("\(item.ip):\(item.port)")
-                                        .font(VersyxTheme.mono(10))
-                                        .foregroundStyle(VersyxTheme.textMuted)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.card))
-                                .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            } else if let bonjourErr = bonjour.errorMessage {
-                Text(bonjourErr)
-                    .font(VersyxTheme.ui(11))
-                    .foregroundStyle(VersyxTheme.warningAmber)
-            } else if bonjour.hasCompletedInitialSweep {
-                Text("No nearby PCs found. Make sure your device and PC are on the same Wi-Fi, Local Network access is enabled in Settings, and LAN Discovery is on in VersyxDesk Host — or enter a Tailscale address below.")
-                    .font(VersyxTheme.ui(11))
-                    .foregroundStyle(VersyxTheme.textDim)
             } else {
-                Text("Looking for nearby PCs on your Wi-Fi network…")
-                    .font(VersyxTheme.mono(11))
-                    .foregroundStyle(VersyxTheme.textDim)
-            }
-
-            // Tailscale CGNAT & MagicDNS quick presets
-            HStack(spacing: 8) {
-                ForEach(TailscaleClassifier.defaultPresets) { preset in
-                    Button {
-                        if preset.addressHint.hasPrefix("100.") {
-                            hostname = preset.addressHint
-                        } else if !hostname.hasSuffix(preset.addressHint) {
-                            hostname = hostname.isEmpty ? "my-pc\(preset.addressHint)" : "\(hostname)\(preset.addressHint)"
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "network")
-                                .font(.system(size: 10))
-                            Text(preset.label)
-                                .font(VersyxTheme.mono(10, weight: .medium))
-                        }
-                        .foregroundStyle(VersyxTheme.textSecondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusXS).fill(VersyxTheme.surface))
-                        .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusXS).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("Looking for nearby computers…")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
                 }
+            }
+        } header: {
+            HStack {
+                Text("Nearby computers")
+                    .font(VersyxTheme.sectionHeaderFont)
+                    .foregroundStyle(.secondary)
+                    .textCase(nil)
                 Spacer()
+                if bonjour.isScanning && !mergedNearbyHosts.isEmpty {
+                    ProgressView().scaleEffect(0.75)
+                } else if !bonjour.isScanning && !mergedNearbyHosts.isEmpty {
+                    Button("Refresh") {
+                        bonjour.startScanning()
+                        Task {
+                            rustDiscoveredHosts = await coreBridge.discoverNearbyHosts(timeoutMs: 1400)
+                        }
+                    }
+                    .font(.footnote)
+                    .textCase(nil)
+                }
             }
         }
+        .listRowBackground(VersyxTheme.groupedBackground)
     }
 
-    // MARK: - Protocol & Endpoint
+    // MARK: - Computer Section
 
-    private var protocolAndEndpointSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VersyxSectionHeader(title: "PC & Connection")
+    private var computerSection: some View {
+        Section {
+            inlineFieldRow("Name", text: $name, placeholder: "Workstation")
+            inlineFieldRow("Description", text: $hostDescription, placeholder: "Optional")
+        } header: {
+            sectionTitle("Computer")
+        }
+        .listRowBackground(VersyxTheme.groupedBackground)
+    }
+
+    // MARK: - Connection Section
+
+    private var connectionSection: some View {
+        Section {
+            inlineFieldRow("Address", text: $hostname, placeholder: "192.0.2.10", autocap: false)
 
             Picker("Protocol", selection: $selectedProtocol) {
                 ForEach(RemoteProtocol.allCases, id: \.self) { proto in
-                    Text(proto.shortSegmentLabel).tag(proto)
+                    Text(proto.pickerLabel).tag(proto)
                 }
             }
-            .pickerStyle(.segmented)
+            .pickerStyle(.menu)
+            .tint(.secondary)
+            .frame(minHeight: 34)
             .onChange(of: selectedProtocol) { oldVal, newVal in
                 if portText == String(oldVal.defaultPort) || portText.isEmpty {
                     portText = String(newVal.defaultPort)
                 }
             }
 
-            styledField("Display Name", text: $name, placeholder: "Workstation-01")
-            HStack(spacing: 8) {
-                styledField("Hostname / IP", text: $hostname, placeholder: "192.0.2.10 or 100.64.0.5", mono: true)
-                styledField("Port", text: $portText, placeholder: String(selectedProtocol.defaultPort), mono: true)
-                    .frame(width: 92)
-                    .keyboardType(.numberPad)
-            }
-            styledField("Description (optional)", text: $hostDescription, placeholder: "Studio PC / Build Server")
+            DisclosureGroup("Advanced", isExpanded: $showAdvancedConnection) {
+                inlineFieldRow(
+                    "Port",
+                    text: $portText,
+                    placeholder: String(selectedProtocol.defaultPort),
+                    autocap: false,
+                    keyboard: .numberPad
+                )
 
-            if selectedProtocol == .native {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("CONNECTION MODE")
-                        .font(VersyxTheme.mono(10, weight: .semibold))
-                        .foregroundStyle(VersyxTheme.textMuted)
-                    Picker("Transport", selection: $transportMode) {
+                if selectedProtocol == .native {
+                    Picker("Connection mode", selection: $transportMode) {
                         ForEach(NativeTransportPreference.allCases, id: \.self) { pref in
-                            Text(pref.shortLabel).tag(pref)
+                            Text(pref.pickerLabel).tag(pref)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .pickerStyle(.menu)
+                    .tint(.secondary)
+                    .frame(minHeight: 34)
+
+                    inlineFieldRow(
+                        "Certificate",
+                        text: $pinnedCertSha256,
+                        placeholder: "Automatic",
+                        autocap: false
+                    )
+                } else if selectedProtocol == .rdp {
+                    Picker("Security", selection: $rdpSecurity) {
+                        ForEach(RdpSecurityMode.allCases, id: \.self) { sec in
+                            Text(sec.label).tag(sec)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .tint(.secondary)
+                    .frame(minHeight: 34)
+
+                    Toggle("Allow untrusted certificate", isOn: $ignoreCert)
+                        .frame(minHeight: 34)
                 }
             }
+            .tint(.secondary)
+            .frame(minHeight: 34)
+        } header: {
+            sectionTitle("Connection")
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).fill(VersyxTheme.card))
-        .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
+        .listRowBackground(VersyxTheme.groupedBackground)
     }
 
-    // MARK: - Credentials & TLS Pinning
+    // MARK: - Credentials Section
 
     private var credentialsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                VersyxSectionHeader(title: selectedProtocol == .native ? "Access Token & Verification" : "Credentials")
-                Button(showSecretFields ? "Hide" : "Show") {
-                    showSecretFields.toggle()
-                }
-                .font(VersyxTheme.mono(10, weight: .medium))
-                .foregroundStyle(VersyxTheme.textMuted)
-            }
-
+        Section {
             if selectedProtocol == .rdp {
-                styledField("Username", text: $username, placeholder: "Administrator", mono: true)
-                styledField("Domain (optional)", text: $domain, placeholder: "WORKGROUP", mono: true)
+                inlineFieldRow("Username", text: $username, placeholder: "Administrator", autocap: false)
+                inlineFieldRow("Domain", text: $domain, placeholder: "Optional", autocap: false)
             }
 
-            styledSecretField(
-                selectedProtocol == .native ? "Access Token" : "Password",
-                text: $passwordOrToken,
-                placeholder: selectedProtocol == .native ? "VXD-..." : "Password",
-                revealed: showSecretFields
-            )
+            LabeledContent(selectedProtocol == .native ? "Access token" : "Password") {
+                HStack(spacing: 8) {
+                    Group {
+                        if showSecretFields {
+                            TextField(
+                                selectedProtocol == .native ? "VXD-…" : "Required",
+                                text: $passwordOrToken
+                            )
+                        } else {
+                            SecureField(
+                                selectedProtocol == .native ? "VXD-…" : "Required",
+                                text: $passwordOrToken
+                            )
+                        }
+                    }
+                    .multilineTextAlignment(.trailing)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .foregroundStyle(.secondary)
+
+                    Button {
+                        showSecretFields.toggle()
+                    } label: {
+                        Image(systemName: showSecretFields ? "eye.slash" : "eye")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(minHeight: 34)
+        } header: {
+            sectionTitle("Credentials")
+        }
+        .listRowBackground(VersyxTheme.groupedBackground)
+    }
+
+    // MARK: - Options Section
+
+    private var optionsSection: some View {
+        Section {
+            Toggle("Stream audio", isOn: $enableAudio)
+                .frame(minHeight: 34)
 
             if selectedProtocol == .native {
-                styledField(
-                    "Certificate Fingerprint (optional)",
-                    text: $pinnedCertSha256,
-                    placeholder: "Filled automatically from QR code",
-                    mono: true
-                )
-            } else if selectedProtocol == .rdp {
-                Picker("RDP Security", selection: $rdpSecurity) {
-                    ForEach(RdpSecurityMode.allCases, id: \.self) { sec in
-                        Text(sec.label).tag(sec)
-                    }
-                }
-                .tint(VersyxTheme.textPrimary)
+                Toggle("Save data on cellular", isOn: $enableMobileAbr)
+                    .frame(minHeight: 34)
+            }
 
-                Toggle("Allow untrusted RDP certificate", isOn: $ignoreCert)
-                    .font(VersyxTheme.ui(12))
-                    .foregroundStyle(VersyxTheme.textSecondary)
-                    .tint(VersyxTheme.liveGreen)
+            inlineFieldRow("Tags", text: $tagsText, placeholder: "Optional", autocap: false)
+        } header: {
+            sectionTitle("Options")
+        } footer: {
+            if selectedProtocol == .native {
+                Text("When enabled, video bandwidth adjusts automatically on 4G/5G while using full quality on Wi-Fi.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).fill(VersyxTheme.card))
-        .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
+        .listRowBackground(VersyxTheme.groupedBackground)
     }
 
-    // MARK: - Wake-on-LAN
+    // MARK: - Wake-on-LAN & SSH Jump Host Disclosures
 
-    private var wakeOnLanSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VersyxSectionHeader(title: "Wake-on-LAN (Optional)")
-            HStack(spacing: 8) {
-                styledField("MAC Address", text: $macAddress, placeholder: "AA:BB:CC:DD:EE:FF", mono: true)
-                styledField("Broadcast Override", text: $wolBroadcast, placeholder: "Auto LAN", mono: true)
+    private var moreOptionsSection: some View {
+        Section {
+            DisclosureGroup("Wake-on-LAN", isExpanded: $showWolSection) {
+                inlineFieldRow("MAC address", text: $macAddress, placeholder: "AA:BB:CC:DD:EE:FF", autocap: false)
+                inlineFieldRow("Broadcast", text: $wolBroadcast, placeholder: "Automatic", autocap: false)
             }
-        }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).fill(VersyxTheme.card))
-        .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
-    }
+            .tint(.secondary)
+            .frame(minHeight: 34)
 
-    // MARK: - Collapsible SSH Jump Host / Bastion
-
-    private var sshBastionSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Button {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    sshExpanded.toggle()
-                }
-            } label: {
-                HStack {
-                    VersyxSectionHeader(title: "SSH Jump Host (Optional)")
-                    if sshEnabled {
-                        VersyxBadge(text: "ENABLED", tint: VersyxTheme.accentSky)
-                    }
-                    Image(systemName: sshExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(VersyxTheme.textMuted)
-                }
-            }
-            .buttonStyle(.plain)
-
-            if sshExpanded {
-                Toggle("Connect through an SSH jump host", isOn: $sshEnabled)
-                    .font(VersyxTheme.ui(12, weight: .medium))
-                    .foregroundStyle(VersyxTheme.textPrimary)
-                    .tint(VersyxTheme.liveGreen)
+            DisclosureGroup("SSH jump host", isExpanded: $showSshSection) {
+                Toggle("Use SSH jump host", isOn: $sshEnabled)
+                    .frame(minHeight: 34)
 
                 if sshEnabled {
-                    HStack(spacing: 8) {
-                        styledField("Jump Host", text: $sshJumpHost, placeholder: "203.0.113.5", mono: true)
-                        styledField("Port", text: $sshJumpPortText, placeholder: "22", mono: true)
-                            .frame(width: 78)
-                            .keyboardType(.numberPad)
-                    }
-                    styledField("SSH Username", text: $sshUsername, placeholder: "ops", mono: true)
+                    inlineFieldRow("Jump host", text: $sshJumpHost, placeholder: "bastion.example.com", autocap: false)
+                    inlineFieldRow("SSH port", text: $sshJumpPortText, placeholder: "22", autocap: false, keyboard: .numberPad)
+                    inlineFieldRow("Username", text: $sshUsername, placeholder: "Required", autocap: false)
 
-                    Picker("SSH Auth", selection: $sshAuthMethod) {
+                    Picker("Authentication", selection: $sshAuthMethod) {
                         ForEach(SshAuthKind.allCases, id: \.self) { kind in
                             Text(kind.label).tag(kind)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .pickerStyle(.menu)
+                    .tint(.secondary)
+                    .frame(minHeight: 34)
 
                     if sshAuthMethod == .privateKey {
-                        HStack {
-                            Text("Private Key (stored securely on this device)")
-                                .font(VersyxTheme.ui(11))
-                                .foregroundStyle(VersyxTheme.textMuted)
-                            Spacer()
-                            Button("Import Key…") {
-                                showPemImporter = true
-                            }
-                            .buttonStyle(VersyxChromeButtonStyle(variant: .secondary, compact: true))
-                        }
-
-                        TextEditor(text: $sshPrivateKeyPem)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                            .font(VersyxTheme.mono(10))
-                            .foregroundStyle(VersyxTheme.textPrimary)
-                            .scrollContentBackground(.hidden)
-                            .frame(height: 82)
-                            .padding(6)
-                            .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.input))
-                            .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
-
-                        styledSecretField("Key Passphrase (optional)", text: $sshKeyPassphrase, placeholder: "Passphrase", revealed: showSecretFields)
-                    } else {
-                        styledSecretField("SSH Password", text: $sshPassword, placeholder: "Password", revealed: showSecretFields)
-                    }
-
-                    HStack(alignment: .bottom, spacing: 8) {
-                        styledField("Server Fingerprint (optional)", text: $sshPinnedHostKey, placeholder: "SHA256:...", mono: true)
                         Button {
-                            Task { await probeSshHostKeyNow() }
+                            showPemImporter = true
                         } label: {
-                            if isProbingSshKey {
-                                ProgressView().scaleEffect(0.75).tint(VersyxTheme.textPrimary)
-                            } else {
-                                Text("Verify Key")
+                            LabeledContent("Private key") {
+                                Text(sshPrivateKeyPem.isEmpty ? "Import file…" : "Key loaded")
+                                    .foregroundStyle(sshPrivateKeyPem.isEmpty ? Color.accentColor : VersyxTheme.liveGreen)
                             }
                         }
-                        .buttonStyle(VersyxChromeButtonStyle(variant: .secondary, compact: true))
-                        .disabled(sshJumpHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isProbingSshKey)
+                        .frame(minHeight: 34)
+
+                        inlineSecretRow("Key passphrase", text: $sshKeyPassphrase, placeholder: "Optional")
+                    } else {
+                        inlineSecretRow("SSH password", text: $sshPassword, placeholder: "Required")
                     }
+
+                    inlineFieldRow("Server fingerprint", text: $sshPinnedHostKey, placeholder: "Optional", autocap: false)
+
+                    Button {
+                        Task { await probeSshHostKeyNow() }
+                    } label: {
+                        HStack {
+                            Text("Verify server key")
+                            Spacer()
+                            if isProbingSshKey {
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(sshJumpHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isProbingSshKey)
+                    .frame(minHeight: 34)
 
                     Toggle("Trust saved SSH hosts", isOn: $sshUseKnownHosts)
-                        .font(VersyxTheme.ui(12))
-                        .foregroundStyle(VersyxTheme.textSecondary)
-                        .tint(VersyxTheme.liveGreen)
+                        .frame(minHeight: 34)
                 }
             }
+            .tint(.secondary)
+            .frame(minHeight: 34)
+        } header: {
+            sectionTitle("More")
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).fill(VersyxTheme.card))
-        .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
+        .listRowBackground(VersyxTheme.groupedBackground)
     }
 
-    // MARK: - Options & Tags
+    // MARK: - Native Row Helpers
 
-    private var optionsAndTagsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VersyxSectionHeader(title: "Options & Tags")
-            styledField("Tags (comma-separated)", text: $tagsText, placeholder: "work, studio, gpu")
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(VersyxTheme.sectionHeaderFont)
+            .foregroundStyle(.secondary)
+            .textCase(nil)
+    }
 
-            Toggle("Stream remote audio", isOn: $enableAudio)
-                .font(VersyxTheme.ui(12))
-                .foregroundStyle(VersyxTheme.textSecondary)
-                .tint(VersyxTheme.liveGreen)
-
-            if selectedProtocol == .native {
-                Toggle(isOn: $enableMobileAbr) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Save mobile data on cellular")
-                            .font(VersyxTheme.ui(12, weight: .medium))
-                            .foregroundStyle(VersyxTheme.textPrimary)
-                        Text("Lowers video bandwidth on 4G/5G to keep connections responsive. Uses full quality on Wi-Fi.")
-                            .font(VersyxTheme.ui(11))
-                            .foregroundStyle(VersyxTheme.textMuted)
-                    }
-                }
-                .tint(VersyxTheme.liveGreen)
-            }
+    private func inlineFieldRow(
+        _ label: String,
+        text: Binding<String>,
+        placeholder: String,
+        autocap: Bool = true,
+        keyboard: UIKeyboardType = .default
+    ) -> some View {
+        LabeledContent(label) {
+            TextField(placeholder, text: text)
+                .multilineTextAlignment(.trailing)
+                .autocorrectionDisabled(!autocap)
+                .textInputAutocapitalization(autocap ? .words : .never)
+                .keyboardType(keyboard)
+                .foregroundStyle(.secondary)
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).fill(VersyxTheme.card))
-        .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
+        .frame(minHeight: 34)
+    }
+
+    private func inlineSecretRow(
+        _ label: String,
+        text: Binding<String>,
+        placeholder: String
+    ) -> some View {
+        LabeledContent(label) {
+            Group {
+                if showSecretFields {
+                    TextField(placeholder, text: text)
+                } else {
+                    SecureField(placeholder, text: text)
+                }
+            }
+            .multilineTextAlignment(.trailing)
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
+            .foregroundStyle(.secondary)
+        }
+        .frame(minHeight: 34)
     }
 
     // MARK: - Actions
@@ -552,13 +638,16 @@ struct HostEditorSheet: View {
 
             if let ssh = existing.sshTunnel {
                 sshEnabled = ssh.enabled
-                sshExpanded = ssh.enabled
+                showSshSection = ssh.enabled
                 sshJumpHost = ssh.jumpHost
                 sshJumpPortText = String(ssh.jumpPort)
                 sshUsername = ssh.username
                 sshAuthMethod = ssh.authMethod
                 sshPinnedHostKey = ssh.pinnedHostKeySha256 ?? ""
                 sshUseKnownHosts = ssh.useKnownHosts
+            }
+            if !(existing.macAddress ?? "").isEmpty {
+                showWolSection = true
             }
 
             do {
@@ -573,8 +662,6 @@ struct HostEditorSheet: View {
                 errorMessage = "Could not load saved credentials for this PC. Saving is disabled so your existing login details aren't overwritten."
             }
 
-            // When re-scanning a QR code for an already saved host, overlay the fresh endpoint,
-            // token, and pinned fingerprint while preserving existing tags, WOL MAC, and SSH config.
             if let draft = pairingDraft {
                 selectedProtocol = .native
                 hostname = draft.host
@@ -607,7 +694,6 @@ struct HostEditorSheet: View {
             name = host.name
         }
         transportMode = host.quicEnabled ? .auto : .tcp
-        infoMessage = "Selected nearby host \(host.name) (\(host.ip):\(host.port))."
     }
 
     private func probeSshHostKeyNow() async {
@@ -631,7 +717,7 @@ struct HostEditorSheet: View {
     private func importPemKey(_ result: Result<[URL], Error>) {
         switch result {
         case .failure(let err):
-            errorMessage = "Could not import PEM key: \(err.localizedDescription)"
+            errorMessage = "Could not import private key: \(err.localizedDescription)"
         case .success(let urls):
             guard let url = urls.first else { return }
             let accessed = url.startAccessingSecurityScopedResource()
@@ -649,7 +735,7 @@ struct HostEditorSheet: View {
                 sshPrivateKeyPem = pem
                 infoMessage = "Loaded private key (\(url.lastPathComponent))."
             } catch {
-                errorMessage = "Failed reading PEM file: \(error.localizedDescription)"
+                errorMessage = "Failed reading private key file: \(error.localizedDescription)"
             }
         }
     }
@@ -658,7 +744,7 @@ struct HostEditorSheet: View {
         errorMessage = nil
         let cleanHost = hostname.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanHost.isEmpty else {
-            errorMessage = "Hostname or IP address is required."
+            errorMessage = "Address is required."
             return
         }
         guard let port = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)), port > 0 else {
@@ -670,7 +756,7 @@ struct HostEditorSheet: View {
         if sshEnabled {
             let jh = sshJumpHost.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !jh.isEmpty else {
-                errorMessage = "SSH jump host is required when SSH tunneling is enabled."
+                errorMessage = "Enter an SSH jump host address or turn off SSH jump host."
                 return
             }
             let jp = UInt16(sshJumpPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 22
@@ -737,60 +823,5 @@ struct HostEditorSheet: View {
         sshPassword = ""
         sshPrivateKeyPem = ""
         sshKeyPassphrase = ""
-    }
-
-    // MARK: - Form Helpers
-
-    private func styledField(_ label: String, text: Binding<String>, placeholder: String, mono: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label)
-                .font(VersyxTheme.ui(11, weight: .medium))
-                .foregroundStyle(VersyxTheme.textMuted)
-            TextField(placeholder, text: text)
-                .textFieldStyle(.plain)
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-                .font(mono ? VersyxTheme.mono(13) : VersyxTheme.ui(13))
-                .foregroundStyle(VersyxTheme.textPrimary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 9)
-                .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.input))
-                .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
-        }
-    }
-
-    private func styledSecretField(_ label: String, text: Binding<String>, placeholder: String, revealed: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label)
-                .font(VersyxTheme.ui(11, weight: .medium))
-                .foregroundStyle(VersyxTheme.textMuted)
-            Group {
-                if revealed {
-                    TextField(placeholder, text: text)
-                } else {
-                    SecureField(placeholder, text: text)
-                }
-            }
-            .textFieldStyle(.plain)
-            .autocorrectionDisabled()
-            .textInputAutocapitalization(.never)
-            .font(VersyxTheme.mono(13))
-            .foregroundStyle(VersyxTheme.textPrimary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
-            .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.input))
-            .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
-        }
-    }
-
-    private func statusBanner(_ text: String, tint: Color, icon: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon).foregroundStyle(tint)
-            Text(text).font(VersyxTheme.ui(12, weight: .medium)).foregroundStyle(VersyxTheme.textPrimary)
-            Spacer()
-        }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(tint.opacity(0.12)))
-        .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(tint.opacity(0.4), lineWidth: 1))
     }
 }

@@ -61,18 +61,18 @@ struct QRScannerSheet: View {
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 24)
 
-                        HStack(spacing: 10) {
+                        HStack(spacing: 12) {
                             Button("Open Settings") {
                                 if let url = URL(string: UIApplication.openSettingsURLString) {
                                     UIApplication.shared.open(url)
                                 }
                             }
-                            .buttonStyle(VersyxChromeButtonStyle(variant: .primary))
+                            .buttonStyle(.borderedProminent)
 
                             Button("Paste Link") {
                                 showManualEntry = true
                             }
-                            .buttonStyle(VersyxChromeButtonStyle(variant: .secondary))
+                            .buttonStyle(.bordered)
                         }
                     }
                 }

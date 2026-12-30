@@ -32,6 +32,7 @@ struct RemotePowerSheet: View {
                 }
                 .listRowBackground(VersyxTheme.surface)
             }
+            .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(VersyxTheme.stage)
             .navigationTitle("Remote Power")

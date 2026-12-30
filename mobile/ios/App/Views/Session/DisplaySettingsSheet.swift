@@ -132,6 +132,7 @@ struct DisplaySettingsSheet: View {
                     .listRowBackground(VersyxTheme.surface)
                 }
             }
+            .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(VersyxTheme.stage)
             .navigationTitle(l10n.tr(.sessionMonitors, fallback: "Display"))

@@ -1989,16 +1989,26 @@ fn render_companion_bridge_tab(
                                     "companion-bind-loopback",
                                     t(lang, MsgKey::ModalCompanionBindLoopback).into_owned(),
                                     draft_bind == "127.0.0.1",
-                                    cx.listener(|this, _, _, cx| {
-                                        this.companion_select_bind("127.0.0.1".to_string(), cx);
+                                    busy,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.companion_select_bind(
+                                            "127.0.0.1".to_string(),
+                                            window,
+                                            cx,
+                                        );
                                     }),
                                 ))
                                 .child(render_companion_pill(
                                     "companion-bind-lan",
                                     t(lang, MsgKey::ModalCompanionBindLan).into_owned(),
                                     draft_bind == "0.0.0.0",
-                                    cx.listener(|this, _, _, cx| {
-                                        this.companion_select_bind("0.0.0.0".to_string(), cx);
+                                    busy,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.companion_select_bind(
+                                            "0.0.0.0".to_string(),
+                                            window,
+                                            cx,
+                                        );
                                     }),
                                 ))
                                 .when_some(tailscale_ip, |row, ts_ip| {
@@ -2012,8 +2022,13 @@ fn render_companion_bridge_tab(
                                         "companion-bind-tailscale",
                                         label,
                                         active,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.companion_select_bind(ts_ip.clone(), cx);
+                                        busy,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.companion_select_bind(
+                                                ts_ip.clone(),
+                                                window,
+                                                cx,
+                                            );
                                         }),
                                     ))
                                 }),
@@ -2218,14 +2233,37 @@ fn render_companion_bridge_tab(
                         div()
                             .w_full()
                             .px(px(10.))
-                            .py(px(7.))
+                            .py(px(8.))
                             .rounded(px(theme::RADIUS_SM))
                             .bg(theme::bg_app())
                             .border_1()
                             .border_color(theme::border_subtle())
-                            .text_size(px(theme::TEXT_XS))
-                            .text_color(theme::text_muted())
-                            .child(t(lang, MsgKey::ModalCompanionQrSshHint).into_owned()),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(160.))
+                                    .text_size(px(theme::TEXT_XS))
+                                    .text_color(theme::text_muted())
+                                    .child(t(lang, MsgKey::ModalCompanionQrSshHint).into_owned()),
+                            )
+                            .child(render_companion_pill(
+                                "companion-switch-lan-inline",
+                                t(lang, MsgKey::ModalCompanionBindLan).into_owned(),
+                                false,
+                                busy,
+                                cx.listener(|this, _, window, cx| {
+                                    this.companion_select_bind(
+                                        "0.0.0.0".to_string(),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )),
                     )
                 })
                 .when(saved_is_wildcard && !selectable_addrs.is_empty(), |card| {
@@ -2256,6 +2294,7 @@ fn render_companion_bridge_tab(
                                         ("companion-qr-ip", idx),
                                         label,
                                         selected,
+                                        busy,
                                         cx.listener(move |this, _, _, cx| {
                                             this.companion_select_qr_address(ip_click.clone(), cx);
                                         }),
@@ -2653,6 +2692,7 @@ fn render_companion_pill(
     id: impl Into<gpui::ElementId>,
     label: String,
     active: bool,
+    disabled: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
@@ -2671,9 +2711,12 @@ fn render_companion_pill(
         } else {
             theme::border_hairline()
         })
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::bg_pill_hover()))
-        .on_click(on_click)
+        .when(!disabled, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.bg(theme::bg_pill_hover()))
+                .on_click(on_click)
+        })
+        .when(disabled, |d| d.opacity(0.5))
         .text_size(px(theme::TEXT_XS))
         .font_weight(if active {
             FontWeight::MEDIUM

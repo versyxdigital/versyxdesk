@@ -121,8 +121,35 @@ public final class CompanionStore: ObservableObject {
             ?? pairing.name?.trimmingCharacters(in: .whitespacesAndNewlines)
             ?? host
 
-        // Reuse existing metadata entry when re-pairing same endpoint + cert fingerprint.
-        let existing = companions.first { $0.host.caseInsensitiveCompare(host) == .orderedSame && $0.port == pairing.port }
+        let isLoopback = host == "127.0.0.1"
+            || host == "::1"
+            || host.caseInsensitiveCompare("localhost") == .orderedSame
+        let effectiveSsh: SshTunnelMetadata?
+        if let provided = sshTunnel, provided.enabled {
+            let trimmedJump = provided.jumpHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedJump.isEmpty else {
+                throw CoreBridgeError.invalidArgument(
+                    "Enter an SSH jump host address, or switch Mobile Companion to LAN & Tailscale on your PC and scan a new QR code."
+                )
+            }
+            var sanitizedSsh = provided
+            sanitizedSsh.jumpHost = trimmedJump
+            effectiveSsh = sanitizedSsh
+        } else if pairing.tunnelSsh || isLoopback {
+            throw CoreBridgeError.invalidArgument(
+                "Your PC is currently set to Loopback (127.0.0.1). Select LAN & Tailscale in VersyxDesk on your PC and scan a new QR code, or enter an SSH jump host."
+            )
+        } else {
+            effectiveSsh = nil
+        }
+
+        // Reuse existing metadata entry when re-pairing the same desktop certificate (for example
+        // after switching from Loopback 127.0.0.1 to LAN/Tailscale) or matching endpoint.
+        let existing = companions.first {
+            $0.pinnedCertSha256.caseInsensitiveCompare(normalizedFp) == .orderedSame
+        } ?? companions.first {
+            $0.host.caseInsensitiveCompare(host) == .orderedSame && $0.port == pairing.port
+        }
         let meta = SavedCompanionMetadata(
             id: existing?.id ?? UUID().uuidString.lowercased(),
             name: chosenName,
@@ -130,7 +157,7 @@ public final class CompanionStore: ObservableObject {
             port: pairing.port,
             pinnedCertSha256: normalizedFp,
             deviceLabel: pairing.device,
-            sshTunnel: sshTunnel ?? (pairing.tunnelSsh ? SshTunnelMetadata(enabled: true) : nil),
+            sshTunnel: effectiveSsh,
             createdAt: existing?.createdAt ?? ISO8601DateFormatter().string(from: Date())
         )
         let secrets = SavedCompanionSecrets(
@@ -185,6 +212,17 @@ public final class CompanionStore: ObservableObject {
         defer { isLoading = false }
 
         do {
+            let isLoopback = meta.host == "127.0.0.1"
+                || meta.host == "::1"
+                || meta.host.caseInsensitiveCompare("localhost") == .orderedSame
+            let sshJump = meta.sshTunnel?.jumpHost.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if (meta.sshTunnel?.enabled == true || isLoopback) && sshJump.isEmpty {
+                connectionState = .failed(
+                    message: "This desktop was paired in Loopback (127.0.0.1) mode without an SSH jump host. On your PC, open VersyxDesk → Security Vault → Mobile Companion, select LAN & Tailscale, and scan a new QR code."
+                )
+                return
+            }
+
             guard let secrets = try vault.loadCompanionSecrets(forCompanionId: meta.id), !secrets.deviceToken.isEmpty else {
                 connectionState = .failed(message: "Missing saved credentials for this desktop. Please pair it again.")
                 return
@@ -248,6 +286,7 @@ public final class CompanionStore: ObservableObject {
         activeClient = nil
         wsObserver = nil
         client?.stopEventsStream()
+        pendingPairingDraft = nil
         wipeCachedDesktopData()
         connectionState = .disconnected
     }

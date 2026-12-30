@@ -31,11 +31,13 @@ public enum RemoteProtocol: String, Codable, CaseIterable, Hashable, Sendable {
 
     public var shortSegmentLabel: String {
         switch self {
-        case .native: return "Native v2"
-        case .rdp: return "Direct RDP"
-        case .vnc: return "Direct VNC"
+        case .native: return "VersyxDesk"
+        case .rdp: return "RDP"
+        case .vnc: return "VNC"
         }
     }
+
+    public var pickerLabel: String { shortSegmentLabel }
 }
 
 public enum NativeTransportPreference: String, Codable, CaseIterable, Hashable, Sendable {
@@ -54,6 +56,14 @@ public enum NativeTransportPreference: String, Codable, CaseIterable, Hashable, 
     public var shortLabel: String {
         switch self {
         case .auto: return "Auto"
+        case .quic: return "QUIC"
+        case .tcp: return "TCP"
+        }
+    }
+
+    public var pickerLabel: String {
+        switch self {
+        case .auto: return "Automatic"
         case .quic: return "QUIC"
         case .tcp: return "TCP"
         }

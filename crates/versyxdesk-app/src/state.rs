@@ -25763,7 +25763,11 @@ impl VersyxDeskWorkbench {
         let weak = cx.entity().downgrade();
         cx.notify();
 
-        let saved_bind = self.companion_config.bind.clone();
+        let saved_bind = if self.companion_draft_bind.is_empty() {
+            self.companion_config.bind.clone()
+        } else {
+            self.companion_draft_bind.clone()
+        };
         let saved_port = self.companion_config.port;
         cx.spawn(async move |_, cx| {
             let outcome = rt
@@ -25812,13 +25816,24 @@ impl VersyxDeskWorkbench {
         .detach();
     }
 
-    pub fn companion_select_bind(&mut self, bind: String, cx: &mut Context<Self>) {
+    pub fn companion_select_bind(
+        &mut self,
+        bind: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.companion_busy || self.vault_status.locked {
+            return;
+        }
+        if self.companion_config.bind == bind && self.companion_draft_bind == bind {
+            return;
+        }
         self.companion_draft_bind = bind;
         self.companion_error = None;
         self.companion_rotate_armed = false;
         self.companion_revoke_armed_id = None;
         self.companion_revoke_all_armed = false;
-        cx.notify();
+        self.companion_apply_network(window, cx);
     }
 
     pub fn companion_apply_network(&mut self, window: &mut Window, cx: &mut Context<Self>) {

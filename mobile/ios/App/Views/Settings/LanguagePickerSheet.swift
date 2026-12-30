@@ -65,6 +65,7 @@ struct LanguagePickerSheet: View {
                     }
                 }
             }
+            .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(VersyxTheme.stage)
             .navigationTitle(l10n.tr(.navLanguagePickerTitle, fallback: "Choose Language"))

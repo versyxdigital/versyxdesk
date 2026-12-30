@@ -11,35 +11,42 @@ extension Color {
     }
 }
 
-/// Monochrome SwiftUI Design System ("Light is the accent.") aligned with `docs/UI-GUIDE.md`.
+/// Native iOS dark design tokens paired with VersyxDesk's functional accents and monospace metrics.
 enum VersyxTheme {
-    // Surfaces
-    static let stage = Color(hex: VersyxPalette.stageHex)
+    // Native iOS Settings Surfaces (#000000 background, #1C1C1E inset-grouped rows, #2C2C2E elevated)
+    static let stage = Color.black
+    static let groupedBackground = Color(uiColor: .secondarySystemGroupedBackground)
+    static let groupedElevated = Color(uiColor: .tertiarySystemGroupedBackground)
+
+    // Session & overlay monochrome surfaces
     static let input = Color(hex: VersyxPalette.inputHex)
-    static let surface = Color(hex: VersyxPalette.surfaceHex)
-    static let card = Color(hex: VersyxPalette.cardHex)
-    static let elevated = Color(hex: VersyxPalette.elevatedHex)
+    static let surface = Color(uiColor: .secondarySystemGroupedBackground)
+    static let card = Color(uiColor: .secondarySystemGroupedBackground)
+    static let elevated = Color(uiColor: .tertiarySystemGroupedBackground)
     static let hover = Color(hex: VersyxPalette.hoverHex)
     static let active = Color(hex: VersyxPalette.activeHex)
     static let pillHover = Color(hex: VersyxPalette.pillHoverHex)
 
     // Hairlines
-    static let hairlineSubtle = Color(hex: VersyxPalette.hairlineSubtleHex)
-    static let hairline = Color(hex: VersyxPalette.hairlineHex)
+    static let hairlineSubtle = Color(uiColor: .separator).opacity(0.45)
+    static let hairline = Color(uiColor: .separator)
     static let hairlineStrong = Color(hex: VersyxPalette.hairlineStrongHex)
 
-    // Ink
-    static let textPrimary = Color(hex: VersyxPalette.textPrimaryHex)
-    static let textSecondary = Color(hex: VersyxPalette.textSecondaryHex)
-    static let textMuted = Color(hex: VersyxPalette.textMutedHex)
-    static let textDim = Color(hex: VersyxPalette.textDimHex)
+    // Semantic Ink
+    static let textPrimary = Color.primary
+    static let textSecondary = Color.secondary
+    static let textMuted = Color(uiColor: .secondaryLabel)
+    static let textDim = Color(uiColor: .tertiaryLabel)
 
-    // Functional Accents (sparingly)
-    static let liveGreen = Color(hex: VersyxPalette.liveGreenHex)
+    // Functional Accents (reserved strictly for status, warnings, errors, and live indicators)
+    static let liveGreen = Color(uiColor: .systemGreen)
     static let emeraldGlow = Color(hex: VersyxPalette.emeraldGlowHex)
-    static let warningAmber = Color(hex: VersyxPalette.warningAmberHex)
-    static let errorRed = Color(hex: VersyxPalette.errorRedHex)
-    static let accentSky = Color(hex: VersyxPalette.accentSkyHex)
+    static let warningAmber = Color(uiColor: .systemOrange)
+    static let errorRed = Color(uiColor: .systemRed)
+    static let accentSky = Color(uiColor: .systemBlue)
+
+    // Native iOS Section Heading (15pt semibold secondary, sentence case)
+    static let sectionHeaderFont = Font.system(size: 15, weight: .semibold)
 
     // Radii
     static let radiusXS: CGFloat = CGFloat(VersyxPalette.radiusXS)

@@ -2,415 +2,496 @@ import SwiftUI
 import UIKit
 import VersyxDeskLogic
 
-/// Compact, vertically draggable edge-docked session menu handle (snaps left or right edge so it
-/// never obscures the Windows taskbar or window title bar). Expands into a monochrome floating
-/// session dock containing ergonomic input, Gaming Keymap & peripheral controls, Display, Files,
-/// Clipboard, ConPTY Remote Shell, Annotations, Support Chat, Privacy Curtain, and Remote Power.
+/// Orientation-aware translucent floating controls pill.
+/// - Portrait: anchored at bottom-center in the thumb zone below the 16:9 desktop frame
+///   (lifts cleanly to top-trailing if the bottom keyboard bar or remote shell drawer is open).
+/// - Landscape: anchored at top-center, clear of the Windows taskbar (bottom), window controls
+///   (top-right), Telemetry HUD (top-left), and iPhone Dynamic Island / notch (sides).
+/// Users can still drag the pill anywhere; rotating resets it to the optimal orientation anchor.
 struct SessionMenuHandle: View {
     @ObservedObject var viewModel: SessionViewModel
     let containerSize: CGSize
     let safeAreaInsets: EdgeInsets
-    let onDisconnect: () -> Void
 
-    @EnvironmentObject private var l10n: LocalizationStore
-    @State private var dockedRight: Bool = true
-    @State private var normalizedY: CGFloat = 0.24
-    @State private var dragStartPosition: CGPoint?
+    @State private var customNormalizedPosition: CGPoint?
+    @State private var dragStartPoint: CGPoint?
+    @State private var didDrag: Bool = false
+    @State private var lastIsLandscape: Bool?
 
     private let haptic = UIImpactFeedbackGenerator(style: .light)
 
+    private var isLandscape: Bool {
+        containerSize.width >= containerSize.height
+    }
+
+    private var hasBottomDrawer: Bool {
+        viewModel.keyboardBarMode != nil || viewModel.isShellDrawerPresented
+    }
+
     var body: some View {
-        ZStack {
-            if viewModel.isMenuDockExpanded {
-                Color.black.opacity(0.38)
-                    .ignoresSafeArea()
-                    .onTapGesture {
-                        withAnimation(.easeOut(duration: 0.16)) {
-                            viewModel.isMenuDockExpanded = false
-                        }
-                    }
-
-                sessionDockSheet
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
-            }
-
-            edgeHandleButton
-                .position(clampedHandlePosition)
-        }
-    }
-
-    private var clampedHandlePosition: CGPoint {
-        let minY = safeAreaInsets.top + 64
-        let maxY = max(minY, containerSize.height - safeAreaInsets.bottom - 96)
-        let y = min(max(normalizedY * containerSize.height, minY), maxY)
-        let x: CGFloat = dockedRight
-            ? max(24, containerSize.width - safeAreaInsets.trailing - 18)
-            : max(18, safeAreaInsets.leading + 18)
-        return CGPoint(x: x, y: y)
-    }
-
-    private var edgeHandleButton: some View {
         Button {
-            haptic.impactOccurred()
-            withAnimation(.easeOut(duration: 0.18)) {
-                viewModel.isMenuDockExpanded.toggle()
+            if didDrag {
+                didDrag = false
+                return
             }
+            haptic.impactOccurred()
+            viewModel.activeSheet = .controls
         } label: {
             ZStack(alignment: .topTrailing) {
-                VStack(spacing: 4) {
+                HStack(spacing: 7) {
                     Circle()
                         .fill(viewModel.state.isConnected ? VersyxTheme.liveGreen : VersyxTheme.warningAmber)
-                        .frame(width: 5, height: 5)
-                    Image(systemName: viewModel.isMenuDockExpanded ? "xmark" : "slider.horizontal.3")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(VersyxTheme.textPrimary)
+                        .frame(width: 7, height: 7)
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.primary)
                 }
-                .frame(width: 34, height: 48)
-                .background(
-                    RoundedRectangle(cornerRadius: VersyxTheme.radiusMD, style: .continuous)
-                        .fill(VersyxTheme.surface.opacity(0.88))
-                )
+                .padding(.horizontal, 14)
+                .frame(height: 36)
+                .background(.ultraThinMaterial, in: Capsule())
                 .overlay(
-                    RoundedRectangle(cornerRadius: VersyxTheme.radiusMD, style: .continuous)
-                        .strokeBorder(VersyxTheme.hairlineStrong, lineWidth: 1)
+                    Capsule()
+                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
                 )
-                .shadow(color: Color.black.opacity(0.45), radius: 8, x: 0, y: 3)
+                .shadow(color: Color.black.opacity(0.35), radius: 10, x: 0, y: 4)
 
                 if viewModel.unreadSupportChatCount > 0 {
                     Circle()
                         .fill(VersyxTheme.liveGreen)
-                        .frame(width: 8, height: 8)
-                        .offset(x: 2, y: -2)
+                        .frame(width: 9, height: 9)
+                        .overlay(Circle().stroke(Color.black, lineWidth: 1.5))
+                        .offset(x: 1, y: -1)
                 }
             }
         }
         .buttonStyle(.plain)
+        .contentShape(Capsule())
+        .accessibilityLabel("Session controls")
         .simultaneousGesture(
             DragGesture(minimumDistance: 10, coordinateSpace: .global)
                 .onChanged { value in
-                    let start = dragStartPosition ?? clampedHandlePosition
-                    if dragStartPosition == nil { dragStartPosition = start }
-                    let nextY = start.y + value.translation.height
-                    if containerSize.height > 1 {
-                        normalizedY = min(max(nextY / containerSize.height, 0.08), 0.90)
-                    }
-                    let nextX = start.x + value.translation.width
-                    dockedRight = nextX >= (containerSize.width * 0.5)
+                    didDrag = true
+                    let start = dragStartPoint ?? resolvedPosition
+                    if dragStartPoint == nil { dragStartPoint = start }
+                    guard containerSize.width > 1, containerSize.height > 1 else { return }
+                    let nx = min(max((start.x + value.translation.width) / containerSize.width, 0.08), 0.92)
+                    let ny = min(max((start.y + value.translation.height) / containerSize.height, 0.06), 0.94)
+                    customNormalizedPosition = CGPoint(x: nx, y: ny)
                 }
                 .onEnded { _ in
-                    dragStartPosition = nil
+                    dragStartPoint = nil
+                    DispatchQueue.main.async {
+                        didDrag = false
+                    }
                 }
         )
+        .position(resolvedPosition)
+        .onChange(of: isLandscape) { _, landscape in
+            if let prev = lastIsLandscape, prev != landscape {
+                customNormalizedPosition = nil
+            }
+            lastIsLandscape = landscape
+        }
+        .onAppear {
+            lastIsLandscape = isLandscape
+        }
     }
 
-    private var sessionDockSheet: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                // Header
+    private var resolvedPosition: CGPoint {
+        let minX = max(36, safeAreaInsets.leading + 36)
+        let maxX = max(minX, containerSize.width - max(36, safeAreaInsets.trailing + 36))
+        let minY = max(24, safeAreaInsets.top + 22)
+        let maxY = max(minY, containerSize.height - max(28, safeAreaInsets.bottom + 24))
+
+        if let custom = customNormalizedPosition {
+            return CGPoint(
+                x: min(max(custom.x * containerSize.width, minX), maxX),
+                y: min(max(custom.y * containerSize.height, minY), maxY)
+            )
+        }
+
+        if isLandscape {
+            // Top-center in landscape: clear of taskbar, window close X, telemetry HUD, and Dynamic Island.
+            return CGPoint(
+                x: containerSize.width * 0.5,
+                y: max(22, safeAreaInsets.top + 18)
+            )
+        } else if hasBottomDrawer {
+            // Top-trailing in portrait while keyboard or shell occupies the bottom area.
+            return CGPoint(
+                x: max(minX, containerSize.width - max(16, safeAreaInsets.trailing) - 34),
+                y: max(24, safeAreaInsets.top + 22)
+            )
+        } else {
+            // Bottom-center thumb zone in portrait, cleanly below the 16:9 remote desktop.
+            return CGPoint(
+                x: containerSize.width * 0.5,
+                y: maxY
+            )
+        }
+    }
+}
+
+/// Native iOS half-sheet session controls using SwiftUI's inset-grouped `List`,
+/// native `Picker(.menu)`, `Toggle`, SF Symbols, and standard destructive actions.
+struct SessionControlsSheet: View {
+    @ObservedObject var viewModel: SessionViewModel
+    let onDisconnect: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var l10n: LocalizationStore
+    @EnvironmentObject private var vault: VaultCoordinator
+
+    private var hasAnyToolCapability: Bool {
+        viewModel.capabilities.clipboardAllowed
+            || viewModel.capabilities.filesAllowed
+            || (viewModel.capabilities.remoteShellAllowed && viewModel.capabilities.isOwnerScope)
+            || viewModel.capabilities.annotationsAllowed
+            || viewModel.capabilities.supportChatAllowed
+            || (viewModel.capabilities.privacyCurtainAllowed && viewModel.capabilities.isOwnerScope)
+            || (viewModel.capabilities.powerActionsAllowed && viewModel.capabilities.isOwnerScope)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                inputSection
+                displaySection
+                if hasAnyToolCapability {
+                    toolsSection
+                }
+                actionsSection
+            }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(VersyxTheme.stage)
+            .navigationTitle(viewModel.host.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .onChange(of: vault.isLocked) { _, locked in
+            if locked { dismiss() }
+        }
+        .overlay {
+            if vault.isLocked || vault.isAppPrivacyVeilActive {
+                VersyxTheme.stage.ignoresSafeArea()
+            }
+        }
+    }
+
+    // MARK: - Input Section
+
+    private var inputSection: some View {
+        Section {
+            Picker(selection: Binding(
+                get: { viewModel.touchMode },
+                set: { viewModel.setTouchMode($0) }
+            )) {
+                Text(l10n.tr(.inputTrackpad, fallback: "Trackpad"))
+                    .tag(TouchInputMode.trackpad)
+                Text(l10n.tr(.inputDirectTouch, fallback: "Direct Touch"))
+                    .tag(TouchInputMode.directTouch)
+            } label: {
+                Label("Touch mode", systemImage: "hand.tap")
+            }
+            .pickerStyle(.menu)
+            .tint(.secondary)
+            .frame(minHeight: 34)
+
+            Button {
+                let opening = (viewModel.keyboardBarMode == nil)
+                viewModel.setKeyboardBarMode(opening ? .input : nil)
+                dismiss()
+            } label: {
                 HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(viewModel.host.name)
-                            .font(VersyxTheme.ui(14, weight: .semibold))
-                            .foregroundStyle(VersyxTheme.textPrimary)
-                            .lineLimit(1)
-                        Text("\(viewModel.host.endpointDisplay) · \(viewModel.capabilities.activeTransport.badge)")
-                            .font(VersyxTheme.mono(11, weight: .regular))
-                            .foregroundStyle(VersyxTheme.textMuted)
-                    }
+                    Label(l10n.tr(.inputKeyboard, fallback: "Keyboard"), systemImage: "keyboard")
+                        .foregroundStyle(.primary)
                     Spacer()
-                    Button {
-                        viewModel.isMenuDockExpanded = false
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(VersyxTheme.textSecondary)
-                            .padding(6)
-                    }
-                    .buttonStyle(.plain)
+                    Text(viewModel.keyboardBarMode != nil ? "Shown" : "Off")
+                        .foregroundStyle(.secondary)
                 }
+            }
+            .frame(minHeight: 34)
 
-                HairlineDivider()
+            Toggle(isOn: $viewModel.showVirtualMouse) {
+                Label(l10n.tr(.inputVirtualMouse, fallback: "Virtual mouse"), systemImage: "computermouse")
+            }
+            .frame(minHeight: 34)
 
-                // Touch Mode segmented control
-                HStack(spacing: 6) {
-                    ForEach(TouchInputMode.allCases, id: \.self) { mode in
-                        let selected = (viewModel.touchMode == mode)
-                        Button {
-                            haptic.impactOccurred()
-                            viewModel.setTouchMode(mode)
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: mode == .trackpad ? "cursorarrow.motionlines" : "hand.tap")
-                                    .font(.system(size: 12, weight: .medium))
-                                Text(mode == .trackpad
-                                    ? l10n.tr(.inputTrackpad, fallback: "Trackpad")
-                                    : l10n.tr(.inputDirectTouch, fallback: "Direct Touch"))
-                                    .font(VersyxTheme.ui(12, weight: selected ? .semibold : .medium))
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .foregroundStyle(selected ? VersyxTheme.textPrimary : VersyxTheme.textMuted)
-                            .background(
-                                RoundedRectangle(cornerRadius: VersyxTheme.radiusSM, style: .continuous)
-                                    .fill(selected ? VersyxTheme.active : VersyxTheme.input)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: VersyxTheme.radiusSM, style: .continuous)
-                                    .strokeBorder(selected ? VersyxTheme.hairlineStrong : VersyxTheme.hairline, lineWidth: 1)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                // Primary ergonomic & gaming toggles
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                    dockToggleTile(
-                        icon: "keyboard",
-                        title: l10n.tr(.inputKeyboard, fallback: "Keyboard"),
-                        active: viewModel.keyboardBarMode != nil
-                    ) {
-                        viewModel.isMenuDockExpanded = false
-                        viewModel.setKeyboardBarMode(viewModel.keyboardBarMode == nil ? .input : nil)
-                    }
-
-                    dockToggleTile(
-                        icon: "computermouse",
-                        title: l10n.tr(.inputVirtualMouse, fallback: "Mouse Pod"),
-                        active: viewModel.showVirtualMouse
-                    ) {
-                        viewModel.showVirtualMouse.toggle()
-                        viewModel.isMenuDockExpanded = false
-                    }
-
-                    dockToggleTile(
-                        icon: viewModel.audioMuted ? "speaker.slash" : "speaker.wave.2",
-                        title: viewModel.audioMuted ? "Muted" : "Audio",
-                        active: !viewModel.audioMuted
-                    ) {
+            Toggle(isOn: Binding(
+                get: { !viewModel.audioMuted },
+                set: { enabled in
+                    if enabled == viewModel.audioMuted {
                         viewModel.toggleAudioMute()
                     }
+                }
+            )) {
+                Label("Audio", systemImage: viewModel.audioMuted ? "speaker.slash" : "speaker.wave.2")
+            }
+            .frame(minHeight: 34)
 
-                    if !viewModel.capabilities.isViewOnly {
-                        dockToggleTile(
-                            icon: "gamecontroller",
-                            title: l10n.tr(.keymapTitle, fallback: "Keymap"),
-                            active: viewModel.isKeymapOverlayEnabled
-                        ) {
+            if !viewModel.capabilities.isViewOnly {
+                Toggle(isOn: Binding(
+                    get: { viewModel.isKeymapOverlayEnabled },
+                    set: { enabled in
+                        if enabled != viewModel.isKeymapOverlayEnabled {
                             viewModel.toggleKeymapOverlay()
-                            viewModel.isMenuDockExpanded = false
                         }
+                    }
+                )) {
+                    Label(l10n.tr(.keymapTitle, fallback: "Gaming keymap"), systemImage: "gamecontroller")
+                }
+                .frame(minHeight: 34)
 
-                        dockToggleTile(
-                            icon: "slider.horizontal.below.rectangle",
-                            title: l10n.tr(.keymapEditLayout, fallback: "Edit Map"),
-                            active: viewModel.isKeymapEditMode
-                        ) {
-                            viewModel.setKeymapEditMode(true)
-                        }
+                Button {
+                    viewModel.setKeymapEditMode(true)
+                    dismiss()
+                } label: {
+                    HStack {
+                        Label(l10n.tr(.keymapEditLayout, fallback: "Edit keymap layout"), systemImage: "slider.horizontal.below.rectangle")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .frame(minHeight: 34)
 
-                        if viewModel.hardwareMouseConnected || viewModel.capabilities.relativeMouseSupported {
-                            dockToggleTile(
-                                icon: viewModel.isPointerLocked ? "lock.fill" : "cursorarrow.click.2",
-                                title: viewModel.isPointerLocked ? "Unlock Mouse" : "Lock Mouse",
-                                active: viewModel.isPointerLocked
-                            ) {
+                if viewModel.hardwareMouseConnected || viewModel.capabilities.relativeMouseSupported {
+                    Toggle(isOn: Binding(
+                        get: { viewModel.isPointerLocked },
+                        set: { locked in
+                            if locked != viewModel.isPointerLocked {
                                 viewModel.togglePointerLock()
-                                viewModel.isMenuDockExpanded = false
                             }
                         }
+                    )) {
+                        Label("Lock mouse pointer", systemImage: viewModel.isPointerLocked ? "lock.fill" : "cursorarrow.click.2")
+                    }
+                    .frame(minHeight: 34)
+                }
+            }
+        } header: {
+            sectionTitle("Input")
+        }
+        .listRowBackground(VersyxTheme.groupedBackground)
+    }
+
+    // MARK: - Display Section
+
+    private var displaySection: some View {
+        Section {
+            Picker(selection: Binding(
+                get: { viewModel.scaleMode },
+                set: { viewModel.setScaleMode($0) }
+            )) {
+                ForEach(ViewportScaleModeModel.allCases, id: \.self) { mode in
+                    Text(scaleLabel(for: mode)).tag(mode)
+                }
+            } label: {
+                Label("Zoom", systemImage: "aspectratio")
+            }
+            .pickerStyle(.menu)
+            .tint(.secondary)
+            .frame(minHeight: 34)
+
+            Button {
+                viewModel.resetZoom()
+                dismiss()
+            } label: {
+                Label("Reset zoom", systemImage: "arrow.up.left.and.arrow.down.right")
+                    .foregroundStyle(.primary)
+            }
+            .frame(minHeight: 34)
+
+            Button {
+                viewModel.requestSheetTransition(to: .displaySettings)
+            } label: {
+                HStack {
+                    Label(l10n.tr(.sessionMonitors, fallback: "Monitors & display"), systemImage: "display.2")
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .frame(minHeight: 34)
+        } header: {
+            sectionTitle("Display")
+        }
+        .listRowBackground(VersyxTheme.groupedBackground)
+    }
+
+    // MARK: - Tools Section
+
+    private var toolsSection: some View {
+        Section {
+            if viewModel.capabilities.clipboardAllowed {
+                Button {
+                    viewModel.syncLocalClipboardNow(onlyIfChanged: false)
+                    dismiss()
+                } label: {
+                    Label(l10n.tr(.sessionClipboardSync, fallback: "Sync clipboard"), systemImage: "doc.on.clipboard")
+                        .foregroundStyle(.primary)
+                }
+                .frame(minHeight: 34)
+            }
+
+            if viewModel.capabilities.filesAllowed {
+                Button {
+                    viewModel.requestSheetTransition(to: .fileTransfers)
+                } label: {
+                    HStack {
+                        Label(l10n.tr(.sessionFilesAndBrowser, fallback: "Files & transfers"), systemImage: "folder")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if !viewModel.activeTransfers.isEmpty {
+                            Text("\(viewModel.activeTransfers.count)")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.tertiary)
                     }
                 }
+                .frame(minHeight: 34)
+            }
 
-                // Scale Mode (`Fit` / `Fill` / `1:1`) + Reset Zoom
-                HStack(spacing: 6) {
-                        ForEach(ViewportScaleModeModel.allCases, id: \.self) { mode in
-                            let selected = (viewModel.scaleMode == mode)
-                            let label: String = {
-                                switch mode {
-                                case .fit: return l10n.tr(.sessionScaleFit, fallback: mode.label)
-                                case .fill: return l10n.tr(.sessionScaleFill, fallback: mode.label)
-                                case .oneToOne: return mode.label
-                                }
-                            }()
-                            Button {
-                                viewModel.setScaleMode(mode)
-                            } label: {
-                                Text(label)
-                                .font(VersyxTheme.mono(11, weight: selected ? .semibold : .regular))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 7)
-                                .foregroundStyle(selected ? VersyxTheme.textPrimary : VersyxTheme.textMuted)
-                                .background(
-                                    RoundedRectangle(cornerRadius: VersyxTheme.radiusXS, style: .continuous)
-                                        .fill(selected ? VersyxTheme.active : VersyxTheme.input)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: VersyxTheme.radiusXS, style: .continuous)
-                                        .strokeBorder(selected ? VersyxTheme.hairlineStrong : VersyxTheme.hairline, lineWidth: 1)
-                                )
-                        }
-                        .buttonStyle(.plain)
+            if viewModel.capabilities.remoteShellAllowed && viewModel.capabilities.isOwnerScope {
+                Button {
+                    viewModel.isShellDrawerPresented.toggle()
+                    dismiss()
+                } label: {
+                    HStack {
+                        Label(l10n.tr(.sessionRemoteShell, fallback: "Remote shell"), systemImage: "terminal")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text(viewModel.isShellDrawerPresented ? "Open" : "Off")
+                            .foregroundStyle(.secondary)
                     }
-
-                    Button("Reset") {
-                        viewModel.resetZoom()
-                    }
-                    .buttonStyle(VersyxChromeButtonStyle(variant: .secondary, compact: true))
                 }
+                .frame(minHeight: 34)
+            }
 
-                HairlineDivider()
-
-                // Power-User Tools Grid (capability & Owner-scope gated)
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                    dockToggleTile(
-                        icon: "display.2",
-                        title: l10n.tr(.sessionMonitors, fallback: "Display"),
-                        active: false
-                    ) {
-                        viewModel.isMenuDockExpanded = false
-                        viewModel.activeSheet = .displaySettings
+            if viewModel.capabilities.annotationsAllowed {
+                Picker(selection: $viewModel.annotationMode) {
+                    ForEach(AnnotationToolMode.allCases, id: \.self) { mode in
+                        Text(mode.label).tag(mode)
                     }
+                } label: {
+                    Label("Annotations", systemImage: "pencil.tip.crop.circle")
+                }
+                .pickerStyle(.menu)
+                .tint(.secondary)
+                .frame(minHeight: 34)
+            }
 
-                    if viewModel.capabilities.clipboardAllowed {
-                        dockToggleTile(
-                            icon: "doc.on.clipboard",
-                            title: l10n.tr(.sessionClipboardSync, fallback: "Clipboard"),
-                            active: viewModel.autoSyncClipboard
-                        ) {
-                            viewModel.syncLocalClipboardNow(onlyIfChanged: false)
-                            viewModel.isMenuDockExpanded = false
+            if viewModel.capabilities.supportChatAllowed {
+                Button {
+                    viewModel.requestSheetTransition(to: .supportChat)
+                } label: {
+                    HStack {
+                        Label("Support chat", systemImage: "bubble.left.and.bubble.right")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if viewModel.unreadSupportChatCount > 0 {
+                            Text("\(viewModel.unreadSupportChatCount)")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(VersyxTheme.liveGreen)
                         }
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.tertiary)
                     }
+                }
+                .frame(minHeight: 34)
+            }
 
-                    if viewModel.capabilities.filesAllowed {
-                        dockToggleTile(
-                            icon: "arrow.up.arrow.down.circle",
-                            title: l10n.tr(.sessionFilesAndBrowser, fallback: "Files"),
-                            active: !viewModel.activeTransfers.isEmpty
-                        ) {
-                            viewModel.isMenuDockExpanded = false
-                            viewModel.activeSheet = .fileTransfers
-                        }
-                    }
-
-                    if viewModel.capabilities.remoteShellAllowed && viewModel.capabilities.isOwnerScope {
-                        dockToggleTile(
-                            icon: "terminal",
-                            title: l10n.tr(.sessionRemoteShell, fallback: "Shell"),
-                            active: viewModel.isShellDrawerPresented
-                        ) {
-                            viewModel.isMenuDockExpanded = false
-                            viewModel.isShellDrawerPresented.toggle()
-                        }
-                    }
-
-                    if viewModel.capabilities.annotationsAllowed {
-                        dockToggleTile(
-                            icon: "pencil.tip.crop.circle",
-                            title: l10n.tr(.sessionAnnotationsAndChat, fallback: "Annotate"),
-                            active: viewModel.annotationMode != .off
-                        ) {
-                            viewModel.isMenuDockExpanded = false
-                            viewModel.annotationMode = (viewModel.annotationMode == .off) ? .laser : .off
-                        }
-                    }
-
-                    if viewModel.capabilities.supportChatAllowed {
-                        dockToggleTile(
-                            icon: "bubble.left.and.bubble.right",
-                            title: viewModel.unreadSupportChatCount > 0 ? "Chat (\(viewModel.unreadSupportChatCount))" : "Chat",
-                            active: viewModel.unreadSupportChatCount > 0
-                        ) {
-                            viewModel.isMenuDockExpanded = false
-                            viewModel.activeSheet = .supportChat
-                        }
-                    }
-
-                    if viewModel.capabilities.privacyCurtainAllowed && viewModel.capabilities.isOwnerScope {
-                        dockToggleTile(
-                            icon: viewModel.privacyCurtainActive ? "eye.slash.fill" : "eye.slash",
-                            title: viewModel.privacyCurtainActive ? "Curtain On" : "Curtain",
-                            active: viewModel.privacyCurtainActive
-                        ) {
+            if viewModel.capabilities.privacyCurtainAllowed && viewModel.capabilities.isOwnerScope {
+                Toggle(isOn: Binding(
+                    get: { viewModel.privacyCurtainActive },
+                    set: { enabled in
+                        if enabled != viewModel.privacyCurtainActive {
                             viewModel.togglePrivacyCurtain(lockLocalInput: true)
                         }
                     }
-
-                    if viewModel.capabilities.powerActionsAllowed && viewModel.capabilities.isOwnerScope {
-                        dockToggleTile(
-                            icon: "power",
-                            title: "Power",
-                            active: false
-                        ) {
-                            viewModel.isMenuDockExpanded = false
-                            viewModel.activeSheet = .remotePower
-                        }
-                    }
+                )) {
+                    Label("Privacy curtain", systemImage: viewModel.privacyCurtainActive ? "eye.slash.fill" : "eye.slash")
                 }
-
-                // Utility & Disconnect row
-                HStack(spacing: 8) {
-                    Button {
-                        viewModel.requestKeyframe()
-                        viewModel.isMenuDockExpanded = false
-                    } label: {
-                        Label("Refresh Screen", systemImage: "arrow.clockwise")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(VersyxChromeButtonStyle(variant: .secondary, compact: true))
-
-                    Button {
-                        viewModel.isMenuDockExpanded = false
-                        onDisconnect()
-                    } label: {
-                        Label("Disconnect", systemImage: "xmark.circle")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(VersyxChromeButtonStyle(variant: .destructive, compact: true))
-                }
+                .frame(minHeight: 34)
             }
-            .padding(14)
+
+            if viewModel.capabilities.powerActionsAllowed && viewModel.capabilities.isOwnerScope {
+                Button {
+                    viewModel.requestSheetTransition(to: .remotePower)
+                } label: {
+                    HStack {
+                        Label("Power options", systemImage: "power")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .frame(minHeight: 34)
+            }
+        } header: {
+            sectionTitle("Tools")
         }
-        .frame(maxWidth: 350, maxHeight: min(560, containerSize.height * 0.82))
-        .background(
-            RoundedRectangle(cornerRadius: VersyxTheme.radiusLG, style: .continuous)
-                .fill(VersyxTheme.elevated)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: VersyxTheme.radiusLG, style: .continuous)
-                .strokeBorder(VersyxTheme.hairlineStrong, lineWidth: 1)
-        )
-        .shadow(color: Color.black.opacity(0.6), radius: 20, x: 0, y: 8)
-        .padding(.horizontal, 16)
+        .listRowBackground(VersyxTheme.groupedBackground)
     }
 
-    private func dockToggleTile(icon: String, title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button {
-            haptic.impactOccurred()
-            action()
-        } label: {
-            VStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 14, weight: .medium))
-                Text(title)
-                    .font(VersyxTheme.ui(11, weight: .medium))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+    // MARK: - Actions Section
+
+    private var actionsSection: some View {
+        Section {
+            Button {
+                viewModel.requestKeyframe()
+                dismiss()
+            } label: {
+                Label("Refresh screen", systemImage: "arrow.clockwise")
+                    .foregroundStyle(.primary)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 9)
-            .padding(.horizontal, 4)
-            .foregroundStyle(active ? VersyxTheme.textPrimary : VersyxTheme.textMuted)
-            .background(
-                RoundedRectangle(cornerRadius: VersyxTheme.radiusSM, style: .continuous)
-                    .fill(active ? VersyxTheme.active : VersyxTheme.input)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: VersyxTheme.radiusSM, style: .continuous)
-                    .strokeBorder(active ? VersyxTheme.hairlineStrong : VersyxTheme.hairline, lineWidth: 1)
-            )
+            .frame(minHeight: 34)
+
+            Button(role: .destructive) {
+                dismiss()
+                onDisconnect()
+            } label: {
+                Label("Disconnect", systemImage: "xmark.circle")
+            }
+            .frame(minHeight: 34)
+        } footer: {
+            Text("\(viewModel.host.endpointDisplay) · \(viewModel.capabilities.activeTransport.badge)")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
-        .buttonStyle(.plain)
+        .listRowBackground(VersyxTheme.groupedBackground)
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(VersyxTheme.sectionHeaderFont)
+            .foregroundStyle(.secondary)
+            .textCase(nil)
+    }
+
+    private func scaleLabel(for mode: ViewportScaleModeModel) -> String {
+        switch mode {
+        case .fit: return l10n.tr(.sessionScaleFit, fallback: mode.label)
+        case .fill: return l10n.tr(.sessionScaleFill, fallback: mode.label)
+        case .oneToOne: return mode.label
+        }
     }
 }

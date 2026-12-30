@@ -29,21 +29,21 @@ struct DisplayRevertBanner: View {
             Spacer(minLength: 4)
 
             Button("Keep", action: onKeep)
-                .buttonStyle(VersyxChromeButtonStyle(variant: .primary, compact: true))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
 
             Button("Revert", action: onRevert)
-                .buttonStyle(VersyxChromeButtonStyle(variant: .amber, compact: true))
+                .buttonStyle(.bordered)
+                .tint(VersyxTheme.warningAmber)
+                .controlSize(.small)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(
-            RoundedRectangle(cornerRadius: VersyxTheme.radiusMD, style: .continuous)
-                .fill(VersyxTheme.elevated.opacity(0.96))
-        )
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: VersyxTheme.radiusMD, style: .continuous)
-                .strokeBorder(VersyxTheme.warningAmber.opacity(0.65), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(VersyxTheme.warningAmber.opacity(0.45), lineWidth: 0.5)
         )
-        .shadow(color: Color.black.opacity(0.55), radius: 12, x: 0, y: 4)
+        .shadow(color: Color.black.opacity(0.35), radius: 12, x: 0, y: 4)
     }
 }

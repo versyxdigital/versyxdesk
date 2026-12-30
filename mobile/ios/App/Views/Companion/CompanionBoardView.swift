@@ -106,6 +106,7 @@ struct CompanionBoardView: View {
                         }
                     }
                 }
+                .listStyle(.insetGrouped)
                 .scrollContentBackground(.hidden)
                 .background(VersyxTheme.stage)
 

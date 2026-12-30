@@ -19,6 +19,7 @@ enum KeyboardBarMode: String, CaseIterable, Equatable {
 }
 
 enum SessionActiveSheet: String, Identifiable {
+    case controls
     case displaySettings
     case fileTransfers
     case remoteFileBrowser
@@ -87,7 +88,6 @@ final class SessionViewModel: ObservableObject {
     @Published var audioMuted: Bool
     @Published var lowBandwidthAbr: Bool
     @Published var selectedCodecMode: VideoCodecModeModel = .auto
-    @Published var isMenuDockExpanded: Bool = false
     @Published var isTelemetryExpanded: Bool = false
 
     // M27: Gaming Keymap & Physical Peripherals
@@ -630,7 +630,9 @@ final class SessionViewModel: ObservableObject {
         isKeymapEditMode = editing
         if editing {
             isKeymapOverlayEnabled = true
-            isMenuDockExpanded = false
+            if activeSheet == .controls {
+                activeSheet = nil
+            }
             if keymapStore.activeProfile == nil {
                 keymapStore.selectProfile(keymapStore.profiles.first?.id)
             }
@@ -1377,7 +1379,6 @@ final class SessionViewModel: ObservableObject {
         hardwareMouseBridge.onRelativeDelta = { [weak self] dx, dy, mask, wheelY, wheelX in
             guard let self,
                   self.isPointerLocked,
-                  !self.isMenuDockExpanded,
                   !self.isAnyModalSheetOpen,
                   !self.isShellDrawerPresented,
                   !self.capabilities.isViewOnly else {

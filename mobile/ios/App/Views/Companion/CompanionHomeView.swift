@@ -1,13 +1,14 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import VersyxDeskLogic
 
-/// Mobile AI Co-Pilot Companion tab: multi-desktop switcher, `versyxdesk://companion?...` QR/URI
-/// pairing, live TLS 1.3 + mutual HMAC bridge status, fail-closed `423`/`4423` Desktop Vault Locked
-/// state, Pending Approvals with Ghost Action Previews, active multi-agent runs + Take Over +
-/// Stop All + Shared Board, Per-Host Threads, Playbooks, and Region Watcher Alerts.
+/// Native iOS Settings-style AI Co-Pilot Companion tab using `.listStyle(.insetGrouped)`,
+/// clean paired desktop switcher, fail-closed Desktop Vault Locked state, Ghost Action Previews,
+/// multi-agent live runs, Threads, Playbooks, Region Watcher Alerts, and SSH-capable pairing sheet.
 struct CompanionHomeView: View {
     @ObservedObject var companionStore: CompanionStore
     @ObservedObject var missionStore: MissionControlStore
+    let coreBridge: VersyxCoreBridgeProtocol
     let onScanQR: () -> Void
 
     @EnvironmentObject private var l10n: LocalizationStore
@@ -21,58 +22,47 @@ struct CompanionHomeView: View {
     @State private var pairingNameDraft: String = ""
     @State private var pairError: String?
 
+    // Optional SSH jump host fields when pairing a Loopback (127.0.0.1 / tunnel=ssh) Companion QR
+    @State private var sshJumpHost: String = ""
+    @State private var sshJumpPortText: String = "22"
+    @State private var sshUsername: String = ""
+    @State private var sshAuthMethod: SshAuthKind = .privateKey
+    @State private var sshPrivateKeyPem: String = ""
+    @State private var sshKeyPassphrase: String = ""
+    @State private var sshPassword: String = ""
+    @State private var sshPinnedHostKey: String = ""
+    @State private var isProbingSshKey: Bool = false
+    @State private var showPemImporter: Bool = false
+
     var body: some View {
         NavigationStack {
             ZStack {
                 VersyxTheme.stage.ignoresSafeArea()
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        if companionStore.companions.isEmpty {
-                            emptyCompanionCard
-                        } else {
-                            pairedDesktopHeader
-                            connectionStatusSection
-                            if companionStore.connectionState.isVaultLocked {
-                                desktopVaultLockedBanner
-                            } else if companionStore.connectionState.isConnected {
-                                approvalsSection
-                                activeRunsSection
-                                threadsSection
-                                playbooksSection
-                                alertsSection
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 10)
-                    .padding(.bottom, 84)
-                }
-                .refreshable {
-                    if companionStore.connectionState.isConnected {
-                        await companionStore.refreshAll()
-                    } else {
-                        await companionStore.connect()
-                    }
+                if companionStore.companions.isEmpty {
+                    emptyCompanionView
+                } else {
+                    companionList
                 }
             }
             .navigationTitle(l10n.tr(.navCompanion, fallback: "AI Co-Pilot"))
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 12) {
+                    HStack(spacing: 14) {
                         Button(action: onScanQR) {
                             Image(systemName: "qrcode.viewfinder")
-                                .foregroundStyle(VersyxTheme.textPrimary)
                         }
+                        .accessibilityLabel(l10n.tr(.qrScanQr, fallback: "Scan QR code"))
+
                         Button {
-                            manualPairUri = ""
-                            pairError = nil
+                            resetPairingDraftFields()
                             showPairManualSheet = true
                         } label: {
                             Image(systemName: "plus")
-                                .foregroundStyle(VersyxTheme.textPrimary)
+                                .fontWeight(.semibold)
                         }
+                        .accessibilityLabel(l10n.tr(.companionPairDesktop, fallback: "Pair Desktop"))
                     }
                 }
             }
@@ -83,6 +73,7 @@ struct CompanionHomeView: View {
                 if !open {
                     companionStore.pendingPairingDraft = nil
                     showPairManualSheet = false
+                    resetPairingDraftFields()
                 }
             }
         )) {
@@ -122,85 +113,122 @@ struct CompanionHomeView: View {
                 selectedThreadId = nil
                 selectedPlaybook = nil
                 selectedBoardSession = nil
+                companionStore.pendingPairingDraft = nil
                 showPairManualSheet = false
+                resetPairingDraftFields()
             }
         }
     }
 
-    private var emptyCompanionCard: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "sparkles.rectangle.stack")
-                .font(.system(size: 34, weight: .light))
-                .foregroundStyle(VersyxTheme.textMuted)
+    // MARK: - Empty State (Native Borderless Hero + Inset-Grouped Setup Steps)
 
-            Text(l10n.tr(.companionEmptyTitle, fallback: "Pair Your VersyxDesk Desktop"))
-                .font(VersyxTheme.ui(16, weight: .semibold))
-                .foregroundStyle(VersyxTheme.textPrimary)
+    private var emptyCompanionView: some View {
+        List {
+            Section {
+                VStack(spacing: 14) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 44, weight: .light))
+                        .foregroundStyle(.secondary)
 
-            Text(
-                l10n.tr(
-                    .companionEmptySubtitle,
-                    fallback: "Pair with the VersyxDesk desktop app on your PC to chat with AI agents, run Playbooks, and approve actions from your phone."
-                )
-            )
-            .font(VersyxTheme.ui(13))
-            .foregroundStyle(VersyxTheme.textSecondary)
-            .multilineTextAlignment(.center)
+                    VStack(spacing: 6) {
+                        Text(l10n.tr(.companionEmptyTitle, fallback: "Pair Your VersyxDesk Desktop"))
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.primary)
 
-            VStack(alignment: .leading, spacing: 8) {
-                companionSetupStep(number: "1", text: "Open the VersyxDesk app on your Windows PC (not VersyxDesk Host)")
-                companionSetupStep(number: "2", text: "Go to Security Vault → Mobile Companion")
-                companionSetupStep(number: "3", text: "Turn it on and scan the QR code below")
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.surface))
-            .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(VersyxTheme.hairlineSubtle, lineWidth: 1))
+                        Text(
+                            l10n.tr(
+                                .companionEmptySubtitle,
+                                fallback: "Pair with the VersyxDesk desktop app on your PC (not VersyxDesk Host) to chat with AI agents, run Playbooks, and approve actions from your phone."
+                            )
+                        )
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    }
 
-            HStack(spacing: 6) {
-                VersyxBadge(text: "AGENT CHAT")
-                VersyxBadge(text: "PLAYBOOKS")
-                VersyxBadge(text: "APPROVALS")
-            }
+                    HStack(spacing: 12) {
+                        Button(action: onScanQR) {
+                            Label(l10n.tr(.qrScanQr, fallback: "Scan QR Code"), systemImage: "qrcode.viewfinder")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
 
-            HStack(spacing: 10) {
-                Button(action: onScanQR) {
-                    Label(l10n.tr(.qrScanQr, fallback: "Scan QR Code"), systemImage: "qrcode.viewfinder")
+                        Button {
+                            resetPairingDraftFields()
+                            showPairManualSheet = true
+                        } label: {
+                            Label("Paste Link", systemImage: "link")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                    }
+                    .padding(.top, 4)
                 }
-                .buttonStyle(VersyxChromeButtonStyle(variant: .primary))
-
-                Button {
-                    showPairManualSheet = true
-                } label: {
-                    Label(l10n.tr(.companionPairDesktop, fallback: "Pair Desktop"), systemImage: "link")
-                }
-                .buttonStyle(VersyxChromeButtonStyle(variant: .secondary))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+                .listRowBackground(Color.clear)
             }
-            .padding(.top, 2)
+
+            Section {
+                setupStepRow(number: "1", text: "Open the VersyxDesk app on your Windows PC (not VersyxDesk Host)")
+                setupStepRow(number: "2", text: "Go to Security Vault → Mobile Companion and choose LAN & Tailscale")
+                setupStepRow(number: "3", text: "Turn on Mobile Companion and scan the pairing QR code")
+            } header: {
+                sectionTitle("How to pair")
+            }
+            .listRowBackground(VersyxTheme.groupedBackground)
         }
-        .padding(22)
-        .frame(maxWidth: .infinity)
-        .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).fill(VersyxTheme.card))
-        .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
-        .padding(.top, 10)
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(VersyxTheme.stage)
     }
 
-    private func companionSetupStep(number: String, text: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
+    private func setupStepRow(number: String, text: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
             Text(number)
-                .font(VersyxTheme.mono(10, weight: .semibold))
-                .foregroundStyle(VersyxTheme.textPrimary)
-                .frame(width: 18, height: 18)
-                .background(Circle().fill(VersyxTheme.active))
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.primary)
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(VersyxTheme.groupedElevated))
             Text(text)
-                .font(VersyxTheme.ui(12))
-                .foregroundStyle(VersyxTheme.textSecondary)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(.vertical, 2)
     }
 
-    private var pairedDesktopHeader: some View {
-        HStack(spacing: 8) {
+    // MARK: - Paired Desktop Inset-Grouped List
+
+    private var companionList: some View {
+        List {
+            pairedDesktopSection
+            connectionFeedbackSection
+
+            if companionStore.connectionState.isVaultLocked {
+                desktopVaultLockedSection
+            } else if companionStore.connectionState.isConnected {
+                approvalsSection
+                activeRunsSection
+                threadsSection
+                playbooksSection
+                alertsSection
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(VersyxTheme.stage)
+        .refreshable {
+            if companionStore.connectionState.isConnected {
+                await companionStore.refreshAll()
+            } else {
+                await companionStore.connect()
+            }
+        }
+    }
+
+    private var pairedDesktopSection: some View {
+        Section {
             Menu {
                 ForEach(companionStore.companions) { item in
                     Button {
@@ -224,127 +252,151 @@ struct CompanionHomeView: View {
                     }
                 }
             } label: {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(statusDotColor)
-                        .frame(width: 8, height: 8)
-                    VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 12) {
+                    ZStack(alignment: .bottomTrailing) {
+                        Image(systemName: "desktopcomputer")
+                            .font(.system(size: 20, weight: .regular))
+                            .foregroundStyle(.primary)
+                            .frame(width: 30, height: 26)
+                        Circle()
+                            .fill(statusDotColor)
+                            .frame(width: 9, height: 9)
+                            .overlay(Circle().stroke(VersyxTheme.groupedBackground, lineWidth: 1.5))
+                            .offset(x: 2, y: 2)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(companionStore.selectedCompanion?.name ?? l10n.tr(.companionPairedDesktops, fallback: "Desktop"))
-                            .font(VersyxTheme.ui(14, weight: .semibold))
-                            .foregroundStyle(VersyxTheme.textPrimary)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
                         if let ep = companionStore.selectedCompanion?.endpointDisplay {
                             Text(ep)
-                                .font(VersyxTheme.mono(10))
-                                .foregroundStyle(VersyxTheme.textMuted)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
                         }
                     }
+
                     Spacer()
+
                     Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 11))
-                        .foregroundStyle(VersyxTheme.textMuted)
+                        .font(.footnote)
+                        .foregroundStyle(.tertiary)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.card))
-                .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
+                .padding(.vertical, 2)
             }
+            .buttonStyle(.plain)
 
             if companionStore.connectionState.isConnected {
-                Button("Disconnect") {
+                Button("Disconnect", role: .destructive) {
                     Task { await companionStore.disconnect(logoutRemote: false) }
                 }
-                .buttonStyle(VersyxChromeButtonStyle(variant: .secondary, compact: true))
+                .frame(minHeight: 34)
             } else {
-                Button("Connect") {
+                Button {
                     Task { await companionStore.connect() }
+                } label: {
+                    HStack {
+                        Text("Connect")
+                        Spacer()
+                        if case .connecting = companionStore.connectionState {
+                            ProgressView()
+                        }
+                    }
                 }
-                .buttonStyle(VersyxChromeButtonStyle(variant: .primary, compact: true))
+                .disabled({
+                    if case .connecting = companionStore.connectionState { return true }
+                    return false
+                }())
+                .frame(minHeight: 34)
             }
+        } header: {
+            sectionTitle("Desktop")
         }
+        .listRowBackground(VersyxTheme.groupedBackground)
     }
 
     @ViewBuilder
-    private var connectionStatusSection: some View {
+    private var connectionFeedbackSection: some View {
         switch companionStore.connectionState {
         case .connecting:
-            HStack(spacing: 8) {
-                ProgressView().tint(VersyxTheme.textPrimary)
-                Text("Connecting securely to your desktop…")
-                    .font(VersyxTheme.ui(12))
-                    .foregroundStyle(VersyxTheme.textSecondary)
+            Section {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("Connecting securely to your desktop…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
             }
+            .listRowBackground(VersyxTheme.groupedBackground)
+
         case .failed(let msg):
-            Text(msg)
-                .font(VersyxTheme.mono(11))
-                .foregroundStyle(VersyxTheme.errorRed)
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.errorRed.opacity(0.1)))
+            Section {
+                Label {
+                    Text(msg)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(VersyxTheme.errorRed)
+                }
+            }
+            .listRowBackground(VersyxTheme.groupedBackground)
+
         default:
             EmptyView()
         }
     }
 
-    private var desktopVaultLockedBanner: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+    private var desktopVaultLockedSection: some View {
+        Section {
+            Label {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(l10n.tr(.companionDesktopVaultLocked, fallback: "Desktop Security Vault Locked"))
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(VersyxTheme.warningAmber)
+                    Text("VersyxDesk is locked on your PC. Unlock it there, then tap Reconnect.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            } icon: {
                 Image(systemName: "lock.fill")
                     .foregroundStyle(VersyxTheme.warningAmber)
-                Text(l10n.tr(.companionDesktopVaultLocked, fallback: "Desktop Security Vault Locked"))
-                    .font(VersyxTheme.ui(14, weight: .semibold))
-                    .foregroundStyle(VersyxTheme.warningAmber)
             }
-            Text("VersyxDesk is locked on your PC. Unlock it there, then tap Reconnect.")
-                .font(VersyxTheme.ui(12))
-                .foregroundStyle(VersyxTheme.textSecondary)
+
             Button("Reconnect") {
                 Task { await companionStore.connect() }
             }
-            .buttonStyle(VersyxChromeButtonStyle(variant: .amber, compact: true))
+            .frame(minHeight: 34)
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).fill(VersyxTheme.card))
-        .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).strokeBorder(VersyxTheme.warningAmber.opacity(0.55), lineWidth: 1))
+        .listRowBackground(VersyxTheme.groupedBackground)
     }
 
     @ViewBuilder
     private var approvalsSection: some View {
         let approvals = companionStore.pendingApprovals
         if !approvals.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                VersyxSectionHeader(
-                    title: l10n.trPlural(
-                        .companionPendingApprovals,
-                        count: UInt64(approvals.count),
-                        fallbackSingular: "{count} pending approval",
-                        fallbackPlural: "{count} pending approvals"
-                    ),
-                    count: approvals.count
-                )
-
+            Section {
                 ForEach(approvals) { approval in
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(approval.label)
-                                    .font(VersyxTheme.ui(14, weight: .semibold))
-                                    .foregroundStyle(VersyxTheme.textPrimary)
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(.primary)
                                 Text("\(approval.hostName) · \(approval.actionSummary)")
-                                    .font(VersyxTheme.mono(11))
-                                    .foregroundStyle(VersyxTheme.textSecondary)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
                                     .lineLimit(2)
                             }
                             Spacer()
-                            VersyxBadge(
-                                text: approval.kind == .mcpCall ? "MCP" : "AGENT",
-                                tint: VersyxTheme.warningAmber
-                            )
+                            Text(approval.kind == .mcpCall ? "MCP" : "Agent")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VersyxTheme.warningAmber)
                         }
 
                         if let violation = approval.guardrailViolation, !violation.isEmpty {
                             Text("Guardrail: \(violation)")
-                                .font(VersyxTheme.mono(11))
+                                .font(.footnote)
                                 .foregroundStyle(VersyxTheme.warningAmber)
                         }
 
@@ -363,22 +415,31 @@ struct CompanionHomeView: View {
                                 Label(l10n.tr(.companionApprove, fallback: "Approve"), systemImage: "checkmark")
                                     .frame(maxWidth: .infinity)
                             }
-                            .buttonStyle(VersyxChromeButtonStyle(variant: .primary))
+                            .buttonStyle(.borderedProminent)
+                            .tint(VersyxTheme.liveGreen)
 
-                            Button {
+                            Button(role: .destructive) {
                                 Task { await companionStore.resolveApproval(approval, approved: false) }
                             } label: {
                                 Label(l10n.tr(.companionDeny, fallback: "Deny"), systemImage: "xmark")
                                     .frame(maxWidth: .infinity)
                             }
-                            .buttonStyle(VersyxChromeButtonStyle(variant: .destructive))
+                            .buttonStyle(.bordered)
                         }
                     }
-                    .padding(12)
-                    .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).fill(VersyxTheme.card))
-                    .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).strokeBorder(VersyxTheme.hairlineStrong, lineWidth: 1))
+                    .padding(.vertical, 4)
                 }
+            } header: {
+                sectionTitle(
+                    l10n.trPlural(
+                        .companionPendingApprovals,
+                        count: UInt64(approvals.count),
+                        fallbackSingular: "{count} pending approval",
+                        fallbackPlural: "{count} pending approvals"
+                    )
+                )
             }
+            .listRowBackground(VersyxTheme.groupedBackground)
         }
     }
 
@@ -386,108 +447,89 @@ struct CompanionHomeView: View {
     private var activeRunsSection: some View {
         let sessions = companionStore.summary?.sessions ?? []
         let runs = companionStore.activeRuns
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                VersyxSectionHeader(title: "Live Sessions & Agents", count: runs.count)
-                Spacer()
-                if !runs.isEmpty {
-                    Button(l10n.tr(.companionStopAllRuns, fallback: "Stop All")) {
-                        Task { await companionStore.stopRuns(all: true) }
-                    }
-                    .buttonStyle(VersyxChromeButtonStyle(variant: .destructive, compact: true))
-                }
-            }
 
+        Section {
             if sessions.isEmpty {
                 Text("No remote desktop sessions are open on your PC right now.")
-                    .font(VersyxTheme.ui(12))
-                    .foregroundStyle(VersyxTheme.textMuted)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             } else {
                 ForEach(sessions) { sess in
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Circle().fill(sess.connected ? VersyxTheme.liveGreen : VersyxTheme.textDim).frame(width: 7, height: 7)
+                            Circle()
+                                .fill(sess.connected ? VersyxTheme.liveGreen : Color(uiColor: .systemGray3))
+                                .frame(width: 8, height: 8)
                             Text(sess.hostName)
-                                .font(VersyxTheme.ui(14, weight: .semibold))
-                                .foregroundStyle(VersyxTheme.textPrimary)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.primary)
                             Spacer()
                             if let mode = sess.controlMode {
-                                VersyxBadge(text: mode.uppercased(), tint: VersyxTheme.textSecondary)
+                                Text(mode.capitalized)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
                             }
                         }
 
-                        HStack(spacing: 8) {
+                        HStack(spacing: 10) {
                             Button("Shared Board") {
                                 selectedBoardSession = sess
                             }
-                            .buttonStyle(VersyxChromeButtonStyle(variant: .secondary, compact: true))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
 
                             Button("Take Over") {
                                 Task { await companionStore.takeOverSession(sessionId: sess.sessionId) }
                             }
-                            .buttonStyle(VersyxChromeButtonStyle(variant: .amber, compact: true))
+                            .buttonStyle(.bordered)
+                            .tint(VersyxTheme.warningAmber)
+                            .controlSize(.small)
                         }
                     }
-                    .padding(12)
-                    .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).fill(VersyxTheme.card))
-                    .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusMD).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
+                    .padding(.vertical, 2)
                 }
             }
 
             ForEach(runs) { run in
-                HStack {
+                HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(run.agentLabel ?? "Agent")
-                                .font(VersyxTheme.mono(11, weight: .semibold))
-                                .foregroundStyle(VersyxTheme.liveGreen)
-                            Text("· \(run.status)")
-                                .font(VersyxTheme.mono(10))
-                                .foregroundStyle(VersyxTheme.textMuted)
-                        }
+                        Text(run.agentLabel ?? "Agent")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(VersyxTheme.liveGreen)
                         if let goal = run.goal {
                             Text(goal)
-                                .font(VersyxTheme.ui(12))
-                                .foregroundStyle(VersyxTheme.textPrimary)
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
                                 .lineLimit(2)
                         }
                     }
                     Spacer()
-                    Button("Stop") {
+                    Button("Stop", role: .destructive) {
                         Task { await companionStore.stopRuns(sessionId: run.sessionId, runId: run.runId, all: false) }
                     }
-                    .buttonStyle(VersyxChromeButtonStyle(variant: .destructive, compact: true))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .padding(10)
-                .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.surface))
-                .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
             }
+
+            if !runs.isEmpty {
+                Button(l10n.tr(.companionStopAllRuns, fallback: "Stop All Runs"), role: .destructive) {
+                    Task { await companionStore.stopRuns(all: true) }
+                }
+                .frame(minHeight: 34)
+            }
+        } header: {
+            sectionTitle("Live sessions & agents")
         }
+        .listRowBackground(VersyxTheme.groupedBackground)
     }
 
     private var threadsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                VersyxSectionHeader(title: "Threads", count: companionStore.threads.count)
-                Spacer()
-                if let hostId = companionStore.summary?.hosts.first?.id {
-                    Button {
-                        Task {
-                            if let created = await companionStore.createThread(hostId: hostId, title: nil) {
-                                selectedThreadId = created.id
-                            }
-                        }
-                    } label: {
-                        Label("New", systemImage: "plus")
-                    }
-                    .buttonStyle(VersyxChromeButtonStyle(variant: .secondary, compact: true))
-                }
-            }
-
+        Section {
             if companionStore.threads.isEmpty {
                 Text("No AI Co-Pilot threads yet.")
-                    .font(VersyxTheme.ui(12))
-                    .foregroundStyle(VersyxTheme.textMuted)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             } else {
                 ForEach(companionStore.threads.prefix(12)) { thread in
                     Button {
@@ -496,36 +538,48 @@ struct CompanionHomeView: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(thread.title)
-                                    .font(VersyxTheme.ui(13, weight: .medium))
-                                    .foregroundStyle(VersyxTheme.textPrimary)
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
                                     .lineLimit(1)
                                 if let preview = thread.lastMessagePreview {
                                     Text(preview)
-                                        .font(VersyxTheme.ui(11))
-                                        .foregroundStyle(VersyxTheme.textMuted)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                 }
                             }
                             Spacer()
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 11))
-                                .foregroundStyle(VersyxTheme.textDim)
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.tertiary)
                         }
-                        .padding(11)
-                        .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.card))
-                        .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                 }
             }
+
+            if let hostId = companionStore.summary?.hosts.first?.id {
+                Button {
+                    Task {
+                        if let created = await companionStore.createThread(hostId: hostId, title: nil) {
+                            selectedThreadId = created.id
+                        }
+                    }
+                } label: {
+                    Label("New Thread", systemImage: "plus")
+                }
+                .frame(minHeight: 34)
+            }
+        } header: {
+            sectionTitle("Threads")
         }
+        .listRowBackground(VersyxTheme.groupedBackground)
     }
 
     @ViewBuilder
     private var playbooksSection: some View {
         if !companionStore.playbooks.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                VersyxSectionHeader(title: "Playbooks", count: companionStore.playbooks.count)
+            Section {
                 ForEach(companionStore.playbooks.prefix(12)) { pb in
                     Button {
                         selectedPlaybook = pb
@@ -533,87 +587,176 @@ struct CompanionHomeView: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(pb.name)
-                                    .font(VersyxTheme.ui(13, weight: .medium))
-                                    .foregroundStyle(VersyxTheme.textPrimary)
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
                                 if let desc = pb.description {
                                     Text(desc)
-                                        .font(VersyxTheme.ui(11))
-                                        .foregroundStyle(VersyxTheme.textMuted)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                 }
                             }
                             Spacer()
-                            Image(systemName: "play.circle")
+                            Image(systemName: "play.circle.fill")
+                                .font(.title3)
                                 .foregroundStyle(VersyxTheme.liveGreen)
                         }
-                        .padding(11)
-                        .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.card))
-                        .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                 }
+            } header: {
+                sectionTitle("Playbooks")
             }
+            .listRowBackground(VersyxTheme.groupedBackground)
         }
     }
 
     @ViewBuilder
     private var alertsSection: some View {
         if !companionStore.recentAlerts.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                VersyxSectionHeader(title: "Region Watcher Alerts", count: companionStore.recentAlerts.count)
+            Section {
                 ForEach(companionStore.recentAlerts.prefix(10)) { alert in
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text(alert.watcherName ?? "Watcher")
-                                .font(VersyxTheme.mono(11, weight: .semibold))
+                                .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(VersyxTheme.warningAmber)
                             Spacer()
                             if let host = alert.hostName {
                                 Text(host)
-                                    .font(VersyxTheme.mono(10))
-                                    .foregroundStyle(VersyxTheme.textMuted)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
                             }
                         }
                         Text(alert.summary)
-                            .font(VersyxTheme.ui(12))
-                            .foregroundStyle(VersyxTheme.textPrimary)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
                     }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).fill(VersyxTheme.surface))
-                    .overlay(RoundedRectangle(cornerRadius: VersyxTheme.radiusSM).strokeBorder(VersyxTheme.hairline, lineWidth: 1))
+                    .padding(.vertical, 2)
                 }
+            } header: {
+                sectionTitle("Region watcher alerts")
             }
+            .listRowBackground(VersyxTheme.groupedBackground)
         }
+    }
+
+    // MARK: - Native Inset-Grouped Companion Pairing Sheet
+
+    private var scannedDraftNeedsSsh: Bool {
+        guard let draft = companionStore.pendingPairingDraft else { return false }
+        let h = draft.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        return draft.tunnelSsh || h == "127.0.0.1" || h == "::1" || h.caseInsensitiveCompare("localhost") == .orderedSame
+    }
+
+    private var canSavePairing: Bool {
+        if let _ = companionStore.pendingPairingDraft {
+            if scannedDraftNeedsSsh {
+                return !sshJumpHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            return true
+        }
+        return !manualPairUri.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var companionPairingSheet: some View {
         NavigationStack {
             Form {
                 if let draft = companionStore.pendingPairingDraft {
-                    Section("Paired Desktop") {
-                        TextField("Desktop Name", text: $pairingNameDraft)
-                        LabeledContent("Address", value: "\(draft.host):\(draft.port)")
-                        LabeledContent("Certificate Fingerprint", value: String(draft.fingerprintSha256.prefix(20)) + "…")
-                            .font(VersyxTheme.mono(11))
+                    Section {
+                        VStack(spacing: 10) {
+                            ZStack(alignment: .bottomTrailing) {
+                                Image(systemName: "desktopcomputer")
+                                    .font(.system(size: 46, weight: .light))
+                                    .foregroundStyle(.primary)
+                                    .padding(.trailing, 6)
+                                    .padding(.bottom, 4)
+
+                                Image(systemName: scannedDraftNeedsSsh ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                                    .font(.system(size: 20, weight: .semibold))
+                                    .foregroundStyle(scannedDraftNeedsSsh ? VersyxTheme.warningAmber : VersyxTheme.liveGreen)
+                                    .background(Circle().fill(VersyxTheme.stage).padding(1))
+                            }
+
+                            VStack(spacing: 4) {
+                                Text(pairingNameDraft.isEmpty ? (draft.name ?? draft.host) : pairingNameDraft)
+                                    .font(.title2.weight(.bold))
+                                    .foregroundStyle(.primary)
+                                Text(scannedDraftNeedsSsh ? "Loopback address detected" : "Details added from pairing link")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .listRowBackground(Color.clear)
                     }
-                    .listRowBackground(VersyxTheme.surface)
+
+                    if scannedDraftNeedsSsh {
+                        Section {
+                            Label {
+                                Text("Your PC is currently set to Loopback (127.0.0.1), which requires an SSH jump host. For direct Wi-Fi or Tailscale pairing, open VersyxDesk on your PC → Security Vault → Mobile Companion, select LAN & Tailscale, and scan a new QR code — or enter your SSH jump host below.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            } icon: {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(VersyxTheme.warningAmber)
+                            }
+                        }
+                        .listRowBackground(VersyxTheme.groupedBackground)
+                    }
+
+                    Section {
+                        LabeledContent("Name") {
+                            TextField("Desktop", text: $pairingNameDraft)
+                                .multilineTextAlignment(.trailing)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(minHeight: 34)
+                        LabeledContent("Address", value: "\(draft.host):\(draft.port)")
+                            .frame(minHeight: 34)
+                    } header: {
+                        sectionTitle("Desktop")
+                    }
+                    .listRowBackground(VersyxTheme.groupedBackground)
+
+                    if scannedDraftNeedsSsh {
+                        companionSshSection
+                    }
                 } else {
-                    Section("Paste Pairing Link") {
-                        TextField("versyxdesk://companion?...", text: $manualPairUri, axis: .vertical)
-                            .font(VersyxTheme.mono(12))
+                    Section {
+                        TextField("versyxdesk://companion?…", text: $manualPairUri, axis: .vertical)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        TextField("Optional Display Name", text: $pairingNameDraft)
+                            .lineLimit(2...5)
+                        LabeledContent("Name") {
+                            TextField("Optional", text: $pairingNameDraft)
+                                .multilineTextAlignment(.trailing)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(minHeight: 34)
+                    } header: {
+                        sectionTitle("Pairing link")
+                    } footer: {
+                        Text("Copy the pairing link from VersyxDesk on your Windows PC under Security Vault → Mobile Companion.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
-                    .listRowBackground(VersyxTheme.surface)
+                    .listRowBackground(VersyxTheme.groupedBackground)
                 }
 
                 if let err = pairError {
                     Section {
-                        Text(err).foregroundStyle(VersyxTheme.errorRed).font(VersyxTheme.mono(11))
+                        Label {
+                            Text(err)
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(VersyxTheme.errorRed)
+                        }
                     }
-                    .listRowBackground(VersyxTheme.surface)
+                    .listRowBackground(VersyxTheme.groupedBackground)
                 }
             }
             .scrollContentBackground(.hidden)
@@ -625,16 +768,26 @@ struct CompanionHomeView: View {
                     Button("Cancel") {
                         companionStore.pendingPairingDraft = nil
                         showPairManualSheet = false
+                        resetPairingDraftFields()
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save & Connect") {
+                    Button("Save") {
                         savePairing()
                     }
+                    .fontWeight(.semibold)
+                    .disabled(!canSavePairing)
                 }
             }
         }
         .preferredColorScheme(.dark)
+        .fileImporter(
+            isPresented: $showPemImporter,
+            allowedContentTypes: [.data, .plainText],
+            allowsMultipleSelection: false
+        ) { result in
+            importCompanionPemKey(result)
+        }
         .onAppear {
             if let draft = companionStore.pendingPairingDraft {
                 pairingNameDraft = draft.name ?? draft.host
@@ -643,6 +796,142 @@ struct CompanionHomeView: View {
         .overlay {
             if vault.isLocked || vault.isAppPrivacyVeilActive {
                 VersyxTheme.stage.ignoresSafeArea()
+            }
+        }
+    }
+
+    private var companionSshSection: some View {
+        Section {
+            LabeledContent("Jump host") {
+                TextField("Required", text: $sshJumpHost)
+                    .multilineTextAlignment(.trailing)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 34)
+
+            LabeledContent("SSH port") {
+                TextField("22", text: $sshJumpPortText)
+                    .multilineTextAlignment(.trailing)
+                    .keyboardType(.numberPad)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 34)
+
+            LabeledContent("Username") {
+                TextField("Required", text: $sshUsername)
+                    .multilineTextAlignment(.trailing)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 34)
+
+            Picker("Authentication", selection: $sshAuthMethod) {
+                ForEach(SshAuthKind.allCases, id: \.self) { kind in
+                    Text(kind.label).tag(kind)
+                }
+            }
+            .pickerStyle(.menu)
+            .tint(.secondary)
+            .frame(minHeight: 34)
+
+            if sshAuthMethod == .privateKey {
+                Button {
+                    showPemImporter = true
+                } label: {
+                    LabeledContent("Private key") {
+                        Text(sshPrivateKeyPem.isEmpty ? "Import file…" : "Key loaded")
+                            .foregroundStyle(sshPrivateKeyPem.isEmpty ? Color.accentColor : VersyxTheme.liveGreen)
+                    }
+                }
+                .frame(minHeight: 34)
+
+                LabeledContent("Key passphrase") {
+                    SecureField("Optional", text: $sshKeyPassphrase)
+                        .multilineTextAlignment(.trailing)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(minHeight: 34)
+            } else {
+                LabeledContent("SSH password") {
+                    SecureField("Required", text: $sshPassword)
+                        .multilineTextAlignment(.trailing)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(minHeight: 34)
+            }
+
+            LabeledContent("Server fingerprint") {
+                TextField("Optional", text: $sshPinnedHostKey)
+                    .multilineTextAlignment(.trailing)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 34)
+
+            Button {
+                Task { await probeCompanionSshKey() }
+            } label: {
+                HStack {
+                    Text("Verify server key")
+                    Spacer()
+                    if isProbingSshKey { ProgressView() }
+                }
+            }
+            .disabled(sshJumpHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isProbingSshKey)
+            .frame(minHeight: 34)
+        } header: {
+            sectionTitle("SSH jump host")
+        }
+        .listRowBackground(VersyxTheme.groupedBackground)
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(VersyxTheme.sectionHeaderFont)
+            .foregroundStyle(.secondary)
+            .textCase(nil)
+    }
+
+    private func probeCompanionSshKey() async {
+        let host = sshJumpHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty else { return }
+        let port = UInt16(sshJumpPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 22
+        isProbingSshKey = true
+        pairError = nil
+        defer { isProbingSshKey = false }
+        do {
+            let probe = try await coreBridge.probeSshHostKey(jumpHost: host, jumpPort: port, timeoutMs: 5000)
+            sshPinnedHostKey = probe.fingerprintSha256
+        } catch {
+            pairError = "Couldn't verify SSH server: \(error.localizedDescription)"
+        }
+    }
+
+    private func importCompanionPemKey(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let err):
+            pairError = "Could not import private key: \(err.localizedDescription)"
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let data = try Data(contentsOf: url)
+                guard data.count <= SavedHostSecrets.maxSshPrivateKeyBytes else {
+                    pairError = "Private key file is too large (maximum 1 MB)."
+                    return
+                }
+                guard let pem = String(data: data, encoding: .utf8), !pem.isEmpty else {
+                    pairError = "Selected file isn't a valid private key."
+                    return
+                }
+                sshPrivateKeyPem = pem
+            } catch {
+                pairError = "Failed reading private key file: \(error.localizedDescription)"
             }
         }
     }
@@ -661,12 +950,62 @@ struct CompanionHomeView: View {
                 }
                 draft = parsed
             }
-            let saved = try companionStore.savePairedCompanion(from: draft, customName: pairingNameDraft)
+
+            let h = draft.host.trimmingCharacters(in: .whitespacesAndNewlines)
+            let needsSsh = draft.tunnelSsh || h == "127.0.0.1" || h == "::1" || h.caseInsensitiveCompare("localhost") == .orderedSame
+            if companionStore.pendingPairingDraft == nil && needsSsh && sshJumpHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                companionStore.pendingPairingDraft = draft
+                manualPairUri = ""
+                if pairingNameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    pairingNameDraft = draft.name ?? draft.host
+                }
+                return
+            }
+            let sshMeta: SshTunnelMetadata?
+            if needsSsh {
+                let jh = sshJumpHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                let jp = UInt16(sshJumpPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 22
+                sshMeta = SshTunnelMetadata(
+                    enabled: true,
+                    jumpHost: jh,
+                    jumpPort: jp,
+                    username: sshUsername.trimmingCharacters(in: .whitespacesAndNewlines),
+                    authMethod: sshAuthMethod,
+                    pinnedHostKeySha256: sshPinnedHostKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : sshPinnedHostKey.trimmingCharacters(in: .whitespacesAndNewlines),
+                    useKnownHosts: true
+                )
+            } else {
+                sshMeta = nil
+            }
+
+            let saved = try companionStore.savePairedCompanion(
+                from: draft,
+                customName: pairingNameDraft,
+                sshTunnel: sshMeta,
+                sshPassword: needsSsh && sshAuthMethod == .password ? sshPassword : nil,
+                sshPrivateKeyPem: needsSsh && sshAuthMethod == .privateKey ? sshPrivateKeyPem : nil,
+                sshKeyPassphrase: needsSsh && sshAuthMethod == .privateKey ? sshKeyPassphrase : nil
+            )
             showPairManualSheet = false
+            resetPairingDraftFields()
             Task { await companionStore.connect(companionId: saved.id) }
         } catch {
             pairError = error.localizedDescription
         }
+    }
+
+    private func resetPairingDraftFields() {
+        manualPairUri = ""
+        pairingNameDraft = ""
+        pairError = nil
+        sshJumpHost = ""
+        sshJumpPortText = "22"
+        sshUsername = ""
+        sshAuthMethod = .privateKey
+        sshPrivateKeyPem = ""
+        sshKeyPassphrase = ""
+        sshPassword = ""
+        sshPinnedHostKey = ""
     }
 
     private var statusDotColor: Color {
@@ -675,7 +1014,7 @@ struct CompanionHomeView: View {
         case .connecting: return VersyxTheme.warningAmber
         case .vaultLocked: return VersyxTheme.warningAmber
         case .failed: return VersyxTheme.errorRed
-        case .disconnected: return VersyxTheme.textDim
+        case .disconnected: return Color(uiColor: .systemGray3)
         }
     }
 }

@@ -79,32 +79,25 @@ struct VersyxToastBanner: View {
 
         return HStack(spacing: 10) {
             Image(systemName: icon)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(accent)
             Text(toast.text)
-                .font(VersyxTheme.ui(13, weight: .medium))
-                .foregroundStyle(VersyxTheme.textPrimary)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.primary)
                 .lineLimit(3)
             Spacer(minLength: 4)
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(VersyxTheme.textMuted)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
                     .padding(4)
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: VersyxTheme.radiusMD, style: .continuous)
-                .fill(VersyxTheme.elevated)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: VersyxTheme.radiusMD, style: .continuous)
-                .strokeBorder(accent.opacity(0.45), lineWidth: 1)
-        )
-        .shadow(color: Color.black.opacity(0.45), radius: 12, x: 0, y: 6)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .shadow(color: Color.black.opacity(0.35), radius: 14, x: 0, y: 6)
     }
 }
 
@@ -114,20 +107,14 @@ struct VersyxSectionHeader: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Text(title.uppercased())
-                .font(VersyxTheme.mono(11, weight: .semibold))
-                .foregroundStyle(VersyxTheme.textMuted)
-                .tracking(0.8)
+            Text(title)
+                .font(VersyxTheme.sectionHeaderFont)
+                .foregroundStyle(.secondary)
+                .textCase(nil)
             if let count {
                 Text("\(count)")
-                    .font(VersyxTheme.mono(10, weight: .medium))
-                    .foregroundStyle(VersyxTheme.textDim)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(
-                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .fill(VersyxTheme.surface)
-                    )
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.tertiary)
             }
             Spacer()
         }

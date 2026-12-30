@@ -1,8 +1,8 @@
 import SwiftUI
 import VersyxDeskLogic
 
-/// Monochrome Mission Control target card showing reachability dot, protocol/transport/SSH/Tailscale
-/// badges, endpoint in Geist Mono, tags, and 1-click Wake-on-LAN action.
+/// Native iOS inset-grouped computer row for Mission Control: SF Symbol icon with live status
+/// indicator, computer name and address, subtle latency/status text, and context menu.
 struct HostCardView: View {
     let host: SavedHostMetadata
     let reachability: HostReachabilityModel?
@@ -15,106 +15,79 @@ struct HostCardView: View {
         let state = reachability?.state ?? .unknown
         let isSleeping = (state == .sleeping)
 
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 8) {
-                ReachabilityDot(state: state)
+        HStack(spacing: 12) {
+            Button(action: onConnect) {
+                HStack(spacing: 14) {
+                    ZStack(alignment: .bottomTrailing) {
+                        Image(systemName: "desktopcomputer")
+                            .font(.system(size: 22, weight: .regular))
+                            .foregroundStyle(.primary)
+                            .frame(width: 34, height: 30)
 
-                Text(host.name)
-                    .font(VersyxTheme.ui(15, weight: .semibold))
-                    .foregroundStyle(VersyxTheme.textPrimary)
-                    .lineLimit(1)
-
-                Spacer(minLength: 4)
-
-                if let latency = reachability?.latencyMs, state == .online {
-                    Text("\(latency)ms")
-                        .font(VersyxTheme.mono(10, weight: .medium))
-                        .foregroundStyle(VersyxTheme.liveGreen)
-                } else if isSleeping {
-                    Text("SLEEPING")
-                        .font(VersyxTheme.mono(9, weight: .semibold))
-                        .foregroundStyle(VersyxTheme.warningAmber)
-                }
-
-                VersyxBadge(text: host.`protocol`.badgeLabel)
-            }
-
-            HStack(spacing: 6) {
-                Text(host.endpointDisplay)
-                    .font(VersyxTheme.mono(12, weight: .regular))
-                    .foregroundStyle(VersyxTheme.textSecondary)
-                    .lineLimit(1)
-
-                if host.`protocol` == .native && host.transportMode != .tcp {
-                    VersyxBadge(text: host.transportMode.shortLabel.uppercased())
-                }
-                if host.isSshTunneled {
-                    VersyxBadge(
-                        text: "SSH",
-                        tint: VersyxTheme.accentSky,
-                        fill: VersyxTheme.accentSky.opacity(0.12),
-                        border: VersyxTheme.accentSky.opacity(0.35)
-                    )
-                }
-                if host.isTailscaleTarget {
-                    VersyxBadge(text: "TAILSCALE")
-                }
-                if host.pinnedCertSha256 != nil {
-                    Image(systemName: "checkmark.shield")
-                        .font(.system(size: 11))
-                        .foregroundStyle(VersyxTheme.liveGreen)
-                }
-            }
-
-            if let desc = host.description, !desc.isEmpty {
-                Text(desc)
-                    .font(VersyxTheme.ui(12, weight: .regular))
-                    .foregroundStyle(VersyxTheme.textMuted)
-                    .lineLimit(2)
-            }
-
-            if !host.tags.isEmpty || host.hasValidWolMac {
-                HStack(spacing: 6) {
-                    ForEach(host.tags.prefix(4), id: \.self) { tag in
-                        Text("#\(tag)")
-                            .font(VersyxTheme.mono(10, weight: .regular))
-                            .foregroundStyle(VersyxTheme.textMuted)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                    .fill(VersyxTheme.input)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                    .strokeBorder(VersyxTheme.hairlineSubtle, lineWidth: 1)
-                            )
-                    }
-
-                    Spacer()
-
-                    if host.hasValidWolMac {
-                        Button(action: onWake) {
-                            Label("Wake PC", systemImage: "power")
-                                .font(VersyxTheme.ui(11, weight: .semibold))
+                        if state != .unknown {
+                            Circle()
+                                .fill(dotColor(for: state))
+                                .frame(width: 9, height: 9)
+                                .overlay(
+                                    Circle()
+                                        .stroke(VersyxTheme.groupedBackground, lineWidth: 1.5)
+                                )
+                                .offset(x: 2, y: 2)
                         }
-                        .buttonStyle(VersyxChromeButtonStyle(variant: isSleeping ? .amber : .secondary, compact: true))
                     }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(host.name)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+
+                        HStack(spacing: 6) {
+                            Text(host.hostname)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+
+                            if let detail = trailingSubtitle(state: state) {
+                                Text("·")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.tertiary)
+                                Text(detail.text)
+                                    .font(.subheadline)
+                                    .foregroundStyle(detail.color)
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        if let desc = host.description, !desc.isEmpty {
+                            Text(desc)
+                                .font(.footnote)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: 8)
                 }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isSleeping && host.hasValidWolMac {
+                Button(action: onWake) {
+                    Label("Wake", systemImage: "power")
+                        .font(.subheadline.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .tint(VersyxTheme.warningAmber)
+                .controlSize(.small)
+            } else {
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: VersyxTheme.radiusMD, style: .continuous)
-                .fill(VersyxTheme.card)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: VersyxTheme.radiusMD, style: .continuous)
-                .strokeBorder(isSleeping ? VersyxTheme.warningAmber.opacity(0.4) : VersyxTheme.hairline, lineWidth: 1)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onConnect)
+        .padding(.vertical, 4)
         .contextMenu {
             Button(action: onConnect) {
                 Label("Connect", systemImage: "display")
@@ -132,5 +105,30 @@ struct HostCardView: View {
                 Label("Remove", systemImage: "trash")
             }
         }
+    }
+
+    private func dotColor(for state: HostReachabilityStateModel) -> Color {
+        switch state {
+        case .online: return VersyxTheme.liveGreen
+        case .sleeping: return VersyxTheme.warningAmber
+        case .offline: return Color(uiColor: .systemGray3)
+        case .unknown: return .clear
+        }
+    }
+
+    private func trailingSubtitle(state: HostReachabilityStateModel) -> (text: String, color: Color)? {
+        if let latency = reachability?.latencyMs, state == .online {
+            return ("\(latency) ms", VersyxTheme.liveGreen)
+        }
+        if state == .sleeping {
+            return ("Sleeping", VersyxTheme.warningAmber)
+        }
+        if host.isSshTunneled {
+            return ("SSH", .secondary)
+        }
+        if host.`protocol` != .native {
+            return (host.`protocol`.pickerLabel, .secondary)
+        }
+        return nil
     }
 }

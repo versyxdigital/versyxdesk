@@ -156,4 +156,48 @@ final class CompanionStoreTests: XCTestCase {
         _ = await store.postCoopNote(sessionId: "s1", text: "Pause before submit")
         XCTAssertEqual(mockDriver.lastPostedCoopNote, "Pause before submit")
     }
+
+    @MainActor
+    func testLoopbackPairingRequiresSshJumpHost() async throws {
+        let keychain = InMemoryKeychainStore()
+        let bridge = MockCoreBridge()
+        let vault = VaultCoordinator(keychain: keychain, biometricAuth: StubBiometricAuth(), coreBridge: bridge)
+        let store = CompanionStore(coreBridge: bridge, vault: vault)
+
+        let loopbackPairing = ParsedCompanionPairing(
+            host: "127.0.0.1",
+            port: 4686,
+            fingerprintSha256: String(repeating: "d", count: 64),
+            token: "VXDC-DEMO-LOOP-BACK",
+            name: "Local PC",
+            tunnelSsh: true
+        )
+        XCTAssertThrowsError(try store.savePairedCompanion(from: loopbackPairing))
+
+        let saved = try store.savePairedCompanion(
+            from: loopbackPairing,
+            sshTunnel: SshTunnelMetadata(enabled: true, jumpHost: "203.0.113.5", jumpPort: 22, username: "ops")
+        )
+        XCTAssertEqual(saved.sshTunnel?.jumpHost, "203.0.113.5")
+
+        // Switching the same PC from Loopback to LAN/Tailscale (matching pinned cert) replaces in place.
+        let lanPairing = ParsedCompanionPairing(
+            host: "198.51.100.22",
+            port: 4686,
+            fingerprintSha256: String(repeating: "d", count: 64),
+            token: "VXDC-DEMO-LAN-TOKEN",
+            name: "Local PC"
+        )
+        let replaced = try store.savePairedCompanion(from: lanPairing)
+        XCTAssertEqual(store.companions.count, 1)
+        XCTAssertEqual(replaced.id, saved.id)
+        XCTAssertEqual(replaced.host, "198.51.100.22")
+        XCTAssertNil(replaced.sshTunnel)
+
+        // Vault lock clears any in-flight scanned pairing draft from RAM.
+        store.receivePairingDraft(lanPairing)
+        XCTAssertNotNil(store.pendingPairingDraft)
+        store.handleLocalVaultLocked()
+        XCTAssertNil(store.pendingPairingDraft)
+    }
 }

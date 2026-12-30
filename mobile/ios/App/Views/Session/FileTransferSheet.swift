@@ -137,6 +137,7 @@ struct FileTransferSheet: View {
                     }
                 }
             }
+            .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(VersyxTheme.stage)
             .navigationTitle(l10n.tr(.sessionFilesAndBrowser, fallback: "Files"))
